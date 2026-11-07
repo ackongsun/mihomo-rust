@@ -7,4 +7,6 @@ license.workspace = true
 
 [dependencies]
 mihomo-common.workspace = true
+mihomo-protocol.workspace = true
 thiserror.workspace = true
+tokio.workspace = true

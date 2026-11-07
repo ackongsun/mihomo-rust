@@ -2,39 +2,44 @@
 
 本文件如实记录 mihomo-rust 相对 Go mihomo / mihomo-cpp 的支持与验收状态。所有“对齐”结论必须同时通过：配置语料测试、协议 wire format 测试、Go/Rust 差分或互通测试以及 OpenWrt 目标机资源测试。仅能解析字段不计为功能已完成。
 
-区分四个层级并如实标注：**用例已编写** / **定向验证通过** / **全量回归通过** / **真实 Go 互通通过**。当前处于 0.1 脚手架阶段，绝大多数能力尚未实现。
+区分四个层级并如实标注：**用例已编写** / **定向验证通过** / **全量回归通过** / **真实 Go 互通通过**。当前处于 0.1 TCP/UDP 运行时切片阶段；主机回归通过不代表完整 Go 兼容或设备验收完成。
 
 ## 当前状态（2026-11-07）
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、tokio、tracing 滚动日志、fmt/clippy 门禁 | 🟡 脚手架 | `./build.sh check` 全绿；仅主机 `aarch64-apple-darwin` |
-| common | `FlowMetadata`、`Network`、`Destination` | ✅ 定向验证通过 | 11 项单测 |
-| common | `BoundedBuffer`（定长、容量检查、zero-copy tail、compact、drain 复位） | ✅ 定向验证通过 | 覆盖 append/commit/consume 越界与紧凑 |
-| config | YAML 解析 + 语义校验子集（general/dns/proxies/rules 结构） | ✅ 定向验证通过 | 13 项单测 |
-| config | `dns.enhanced-mode` 语义：fake-ip/normal 接受，redir-host 报 Unsupported，其他报 Validation | ✅ 定向验证通过 | 对齐 cpp 拒绝语义 |
-| config | 非内建代理节点结构校验（name/type/server/port） | ✅ 定向验证通过 | builtin direct/reject 免 server/port |
-| app 入口 | `-d/-t` 参数、配置加载校验、tracing 初始化、SIGINT/SIGTERM 干净关闭 | 🟡 定向验证通过 | `-t` 手测三例（合法/redir-host/缺 server）；数据面未接线 |
-| 控制面 | REST/WebSocket 兼容 API | ⬜ 未实现 | 规划 `axum`/`hyper` |
-| inbound | SOCKS5 服务端握手状态机：方法协商（no-auth / username-password，服务端有凭据或客户端仅提供 user-pass 时选认证）、RFC1929 认证（复用 `mihomo-auth`）、CONNECT/UDP ASSOCIATE 请求解析（复用 `mihomo-protocol`）；值语义增量、截断返回 `NeedMore`、终态返回 `Reject`、域名去尾点归一化 | ✅ 定向验证通过 | 28 项单测；非 UTF-8 凭据相对 cpp 收紧为拒绝（已在代码注明）；尚未接入 listener/dialer |
-| inbound | SOCKS4/4a 服务端握手：CONNECT 请求解析（复用 `mihomo-protocol`）、userid 以空口令认证（复用 `mihomo-auth`）、域名去尾点归一化、8B 应答内联编码（granted 90 / rejected 93，回显请求 endpoint） | ✅ 定向验证通过 | 11 项单测；非 UTF-8 userid 收紧为拒绝；尚未接入 listener/dialer |
-| inbound | mixed 端口首字节协议分类（0x05→SOCKS5、0x04→SOCKS4、其余→HTTP） | ✅ 定向验证通过 | 6 项单测；kind 专属拒绝与 HTTP absolute-form forward 待接入 |
-| inbound | HTTP CONNECT 服务端握手：`httparse` 解析、8 KiB/64 头上限、authority 先于认证校验（对齐 cpp 解析顺序）、Basic 认证状态（匿名 200 / 缺失或非 Basic 407 challenge / 凭据错误 403）、截断返回 `NeedMore`、终态拒绝；拨号后 200/502 应答由调用方组帧（对齐 cpp `FinalTcpReply`，407/403 内联） | ✅ 定向验证通过 | 29 项单测；HTTP absolute-form forward（body/keep-alive/upgrade 重写）待接入；尚未接入 listener/dialer |
-| auth | inbound 用户名/口令 + HTTP Basic 认证（`subtle` 常数时间比较、匿名放行、未知用户假比较、非 UTF-8 拒绝） | ✅ 定向验证通过 | 21 项单测；尚未接入 listener |
-| outbound | 注册表骨架：`RouteId` 冻结顺序（内建 DIRECT/REJECT/REJECT-DROP + 配置顺序）、名字校验（非空/≤512B/无 NUL/去重含保留名/≤1024 项/至少一种网络）、`decide`（内建直答、未知/越界 fail-closed REJECT、网络能力缺报 Unsupported）、`describe`、大小写敏感 name 解析 | ✅ 定向验证通过 | 12 项单测；对齐 cpp `outbound_registry`；connect/packet factory 与 `DialPlan` 待 transport 批次 |
-| transport | TCP 双向中继（`copy_bidirectional` 半关闭传播、双向上行/下行字节计数）、目标感知拨号（IP 直连、域名经 tokio resolver 解析、禁 port 0）、有界并发 accept 循环（`Semaphore::try_acquire_owned` 满额即关连接、handler panic 不影响 accept 循环） | ✅ 定向验证通过 | 10 项单测（仅 127.0.0.1/localhost 本地端点）；采用 tokio 惯用形态承接 cpp Fiber pump 行为语义（半关闭、有界并发），不逐行翻译 cpp 契约校验；TLS/UDP/TUN/TPROXY 待后续 |
-| protocol | HTTP CONNECT 客户端出站编解码：endpoint host 校验（1-253B、控制字符/127 与 `/?#@\[]%` 拒绝、含冒号须为合法 IPv6）、authority 构造（IPv6 加括号、禁 port 0）、请求头组装（默认 `Host`/`Proxy-Connection: Keep-Alive`/`User-Agent: Go-http-client/1.1` 可被自定义头大小写不敏感覆盖且不重复；头名 token/≤128B、头值控制字符/≤4096B 校验；总 ≤8192B）、Basic 凭据（非空、≤4096B、base64）、三态应答头解析（`HTTP/1.0|1.1` + 3 位状态码、仅 200 成功、其他状态携带数值且不校验头行、头行结构校验、8192B 上限） | ✅ 定向验证通过 | 20 项单测（协议 crate 合计 95）；对齐 cpp `http_outbound.cc` wire 语义；尚未接入 dialer |
-| protocol | SOCKS5 客户端出站握手编解码：问候（`{5,1,0}`/`{5,1,2}`）、RFC1929 认证请求（字段 ≤255B，越界拒绝）、方法/认证应答解析（仅 0/2 方法、`{1,0}` 成功，0xff/未知/错版本拒绝）、CONNECT 应答解析（REP=0 解析 BND（三态，提前负载不消费）、REP 1-8 语义化 `ReplyCode`、未知 REP/RSV/错版本拒绝）、CONNECT 请求编码（CMD=1、禁 port 0） | ✅ 定向验证通过 | 24 项单测（协议 crate 合计 75）；对齐 cpp `socks5_outbound.cc` wire 语义（errno 映射延至 transport 层）；尚未接入 dialer |
-| protocol | SOCKS5 wire 编解码：地址/请求/UDP 数据报解析（三态 `Parse`）、应答/UDP 头固定 262B 无分配编码；对齐 cpp 的 VER/RSV/CMD/ATYP、CONNECT 禁 port 0、UDP 非零 RSV/FRAG 拒绝、域名 `:[]%`/NUL 拒绝 | ✅ 定向验证通过 | 51 项单测；新增 SOCKS4/4a CONNECT 解析（256B 字段上限、空域回退 marker IP、非 UTF-8 域收紧为拒绝）+ 8B 应答编码；方法协商 + RFC1929 认证已在 `mihomo-inbound` 批次落地；SS/VMess/VLESS/Trojan 待接入 |
-| rules | 文本规则解析（MATCH/DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/IP-CIDR/IP-CIDR6/SRC-IP-CIDR，含 `no-resolve`）+ 首匹配 matcher | ✅ 定向验证通过 | 29 项单测；GEOIP/GEOSITE/PROCESS/正则/sub-rules 待接入 |
-| routing | 组解析、能力过滤、选路 | ⬜ 未实现 | |
-| core | `RuntimeSnapshot`：规则编译、内建（DIRECT/REJECT/REJECT-DROP）+代理名称空间去重、折入 sniff 域名的首匹配路由决策 | ✅ 定向验证通过 | 13 项单测；连接跟踪/原子重载/出站注册表待接入 |
-| dns | resolver/cache/fake-ip/DoH/DoT/DoQ | ⬜ 未实现 | |
-| provider | proxy/rule provider、健康检查、持久化 | ⬜ 未实现 | |
-| storage | Fake-IP/selected 持久化、Go cache.db 兼容 | ⬜ 未实现 | |
-| sniff | TLS ClientHello SNI + HTTP `Host` 域名嗅探（全边界检查、截断/垃圾输入不 panic） | ✅ 定向验证通过 | 32 项单测；QUIC 待接入 |
-| geo | GeoIP/GeoSite 加载与匹配 | ⬜ 未实现 | |
-| OpenWrt | musl 交叉构建、设备 RSS/吞吐/长稳验收 | ⬜ 未实现 | |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 542 项测试；Rust 1.99.1，aarch64-apple-darwin |
+| common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 11 项测试；容量检查、紧凑、复用 |
+| config | Go 顶层 port/socks-port/mixed-port、监听地址、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 26 项测试；4 MiB 文档上限及集合容量；旧 general 嵌套明确拒绝；未建模顶层字段仍有容忍范围 |
+| config | DNS enhanced-mode 子集 | ✅ 模型验证通过 | fake-ip/normal 仅可解析，不代表服务已实现；启用 dns.enable 会在运行时编译阶段拒绝 |
+| app | 启动全部必需 listener、编译完整快照、-t、信号关闭 | 🟡 主机全量回归通过 | 55 项 app 库测试（18 runtime + 15 HTTP + 6 适配 + 16 UDP）+ 2 项进程测试；-t 编译规则/组/出站但不绑定端口；必需资源失败向启动方传播 |
+| 日志 | tracing 异步滚动文件 | 🟡 已接线 | 队列 1024 行，最多 7 个日文件，日志级别支持 Go 常用值；隔离诊断仅输出索引和固定原因；无逐连接失败日志 |
+| inbound | mixed、HTTP CONNECT、SOCKS4/4a/5 TCP | 🟡 主机全量回归通过 | 77 项值握手测试，另有运行时端到端测试；纯 HTTP/SOCKS 端口拒绝异类协议；成功应答时机/BND/HTTP 版本已对齐下述固定 Go 契约 |
+| inbound | HTTP absolute-form forward、keep-alive、101 Upgrade | 🟡 本地真实 Go 互通通过 | Hyper 流式 body、chunked/trailers、Host 选路、认证缓存及取消；不支持 https 绝对 URL；资源策略差异单独记录 |
+| inbound | SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 已接入 mixed/SOCKS 认证、规则/select → DIRECT/REJECT；双栈/域名/空报文；32 关联、60 秒空闲、客户端及上游源过滤 |
+| auth | 用户名/口令、HTTP Basic | 🟡 已接入 TCP/UDP 会话 | 21 项测试及运行时认证用例；Debug 隐藏配置凭据，错误不回显认证项 |
+| outbound | 注册表、普通 SOCKS5/HTTP CONNECT、TunnelStream | 🟡 主机全量回归通过 | 45 项测试；凭据/自定义 HTTP headers、早到下行重放、错误码；TLS/未知协议/额外语义固定原因隔离，选中失败而不直连 |
+| outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
+| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 29 项测试；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
+| protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 137 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
+| rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、no-resolve | 🟡 已接入 TCP/UDP | 31 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
+| routing | 有界组图、静态 select、能力过滤 | 🟡 已接入 TCP/UDP | 23 项测试；环/边/名称校验，组初始选择第一个成员；切换仅库 API，控制 API 尚未接入；额外组选项明确拒绝 |
+| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 52 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
+| sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
+| DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机回归通过 | Hickory；16 查询/5 秒/64 结果/cache0；仅数据面地址解析，不等于 DNS 服务 |
+| DNS/provider/geo/storage | DNS 服务、fake-ip、provider、GeoIP/GeoSite、持久化 | ⬜ 未实现 | dns.enable 仍拒绝；未开放服务监听或 fake-ip |
+| 控制面/自动组 | REST/WebSocket、health、url-test/fallback/load-balance | ⬜ 未实现 | 本批仅静态手动 select；global 模式明确拒绝 |
+| TLS/加密代理/透明入口 | TLS、SS/VMess/VLESS/Trojan、redir/TPROXY/TUN | ⬜ 未实现 | 启用已识别的未实现入口明确拒绝；不因类型标签或配置字段存在而计为支持 |
+| OpenWrt | musl 交叉构建、设备 RSS/吞吐/长稳验收 | ⬜ 未实现 | 主机 Release 构建不等于 OpenWrt 验收 |
+
+## 固定 Go 基线与已知差异
+
+参考提交：MetaCubeX/mihomo `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`。本批已取回该提交并核对源码，不将 cpp 的行为视为 Go 的完整规范。
+
+- SOCKS5/HTTP CONNECT 先成功应答再拨号、SOCKS5 入站 BND、HTTP/1.0/1.1 版本及 REJECT/DROP 契约已修复并有 80 项 TCP 工具用例覆盖；此前切片的差异保留在历史记录中，不再是当前行为。
+- HTTP 工具的 30 项严格用例覆盖真实转发和取消；3 项观察仍不同：Go 接受测试中的 16 KiB 首部而 Rust 返回 431；Go 混合 `Connection: X-Hop, close` 路径泄漏命名字段而 Rust 剥离；Go 升级半关闭无法交付尾回复而 Rust 可交付。它们明确记录为资源策略/安全/能力差异，不算“差分相同”。
+- 默认 localhost hosts → 127.0.0.1 在规则前填入 IP，no-resolve 可匹配。自定义 hosts 非空明确拒绝；IP 规则选择首个结果并为 DIRECT 固定 IP；未被 IP 规则固定的域名拨号可有界回退地址，但不具备完整 IPv6/NSS/mDNS 策略。
+- 非 UTF-8 认证/域名、部分 malformed wire 输入等仍有显式收紧。控制 API、DNS 服务、设备资源等尚未验收，不据本地互通宣称完整 Go 行为兼容。
 
 ## 验证记录
 
@@ -48,10 +53,51 @@
 - **第八批出站基础定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：三切片一次门禁。`mihomo-core` 内建名称空间对齐 cpp 补入 `REJECT-DROP`（RouteId 2）。`mihomo-protocol` 新增 SOCKS5 客户端出站握手编解码（24 项，合计 75）：问候/RFC1929 认证请求编码（字段 ≤255B）、方法/认证应答解析（仅接受已提供的 0/2 方法、`{1,0}` 成功；0xff/未知方法/错版本拒绝）、CONNECT 应答解析（REP=0 三态解析 BND 且不消费提前负载、REP 1-8 映射语义化 `ReplyCode`（对齐 cpp `ReplyError` 的 errno 表，映射延至 transport 层）、未知 REP/非零 RSV/错版本/非 UTF-8 域拒绝）、CONNECT 请求编码（CMD=1、禁 port 0）。新建 `mihomo-outbound`（12 项）：`RouteId` 冻结顺序、名字校验（非空/≤512B/无 NUL/去重含保留名/≤1024 项/至少一种网络）、`decide`（内建直答、越界 fail-closed REJECT、网络能力缺 Unsupported）、`describe`、大小写敏感 `resolve_name`，对齐 cpp `outbound_registry`。一次集中门禁 `./build.sh check` 全绿，workspace 合计 280 项单测通过；本批无新增外部依赖。
 - **第九批 HTTP 出站编解码定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：`mihomo-protocol` 新增 HTTP CONNECT 客户端出站编解码（20 项，合计 95），对齐 cpp `http_outbound.cc` wire 语义：endpoint host 校验（`ValidHost`/`ValidEndpointHost`：1-253B、控制字符/127 与 `/?#@\[]%` 拒绝、含冒号须为合法 IPv6）、authority 构造（IPv6 加括号、禁 port 0）、请求头组装（默认 `Host`/`Proxy-Connection: Keep-Alive`/`User-Agent: Go-http-client/1.1`，自定义同名头大小写不敏感覆盖且不重复输出；头名 token/≤128B、头值控制字符/≤4096B 校验；总 ≤8192B）、Basic 凭据编码（非空、各 ≤4096B、编码后 ≤4090B）、三态应答头解析（`\r\n\r\n` 定界、`HTTP/1.0|1.1 ` + 3 位状态码、仅 200 成功、其他状态携带数值且不校验头行（对齐 cpp 提前返回）、成功时逐头行结构校验、8192B 上限）。一次集中门禁 `./build.sh check` 全绿，workspace 合计 300 项单测通过；本批无新增外部依赖。
 - **第十批 transport 骨架定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：新建 `mihomo-transport`（10 项单测，仅 127.0.0.1/localhost 本地端点），三个切片：双向中继（`tokio::io::copy_bidirectional`，一侧 EOF 半关闭传播到对端写侧、完成时上报双向字节计数）、目标感知拨号（IP 直连、域名经 tokio resolver 解析、port 0 拒绝 `InvalidInput`）、有界并发 accept 循环（`Semaphore::try_acquire_owned`，满额即关闭新连接不排队、handler panic 不影响 accept 循环、accept 失败向调用方返回错误）。采用 tokio 惯用形态承接 cpp `stream_relay`/`tcp_server` Fiber pump 的行为语义（半关闭传播、有界并发、计数上报），不逐行翻译 cpp 的 Pump 契约校验；修复了 `relay_propagates_upstream_close` 测试在 upstream 关闭后因 `copy_bidirectional` 等待对端 EOF 而挂起的问题（测试侧补齐关闭）。一次集中门禁 `./build.sh check` 全绿，workspace 合计 310 项单测通过；新增依赖 tokio（workspace 已有），无新增第三方。
-- 尚未执行：全量 Release 交叉构建、sanitizer（unsafe/FFI 目前无）、任何 Go/Rust 差分或互通、OpenWrt 设备验收。
+- 第十批及之前尚未执行 Go/Rust 互通；最新批次见下文。仍未执行 musl 交叉构建、sanitizer 和 OpenWrt 设备验收。
 
 ## 已知约束与后续
 
 - `serde_yaml` 上游标记 deprecated，当前功能正常；若维护状态恶化，迁移到后继 crate（受测的兼容迁移）。
-- 配置模型仅覆盖子集，未建模的顶层 section（proxy-groups、tun、rule-providers 等）被容忍但不校验；随各 section 落地逐段严格化。
+- 配置模型仍仅覆盖子集。静态 select 组已校验；非空自定义 hosts、启用 tun、非空 listeners/external-controller 明确拒绝，其他未建模 section（如 rule-providers）仍可能被容忍，后续逐段严格化。
 - VLESS Reality/uTLS 无稳定现成 crate，将在项目内单独建包定制，排在非 Reality 协议之后。
+
+## TCP 运行时阶段验证（2026-11-07）
+
+- `./build.sh check`：fmt-check、clippy `-D warnings`、workspace 测试全部通过，共 465 项（包括 15 项新运行时测试、2 项进程测试，以及既有工作区中新协议/出站/路由切片）。
+- `./build.sh release`：主机 `aarch64-apple-darwin` Release 构建通过。
+- 覆盖 TCP mixed/专用入口、认证、SOCKS4/5 与 HTTP CONNECT、早到数据、分片头、双向半关闭、select 链、节点隔离、超时、共享容量、关闭回收和启动失败。
+- 同配置 Go/Rust 选路验收复现 localhost 的 IPv4/IPv6 差异后，依据固定 Go 源码修复默认 hosts，并增加 4 组 core 回归和自定义 hosts 拒绝用例；没有删除失败用例。
+- 修复既有 SOCKS5 出站测试端读取域名长度字段后重复计入 1 字节的死锁；准确消费帧并为该设施添加超时，没有跳过用例或降低断言。
+- 本批新实现为安全 Rust/Tokio，无新增 unsafe/FFI；未执行 sanitizer，不将普通测试当作 sanitizer 验证。
+- 固定 Go 基线使用 Go 1.27.3 构建，build info 确认 `vcs.revision=ac017cdd246ce8bd547653d927e7bf77d7ee73d5`、`vcs.modified=false`，参考 go.mod/go.sum 未改动。
+- `python3 tools/tcp_interop.py --rust-binary target/release/mihomo --go-binary target/mihomo-go-reference-bin`：退出码 0，46 项严格功能用例全部通过。包含 20 项各端入口/认证/早到数据/半关闭、4 种 Rust→Go/Go→Rust 的 SOCKS5/HTTP 带认证及 select 组链，以及 22 项同配置基础规则结果检查；只连接 loopback。
+- 4 项独立观察中，localhost/no-resolve 修复后相同；剩余 SOCKS5 失败应答时机、HTTP 失败应答时机、SOCKS5 BND 共 3 项差异仍存在，不计为严格通过。不以此宣称配置/异常输入/全部 wire 完全兼容。
+- 互通脚本要求候选进程收到 SIGTERM 后 5 秒内以 0 退出；超时强杀仍清理资源，但验收失败。本次未触发强杀。
+
+## HTTP 生态与 Go 应答对齐阶段验证（2026-11-07）
+
+- `./build.sh check`：格式、clippy `-D warnings` 与 491 项 workspace 测试通过；`./build.sh release` 主机 Release 通过。
+- 同一固定 Go 基线（build info 的 vcs.revision 已复核、vcs.modified=false），`tools/tcp_interop.py` 退出码 0：80 严格用例通过，包含先应答/BND/版本/REJECT/DROP；localhost 观察相同。
+- `tools/http_interop.py` 退出码 0：30 严格用例通过，另有上述 3 项策略/能力差异。覆盖流式 CL 与 chunked/trailers、有效 CL+TE 的 chunked 消歧、HEAD、跨 origin keep-alive、trusted 认证、头剥离、101 预读与真实客户端断开取消。所有 endpoint/凭据/配置均为本地合成数据。
+- 未删除原无 TE 响应 trailers 断言；由首轮失败定位 Hyper 的私有 trailer capability 限制，以窄有界适配解决，并补第 2 次持久请求、伪首部 payload、首部容量及升级 opaque 回归。
+- 修复普通 HTTP GET 客户端断开后等待 origin 可残留的生命周期问题；移除会截断慢上传的全请求 10 秒时限，连接建立仍 10 秒。虚拟时钟测试覆盖 11 秒后继续上传和 DROP 59 秒无头/61 秒 502，真实取消用例覆盖上游与延迟等待。
+- OpenWrt、sanitizer、完整 DNS 和加密代理仍未验收；当前记录仅证明主机上的本批范围。
+
+## 地址解析资源边界阶段验证（2026-11-07）
+
+- `./build.sh check`：格式、clippy `-D warnings`、510 项 workspace 测试通过。新增本地 DNS fixture、重复取消工作额度、整体截止、UDP 截断转 TCP、结果上限、保持 resolver 本体时关闭 TCP 池、并发/可取消关闭、非 localhost 规则/代理拨号接线与初始化错误传播测试。
+- 本批不使用系统 getaddrinfo/lookup_host，避免连接取消后残留阻塞工作突破预算。应用源文件检索无 lookup_host/ToSocketAddrs/spawn_blocking；外部库的系统配置/hosts 文件只在正常服务启动时读取，-t 保持纯配置编译。
+- 保留失败断言：需真正发本地 DNS 的 fixture 从 RFC 特殊用途 .invalid 改成 .test；不应解析的远端 .invalid 仍保留。首地址挂起后第二地址必须成功的原 2 秒断言通过，未延长或跳过，用最多两个错峰尝试修复真实拨号饥饿。
+- 新增应用日志过滤回归：第三方 DNS 逐包事件不落运行时日志，应用 info/warning/error/silent 级别仍正确。
+- `./build.sh release`：本批主机 Release 构建通过（中断后确认旧进程已终止，重新完成构建）。新二进制复跑 TCP 工具 80 项、HTTP 工具 30 项严格用例均通过，两个脚本退出码均为 0；HTTP 的 3 项已记录策略/能力差异仍单列。
+- 本地 DNS 黑洞、UDP 截断转 TCP、64 地址上限及关闭等由合成 fixture 验证；未把它们称为完整 Go DNS 服务互通或 OpenWrt 设备验收。
+
+## SOCKS5 UDP 阶段验证（2026-11-07）
+
+- `./build.sh check`：fmt、clippy `-D warnings`、542 项 workspace 测试通过；`./build.sh release`：主机 Release 通过。本批增加 core 15、UDP relay 16 和 runtime 1 项测试，覆盖双栈/域名/空报文、9KB 完整性、错误 RSV/FRAG/地址/端口、源锁定、反射防护、select 重评、无支持目标不回退 DIRECT、TCP EOF/取消/服务关闭、空闲期限和额度回收。
+- 保留取消后关闭 DNS 的错误断言，将该测试的末尾策略改为 DIRECT，以准确区分“关闭的 resolver 必须报错”与“后续 REJECT 覆盖 DNS 失败并静默丢弃”；后者有独立用例。未跳过测试或降低断言。
+- 固定同一 Go 基线，`tools/udp_interop.py --rust-binary target/release/mihomo --go-binary target/mihomo-go-reference-bin` 退出 0：25 项严格通过，包含真实 **Go SOCKS5 UDP 出站 → Rust 带认证入站 → 本地 UDP echo**。尚未实现 Rust UDP 代理出站，不宣称双向代理链互通。所有进程正常限时 SIGTERM 关闭，未强杀。
+- 7 项独立观察中有 6 项明确不同：Go 允许无 TCP 关联的 UDP、TCP 关闭后继续转发、不同源端口接管、陌生上游反射、33 个关联全部接受，以及首个 DIRECT 目标后绕过后续目标 REJECT；Rust 分别执行关联所有权、源端口固定、上游白名单、32 关联上限和逐数据报规则。它们属于明确的安全/资源/路由策略差异，不能计为差分相同。
+- 大包观察：两端 8192B 完整性基线通过；24000B 探针在本机发送时即被系统 `EMSGSIZE` 拒绝，`oversize_exercised=false`。未修改系统限制，也未声称实测到 Go 的 16KiB 截断路径或完整 64KiB 端到端能力；Rust 另有 9000B 本地回归及固定容量/封装长度检查。
+- 同一新 Release 二进制复跑 `tools/tcp_interop.py`（80 项）和 `tools/http_interop.py`（30 项），严格用例均通过、退出码均为 0；HTTP 的 3 项已知策略/能力差异仍单列。日志见 `target/udp-check.log`、`target/udp-release.log`、`target/udp-interop.log`、`target/udp-tcp-regression.log`、`target/udp-http-regression.log`。
+- SOCKS UDP 分片、UDP 代理出站、独立 UDP 入口/透明入口、完整 DNS 服务和 OpenWrt 设备仍待后续批次。本批无新增 unsafe/FFI，未执行 sanitizer。

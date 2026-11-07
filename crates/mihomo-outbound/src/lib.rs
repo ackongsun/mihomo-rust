@@ -1,12 +1,22 @@
-//! Outbound registry skeleton for mihomo-rust.
+//! Outbound name space, route decisions, and proxy dial handshakes for
+//! mihomo-rust.
 //!
 //! Freezes the outbound name space into [`RouteId`] order — the three built-ins
 //! (`DIRECT`/`REJECT`/`REJECT-DROP` at ids 0/1/2) followed by configured
 //! adapters — and answers route decisions without touching the hot path,
-//! mirroring mihomo-cpp `//src/outbound/outbound_registry`. Entries carry
-//! capability and type metadata only for now; the connect/packet factories and
-//! `DialPlan` land with the transport batch, so this crate depends on
-//! [`mihomo_common`] alone.
+//! mirroring mihomo-cpp `//src/outbound/outbound_registry`. The proxy dial
+//! handshakes ([`socks5_connect`] and [`http_connect`]) turn a freshly
+//! connected TCP stream into an established [`TunnelStream`], mirroring the
+//! opening phases of cpp's `socks5_outbound`/`http_outbound` channels with
+//! sequential async I/O instead of a pump state machine.
+
+mod http_connect_dial;
+mod socks5_dial;
+mod tunnel_stream;
+
+pub use http_connect_dial::http_connect;
+pub use socks5_dial::socks5_connect;
+pub use tunnel_stream::TunnelStream;
 
 use mihomo_common::Network;
 

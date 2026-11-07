@@ -9,13 +9,17 @@
 //! This first slice covers SOCKS5 (RFC 1928) address/request/UDP-datagram
 //! parsing and reply/UDP-header encoding, SOCKS4/4a CONNECT parsing and reply
 //! encoding, the SOCKS5 client-side (outbound) handshake codecs (greeting and
-//! RFC 1929 auth-request encoding plus method/auth/CONNECT reply parsing), and
-//! the HTTP CONNECT client-side codecs (endpoint host validation, authority
+//! RFC 1929 auth-request encoding plus method/auth/CONNECT reply parsing), the
+//! HTTP CONNECT client-side codecs (endpoint host validation, authority
 //! building, request head construction, Basic authorization, response head
-//! parsing). Method negotiation and username password authentication land with
+//! parsing), and the HTTP proxy head/bod framing layer (bounded request and
+//! response head parsing with body-descriptor analysis, absolute-form request
+//! rewriting to origin-form, response head rewriting, and the incremental body
+//! framer). Method negotiation and username password authentication land with
 //! the inbound handshake batch.
 
 mod http_client;
+mod http_proxy;
 mod socks4;
 mod socks5;
 mod socks5_client;
@@ -25,6 +29,14 @@ pub use http_client::{
     basic_authorization, connect_authority, encode_connect_request, parse_connect_response,
     valid_endpoint_host, ConnectResponse, MAX_HEADER_BYTES, MAX_HEADER_NAME_BYTES,
     MAX_HEADER_VALUE_BYTES,
+};
+pub use http_proxy::{
+    parse_http1_request_head, parse_http1_response_head, parse_http_proxy_request,
+    parse_http_proxy_response, Http1BodyDescriptor, Http1BodyFramer, Http1BodyKind,
+    Http1BodyProgress, Http1MethodSemantics, Http1RequestHead, Http1ResponseHead, HttpProxyRequest,
+    HttpProxyRequestKind, HttpProxyResponse, MAX_CHUNK_EXCESS_BYTES, MAX_CHUNK_LINE_BYTES,
+    MAX_FIELDS, MAX_HEAD_BYTES, MAX_TRAILER_BYTES, MAX_UPGRADE_PROTOCOL_BYTES,
+    RESPONSE_REWRITE_HEADROOM_BYTES, REWRITE_HEADROOM_BYTES,
 };
 pub use socks4::{
     encode_socks4_reply, parse_socks4_connect, Socks4Request, SOCKS4_CONNECT, SOCKS4_GRANTED,

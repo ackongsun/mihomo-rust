@@ -10,6 +10,7 @@ members = [
     "crates/mihomo-protocol",
     "crates/mihomo-inbound",
     "crates/mihomo-outbound",
+    "crates/mihomo-routing",
     "crates/mihomo-transport",
     "crates/mihomo",
 ]
@@ -17,7 +18,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.88"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
@@ -33,6 +34,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 httparse = "1"
+hyper = { version = "1", default-features = false, features = ["http1", "client", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+hickory-resolver = { version = "0.25.2", default-features = false, features = ["tokio", "system-config"] }
 
 mihomo-common = { path = "crates/mihomo-common", version = "0.1.0" }
 mihomo-config = { path = "crates/mihomo-config", version = "0.1.0" }
@@ -43,6 +48,7 @@ mihomo-core = { path = "crates/mihomo-core", version = "0.1.0" }
 mihomo-protocol = { path = "crates/mihomo-protocol", version = "0.1.0" }
 mihomo-inbound = { path = "crates/mihomo-inbound", version = "0.1.0" }
 mihomo-outbound = { path = "crates/mihomo-outbound", version = "0.1.0" }
+mihomo-routing = { path = "crates/mihomo-routing", version = "0.1.0" }
 mihomo-transport = { path = "crates/mihomo-transport", version = "0.1.0" }
 
 [profile.release]

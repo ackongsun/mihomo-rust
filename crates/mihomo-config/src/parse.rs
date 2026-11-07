@@ -1,11 +1,22 @@
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use crate::error::ConfigError;
 use crate::model::Config;
 
+/// Upper bound for the entire YAML document, before deserialization allocates
+/// any per-node or per-rule storage.
+pub const MAXIMUM_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
 /// Parse and validate a configuration from a YAML string.
 pub fn parse_config_str(text: &str) -> Result<Config, ConfigError> {
+    if text.len() > MAXIMUM_CONFIG_BYTES {
+        return Err(ConfigError::validation(
+            "config",
+            "configuration exceeds the 4 MiB size limit",
+        ));
+    }
     let config: Config = serde_yaml::from_str(text)?;
     config.validate()?;
     Ok(config)
@@ -13,10 +24,17 @@ pub fn parse_config_str(text: &str) -> Result<Config, ConfigError> {
 
 /// Read, parse and validate `<path>` as a mihomo config file.
 pub fn load_config_file(path: &Path) -> Result<Config, ConfigError> {
-    let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+    let file = File::open(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    let mut text = String::new();
+    file.take((MAXIMUM_CONFIG_BYTES + 1) as u64)
+        .read_to_string(&mut text)
+        .map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
     parse_config_str(&text)
 }
 
@@ -27,7 +45,7 @@ mod tests {
     #[test]
     fn parse_valid_config_reports_modeled_fields() {
         let cfg = parse_config_str(
-            "general:\n  mixed-port: 7890\n  log-level: warning\ndns:\n  enable: true\n  enhanced-mode: fake-ip\nproxies:\n  - {name: DIRECT, type: direct}\nrules:\n  - MATCH,DIRECT\n",
+            "mixed-port: 7890\nlog-level: warning\ndns:\n  enable: true\n  enhanced-mode: fake-ip\nproxies:\n  - {name: DIRECT, type: direct}\nrules:\n  - MATCH,DIRECT\n",
         )
         .expect("valid config parses");
         assert_eq!(cfg.general.mixed_port, Some(7890));
@@ -55,5 +73,63 @@ mod tests {
     fn load_missing_file_reports_io_error() {
         let err = load_config_file(Path::new("/nonexistent/mihomo/config.yaml")).unwrap_err();
         assert!(matches!(err, ConfigError::Io { .. }));
+    }
+
+    #[test]
+    fn oversized_document_is_rejected_before_yaml_deserialization() {
+        let oversized = " ".repeat(MAXIMUM_CONFIG_BYTES + 1);
+        assert!(
+            matches!(parse_config_str(&oversized), Err(ConfigError::Validation { path, .. }) if path == "config")
+        );
+    }
+
+    #[test]
+    fn malformed_credential_errors_do_not_echo_the_secret() {
+        let err = parse_config_str("authentication: [private-secret-without-colon]").unwrap_err();
+        assert!(!err.to_string().contains("private-secret"));
+    }
+
+    #[test]
+    fn unwired_entrypoints_are_rejected_with_fixed_yaml_errors() {
+        for (yaml, feature) in [
+            ("tun: {enable: true}", "tun"),
+            (
+                "listeners: [{name: private-listener, type: http, port: 7890}]",
+                "listeners",
+            ),
+            (
+                "external-controller: private-host:9090",
+                "external-controller",
+            ),
+        ] {
+            let err = parse_config_str(yaml).unwrap_err();
+            assert!(matches!(err, ConfigError::Yaml(_)));
+            let message = err.to_string();
+            assert!(message.contains(&format!("{feature} is not yet supported")));
+            assert!(!message.contains("private-"));
+        }
+        assert!(
+            parse_config_str("tun: {enable: false}\nlisteners: []\nexternal-controller: ''")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn custom_hosts_cannot_be_silently_ignored() {
+        for yaml in [
+            "hosts: {localhost: 192.0.2.1}",
+            "hosts: {private-domain: private-address}",
+            "hosts: {private-domain: [192.0.2.1, 192.0.2.2]}",
+        ] {
+            let err = parse_config_str(yaml).unwrap_err();
+            assert!(matches!(err, ConfigError::Yaml(_)));
+            let message = err.to_string();
+            assert!(message.contains("hosts is not yet supported"));
+            for private in ["private-domain", "private-address", "192.0.2."] {
+                assert!(!message.contains(private));
+            }
+        }
+        assert!(parse_config_str("hosts: {}").is_ok());
+        assert!(parse_config_str("{}").is_ok());
     }
 }

@@ -2,14 +2,16 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
-> 当前为 **0.1 脚手架 + 首个可测切片**，尚不能替换生产环境中的完整 mihomo。已实现范围见 [COMPATIBILITY.md](COMPATIBILITY.md)，模块规划与迁移顺序见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+> 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础规则和 select 组已接入 DIRECT、普通 SOCKS5/HTTP 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
 ## 技术栈
 
 - **运行时**：`tokio`（多线程异步调度器）
-- **控制面**：`axum`/`hyper`（REST/WebSocket，待接入）
+- **HTTP 数据面**：`hyper` + `hyper-util` + `http-body-util`（HTTP/1）
+- **控制面**：`axum`（REST/WebSocket，待接入）
 - **日志**：`tracing` + `tracing-appender`（有界滚动文件）
-- **TLS**：`rustls`（常规 TLS）；VLESS Reality/uTLS 将在项目内单独建包定制
+- **TLS**：`rustls`（常规 TLS，待接入）；VLESS Reality/uTLS 将在项目内单独建包定制
+- **地址解析**：`hickory-resolver`（共享有界客户端，DNS 服务仍未接入）
 - **序列化/配置**：`serde` + `serde_yaml`
 
 基础工具优先复用稳定、已验证的 Rust 生态；确实需要定制时再在 `crates/` 下单独建包。详见 [ARCHITECTURE.md](ARCHITECTURE.md) 的依赖映射表。
@@ -22,9 +24,19 @@ mihomo-rust/
 ├── rust-toolchain.toml        # 固定 stable 工具链 + rustfmt/clippy
 ├── build.sh                   # 构建/测试/lint 入口（对齐 cpp 批量验证）
 ├── crates/
-│   ├── mihomo-common/         # FlowMetadata、有界缓冲（首批，已测试）
-│   ├── mihomo-config/         # 配置模型 + YAML 解析 + 校验（子集，已测试）
-│   └── mihomo/                # 进程入口二进制（app-entry 垂直）
+│   ├── mihomo-common/         # FlowMetadata、有界缓冲
+│   ├── mihomo-config/         # 顶层 YAML 模型与子集校验
+│   ├── mihomo-protocol/       # SOCKS/HTTP wire 编解码
+│   ├── mihomo-auth/           # 入站认证
+│   ├── mihomo-inbound/        # 增量入站握手状态机
+│   ├── mihomo-sniff/          # TLS SNI / HTTP Host 嗅探（尚未接线）
+│   ├── mihomo-rules/          # 规则编译和匹配
+│   ├── mihomo-routing/        # 代理组图、手动成员选择
+│   ├── mihomo-outbound/       # 注册表、SOCKS5/HTTP 客户端握手
+│   ├── mihomo-transport/      # Tokio 拨号、有界监听、泛型双向中继
+│   ├── mihomo-core/           # 规则/组/出站的统一运行时快照
+│   └── mihomo/                # 进程入口和 TCP/UDP 服务编排
+├── tools/                     # 合成配置、本地 Go/Rust 互通验收
 ├── AGENTS.md                  # 开发规则（参照 cpp）
 ├── ARCHITECTURE.md            # 模块→crate 映射、依赖选型、迁移顺序
 └── COMPATIBILITY.md           # 兼容矩阵与验收状态（如实记录）
@@ -43,17 +55,41 @@ mihomo-rust/
 ./build.sh check        # 批次门禁：fmt-check + clippy(-D warnings) + test
 ```
 
+本地互通验收只使用合成配置和 loopback 服务；需预先准备固定基线的 Go 二进制，不会读取真实配置：
+
+```bash
+python3 tools/tcp_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
+python3 tools/http_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
+python3 tools/udp_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
+```
+
+脚本将严格功能用例与已知应答差异分别报告，差异不计为通过；进程关闭超时或需要强杀会使验收失败。Go 基线提交和验证范围见 `COMPATIBILITY.md`。
+
 ### 运行
 
 ```bash
 # 配置校验（测试模式），对齐 cpp 的 `mihomo -d <dir> -t`
 ./target/debug/mihomo -d <run-dir> -t        # 校验 <run-dir>/config.yaml，成功打印 configuration OK
 
-# 正常模式：加载校验配置、初始化滚动日志、等待 SIGINT/SIGTERM 干净关闭
+# 正常模式：启动所有启用的 TCP 入口；SIGINT/SIGTERM 取消并回收连接
 ./target/debug/mihomo -d <run-dir>
 ```
 
-> 正常模式当前只做 app-entry 垂直（配置加载/校验 + 日志 + 优雅关闭）；数据面尚未接线。
+最小 `config.yaml`（端口位于顶层，旧 `general:` 嵌套配置会明确拒绝）：
+
+```yaml
+mixed-port: 7890
+allow-lan: false
+mode: rule
+rules:
+  - MATCH,DIRECT
+```
+
+可配置 `port`（HTTP 转发与 CONNECT）、`socks-port`、`authentication: ["user:password"]`，以及普通 `http`/`socks5` 代理节点和静态 `select` 组。默认规则未匹配时 DIRECT；手动切换组成员目前仅有库 API，控制面尚未接入。
+
+连接总数上限 256。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析最多 16 项在途工作，单查询 5 秒、最多 64 个结果；调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。日志异步队列上限 1024 行，按日滚动保留最多 7 个文件。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。启用 DNS 服务、TUN/透明入口或未实现代理组策略会明确拒绝。UDP 代理出站、TLS 代理、https 绝对 URL 转发、加密代理协议、provider、控制 API 和 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
+
+SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，全局最多 32 个关联，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片、UDP 代理出站或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。
 
 ## OpenWrt 交叉编译（规划）
 

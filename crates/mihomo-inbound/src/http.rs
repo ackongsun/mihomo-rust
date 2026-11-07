@@ -14,9 +14,9 @@
 //!
 //! Reply-byte ownership follows the SOCKS5 split: the 407/403 auth replies are
 //! intrinsic and carried in [`HttpAdvance::CloseWithReply`], while the
-//! dial-dependent 200/502 replies are exposed as [`CONNECT_ESTABLISHED_REPLY`]
-//! and [`CONNECT_FAILED_REPLY`] for the caller to send after the upstream dial
-//! (cpp's `FinalTcpReply`).
+//! caller owns CONNECT success replies. [`connect_established_reply`] preserves
+//! the parsed HTTP version and Go's exact wire bytes. Legacy C++-style 200/502
+//! constants remain available to existing callers.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -29,18 +29,30 @@ pub const MAX_HEADER_BYTES: usize = 8192;
 /// Maximum number of header fields per request.
 const MAX_HEADERS: usize = 64;
 
-/// Sent by the caller after a successful upstream dial (cpp `kHttpConnectReply`).
+/// Legacy C++-style success reply; new callers should use [`connect_established_reply`].
 pub const CONNECT_ESTABLISHED_REPLY: &str =
     "HTTP/1.1 200 Connection Established\r\nProxy-Agent: mihomo-rust\r\n\r\n";
 /// Sent by the caller after a failed upstream dial (cpp `kHttpBadGatewayReply`).
 pub const CONNECT_FAILED_REPLY: &str =
     "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
+/// Go-compatible CONNECT success reply for an HTTP minor version of 0 or 1.
+/// Other values defensively use HTTP/1.1; accepted handshakes only report 0/1.
+pub fn connect_established_reply(version: u8) -> &'static str {
+    match version {
+        0 => "HTTP/1.0 200 Connection established\r\n\r\n",
+        _ => "HTTP/1.1 200 Connection established\r\n\r\n",
+    }
+}
+
 /// Sent when authentication is required but missing or not a Basic header.
 const CHALLENGE_REPLY: &str = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+const CHALLENGE_REPLY_HTTP_10: &str = "HTTP/1.0 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 /// Sent when credentials were well-formed but rejected.
 const FORBIDDEN_REPLY: &str =
     "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+const FORBIDDEN_REPLY_HTTP_10: &str =
+    "HTTP/1.0 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
 const STATUS_OK: u16 = 200;
 const STATUS_CHALLENGE: u16 = 407;
@@ -67,13 +79,13 @@ pub enum HttpAdvance {
     /// header was present but rejected) and close.
     CloseWithReply { reply: &'static str },
     /// CONNECT accepted. `consumed` input bytes were the request header; any
-    /// remaining input is early tunnel payload. The caller dials the target,
-    /// then frames the reply via [`CONNECT_ESTABLISHED_REPLY`] or
-    /// [`CONNECT_FAILED_REPLY`].
+    /// remaining input is early tunnel payload. `version` is the HTTP minor
+    /// version (0 or 1) for the caller's [`connect_established_reply`].
     Connect {
         destination: Destination,
         port: u16,
         consumed: usize,
+        version: u8,
     },
 }
 
@@ -130,10 +142,10 @@ impl HttpHandshake {
             return HttpAdvance::Close;
         }
         // Only HTTP/1.0 and HTTP/1.1 (httparse reports the minor version).
-        if !matches!(request.version, Some(0) | Some(1)) {
+        let Some(version @ (0 | 1)) = request.version else {
             self.stage = Stage::Done;
             return HttpAdvance::Close;
-        }
+        };
         if request.method != Some("CONNECT") {
             // Absolute-form forwarding is not wired yet; cpp closes without a
             // reply when no rewrite buffer is available.
@@ -157,12 +169,21 @@ impl HttpHandshake {
                 destination,
                 port,
                 consumed,
+                version,
             },
             STATUS_CHALLENGE => HttpAdvance::CloseWithReply {
-                reply: CHALLENGE_REPLY,
+                reply: if version == 0 {
+                    CHALLENGE_REPLY_HTTP_10
+                } else {
+                    CHALLENGE_REPLY
+                },
             },
             _ => HttpAdvance::CloseWithReply {
-                reply: FORBIDDEN_REPLY,
+                reply: if version == 0 {
+                    FORBIDDEN_REPLY_HTTP_10
+                } else {
+                    FORBIDDEN_REPLY
+                },
             },
         }
     }
@@ -343,6 +364,7 @@ mod tests {
                 destination: Destination::Domain("example.com".to_string()),
                 port: 443,
                 consumed: frame.len(),
+                version: 1,
             }
         );
         assert!(handshake.is_done());
@@ -357,6 +379,7 @@ mod tests {
                 destination: Destination::Ip(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))),
                 port: 8443,
                 consumed: connect_request("1.2.3.4:8443", &[]).len(),
+                version: 1,
             }
         );
     }
@@ -371,6 +394,7 @@ mod tests {
                 destination: Destination::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)),
                 port: 443,
                 consumed: frame.len(),
+                version: 1,
             }
         );
     }
@@ -379,10 +403,55 @@ mod tests {
     fn accepts_http_1_0() {
         let mut handshake = HttpHandshake::new();
         let frame = b"CONNECT example.com:443 HTTP/1.0\r\n\r\n".to_vec();
-        assert!(matches!(
+        assert_eq!(
             handshake.advance(&frame, &open()),
-            HttpAdvance::Connect { .. }
-        ));
+            HttpAdvance::Connect {
+                destination: Destination::Domain("example.com".to_string()),
+                port: 443,
+                consumed: frame.len(),
+                version: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn preserves_http_version_through_fragmentation_authentication_and_early_payload() {
+        for version in [0, 1] {
+            for auth in [open(), guarded()] {
+                let head = format!("CONNECT example.com:443 HTTP/1.{version}\r\nProxy-Authorization: {VALID_BASIC}\r\n\r\n");
+                let mut handshake = HttpHandshake::new();
+                for split in 1..head.len() {
+                    assert_eq!(
+                        handshake.advance(&head.as_bytes()[..split], &auth),
+                        HttpAdvance::NeedMore
+                    );
+                }
+                let mut frame = head.as_bytes().to_vec();
+                frame.extend_from_slice(b"early-payload");
+                assert_eq!(
+                    handshake.advance(&frame, &auth),
+                    HttpAdvance::Connect {
+                        destination: Destination::Domain("example.com".into()),
+                        port: 443,
+                        consumed: head.len(),
+                        version,
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn connect_success_reply_matches_go_wire_bytes_for_each_http_version() {
+        assert_eq!(
+            connect_established_reply(0),
+            "HTTP/1.0 200 Connection established\r\n\r\n"
+        );
+        assert_eq!(
+            connect_established_reply(1),
+            "HTTP/1.1 200 Connection established\r\n\r\n"
+        );
+        assert_eq!(connect_established_reply(255), connect_established_reply(1));
     }
 
     #[test]
@@ -554,6 +623,41 @@ mod tests {
                 reply: FORBIDDEN_REPLY,
             }
         );
+    }
+
+    #[test]
+    fn authentication_failures_preserve_http_version() {
+        for version in [0, 1] {
+            for (authorization, status, fields) in [
+                (
+                    "",
+                    "407 Proxy Authentication Required",
+                    "Proxy-Authenticate: Basic\r\n",
+                ),
+                (
+                    "Proxy-Authorization: Bearer xyz\r\n",
+                    "407 Proxy Authentication Required",
+                    "Proxy-Authenticate: Basic\r\n",
+                ),
+                ("Proxy-Authorization: Basic !!!\r\n", "403 Forbidden", ""),
+                (
+                    "Proxy-Authorization: Basic YWxpY2U6d3Jvbmc=\r\n",
+                    "403 Forbidden",
+                    "",
+                ),
+            ] {
+                let frame =
+                    format!("CONNECT example.com:443 HTTP/1.{version}\r\n{authorization}\r\n");
+                let mut handshake = HttpHandshake::new();
+                let HttpAdvance::CloseWithReply { reply } =
+                    handshake.advance(frame.as_bytes(), &guarded())
+                else {
+                    panic!("expected authentication failure for HTTP/1.{version}");
+                };
+                assert_eq!(reply, format!("HTTP/1.{version} {status}\r\n{fields}Connection: close\r\nContent-Length: 0\r\n\r\n"));
+                assert!(handshake.is_done());
+            }
+        }
     }
 
     #[test]

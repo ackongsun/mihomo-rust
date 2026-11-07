@@ -1,119 +1,535 @@
-//! Runtime snapshot for mihomo-rust.
+//! Compiled runtime state shared by proxy listeners.
 //!
-//! [`RuntimeSnapshot`] is the immutable view the data plane reads: compiled
-//! rules plus the frozen outbound name space. It is built once from a validated
-//! [`Config`] and, in later batches, swapped atomically on reload; routing
-//! parses no strings and holds no YAML on the hot path.
-//!
-//! This first slice covers rule compilation, the built-in + proxy name space
-//! with duplicate detection, and route resolution that folds an optional
-//! sniffed host into the flow before matching — mirroring Go mihomo, where a
-//! successful sniff overrides the destination host used for rule matching.
+//! Configuration, rules, outbound identities and select-group edges are built
+//! together. Connections never read YAML; unsupported nodes remain named,
+//! fail-closed entries, and a caller owns connection deadlines and cancellation.
 
-use std::net::IpAddr;
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::OnceLock;
 
-use mihomo_common::{Destination, FlowMetadata};
-use mihomo_config::{Config, ConfigError};
+use mihomo_common::{Destination, FlowMetadata, Network};
+use mihomo_config::{Config, ConfigError, ProxyNode};
+use mihomo_outbound::{
+    http_connect, socks5_connect, AdapterType, Entry, Kind, OutboundRegistry, RegistryError,
+    RouteId, TunnelStream, DIRECT_ROUTE, FIRST_ADAPTER_ROUTE, REJECT_DROP_ROUTE, REJECT_ROUTE,
+};
+use mihomo_protocol::{basic_authorization, encode_connect_request, valid_endpoint_host};
+use mihomo_routing::{GroupKind, GroupSpec, RouteNameLayout, RouteTable, RouteTableError};
 use mihomo_rules::{RuleError, RuleSet};
+use mihomo_transport::{connect_destination, AddressResolver};
 
-/// Outbound names always present in the name space, matching the mihomo-cpp
-/// built-in `DIRECT`/`REJECT`/`REJECT-DROP` adapters (RouteId 0/1/2).
-const BUILTIN_OUTBOUNDS: [&str; 3] = ["DIRECT", "REJECT", "REJECT-DROP"];
+mod udp;
 
-/// Errors produced while building a [`RuntimeSnapshot`].
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
-    /// The source configuration failed semantic validation.
     #[error("invalid configuration: {0}")]
     Config(#[from] ConfigError),
-    /// A rule string failed to compile.
     #[error("invalid rule set: {0}")]
     Rule(#[from] RuleError),
-    /// Two outbounds (built-in or proxy) claimed the same name.
     #[error("duplicate outbound name '{0}'")]
     DuplicateOutbound(String),
+    #[error("invalid outbound registry: {0}")]
+    Registry(#[from] RegistryError),
+    #[error("invalid route table: {0}")]
+    Routing(#[from] RouteTableError),
+    #[error("rule refers to unknown target '{0}'")]
+    UnknownRuleTarget(String),
 }
 
-/// An immutable, hot-path-friendly runtime view compiled from a [`Config`].
-#[derive(Debug)]
+/// A node deliberately retained without enabling unsupported behavior. The
+/// diagnostic exposes only its configuration index and a fixed reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsupportedProxy {
+    pub index: usize,
+    pub reason: &'static str,
+}
+
+struct ProxySettings {
+    server: Destination,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    headers: Vec<(String, String)>,
+}
+
+enum TcpAdapter {
+    Direct,
+    Reject,
+    Socks5(ProxySettings),
+    Http(ProxySettings),
+    Unsupported(&'static str),
+}
+
+/// Immutable compiled state, except for atomic selections in manual groups.
+/// Secrets held by adapters are deliberately omitted from Debug output.
 pub struct RuntimeSnapshot {
     rules: RuleSet,
-    /// Sorted, deduplicated outbound name space (built-ins + proxy nodes).
-    /// Sorted so membership is a branch-free binary search with no allocation.
-    outbounds: Vec<String>,
+    rule_routes: Vec<RouteId>,
+    registry: OutboundRegistry,
+    routes: RouteTable,
+    adapters: Vec<TcpAdapter>,
+    unsupported: Vec<UnsupportedProxy>,
+    direct_mode: bool,
+    resolver: OnceLock<io::Result<AddressResolver>>,
+}
+
+impl fmt::Debug for RuntimeSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeSnapshot")
+            .field("rule_count", &self.rule_count())
+            .field("outbound_count", &self.outbound_count())
+            .field("unsupported", &self.unsupported)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RuntimeSnapshot {
-    /// Validate `config`, compile its rules and freeze the outbound name space.
-    ///
-    /// Fails if the configuration is invalid, a rule does not compile, or two
-    /// outbounds share a name. On success the snapshot is ready to serve routing
-    /// decisions.
+    /// Validate and compile the complete name space before listeners start.
     pub fn from_config(config: &Config) -> Result<Self, CoreError> {
         config.validate()?;
         let rules = RuleSet::from_strings(&config.rules)?;
-
-        let mut outbounds: Vec<String> =
-            Vec::with_capacity(config.proxies.len() + BUILTIN_OUTBOUNDS.len());
-        outbounds.extend(BUILTIN_OUTBOUNDS.iter().map(|name| (*name).to_string()));
-        for node in &config.proxies {
-            outbounds.push(node.name.trim().to_string());
-        }
-        outbounds.sort();
-        if let Some(window) = outbounds.windows(2).find(|pair| pair[0] == pair[1]) {
-            return Err(CoreError::DuplicateOutbound(window[0].clone()));
+        let mut names: Vec<&str> = mihomo_outbound::BUILTIN_NAMES.into_iter().collect();
+        names.extend(config.proxies.iter().map(|node| node.name.as_str()));
+        names.sort_unstable();
+        if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(CoreError::DuplicateOutbound(pair[0].to_string()));
         }
 
-        Ok(Self { rules, outbounds })
+        let mut unsupported = Vec::new();
+        let adapters: Vec<_> = config
+            .proxies
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                let adapter = compile_adapter(node);
+                if let TcpAdapter::Unsupported(reason) = &adapter {
+                    unsupported.push(UnsupportedProxy { index, reason });
+                }
+                adapter
+            })
+            .collect();
+        let registry = OutboundRegistry::from_entries(
+            config
+                .proxies
+                .iter()
+                .zip(&adapters)
+                .map(|(node, adapter)| Entry {
+                    name: node.name.clone(),
+                    adapter_type: match node.kind.as_str() {
+                        "http" => AdapterType::Http,
+                        "socks5" => AdapterType::Socks5,
+                        _ => AdapterType::Unknown,
+                    },
+                    // Even isolated entries have a rejecting TCP factory; admitting
+                    // their identity here must never turn them into DIRECT fallback.
+                    tcp: true,
+                    udp: matches!(adapter, TcpAdapter::Direct | TcpAdapter::Reject),
+                })
+                .collect(),
+        )?;
+        let groups = config
+            .proxy_groups
+            .iter()
+            .map(|group| GroupSpec {
+                name: group.name.clone(),
+                kind: GroupKind::Select,
+                members: group.proxies.clone(),
+                route_members: Vec::new(),
+            })
+            .collect();
+        let routes = RouteTable::new(
+            groups,
+            registry.names().to_vec(),
+            RouteNameLayout::CompleteNamespace,
+        )?;
+        let rule_routes = rules
+            .targets()
+            .map(|target| {
+                routes
+                    .lookup(target)
+                    .ok_or_else(|| CoreError::UnknownRuleTarget(target.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            rules,
+            rule_routes,
+            registry,
+            routes,
+            adapters,
+            unsupported,
+            direct_mode: config.general.mode == "direct",
+            resolver: OnceLock::new(),
+        })
     }
 
-    /// Number of compiled rules.
+    /// Initialize the shared resolver before binding required listeners. Pure
+    /// configuration compilation deliberately performs no OS initialization.
+    pub fn initialize_resolver(&self) -> io::Result<()> {
+        self.resolver().map(|_| ())
+    }
+
+    fn resolver(&self) -> io::Result<&AddressResolver> {
+        match self.resolver.get_or_init(AddressResolver::from_system) {
+            Ok(resolver) => Ok(resolver),
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        }
+    }
+
+    /// Cancel and drain owned DNS work after connection tasks have stopped.
+    /// An unused snapshot never initializes its resolver during shutdown.
+    pub async fn shutdown_resolver(&self) {
+        if let Some(Ok(resolver)) = self.resolver.get() {
+            resolver.shutdown().await;
+        }
+    }
+
     pub fn rule_count(&self) -> usize {
         self.rules.len()
     }
 
-    /// Number of names in the frozen outbound name space.
     pub fn outbound_count(&self) -> usize {
-        self.outbounds.len()
+        self.registry.names().len()
     }
 
-    /// Whether `name` is a known outbound (a built-in or a configured proxy).
-    /// Comparison is case-sensitive, matching the frozen name space.
     pub fn known_outbound(&self, name: &str) -> bool {
-        self.outbounds
-            .binary_search_by(|candidate| candidate.as_str().cmp(name))
-            .is_ok()
+        self.routes.lookup(name).is_some()
     }
 
-    /// Resolve the route target for a flow, or `None` when no rule matches.
-    ///
-    /// When `sniffed_host` is a non-empty name it overrides the destination host
-    /// used for matching, so a sniffed domain wins over an IP-literal
-    /// destination (Go mihomo behavior). `resolved_ip` is an already-resolved
-    /// destination IP forwarded to IP rules; the snapshot never resolves DNS
-    /// itself.
+    pub fn unsupported_proxies(&self) -> &[UnsupportedProxy] {
+        &self.unsupported
+    }
+
+    pub fn select_group(&self, group: &str, member: &str) -> bool {
+        self.routes.select(group, member)
+    }
+
+    /// Pure matching for callers that already have any sniffed host and DNS
+    /// result. Returns the rule target name, before group expansion.
     pub fn resolve_route(
         &self,
         flow: &FlowMetadata,
         sniffed_host: Option<&str>,
         resolved_ip: Option<IpAddr>,
     ) -> Option<&str> {
-        match sniffed_host {
-            Some(host) if !host.is_empty() => {
-                let mut sniffed_flow = FlowMetadata::new(
-                    flow.network,
-                    Destination::Domain(host.to_string()),
-                    flow.destination_port,
-                );
-                if let Some(source_ip) = flow.source_ip {
-                    sniffed_flow = sniffed_flow.with_source_ip(source_ip);
+        if self.direct_mode {
+            return Some("DIRECT");
+        }
+        let mut sniffed_flow;
+        let flow = if let Some(host) = sniffed_host.filter(|host| !host.is_empty()) {
+            sniffed_flow = flow.clone();
+            sniffed_flow.destination = Destination::Domain(host.to_string());
+            &sniffed_flow
+        } else {
+            flow
+        };
+        let resolved_ip = builtin_host_ip(&flow.destination).or(resolved_ip);
+        self.rules.resolve_with(flow, resolved_ip, |target| {
+            self.routes
+                .lookup(target)
+                .and_then(|route| self.available_route(route, flow.network))
+                .is_some()
+        })
+    }
+
+    fn available_route(&self, route: RouteId, network: Network) -> Option<RouteId> {
+        if network == Network::Udp {
+            // A matched target without a UDP implementation must reject the
+            // datagram, rather than disappear and expose it through DIRECT.
+            return self.routes.resolve_data_path(route, None);
+        }
+        self.routes.resolve_data_path(
+            route,
+            Some(&|leaf| self.registry.decide(leaf, network).kind != Kind::Unsupported),
+        )
+    }
+
+    /// Select a TCP leaf. DNS is deferred until an eligible destination-IP
+    /// rule actually needs it; earlier domain matches and no-resolve rules do
+    /// not disclose remote proxy destinations to the local resolver.
+    pub async fn tcp_route(&self, flow: &FlowMetadata) -> io::Result<RouteId> {
+        self.tcp_decision(flow).await.map(|(route, _)| route)
+    }
+
+    async fn tcp_decision(&self, flow: &FlowMetadata) -> io::Result<(RouteId, Option<IpAddr>)> {
+        if flow.network != Network::Tcp {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TCP connector cannot handle UDP",
+            ));
+        }
+        // Upstream installs localhost as a default hosts entry before rule
+        // matching. Keep the domain for DOMAIN rules, and make its IP visible
+        // even to no-resolve rules without consulting the system resolver.
+        let mut resolved_ip = builtin_host_ip(&flow.destination);
+        if self.direct_mode {
+            return Ok((DIRECT_ROUTE, resolved_ip));
+        }
+        let mut attempted_resolution = resolved_ip.is_some();
+        for (rule, route) in self.rules.rules().iter().zip(&self.rule_routes) {
+            let Some(leaf) = self.available_route(*route, Network::Tcp) else {
+                continue;
+            };
+            if rule.needs_resolution() && !attempted_resolution {
+                if let Destination::Domain(host) = &flow.destination {
+                    attempted_resolution = true;
+                    resolved_ip = self
+                        .resolver()?
+                        .lookup_ip(host)
+                        .await
+                        .ok()
+                        .and_then(|addresses| addresses.into_iter().next());
                 }
-                self.rules.resolve(&sniffed_flow, resolved_ip)
             }
-            _ => self.rules.resolve(flow, resolved_ip),
+            if rule.matches(flow, resolved_ip) {
+                return Ok((leaf, resolved_ip));
+            }
+        }
+        Ok((DIRECT_ROUTE, resolved_ip))
+    }
+
+    /// Establish a DIRECT or proxy tunnel. Deadlines and cancellation belong
+    /// to the owning connection task. Use [`is_reject_drop`] to distinguish a
+    /// policy-requested silent close from an upstream connection failure.
+    pub async fn connect_tcp(&self, flow: &FlowMetadata) -> io::Result<TunnelStream> {
+        if flow.destination_port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination port is zero",
+            ));
+        }
+        let (route, resolved_ip) = self.tcp_decision(flow).await?;
+        match route {
+            DIRECT_ROUTE => return direct(self.resolver()?, flow, resolved_ip).await,
+            REJECT_ROUTE => return Err(rejected(false)),
+            REJECT_DROP_ROUTE => return Err(rejected(true)),
+            _ => {}
+        }
+        let Some(adapter) = self.adapters.get(usize::from(route - FIRST_ADAPTER_ROUTE)) else {
+            return Err(rejected(false));
+        };
+        match adapter {
+            TcpAdapter::Direct => direct(self.resolver()?, flow, resolved_ip).await,
+            TcpAdapter::Reject => Err(rejected(false)),
+            TcpAdapter::Unsupported(reason) => {
+                Err(io::Error::new(io::ErrorKind::Unsupported, *reason))
+            }
+            TcpAdapter::Socks5(settings) => {
+                let socket =
+                    connect_destination(self.resolver()?, &settings.server, settings.port).await?;
+                let credentials = settings
+                    .username
+                    .as_deref()
+                    .zip(settings.password.as_deref())
+                    .map(|(user, pass)| (user.as_bytes(), pass.as_bytes()));
+                socks5_connect(
+                    socket,
+                    &flow.destination,
+                    flow.destination_port,
+                    credentials,
+                )
+                .await
+            }
+            TcpAdapter::Http(settings) => {
+                let socket =
+                    connect_destination(self.resolver()?, &settings.server, settings.port).await?;
+                let headers: Vec<_> = settings
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                let credentials = settings
+                    .username
+                    .as_deref()
+                    .zip(settings.password.as_deref());
+                http_connect(
+                    socket,
+                    &flow.destination,
+                    flow.destination_port,
+                    &headers,
+                    credentials,
+                )
+                .await
+            }
         }
     }
 }
+
+fn builtin_host_ip(destination: &Destination) -> Option<IpAddr> {
+    // Go's DomainTrie is case insensitive and rejects trailing dots; inbound
+    // normalization, when applicable, occurs before this runtime boundary.
+    destination
+        .as_domain()
+        .filter(|host| host.eq_ignore_ascii_case("localhost"))
+        .map(|_| Ipv4Addr::LOCALHOST.into())
+}
+
+async fn direct(
+    resolver: &AddressResolver,
+    flow: &FlowMetadata,
+    resolved_ip: Option<IpAddr>,
+) -> io::Result<TunnelStream> {
+    let resolved_destination = resolved_ip.map(Destination::Ip);
+    let destination = resolved_destination.as_ref().unwrap_or(&flow.destination);
+    connect_destination(resolver, destination, flow.destination_port)
+        .await
+        .map(|socket| TunnelStream::new(socket, Vec::new()))
+}
+
+#[derive(Debug)]
+struct PolicyRejection {
+    drop: bool,
+}
+
+impl fmt::Display for PolicyRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("connection rejected by routing policy")
+    }
+}
+
+impl std::error::Error for PolicyRejection {}
+
+/// Whether routing explicitly requested a silent REJECT-DROP close.
+/// An ordinary upstream ConnectionAborted error must still receive an inbound
+/// protocol failure reply and is not recognized as a policy decision.
+pub fn is_reject_drop(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<PolicyRejection>())
+        .is_some_and(|policy| policy.drop)
+}
+
+fn rejected(drop: bool) -> io::Error {
+    io::Error::new(
+        if drop {
+            io::ErrorKind::ConnectionAborted
+        } else {
+            io::ErrorKind::PermissionDenied
+        },
+        PolicyRejection { drop },
+    )
+}
+
+fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
+    let unsupported = TcpAdapter::Unsupported;
+    if node.tls {
+        return unsupported("TLS proxy transport is not yet supported");
+    }
+    if node
+        .extra
+        .iter()
+        .any(|(key, value)| key != "udp" || value.as_bool() != Some(false))
+    {
+        return unsupported("proxy has unsupported options");
+    }
+    if matches!(node.kind.as_str(), "direct" | "reject")
+        && (node
+            .username
+            .as_ref()
+            .is_some_and(|value| !value.is_empty())
+            || node
+                .password
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+            || !node.headers.is_empty())
+    {
+        return unsupported("built-in proxy alias has unsupported credentials or headers");
+    }
+    match node.kind.as_str() {
+        "direct" => return TcpAdapter::Direct,
+        "reject" => return TcpAdapter::Reject,
+        "http" | "socks5" => {}
+        _ => return unsupported("proxy protocol is not yet supported"),
+    }
+    let Some(server) = node
+        .server
+        .as_deref()
+        .filter(|host| valid_endpoint_host(host))
+    else {
+        return unsupported("proxy endpoint is invalid");
+    };
+    let Some(port) = node.port.filter(|port| *port != 0) else {
+        return unsupported("proxy port is invalid");
+    };
+    match (node.username.as_deref(), node.password.as_deref()) {
+        (None, None) => {}
+        (Some(user), Some(pass)) if !user.is_empty() && !pass.is_empty() => {}
+        _ => {
+            return unsupported("proxy credentials must contain a non-empty username and password")
+        }
+    }
+    if node.kind == "socks5" {
+        if !node.headers.is_empty() {
+            return unsupported("SOCKS5 proxy cannot use HTTP headers");
+        }
+        if node
+            .username
+            .as_ref()
+            .is_some_and(|value| value.len() > 255)
+            || node
+                .password
+                .as_ref()
+                .is_some_and(|value| value.len() > 255)
+        {
+            return unsupported("SOCKS5 credentials exceed the protocol field limit");
+        }
+    } else {
+        let headers: Vec<_> = node
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        if headers.len() > 32
+            || encode_connect_request(
+                &Destination::Domain("validation.invalid".into()),
+                443,
+                &headers,
+            )
+            .is_none()
+        {
+            return unsupported("HTTP proxy headers are invalid or exceed limits");
+        }
+        for (index, (name, _)) in headers.iter().enumerate() {
+            if headers[..index]
+                .iter()
+                .any(|(other, _)| name.eq_ignore_ascii_case(other))
+            {
+                return unsupported("HTTP proxy headers contain duplicate names");
+            }
+        }
+        if let (Some(user), Some(pass)) = (node.username.as_deref(), node.password.as_deref()) {
+            if basic_authorization(user, pass).is_none() {
+                return unsupported("HTTP proxy credentials exceed the protocol field limit");
+            }
+        }
+    }
+    let settings = ProxySettings {
+        server: server
+            .parse::<IpAddr>()
+            .map(Destination::Ip)
+            .unwrap_or_else(|_| Destination::Domain(server.to_string())),
+        port,
+        username: node.username.clone(),
+        password: node.password.clone(),
+        headers: node
+            .headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+    };
+    if node.kind == "http" {
+        TcpAdapter::Http(settings)
+    } else {
+        TcpAdapter::Socks5(settings)
+    }
+}
+
+#[cfg(test)]
+mod tcp_tests;
+
+#[cfg(test)]
+mod udp_tests;
 
 #[cfg(test)]
 mod tests {
@@ -146,10 +562,12 @@ mod tests {
                             Some("127.0.0.1".into())
                         },
                         port: if builtin { None } else { Some(1080) },
+                        ..ProxyNode::default()
                     }
                 })
                 .collect(),
             rules: rules.into_iter().map(|rule| rule.to_string()).collect(),
+            ..Config::default()
         }
     }
 
@@ -164,7 +582,7 @@ mod tests {
     #[test]
     fn from_config_compiles_rules_and_freezes_name_space() {
         let snapshot = RuntimeSnapshot::from_config(&config(
-            ["DOMAIN,a.com,P1", "MATCH,DIRECT"],
+            ["DOMAIN,a.com,p1", "MATCH,DIRECT"],
             [("p1", "ss"), ("p2", "trojan")],
         ))
         .expect("valid config builds");
@@ -226,9 +644,11 @@ mod tests {
 
     #[test]
     fn resolve_route_matches_domain_without_sniff() {
-        let snapshot =
-            RuntimeSnapshot::from_config(&config(["DOMAIN,a.com,PROXY", "MATCH,DIRECT"], []))
-                .unwrap();
+        let snapshot = RuntimeSnapshot::from_config(&config(
+            ["DOMAIN,a.com,PROXY", "MATCH,DIRECT"],
+            [("PROXY", "socks5")],
+        ))
+        .unwrap();
         assert_eq!(
             snapshot.resolve_route(&tcp_domain("a.com", 443), None, None),
             Some("PROXY")
@@ -241,9 +661,11 @@ mod tests {
 
     #[test]
     fn sniffed_host_overrides_ip_destination() {
-        let snapshot =
-            RuntimeSnapshot::from_config(&config(["DOMAIN,example.com,PROXY", "MATCH,DIRECT"], []))
-                .unwrap();
+        let snapshot = RuntimeSnapshot::from_config(&config(
+            ["DOMAIN,example.com,PROXY", "MATCH,DIRECT"],
+            [("PROXY", "socks5")],
+        ))
+        .unwrap();
         let flow = tcp_ip(Ipv4Addr::new(1, 2, 3, 4).into(), 443);
         // Without a sniff the IP destination falls through to MATCH.
         assert_eq!(snapshot.resolve_route(&flow, None, None), Some("DIRECT"));
@@ -256,9 +678,11 @@ mod tests {
 
     #[test]
     fn empty_sniffed_host_is_ignored() {
-        let snapshot =
-            RuntimeSnapshot::from_config(&config(["DOMAIN,a.com,PROXY", "MATCH,DIRECT"], []))
-                .unwrap();
+        let snapshot = RuntimeSnapshot::from_config(&config(
+            ["DOMAIN,a.com,PROXY", "MATCH,DIRECT"],
+            [("PROXY", "socks5")],
+        ))
+        .unwrap();
         let flow = tcp_domain("a.com", 443);
         assert_eq!(
             snapshot.resolve_route(&flow, Some(""), None),
@@ -271,7 +695,7 @@ mod tests {
     fn sniffed_flow_preserves_source_ip_for_src_rules() {
         let snapshot = RuntimeSnapshot::from_config(&config(
             ["SRC-IP-CIDR,192.168.0.0/16,LAN", "MATCH,WAN"],
-            [],
+            [("LAN", "direct"), ("WAN", "direct")],
         ))
         .unwrap();
         let flow = tcp_ip(Ipv4Addr::new(1, 2, 3, 4).into(), 443)
@@ -285,9 +709,11 @@ mod tests {
 
     #[test]
     fn ip_rule_uses_resolved_ip() {
-        let snapshot =
-            RuntimeSnapshot::from_config(&config(["IP-CIDR,1.2.3.0/24,DIRECT", "MATCH,PROXY"], []))
-                .unwrap();
+        let snapshot = RuntimeSnapshot::from_config(&config(
+            ["IP-CIDR,1.2.3.0/24,DIRECT", "MATCH,PROXY"],
+            [("PROXY", "socks5")],
+        ))
+        .unwrap();
         let flow = tcp_domain("a.com", 443);
         assert_eq!(snapshot.resolve_route(&flow, None, None), Some("PROXY"));
         assert_eq!(
@@ -298,7 +724,9 @@ mod tests {
 
     #[test]
     fn no_match_returns_none() {
-        let snapshot = RuntimeSnapshot::from_config(&config(["DOMAIN,a.com,PROXY"], [])).unwrap();
+        let snapshot =
+            RuntimeSnapshot::from_config(&config(["DOMAIN,a.com,PROXY"], [("PROXY", "socks5")]))
+                .unwrap();
         assert_eq!(
             snapshot.resolve_route(&tcp_domain("b.com", 443), None, None),
             None

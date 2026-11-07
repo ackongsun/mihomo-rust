@@ -10,3 +10,12 @@ mihomo-common.workspace = true
 mihomo-config.workspace = true
 mihomo-rules.workspace = true
 thiserror.workspace = true
+mihomo-outbound.workspace = true
+mihomo-protocol.workspace = true
+mihomo-routing.workspace = true
+mihomo-transport.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+hickory-resolver.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

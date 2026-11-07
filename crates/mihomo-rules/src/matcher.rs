@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use mihomo_common::{Destination, FlowMetadata};
+use mihomo_common::FlowMetadata;
 
 use crate::rule::{parse_rule, Rule, RuleError};
 
@@ -38,65 +38,93 @@ impl RuleSet {
         self.rules.is_empty()
     }
 
-    /// Return the target of the first matching rule, or `None`.
-    ///
-    /// `resolved_ip` is the destination IP already resolved by an upper layer; it
-    /// lets IP rules match domain flows without the matcher triggering resolution.
-    /// A `no-resolve` IP rule therefore simply does not match when the only
-    /// destination is an unresolved domain (candidate IP is `None`).
-    pub fn resolve(&self, flow: &FlowMetadata, resolved_ip: Option<IpAddr>) -> Option<&str> {
-        let host_lower = match &flow.destination {
-            Destination::Domain(domain) => Some(domain.to_ascii_lowercase()),
-            Destination::Ip(_) => None,
-        };
-        let dest_ip = flow.destination.as_ip().or(resolved_ip);
+    /// Compiled rules in their original evaluation order.
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
 
-        for rule in &self.rules {
-            let matched = match rule {
-                Rule::Match { .. } => true,
-                Rule::Domain { host, .. } => host_lower.as_deref() == Some(host.as_str()),
-                Rule::DomainSuffix { suffix, .. } => match host_lower.as_deref() {
-                    Some(host) => suffix_matches(host, suffix),
-                    None => false,
-                },
-                Rule::DomainKeyword { keyword, .. } => match host_lower.as_deref() {
-                    Some(host) => host.contains(keyword.as_str()),
-                    None => false,
-                },
-                Rule::IpCidr { net, .. } => match dest_ip {
-                    Some(ip) => net.contains(&ip),
-                    None => false,
-                },
-                Rule::SrcIpCidr { net, .. } => match flow.source_ip {
-                    Some(ip) => net.contains(&ip),
-                    None => false,
-                },
-            };
-            if matched {
-                return Some(rule.target());
-            }
-        }
-        None
+    /// Targets referenced by the compiled rules, including repeated targets.
+    pub fn targets(&self) -> impl Iterator<Item = &str> {
+        self.rules.iter().map(Rule::target)
+    }
+
+    /// Return the first matching target without triggering DNS resolution.
+    pub fn resolve(&self, flow: &FlowMetadata, resolved_ip: Option<IpAddr>) -> Option<&str> {
+        self.resolve_with(flow, resolved_ip, |_| true)
+    }
+
+    /// Continue matching when an otherwise matching target is unavailable.
+    pub fn resolve_with(
+        &self,
+        flow: &FlowMetadata,
+        resolved_ip: Option<IpAddr>,
+        mut accept: impl FnMut(&str) -> bool,
+    ) -> Option<&str> {
+        self.rules
+            .iter()
+            .find(|rule| rule.matches(flow, resolved_ip) && accept(rule.target()))
+            .map(Rule::target)
     }
 }
 
-/// `host` matches `suffix` when equal, or when it is a subdomain (`suffix` preceded
-/// by a `.`). Compared without allocation; both inputs are already lowercase.
+/// Compare the suffix boundary as bytes so arbitrary UTF-8 cannot panic.
 fn suffix_matches(host: &str, suffix: &str) -> bool {
-    if host == suffix {
+    if host.eq_ignore_ascii_case(suffix) {
         return true;
     }
-    if host.len() <= suffix.len() {
+    let Some(start) = host.len().checked_sub(suffix.len()) else {
         return false;
+    };
+    start > 0
+        && host.as_bytes()[start - 1] == b'.'
+        && host.as_bytes()[start..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+impl Rule {
+    /// Whether this destination-IP rule may request DNS from its caller.
+    pub fn needs_resolution(&self) -> bool {
+        matches!(
+            self,
+            Self::IpCidr {
+                no_resolve: false,
+                ..
+            }
+        )
     }
-    let tail_start = host.len() - suffix.len();
-    host[tail_start..] == *suffix && host.as_bytes()[tail_start - 1] == b'.'
+
+    /// Match normalized flow metadata and an optional IP already resolved by
+    /// the caller. Matching itself never performs network I/O or allocates.
+    pub fn matches(&self, flow: &FlowMetadata, resolved_ip: Option<IpAddr>) -> bool {
+        let host = flow.destination.as_domain();
+        match self {
+            Self::Match { .. } => true,
+            Self::Domain { host: expected, .. } => {
+                host.is_some_and(|host| host.eq_ignore_ascii_case(expected))
+            }
+            Self::DomainSuffix { suffix, .. } => {
+                host.is_some_and(|host| suffix_matches(host, suffix))
+            }
+            Self::DomainKeyword { keyword, .. } => host.is_some_and(|host| {
+                !keyword.is_empty()
+                    && host
+                        .as_bytes()
+                        .windows(keyword.len())
+                        .any(|window| window.eq_ignore_ascii_case(keyword.as_bytes()))
+            }),
+            Self::IpCidr { net, .. } => flow
+                .destination
+                .as_ip()
+                .or(resolved_ip)
+                .is_some_and(|ip| net.contains(&ip)),
+            Self::SrcIpCidr { net, .. } => flow.source_ip.is_some_and(|ip| net.contains(&ip)),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mihomo_common::Network;
+    use mihomo_common::{Destination, Network};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn tcp_domain(host: &str, port: u16) -> FlowMetadata {
@@ -254,5 +282,26 @@ mod tests {
         assert!(!suffix_matches("notexample.com", "example.com"));
         assert!(!suffix_matches("com", "example.com"));
         assert!(!suffix_matches("", "example.com"));
+    }
+
+    #[test]
+    fn resolve_with_continues_after_an_unavailable_target() {
+        let rules = RuleSet::from_strings(["DOMAIN,a.com,UNAVAILABLE", "MATCH,DIRECT"]).unwrap();
+        assert_eq!(
+            rules.resolve_with(&tcp_domain("a.com", 443), None, |target| target
+                != "UNAVAILABLE"),
+            Some("DIRECT")
+        );
+        assert_eq!(
+            rules.targets().collect::<Vec<_>>(),
+            ["UNAVAILABLE", "DIRECT"]
+        );
+    }
+
+    #[test]
+    fn unicode_domains_never_slice_inside_a_character() {
+        let rules = RuleSet::from_strings(["DOMAIN-SUFFIX,a,DIRECT", "MATCH,REJECT"]).unwrap();
+        assert_eq!(rules.resolve(&tcp_domain("é", 443), None), Some("REJECT"));
+        assert_eq!(rules.resolve(&tcp_domain("é.a", 443), None), Some("DIRECT"));
     }
 }

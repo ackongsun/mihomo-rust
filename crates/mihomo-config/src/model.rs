@@ -1,37 +1,134 @@
-use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::IpAddr;
+
+use serde::{Deserialize, Deserializer};
 
 use crate::error::ConfigError;
 
-/// Top-level configuration for the modeled subset. Unrecognized keys are
-/// tolerated (serde default) so a real mihomo config with not-yet-modeled
-/// sections (proxy-groups, tun, rule-providers, ...) still parses for the parts
-/// this batch covers; each section becomes strictly validated as it is modeled.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// Modeled mihomo configuration. General options use the upstream top-level
+/// YAML layout; unrelated, unmodeled sections remain tolerated.
+#[derive(Clone, PartialEq, Default)]
 pub struct Config {
-    #[serde(default)]
     pub general: General,
-    #[serde(default)]
     pub dns: Dns,
-    #[serde(default)]
     pub proxies: Vec<ProxyNode>,
-    #[serde(default)]
     pub rules: Vec<String>,
+    pub authentication: Vec<String>,
+    pub proxy_groups: Vec<ProxyGroup>,
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        struct TunInput {
+            #[serde(default)]
+            enable: bool,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        struct Input {
+            #[serde(flatten)]
+            general_options: General,
+            #[serde(default)]
+            dns: Dns,
+            #[serde(default)]
+            proxies: Vec<ProxyNode>,
+            #[serde(default)]
+            rules: Vec<String>,
+            #[serde(default)]
+            authentication: Vec<String>,
+            #[serde(default)]
+            proxy_groups: Vec<ProxyGroup>,
+            #[serde(default)]
+            general: Option<serde_yaml::Value>,
+            #[serde(default)]
+            tun: TunInput,
+            #[serde(default)]
+            listeners: Vec<serde_yaml::Value>,
+            #[serde(default)]
+            external_controller: Option<String>,
+            #[serde(default)]
+            hosts: BTreeMap<String, serde_yaml::Value>,
+        }
+        let input = Input::deserialize(deserializer)?;
+        if input.general.is_some() {
+            return Err(serde::de::Error::custom(
+                "general options must be at the YAML top level; nested general is not supported",
+            ));
+        }
+        for (enabled, feature) in [
+            (input.tun.enable, "tun"),
+            (!input.listeners.is_empty(), "listeners"),
+            (!input.hosts.is_empty(), "hosts"),
+            (
+                input
+                    .external_controller
+                    .is_some_and(|value| !value.is_empty()),
+                "external-controller",
+            ),
+        ] {
+            if enabled {
+                return Err(serde::de::Error::custom(format!(
+                    "{feature} is not yet supported"
+                )));
+            }
+        }
+        Ok(Self {
+            general: input.general_options,
+            dns: input.dns,
+            proxies: input.proxies,
+            rules: input.rules,
+            authentication: input.authentication,
+            proxy_groups: input.proxy_groups,
+        })
+    }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("general", &self.general)
+            .field("dns", &self.dns)
+            .field("proxies", &self.proxies)
+            .field("rules", &self.rules)
+            .field("authentication_count", &self.authentication.len())
+            .field("proxy_groups", &self.proxy_groups)
+            .finish()
+    }
 }
 
 /// General listener ports and logging. A present port must be a valid u16; a
 /// port of `0` is treated as "disabled" and left to the runtime layer.
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
 pub struct General {
-    #[serde(default)]
+    pub port: Option<u16>,
+    pub socks_port: Option<u16>,
     pub mixed_port: Option<u16>,
-    #[serde(default)]
     pub redir_port: Option<u16>,
-    #[serde(default)]
     pub tproxy_port: Option<u16>,
-    #[serde(default)]
     pub log_level: Option<String>,
+    pub allow_lan: bool,
+    pub bind_address: String,
+    pub mode: String,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            port: None,
+            socks_port: None,
+            mixed_port: None,
+            redir_port: None,
+            tproxy_port: None,
+            log_level: None,
+            allow_lan: false,
+            bind_address: "*".into(),
+            mode: "rule".into(),
+        }
+    }
 }
 
 /// DNS enhanced-mode values the port understands. `redir-host` is recognized but
@@ -82,10 +179,10 @@ impl Dns {
     }
 }
 
-/// A single proxy node definition. This batch validates structure only
-/// (name/type/server/port); per-protocol options and runtime support are handled
-/// by the outbound layer in later batches and tracked in COMPATIBILITY.md.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// A proxy node with common TCP options. Runtime compilation decides whether
+/// the protocol and retained extra options can be supported without changing
+/// behavior; structural errors are rejected here.
+#[derive(Clone, PartialEq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ProxyNode {
     pub name: String,
@@ -95,6 +192,51 @@ pub struct ProxyNode {
     pub server: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Retained so unsupported options can isolate a node instead of silently
+    /// changing its behavior. Values may contain secrets and are never debugged.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_yaml::Value>,
+}
+
+impl fmt::Debug for ProxyNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyNode")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Default, Deserialize)]
+pub struct ProxyGroup {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub proxies: Vec<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_yaml::Value>,
+}
+
+impl fmt::Debug for ProxyGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyGroup")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("proxies", &self.proxies)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProxyNode {
@@ -104,23 +246,129 @@ impl ProxyNode {
 }
 
 impl Config {
-    /// Validate the modeled subset. Returns the first error in a stable order:
-    /// general, dns, then proxies.
+    /// Validate the modeled subset before runtime compilation.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        match self.general.mode.as_str() {
+            "rule" | "direct" => {}
+            "global" => {
+                return Err(ConfigError::Unsupported(
+                    "global mode is not yet supported".into(),
+                ))
+            }
+            _ => {
+                return Err(ConfigError::validation(
+                    "mode",
+                    "expected rule, direct or global",
+                ))
+            }
+        }
+        for (key, port) in [
+            ("redir-port", self.general.redir_port),
+            ("tproxy-port", self.general.tproxy_port),
+        ] {
+            if port.is_some_and(|port| port != 0) {
+                return Err(ConfigError::Unsupported(format!(
+                    "{key} is not yet supported"
+                )));
+            }
+        }
+        if self.general.bind_address != "*" && self.general.bind_address.parse::<IpAddr>().is_err()
+        {
+            return Err(ConfigError::validation(
+                "bind-address",
+                "expected * or an IP address",
+            ));
+        }
+        if self.general.log_level.as_deref().is_some_and(|level| {
+            !matches!(level, "debug" | "info" | "warning" | "error" | "silent")
+        }) {
+            return Err(ConfigError::validation(
+                "log-level",
+                "expected debug, info, warning, error or silent",
+            ));
+        }
         self.dns.resolved_enhanced_mode()?;
+        for (path, len, limit) in [
+            ("proxies", self.proxies.len(), 1024),
+            ("proxy-groups", self.proxy_groups.len(), 256),
+            ("authentication", self.authentication.len(), 1024),
+            ("rules", self.rules.len(), 65536),
+        ] {
+            if len > limit {
+                return Err(ConfigError::validation(
+                    path,
+                    format!("at most {limit} entries are allowed"),
+                ));
+            }
+        }
+        for (index, entry) in self.authentication.iter().enumerate() {
+            if entry.len() > 4096
+                || !entry
+                    .split_once(':')
+                    .is_some_and(|(user, _)| !user.is_empty())
+            {
+                return Err(ConfigError::validation(
+                    format!("authentication[{index}]"),
+                    "expected user:password with a non-empty user, at most 4096 bytes",
+                ));
+            }
+        }
+
+        let mut edges = 0;
+        for (index, group) in self.proxy_groups.iter().enumerate() {
+            validate_name(&format!("proxy-groups[{index}].name"), &group.name)?;
+            if group.kind != "select" {
+                return Err(ConfigError::Unsupported(
+                    "only select proxy groups are supported in this batch".into(),
+                ));
+            }
+            if !group.extra.is_empty() {
+                return Err(ConfigError::Unsupported(
+                    "proxy group options are not yet supported".into(),
+                ));
+            }
+            if group.proxies.is_empty() {
+                return Err(ConfigError::validation(
+                    format!("proxy-groups[{index}].proxies"),
+                    "must have at least one member",
+                ));
+            }
+            edges += group.proxies.len();
+            if edges > 16384 {
+                return Err(ConfigError::validation(
+                    "proxy-groups",
+                    "at most 16384 member edges are allowed",
+                ));
+            }
+            for member in &group.proxies {
+                validate_name(&format!("proxy-groups[{index}].proxies"), member)?;
+            }
+        }
 
         for (index, node) in self.proxies.iter().enumerate() {
             let path = format!("proxies[{index}]");
-            if node.name.trim().is_empty() {
-                return Err(ConfigError::validation(
-                    format!("{path}.name"),
-                    "must be a non-empty string",
-                ));
-            }
-            if node.kind.trim().is_empty() {
+            validate_name(&format!("{path}.name"), &node.name)?;
+            if node.kind.trim().is_empty()
+                || node.kind.len() > 64
+                || node.kind.chars().any(char::is_control)
+            {
                 return Err(ConfigError::validation(
                     format!("{path}.type"),
-                    "must be a non-empty string",
+                    "must be a non-empty type of at most 64 bytes without control characters",
+                ));
+            }
+            if node
+                .username
+                .as_ref()
+                .is_some_and(|value| value.len() > 4096)
+                || node
+                    .password
+                    .as_ref()
+                    .is_some_and(|value| value.len() > 4096)
+            {
+                return Err(ConfigError::validation(
+                    &path,
+                    "proxy credential fields must not exceed 4096 bytes",
                 ));
             }
             if node.is_builtin() {
@@ -131,7 +379,7 @@ impl Config {
                 _ => {
                     return Err(ConfigError::validation(
                         format!("{path}.server"),
-                        format!("required for proxy type '{}'", node.kind),
+                        "required for non-builtin proxy nodes",
                     ))
                 }
             }
@@ -146,7 +394,7 @@ impl Config {
                 None => {
                     return Err(ConfigError::validation(
                         format!("{path}.port"),
-                        format!("required for proxy type '{}'", node.kind),
+                        "required for non-builtin proxy nodes",
                     ))
                 }
             }
@@ -154,6 +402,16 @@ impl Config {
 
         Ok(())
     }
+}
+
+fn validate_name(path: &str, name: &str) -> Result<(), ConfigError> {
+    if name.trim().is_empty() || name.len() > 512 || name.contains('\0') {
+        return Err(ConfigError::validation(
+            path,
+            "must contain 1 to 512 bytes without NUL and cannot be blank",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -191,9 +449,7 @@ mod tests {
 
     #[test]
     fn validate_accepts_minimal_fake_ip_config() {
-        let cfg = config_from(
-            "general:\n  mixed-port: 7890\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n",
-        );
+        let cfg = config_from("mixed-port: 7890\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n");
         assert!(cfg.validate().is_ok());
     }
 
@@ -238,10 +494,185 @@ mod tests {
         // A real mihomo config carries sections this batch does not model yet;
         // they must not break parsing of the modeled subset.
         let cfg: Config = serde_yaml::from_str(
-            "general:\n  mixed-port: 7890\nproxy-groups:\n  - {name: g, type: select}\ntun:\n  enable: true\n",
+            "mixed-port: 7890\nproxy-groups:\n  - {name: g, type: select, proxies: [DIRECT]}\nprofile:\n  store-selected: true\n",
         )
         .expect("parses with unmodeled sections present");
         assert_eq!(cfg.general.mixed_port, Some(7890));
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn top_level_listener_fields_and_runtime_defaults() {
+        let cfg = config_from(
+            "mixed-port: 7890\nport: 7891\nsocks-port: 7892\nallow-lan: true\nbind-address: 127.0.0.1\nmode: direct\n",
+        );
+        assert_eq!(cfg.general.mixed_port, Some(7890));
+        assert_eq!(cfg.general.port, Some(7891));
+        assert_eq!(cfg.general.socks_port, Some(7892));
+        assert!(cfg.general.allow_lan);
+        assert_eq!(cfg.general.bind_address, "127.0.0.1");
+        assert_eq!(cfg.general.mode, "direct");
+        let defaults = config_from("{}");
+        assert!(!defaults.general.allow_lan);
+        assert_eq!(defaults.general.bind_address, "*");
+        assert_eq!(defaults.general.mode, "rule");
+    }
+
+    #[test]
+    fn legacy_nested_general_is_not_silently_ignored() {
+        assert!(serde_yaml::from_str::<Config>("general:\n  mixed-port: 7890\n").is_err());
+        assert!(serde_yaml::from_str::<Config>("mixed-port: 7890\ngeneral: {}\n").is_err());
+    }
+
+    #[test]
+    fn authentication_select_groups_and_proxy_options_are_modeled() {
+        let cfg = config_from(
+            "authentication: ['user:password']\nproxy-groups:\n  - {name: chosen, type: select, proxies: [p, DIRECT]}\nproxies:\n  - name: p\n    type: http\n    server: localhost\n    port: 8080\n    username: user\n    password: password\n    tls: true\n    headers: {X-Test: value}\n    skip-cert-verify: true\n",
+        );
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.authentication, ["user:password"]);
+        assert_eq!(cfg.proxy_groups[0].kind, "select");
+        assert_eq!(cfg.proxy_groups[0].proxies, ["p", "DIRECT"]);
+        let node = &cfg.proxies[0];
+        assert_eq!(node.username.as_deref(), Some("user"));
+        assert_eq!(node.password.as_deref(), Some("password"));
+        assert!(node.tls);
+        assert_eq!(node.headers.get("X-Test").unwrap(), "value");
+        assert_eq!(
+            node.extra.get("skip-cert-verify"),
+            Some(&serde_yaml::Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn unsupported_runtime_modes_and_transparent_ports_are_explicit() {
+        for yaml in ["mode: global", "redir-port: 7890", "tproxy-port: 7890"] {
+            assert!(matches!(
+                config_from(yaml).validate(),
+                Err(ConfigError::Unsupported(_))
+            ));
+        }
+        assert!(matches!(
+            config_from("mode: nonsense").validate(),
+            Err(ConfigError::Validation { .. })
+        ));
+        assert!(config_from("redir-port: 0\ntproxy-port: 0")
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn log_levels_and_bind_addresses_are_validated_even_for_local_only_listeners() {
+        for level in ["debug", "info", "warning", "error", "silent"] {
+            assert!(config_from(&format!("log-level: {level}"))
+                .validate()
+                .is_ok());
+        }
+        for level in ["trace", "warn", "off", "", "private-invalid-level"] {
+            let err = config_from(&format!("log-level: '{level}'"))
+                .validate()
+                .unwrap_err();
+            assert!(matches!(err, ConfigError::Validation { ref path, .. } if path == "log-level"));
+            assert!(!err.to_string().contains("private-invalid-level"));
+        }
+        for allow_lan in [false, true] {
+            for address in ["*", "127.0.0.1", "0.0.0.0", "::1", "::"] {
+                assert!(config_from(&format!(
+                    "allow-lan: {allow_lan}\nbind-address: '{address}'"
+                ))
+                .validate()
+                .is_ok());
+            }
+            for address in [
+                "",
+                "localhost",
+                "127.0.0.1:7890",
+                "[::1]",
+                "private-invalid-host",
+            ] {
+                let err = config_from(&format!(
+                    "allow-lan: {allow_lan}\nbind-address: '{address}'"
+                ))
+                .validate()
+                .unwrap_err();
+                assert!(
+                    matches!(err, ConfigError::Validation { ref path, .. } if path == "bind-address")
+                );
+                assert!(!err.to_string().contains("private-invalid-host"));
+            }
+        }
+    }
+
+    #[test]
+    fn group_shape_and_policy_are_validated_before_runtime() {
+        for yaml in [
+            "proxy-groups: [{name: '', type: select, proxies: [DIRECT]}]",
+            "proxy-groups: [{name: g, type: select, proxies: []}]",
+        ] {
+            assert!(matches!(
+                config_from(yaml).validate(),
+                Err(ConfigError::Validation { .. })
+            ));
+        }
+        assert!(matches!(
+            config_from("proxy-groups: [{name: g, type: url-test, proxies: [DIRECT]}]").validate(),
+            Err(ConfigError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn unimplemented_group_options_cannot_silently_change_membership_or_policy() {
+        for option in [
+            "use: [private-provider]",
+            "include-all: true",
+            "include-all-proxies: true",
+            "include-all-providers: true",
+            "filter: private-filter",
+            "exclude-filter: private-filter",
+            "disable-udp: true",
+            "url: private-probe-url",
+        ] {
+            let cfg = config_from(&format!("proxy-groups:\n  - name: chosen\n    type: select\n    proxies: [DIRECT]\n    {option}\n"));
+            let err = cfg.validate().unwrap_err();
+            assert!(matches!(err, ConfigError::Unsupported(_)));
+            assert_eq!(err.to_string(), "proxy group options are not yet supported");
+            assert!(!format!("{cfg:?}").contains("private-"));
+        }
+    }
+
+    #[test]
+    fn configuration_debug_redacts_credentials_and_arbitrary_proxy_options() {
+        let cfg = config_from("authentication: ['private-user:private-password']\nproxies: [{name: p, type: socks5, server: localhost, port: 1080, username: private-user, password: private-password, uuid: private-token, headers: {Authorization: private-header}}]");
+        let debug = format!("{cfg:?}");
+        for private in [
+            "private-user",
+            "private-password",
+            "private-token",
+            "private-header",
+        ] {
+            assert!(!debug.contains(private));
+        }
+    }
+
+    #[test]
+    fn collection_and_identity_limits_are_enforced() {
+        let mut cfg = Config {
+            proxies: vec![
+                ProxyNode {
+                    name: "p".into(),
+                    kind: "direct".into(),
+                    ..ProxyNode::default()
+                };
+                1025
+            ],
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_err());
+        cfg.proxies.truncate(1);
+        cfg.proxies[0].name = "n".repeat(513);
+        assert!(cfg.validate().is_err());
+        cfg.proxies.clear();
+        cfg.authentication = vec!["u:p".into(); 1025];
+        assert!(cfg.validate().is_err());
     }
 }

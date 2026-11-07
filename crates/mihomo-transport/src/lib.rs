@@ -8,10 +8,12 @@
 //! buffers and concurrency, orderly half-close — without translating the pump
 //! mechanics.
 
+pub mod address_resolver;
 pub mod stream_relay;
 pub mod tcp_dial;
 pub mod tcp_server;
 
+pub use address_resolver::AddressResolver;
 pub use stream_relay::{relay_bidirectional, RelayStats};
 pub use tcp_dial::connect_destination;
-pub use tcp_server::serve;
+pub use tcp_server::{serve, serve_with_shutdown};

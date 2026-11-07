@@ -8,3 +8,7 @@ license.workspace = true
 [dependencies]
 mihomo-common.workspace = true
 tokio.workspace = true
+hickory-resolver.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

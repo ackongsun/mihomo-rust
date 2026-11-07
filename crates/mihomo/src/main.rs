@@ -1,10 +1,7 @@
 //! mihomo process entry point.
 //!
-//! This batch wires the app-entry vertical only: CLI argument parsing
-//! (`-d <run-dir>`, `-t` config test), configuration load + validation, bounded
-//! rolling-file logging via `tracing`, a tokio runtime, and clean shutdown on
-//! SIGINT/SIGTERM. The data plane (inbounds, routing, outbound registry, DNS,
-//! controller) is not wired yet and lands in later batches.
+//! TCP proxy entry: validated configuration, bounded logging, required
+//! listeners, and cancellation of all connection tasks on SIGINT/SIGTERM.
 //!
 //! Startup errors that occur before logging is installed are reported on stderr
 //! by the process entry, mirroring the mihomo-cpp convention.
@@ -13,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
+use mihomo::ProxyServer;
 use mihomo_config::load_config_file;
 
 #[tokio::main]
@@ -56,46 +54,136 @@ async fn run() -> Result<ExitCode> {
         .with_context(|| format!("loading config {}", config_path.display()))?;
 
     if args.test {
+        ProxyServer::validate(&config).context("compiling the TCP runtime plan")?;
         println!("configuration OK");
         return Ok(ExitCode::SUCCESS);
     }
 
-    init_tracing(&args.dir).context("initializing logging")?;
+    // Initialize required resources before entering the long-lived service.
+    // Errors here still belong to the process startup reporting boundary.
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT watcher")?;
+    let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM watcher")?;
+    let server = ProxyServer::bind(&config)
+        .await
+        .context("initializing the TCP proxy")?;
+    let listener_count = server.local_addrs()?.len();
+    let _logging = init_tracing(&args.dir, config.general.log_level.as_deref())
+        .context("initializing logging")?;
     tracing::info!(
         proxies = config.proxies.len(),
         rules = config.rules.len(),
-        mixed_port = config.general.mixed_port,
-        "mihomo config loaded and validated"
+        listeners = listener_count,
+        "mihomo TCP proxy started"
     );
-    tracing::warn!(
-        "data-plane runtime is not wired in this batch; the process validates config, \
-         logs, and shuts down cleanly on signal"
-    );
-
-    wait_for_shutdown().await;
+    for proxy in server.unsupported_proxies() {
+        tracing::warn!(
+            proxy_index = proxy.index,
+            reason = proxy.reason,
+            "unsupported proxy node isolated from the TCP data path"
+        );
+    }
+    let shutdown = async move {
+        tokio::select! {
+            _ = sigint.recv() => {}
+            _ = sigterm.recv() => {}
+        }
+    };
+    if let Err(error) = server.serve(shutdown).await {
+        tracing::error!(kind = ?error.kind(), "TCP proxy stopped after a listener failure");
+        return Ok(ExitCode::FAILURE);
+    }
     tracing::info!("mihomo shutting down");
     Ok(ExitCode::SUCCESS)
 }
 
-fn init_tracing(dir: &Path) -> Result<()> {
+fn init_tracing(
+    dir: &Path,
+    level: Option<&str>,
+) -> Result<tracing_appender::non_blocking::WorkerGuard> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating run dir {}", dir.display()))?;
-    let appender = tracing_appender::rolling::daily(dir, "mihomo.log");
+    let appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("mihomo")
+        .filename_suffix("log")
+        .max_log_files(7)
+        .build(dir)
+        .context("opening the rolling log file")?;
+    let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(1024)
+        .lossy(true)
+        .finish(appender);
     let subscriber = tracing_subscriber::fmt()
-        .with_writer(appender)
+        .with_writer(writer)
         .with_ansi(false)
         .with_target(true)
-        .with_max_level(tracing::Level::INFO)
+        .with_env_filter(log_filter(level))
         .finish();
     tracing::subscriber::set_global_default(subscriber).context("installing tracing subscriber")?;
-    Ok(())
+    Ok(guard)
 }
 
-async fn wait_for_shutdown() {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut sigint = signal(SignalKind::interrupt()).expect("SIGINT watcher installs");
-    let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM watcher installs");
-    tokio::select! {
-        _ = sigint.recv() => {}
-        _ = sigterm.recv() => {}
+fn log_filter(level: Option<&str>) -> tracing_subscriber::EnvFilter {
+    let level = match level.unwrap_or("info") {
+        "debug" => tracing::level_filters::LevelFilter::DEBUG,
+        "warning" => tracing::level_filters::LevelFilter::WARN,
+        "error" => tracing::level_filters::LevelFilter::ERROR,
+        "silent" => tracing::level_filters::LevelFilter::OFF,
+        _ => tracing::level_filters::LevelFilter::INFO,
+    };
+    // Hickory can warn per malformed wire packet. Query errors return through
+    // our bounded resolver; packet text must not amplify logs or bypass the
+    // application's diagnostic boundaries, even at debug level.
+    tracing_subscriber::EnvFilter::new(format!("{level},hickory_proto=off,hickory_resolver=off"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_filter;
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dns_wire_logs_are_suppressed_while_application_levels_are_preserved() {
+        for (level, info, warn, error) in [
+            (None, true, true, true),
+            (Some("debug"), true, true, true),
+            (Some("warning"), false, true, true),
+            (Some("error"), false, false, true),
+            (Some("silent"), false, false, false),
+        ] {
+            let output = Arc::new(Mutex::new(Vec::new()));
+            let writer = output.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || Capture(writer.clone()))
+                .with_env_filter(log_filter(level))
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!("application-info");
+                tracing::warn!("application-warn");
+                tracing::error!("application-error");
+                tracing::warn!(target: "hickory_proto::udp::udp_client_stream", "dns-wire-packet");
+                tracing::error!(target: "hickory_resolver::name_server", "dns-wire-packet");
+            });
+            let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+            assert_eq!(text.contains("application-info"), info);
+            assert_eq!(text.contains("application-warn"), warn);
+            assert_eq!(text.contains("application-error"), error);
+            assert!(!text.contains("dns-wire-packet"));
+        }
     }
 }

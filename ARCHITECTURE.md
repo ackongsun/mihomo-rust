@@ -1,6 +1,6 @@
 # 架构与迁移约束（mihomo-rust）
 
-本项目用 Rust 重构 mihomo，追求与 Go mihomo 及既有 mihomo-cpp 的**外部行为兼容**，不逐文件或逐类型翻译。参考实现位于相邻目录 `../mihomo-cpp`（C++ 版）与 `../mihomo-go-reference`（Go 上游）。验证流程参照 mihomo-cpp 标准。
+本项目用 Rust 重构 mihomo，追求与 Go mihomo 及既有 mihomo-cpp 的**外部行为兼容**，不逐文件或逐类型翻译。参考实现位于相邻目录 `../mihomo-cpp`（C++ 版）；固定 Go 上游基线当前检出于忽略目录 `target/go-reference`，提交见 COMPATIBILITY.md。验证流程参照 mihomo-cpp 标准。
 
 ## 设计边界
 
@@ -21,6 +21,44 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 所有队列、buffer、cache、连接表都必须有容量或淘汰策略，不接受隐式无限增长；大块数据在堆上由所有权与预算/背压管理（`BoundedBuffer`）。
 - 运行时使用 `tokio` 异步任务，不为每连接新增 OS 线程或常驻任务栈。
 
+## TCP 运行时切片（2026-11-07）
+
+- `mihomo::ProxyServer` 在启动时编译配置、认证和完整快照，先绑定所有必需端口再运行；`-t` 使用同一编译路径但不绑定端口。
+- `RuntimeSnapshot` 同时持有编译规则、对应 RouteId、`OutboundRegistry`、`RouteTable` 和出站连接设置。未知规则目标、错误组边和循环在启动时拒绝；未支持的节点保留独立失败工厂和固定隔离原因，不落回 DIRECT。
+- 普通 SOCKS5/HTTP 连接在已有 TCP socket 上完成握手后返回 `TunnelStream`，HTTP 过读数据先重放；`relay_bidirectional` 对 `AsyncRead + AsyncWrite + Unpin` 泛型化，继续复用 Tokio `copy_bidirectional` 的背压和半关闭传播。
+- 各 listener 共享一个 256 连接 `Semaphore`，在创建任务前获取配额。每个 listener 用 `JoinSet` 回收任务；显式停机等待全部 handler 清理，取消服务 future 则由所有权取消子任务。
+- SOCKS 每连接 8 KiB 握手缓冲，协议探测与 SOCKS 握手共 15 秒。HTTP 每次请求头读取另限 15 秒、原始头 8 KiB/64 字段；HTTP 头观察适配约 16 KiB 堆缓冲，Hyper 自身缓冲也显式受限。10 秒总拨号期限包括按需 DNS 和代理握手；大块数据由有界中继/流式 body 承接，不按 Content-Length 分配或给整个上传强加连接建立时限。
+- 规则匹配不分配或解析文本；仅到达允许解析的目标 IP 规则时调用共享异步地址 resolver，`no-resolve` 不触发解析，DIRECT 复用选路时解析的 IP。默认 localhost hosts 在规则前映射为 127.0.0.1，自定义 hosts 明确拒绝；完整 DNS 策略/缓存/fake-ip 尚未实现。
+- 保持单一 Tokio 运行时；HTTP 数据面复用 Hyper，而非翻译 C++ Reactor/pump。`rust-toolchain.toml` 跟随 stable。协议库的 HTTP 编解码接口仍可独立测试，运行时主要由 Hyper 处理 framing，仅边界观察适配复用已有 Http1BodyFramer。
+- TCP 成功握手先于上游拨号，SOCKS5 BND 使用入站 socket 地址；HTTP 成功与认证失败均保留请求版本。REJECT 在成功握手后 EOF，REJECT-DROP 延迟 60 秒，普通 HTTP 转发则延迟后 502；等待均可被服务/客户端取消。已通过固定 Go 基线的相应用例；仍不等于全部差分或设备验收。
+
+## SOCKS5 UDP 运行时与资源边界（2026-11-07）
+
+- UDP 复用现有 `tokio::net::UdpSocket`、SOCKS wire 编解码、Hickory 地址解析和快照路由，不新增依赖或运行时。中继只在 `mihomo` 组装层持有 socket；core 的 `udp_destination` 只返回 DIRECT 地址、静默拒绝或明确不支持错误。
+- mixed/SOCKS 端口完成认证与 ASSOCIATE 解析后，获取跨监听共享的 32 关联配额，绑定 TCP 本地 IP 的临时 UDP 端口并返回真实 BND。额满/绑定失败先回复失败，不能虚假成功。每个关联仍占现有 256 TCP 连接中的一个名额。
+- 真实 TCP 对端 IP 是身份边界；ASSOCIATE 中的客户端提示不触发 DNS。首个合法且目标端口非零的 UDP 报文锁定客户端端口，坏包不锁定；之后拒绝其他 IP/端口。IPv4-mapped 地址规范化后比较，普通 IPv6 保留 scope。
+- 单个连接 future 串行处理数据报，外层持续监视 TCP EOF；DNS/send 等待也受空闲截止限制。无逐包任务、额外线程或应用层队列。成功上行或合法下行刷新 60 秒空闲期限；坏包、拒绝、未知来源和控制字节均不刷新。退出/取消由所有权释放所有 socket、缓冲和额度。
+- 客户端与按需建立的 IPv4/IPv6 上游各有一个 65536 字节堆缓冲，最多 192 KiB/关联；大包原地前移加头，不逐包分配大缓冲。接收填满容量或封装后超出 65535 时丢弃，绝不转发截断内容。系统 UDP 大小限制仍适用，空载荷保留为有效报文。
+- 仅成功上行后的完整目标地址可回包；LRU 至多 64 项，60 秒过期，查询不续期。每数据报重新按规则/select 决策，命中不支持目标保持原身份并失败，不能经过能力过滤静默降为 DIRECT。单报内 DNS 结果/失败复用，下一报可重试；后续 REJECT 可覆盖负答并静默丢弃。
+- 当前只开放 DIRECT/REJECT/REJECT-DROP UDP 数据路径；代理节点的 `udp: true` 仍按未支持语义隔离。独立认证关联、源过滤、完整报文和逐报路由是明确的安全/资源策略，不复刻固定 Go 基线的全局无关联 UDP/NAT 行为；详见兼容记录。
+
+## HTTP 生态选型与兼容边界（2026-11-07）
+
+- 采用 `hyper`（仅 `client/server/http1`）、`hyper-util`（仅 `tokio`）和 `http-body-util`，均为 MIT 许可生态组件，兼容项目 GPL；不启用 HTTP/2、TLS、legacy client pool 或第二运行时。当前锁定版本分别为 1.12.0、0.1.21、0.1.5；以 Cargo.lock 为准。
+- 请求与响应 body 直接流式映射 `Incoming`，禁止 collect。每连接上游 driver 配额与提交队列均为 1，连接 owner 的 JoinSet 回收 driver，取消/返回时清理，无 detached 网络任务或无界连接池。每次转发重新按目标生成 flow，手动组/规则统一经快照解析。
+- Hyper 公共 API 会丢弃未声明 `TE: trailers` 的响应 trailers，而固定 Go 会转发。`http_compat_io` 因此仅在有界原始首部中替换内部 TE 能力，复用现有 Http1BodyFramer 观察消息边界，body 原字节透传，不能盲扫正文；每次 keep-alive 首部均适配，CONNECT/Upgrade 后转 opaque 并释放暂存。原始上限 8192 字节/64 字段，Hyper 内部额外预留 14 字节/1 字段，内部 TE 在转发前剥离，不泄漏到 origin。不修改或 vendoring Hyper。
+- 普通 HTTP 客户端 FIN 按 Go 的背景 EOF 取消语义终止上游；CONNECT/101 接管后用 Tokio 双向中继传播半关闭。认证按连接缓存 trusted，代理认证及 hop-by-hop 字段不转发到 origin；非法 Host 不允许静默回退 URI 目标。
+- 已识别并单独记录的策略差异：Rust 原始头上限 8 KiB、正确剥离混合 close 的 Connection 命名字段、升级后的完整半关闭。无需复刻 Go 已观察到的头泄漏或半关闭缺陷；它们不计为差分相同。
+
+## 异步地址解析与拨号资源预算（2026-11-07）
+
+- 采用 `hickory-resolver 0.25.2`，仅启用 `tokio/system-config`，许可为 MIT/Apache-2.0，兼容项目 GPL；不启用 DNSSEC、TLS、DoH/DoQ，也不增加第二运行时。使用该纯 Rust 客户端是为避免 Tokio 域名解析进入不可取消的 getaddrinfo 阻塞任务和无背压等待队列；不是开放 mihomo DNS 服务。
+- 配置编译保持纯计算。正常 `ProxyServer::bind` 在绑定监听前显式初始化 resolver，读取系统 DNS 与 hosts 的失败向启动方返回，不回退公共 DNS。快照以 OnceLock 共享此实例，IP 规则、DIRECT、代理服务器域名都走同一入口；socket connect 只接收 SocketAddr，不再有隐藏的 Tokio 域名解析。
+- 查询工作额度固定 16，满额立即 WouldBlock，没有额外 admission 队列。额度随自有查询任务保留至完成或 5 秒总截止；连接调用者取消只丢结果，不能借此提前释放工作额度。关闭缓存、单查询 nameserver 并发和重试均为 1，每次返回去重后最多 64 个地址；系统配置限 16 个 nameserver 协议记录（最多 8 对 UDP/TCP）和 6 个 search 域。
+- 查询任务集保留在 resolver 本体的异步锁中。shutdown 先关 admission，再释放内部 Hickory handle 并取消/排空查询；并发关闭串行，中途取消关闭后下一次关闭仍能排空，不能把任务集取到局部后丢失所有权。服务先回收连接任务，再关闭 resolver；第三方 DNS 的逐包日志关闭，错误通过有界应用边界返回，避免坏包日志放大。
+- 普通域名拨号最多同时 2 个临时 socket，间隔 250ms，单尝试最多 3 秒；失败立即补位，成功取消并等待其他尝试，整个连接建立仍受上层 10 秒期限限制。IP 规则已经选定的 IP 不重解析或跨地址重选，以免拨号偏离规则决策。
+- `Ipv4thenIpv6` 在 A 成功时不查 AAAA，地址回退不声称完整 IPv6 Happy Eyeballs。Hickory 特殊用途域名语义与完整 OS NSS/mDNS 不同；完整 DNS 配置、缓存、fake-ip 与设备验收留在后续批次。
+
 ## 运行时与技术栈选型（已定）
 
 - 异步运行时：`tokio`（多线程调度器）替代 tRPC Fiber Reactor。
@@ -33,14 +71,14 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 | mihomo-cpp third_party | 用途 | mihomo-rust crate | 状态 |
 |---|---|---|---|
-| trpc_cpp | Fiber Reactor 运行时 / HTTP 控制面 / 日志 | `tokio` + `axum`/`hyper` + `tracing` | 运行时已接入（app 入口 + transport TCP 切片）；控制面待接入 |
+| trpc_cpp | Fiber Reactor 运行时 / HTTP 控制面 / 日志 | `tokio` + `axum`/`hyper` + `tracing` | Tokio 与 Hyper HTTP/1 数据面已接入；控制面待接入 |
 | openssl（+reality_hook.patch） | TLS、加密、Reality/uTLS | `rustls` + `aws-lc-rs`/`ring`；Reality 单独定制包 | 未接入 |
 | blake3 | SS2022 密钥派生 | `blake3` | 未接入 |
-| cares | 异步 DNS 解析 | `hickory-resolver` | 未接入 |
+| cares | 异步 DNS 解析 | `hickory-resolver` | TCP/UDP 地址解析客户端已接入；DNS 服务/cache/fake-ip 待实现 |
 | maxminddb | GeoIP/GeoSite | `maxminddb` | 未接入 |
 | miniz / zlib | 压缩、ZIP（provider/geo 下载） | `flate2`（+ `zip` 如需） | 未接入 |
 | re2 | 正则规则 | `regex` | 未接入 |
-| picohttpparser / llhttp | HTTP 解析 | `httparse` | 已接入（mihomo-inbound HTTP CONNECT 握手） |
+| picohttpparser / llhttp | HTTP 解析 | `httparse` + `hyper` | 已接入（值握手、HTTP/1 数据面与窄兼容适配） |
 
 原则：基础工具复用稳定生态，确实需要定制再在项目内单独建包。未接入的依赖随对应模块批次引入，避免未使用的依赖。
 
@@ -52,17 +90,17 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 |---|---|---|---|
 | `common` | FlowMetadata、有界缓冲、通用类型 | `mihomo-common` | ✅ 首批已实现+测试 |
 | `config` | YAML schema、默认值、语义校验、快照构建 | `mihomo-config` | 🟡 子集已实现+测试 |
-| `app` | 进程入口、启动/关闭编排 | `mihomo`（bin） | 🟡 入口垂直已实现 |
-| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | 🟡 TCP 切片已实现+测试（双向中继 `copy_bidirectional` 半关闭传播+字节计数、目标感知拨号（IP 直连/域名 resolver、禁 port 0）、有界并发 accept 循环（满额即关、handler panic 隔离））；TLS/UDP/TUN/TPROXY 待接入 |
-| `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 + SOCKS4/4a + HTTP CONNECT 服务端握手、mixed 首字节协议分类已实现+测试（认证复用 `mihomo-auth`、wire 解析复用 `mihomo-protocol`、HTTP 解析用 `httparse`，值语义增量状态机；8 KiB/64 头上限、authority 先于认证校验、407/403/200 认证状态对齐 cpp）；HTTP absolute-form forward（body/keep-alive/upgrade 重写）、redir/TPROXY/TUN 待接入 |
-| `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表骨架已实现+测试（`RouteId` 0/1/2 内建 DIRECT/REJECT/REJECT-DROP + 配置顺序冻结、名字校验（非空/≤512B/无 NUL/去重含保留名/≤1024 项/至少一种网络）、`decide` fail-closed 决策、`describe` 能力描述、大小写敏感 name 解析）；connect/packet factory 与 `DialPlan` 随 transport 批次接入 |
+| `app` | 进程入口、启动/关闭编排 | `mihomo`（bin + lib） | 🟡 TCP 监听及 TCP-owned SOCKS5 UDP、统一快照、认证、选路、出站和停机已接线 |
+| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | 🟡 TCP 切片已实现+测试（双向中继 `copy_bidirectional` 半关闭传播+字节计数、目标感知拨号（IP 直连/域名 resolver、禁 port 0）、有界并发 accept 循环（满额即关、handler panic 隔离））；SOCKS5 DIRECT UDP 在 app 组装；TLS/UDP 代理出站/TUN/TPROXY 待接入 |
+| `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 + SOCKS4/4a + HTTP CONNECT 服务端握手、mixed 首字节协议分类已实现+测试（认证复用 `mihomo-auth`、wire 解析复用 `mihomo-protocol`、HTTP 解析用 `httparse`，值语义增量状态机；8 KiB/64 头上限、authority 先于认证校验、407/403/200 认证状态对齐 cpp）；运行时 HTTP forward/CONNECT 由 Hyper 接管，redir/TPROXY/TUN 待接入 |
+| `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表、普通 SOCKS5/HTTP CONNECT 异步握手与 TunnelStream 已受测；TCP 工厂及 DIRECT UDP 决策在 core 统一装配，代理 packet/TLS/加密代理待接入 |
 | `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（仅 200 成功）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，其余协议（SS/VMess/VLESS/Trojan）待接入 |
 | `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` | 🟡 文本规则解析+首匹配 matcher 已实现+测试（GEOIP/GEOSITE/PROCESS/正则/sub-rules 待接入） |
-| `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | ⬜ 规划 |
+| `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | 🟡 有界组图、环/名称/边校验、手动 select 与能力过滤已受测并接入；自动策略待接入 |
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` | ⬜ 规划 |
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-provider` | ⬜ 规划 |
 | `controller` | REST/WebSocket 兼容 API | `mihomo-controller` | ⬜ 规划 |
-| `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 RuntimeSnapshot 切片已实现+测试（规则编译、内建（DIRECT/REJECT/REJECT-DROP）+代理名称空间去重、折入 sniff 域名的路由决策）；连接跟踪/原子重载待接入 |
+| `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT UDP 决策与节点隔离已接线；连接跟踪/原子重载待接入 |
 | `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mihomo-sniff` | 🟡 TLS SNI + HTTP Host 已实现+测试（QUIC 待接入） |
 | `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geo` | ⬜ 规划 |
 | `storage`（bbolt） | Fake-IP/selected 持久化，Go cache.db 兼容 | `mihomo-storage` | ⬜ 规划 |
@@ -73,7 +111,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 
 迁移顺序（对齐 cpp）：
 
-1. 配置模型、`FlowMetadata`、运行时快照与差分测试框架。**（进行中：common + config 子集、rules 文本解析/matcher、sniff TLS+HTTP、auth 认证、core 运行时快照（含 REJECT-DROP 内建）、protocol SOCKS5/SOCKS4 编解码 + SOCKS5/HTTP CONNECT 客户端握手编解码、inbound SOCKS5/SOCKS4/HTTP CONNECT 握手 + mixed 首字节检测、outbound 注册表骨架、transport TCP 切片（中继/拨号/有界 accept）已落地）**
+1. 配置模型、`FlowMetadata`、运行时快照与差分测试框架。**（进行中：首个 mixed/HTTP CONNECT/SOCKS4/5 → 规则/select → DIRECT/普通 SOCKS5/HTTP 的 TCP 运行时已接线；基础模块和本地端到端测试已集中回归）**
 2. OpenWrt 必需入口：mixed、redir、TPROXY、TUN，补齐 TCP/UDP 和认证。
 3. 常用出站：SOCKS5、HTTP、Shadowsocks、VMess、VLESS、Trojan，并建立协议互操作测试。
 4. provider 动态成员、自动组选择持久化、DNS/fake-ip、完整规则与 rule/provider。

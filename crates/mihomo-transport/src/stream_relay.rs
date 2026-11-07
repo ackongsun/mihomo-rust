@@ -6,7 +6,7 @@
 
 use std::io;
 
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Byte counts of one completed relay.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -22,11 +22,13 @@ pub struct RelayStats {
 /// [`tokio::io::copy_bidirectional`] shuts down the opposite write side when
 /// one side reaches EOF, so an orderly client shutdown reaches the upstream
 /// and the upstream's close reaches back (half-close propagation). Both
-/// sockets are closed when the relay completes or fails.
-pub async fn relay_bidirectional(
-    mut client: TcpStream,
-    mut upstream: TcpStream,
-) -> io::Result<RelayStats> {
+/// owned streams are dropped when the relay completes, fails, or is cancelled.
+/// Generic async streams include TCP sockets and established proxy tunnels.
+pub async fn relay_bidirectional<A, B>(mut client: A, mut upstream: B) -> io::Result<RelayStats>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
     let (upload_bytes, download_bytes) =
         tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
     Ok(RelayStats {
@@ -40,6 +42,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     /// Start an echo server and return its address; every accepted connection
     /// is echoed back until the peer closes.
@@ -143,5 +146,38 @@ mod tests {
         // A port nothing listens on: connect fails before the relay starts.
         let result = TcpStream::connect("127.0.0.1:1").await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn relay_handles_partial_writes_and_half_close_on_generic_streams() {
+        let (mut peer, client) = tokio::io::duplex(1);
+        let (upstream, mut target) = tokio::io::duplex(3);
+        let upload = vec![0x5a; 4097];
+        let download = vec![0xa5; 2051];
+        let expected_upload = upload.clone();
+        let expected_download = download.clone();
+
+        let stats = tokio::time::timeout(Duration::from_secs(5), async move {
+            let relay = tokio::spawn(relay_bidirectional(client, upstream));
+            let target = tokio::spawn(async move {
+                let mut received = Vec::new();
+                target.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, expected_upload);
+                target.write_all(&download).await.unwrap();
+                target.shutdown().await.unwrap();
+            });
+            peer.write_all(&upload).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, expected_download);
+            target.await.unwrap();
+            relay.await.unwrap().unwrap()
+        })
+        .await
+        .expect("partial writes and the client half-close must not deadlock");
+
+        assert_eq!(stats.upload_bytes, 4097);
+        assert_eq!(stats.download_bytes, 2051);
     }
 }
