@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # mihomo-rust build/test entry, mirroring the mihomo-cpp batch-verification flow.
 # Basic tooling reuses the stable Rust ecosystem (cargo/rustfmt/clippy); no custom
-# build system. Cross-compilation for OpenWrt is documented but not yet wired.
+# build system. OpenWrt cross builds reuse an installed musl toolchain.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -18,7 +18,7 @@ Commands:
   fmt          cargo fmt --all
   fmt-check    cargo fmt --all --check
   check        fmt-check + clippy + test  (batch verification gate)
-  cross        OpenWrt musl cross build (placeholder; lands with the device batch)
+  cross [target]  musl release build (default: aarch64-unknown-linux-musl)
 EOF
 }
 
@@ -36,9 +36,8 @@ case "$cmd" in
     cargo test --workspace
     ;;
   cross)
-    echo "OpenWrt cross build is not wired yet." >&2
-    echo "Planned: rustup target add aarch64-unknown-linux-musl && cargo build --release --target aarch64-unknown-linux-musl" >&2
-    exit 3
+    shift
+    exec ./tools/openwrt-cross.sh "$@"
     ;;
   ""|-h|--help|help) usage ;;
   *) echo "unknown command: $cmd" >&2; usage >&2; exit 2 ;;
