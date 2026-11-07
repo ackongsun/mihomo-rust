@@ -9,3 +9,4 @@ license.workspace = true
 mihomo-common.workspace = true
 mihomo-protocol.workspace = true
 mihomo-auth.workspace = true
+httparse.workspace = true

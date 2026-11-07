@@ -10,14 +10,18 @@
 //! This slice covers the SOCKS entry points: a SOCKS5 server handshake (method
 //! negotiation, RFC 1929 username/password authentication via [`mihomo_auth`],
 //! and CONNECT / UDP ASSOCIATE request parsing via [`mihomo_protocol`]), a
-//! SOCKS4 / SOCKS4a CONNECT handshake, and a mixed-port first-byte protocol
-//! classifier. HTTP CONNECT/forward and the redir/TPROXY/TUN inbounds land in
-//! later batches.
+//! SOCKS4 / SOCKS4a CONNECT handshake, a mixed-port first-byte protocol
+//! classifier, and an HTTP CONNECT handshake (authority parsing, Basic
+//! authentication, dial-dependent 200/502 reply framing via [`http`]). The
+//! HTTP absolute-form forward proxy (body, keep-alive, upgrade rewriting) and
+//! the redir/TPROXY/TUN inbounds land in later batches.
 
 pub mod detect;
+pub mod http;
 pub mod socks4;
 pub mod socks5;
 
 pub use detect::{detect, InboundProtocol};
+pub use http::{HttpAdvance, HttpHandshake, CONNECT_ESTABLISHED_REPLY, CONNECT_FAILED_REPLY};
 pub use socks4::{Socks4Advance, Socks4Handshake};
 pub use socks5::{Advance, Socks5Handshake};

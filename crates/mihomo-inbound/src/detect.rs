@@ -20,7 +20,7 @@ pub enum InboundProtocol {
 ///
 /// Returns `None` when no bytes have arrived yet (feed more and retry). SOCKS5
 /// begins with 0x05, SOCKS4 with 0x04; anything else is treated as the start of
-/// an HTTP method token. The HTTP handshake itself lands in a later batch.
+/// an HTTP method token, consumed by [`crate::http::HttpHandshake`].
 pub fn detect(input: &[u8]) -> Option<InboundProtocol> {
     match input.first()? {
         0x05 => Some(InboundProtocol::Socks5),
