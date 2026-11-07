@@ -8,11 +8,11 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 743 项测试；Rust 1.99.1，aarch64-apple-darwin |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 782 项测试；Rust 1.99.1，aarch64-apple-darwin |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 11 项测试；容量检查、紧凑、复用 |
-| config | Go 顶层 port/socks-port/mixed-port、监听地址、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 26 项测试；4 MiB 文档上限及集合容量；旧 general 嵌套明确拒绝；未建模顶层字段仍有容忍范围 |
+| config | Go 顶层 port/socks-port/mixed-port、监听地址、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 27 项测试；4 MiB 文档上限及集合容量；旧 general 嵌套明确拒绝；未建模顶层字段仍有容忍范围 |
 | config | DNS enhanced-mode 子集 | ✅ 模型验证通过 | fake-ip/normal 仅可解析，不代表服务已实现；启用 dns.enable 会在运行时编译阶段拒绝 |
-| app | 启动全部必需 listener、编译完整快照、-t、信号关闭 | 🟡 主机全量回归通过 | 73 项 app 库测试（18 runtime + 15 HTTP + 6 适配 + 34 UDP）+ 4 项进程测试；-t 编译规则/组/出站但不绑定端口；必需资源失败向启动方传播 |
+| app | 启动全部必需 listener、编译完整快照、-t、信号关闭 | 🟡 主机全量回归通过 | 74 项 app 库测试（19 runtime + 15 HTTP + 6 适配 + 34 UDP）+ 6 项进程测试；-t 编译规则/组/出站但不绑定端口；必需资源失败向启动方传播 |
 | 日志 | tracing 异步滚动文件 | 🟡 已接线 | 队列 1024 行，最多 7 个日文件，日志级别支持 Go 常用值；隔离诊断仅输出索引和固定原因；无逐连接失败日志 |
 | inbound | mixed、HTTP CONNECT、SOCKS4/4a/5 TCP | 🟡 主机全量回归通过 | 77 项值握手测试，另有运行时端到端测试；纯 HTTP/SOCKS 端口拒绝异类协议；成功应答时机/BND/HTTP 版本已对齐下述固定 Go 契约 |
 | inbound | HTTP absolute-form forward、keep-alive、101 Upgrade | 🟡 本地真实 Go 互通通过 | Hyper 流式 body、chunked/trailers、Host 选路、认证缓存及取消；不支持 https 绝对 URL；资源策略差异单独记录 |
@@ -28,15 +28,16 @@
 | outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
 | transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 70 项测试；含 18 组 WS、HTTP/1 ALPN 与普通 Vision TLS13 策略；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
-| rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、no-resolve | 🟡 已接入 TCP/UDP | 31 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
+| rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、GEOIP/LAN、no-resolve | 🟡 已接入 TCP/UDP | 41 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、静态 select、能力过滤 | 🟡 已接入 TCP/UDP | 23 项测试；环/边/名称校验，组初始选择第一个成员；切换仅库 API，控制 API 尚未接入；额外组选项明确拒绝 |
-| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 99 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
+| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 106 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机回归通过 | Hickory 0.26.3；16 查询/5 秒/64 结果/cache0；仅数据面地址解析，不等于 DNS 服务 |
-| DNS/provider/geo/storage | DNS 服务、fake-ip、provider、GeoIP/GeoSite、持久化 | ⬜ 未实现 | dns.enable 仍拒绝；未开放服务监听或 fake-ip |
+| geodata | 本地 MMDB GEOIP、LAN、GeoIP2/sing/Meta | 🟡 本地真实 Go 互通通过 | 18 组资源/格式测试；TCP/UDP 接线；64MiB 原始文件、每解码 65536 步/1MiB payload、256 Meta 标签；非全库预校验 |
+| DNS/provider/geo/storage | DNS 服务、fake-ip、provider、GeoSite/GeoIP.dat、持久化 | ⬜ 未实现 | dns.enable 仍拒绝；未开放服务监听或 fake-ip |
 | 控制面/自动组 | REST/WebSocket、health、url-test/fallback/load-balance | ⬜ 未实现 | 本批仅静态手动 select；global 模式明确拒绝 |
 | 其他加密代理/透明入口 | SS2022/Trojan、redir/TPROXY/TUN | ⬜ 未实现 | 启用已识别的未实现入口明确拒绝；不因类型标签或配置字段存在而计为支持 |
-| OpenWrt | musl 交叉构建、设备 RSS/吞吐/长稳验收 | ⬜ 未实现 | 主机 Release 构建不等于 OpenWrt 验收 |
+| OpenWrt | aarch64 musl 构建与设备基础运行 | 🟡 构建及隔离短测通过 | miwifi 合成配置/本地 HTTP、SOCKS、CONNECT、GEOIP/认证/退出；透明接管、设备 UDP/TLS、真实数据库及负载/长稳未验收 |
 
 ## 固定 Go 基线与已知差异
 
@@ -207,3 +208,19 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - 既有回归逐个顺序运行：Reality 118、WS 248、常规 TLS 25、TCP 80、HTTP 30、UDP 39、SS 84 均退出 0。VMess 首轮为 519 项严格通过、1 项失败、31 项独立策略通过：`tls/aes-128-gcm/padding-false/rust-outbound-to-go-inbound/udp-valid-after-empty` 在原 2 秒期限内未收到回复；该关联失败后的空包送达策略未被计为通过。失败日志保留在 `target/vision-final-vmess.log`。
 - 针对该组合进行了限定 100 个独立关联的诊断，保持长活 Go/Rust 前后端及原截止时间，无请求重发；100 项均确认空包/有效包各送达目标一次，回复最长 6.588ms，双向 TLS 记录完整且 Go-facing TCP 同号 UDP reservation 存在。未发现 TLS/loopback 错误，但诊断增加了透明 UDP tap、未重建完整组合历史，**原失败根因仍未确定**，不能归因于旧端口碰撞或据此宣称长期稳定。
 - 随后仅复跑失败的完整 VMess 目标，退出 0：520 项共同严格用例及 32 项独立策略通过。与其余七个已通过的目标及新 Vision 合计，成功验收集合为 **1200 项共同严格用例、47 项 Rust 独立策略**；该数字不包含首次失败或 100 项诊断，不抹除首次失败。共同数包括 Go→Go 基线及各工具明确标注的本地夹具。设施标准库测试 24 项通过；既有 HTTP/UDP 策略差异继续分列，无断言、截止时间或生产代码为重跑而调整。
+
+
+## 本地 GEOIP 与 OpenWrt 构建阶段验证（2026-11-08）
+
+- 本批来自 miwifi 订阅审计的实际 P0 缺口，gRPC 继续后排。新增 `GEOIP,label,target[,no-resolve]`，TCP/UDP 按原规则顺序匹配并保留第一次目标 DNS 结果；`LAN` 不需要数据库，覆盖 Go 的 private/unspecified/loopback/multicast/link-local 集合，`PRIVATE` 仍是普通数据库标签。地址未知是 miss，记录解码失败是 error，后者不会落到后续 DIRECT。纯路由查询 `RuntimeSnapshot::resolve_route` 改为 `io::Result<Option<&str>>`，调用者须处理资源/查询失败。
+- `mihomo-geodata` 使用 maxminddb 0.29.0，禁用默认特性、mmap 和 unsafe UTF-8。支持 GeoIP2 的 `country.iso_code`（无 registered_country 回退）、sing 字符串、Meta 字符串/多标签；Meta/sing 保留存储大小写，规则标签转小写。每快照拥有一份只读数据库，无网络下载或额外任务。默认从运行目录按 Go 的词典序选择大小写不敏感的 Country.mmdb/geoip.db/geoip.metadb；正常启动在监听前加载，`-t` 仍只编译配置。`geodata-mode: true`/GeoIP.dat 明确拒绝。
+- 原始文件上限 64MiB，按有限增量读取，不按文件声明大小预分配；Meta 至多 256 个借用标签。初始化校验 metadata/layout，未扫描所有记录。查询树最多 32/128 位、IPv4 起点定位最多 96 步；坏条目在实际查询时固定报错。上述界限不是整连接/整个进程 RSS 实测。
+- 选型复核发现原版元数据 String 重复指针可复制放大，IgnoredAny 跳过共享 DAG 可产生指数级工作，单靠文件大小和递归深度不能限制。隔离 vendor 补丁**仅修改 decoder.rs**，每个元数据/记录/path 解码器独立限制 65536 次访问/跳过/指针操作和累计 1MiB 字符串/bytes 处理；在 owned visitor 分配前计费，指针恢复不退还预算。上游来源/校验和、逐文件哈希及完整差异保留在 vendor 目录。安全规模负例覆盖两个入口、复制与 DAG、精确预算边界和 20000 次独立查询；没有运行 OOM 规模输入，也没有声称执行完整上游测试资产。
+- 最终 `./build.sh check` 全部通过：**782 项 Rust workspace 测试**，其中 geodata 18、rules 41、core 106。新增 core/app/process 用例覆盖 lazy DNS/no-resolve、结果 pin、IPv4/IPv6/Meta 第二标签、初始化及查询错误、数据库目录与别名、库加载后删除文件、先于监听失败、纯 `-t` 和日志过滤。主机 Release 通过；24 项既有 Python 设施测试及 8 项 cross 命令桩测试通过。
+- 最终 `tools/geoip_interop.py` 退出 0：**122 项共同严格通过**（Go 基线 61、Rust 61）。三种独立生成的合成 MMDB 获 Go reader 实际接受，含 IP/多标签/unknown/PRIVATE/LAN、无库 LAN、顺序与 no-resolve。所有真实 socket 均为 loopback SOCKS marker 端点，目标地址只作协议 metadata；没有连接文档地址或真实代理节点。错误记录与 registered_country 等更细边界由 Rust 定向测试覆盖，不将未执行的 Go 差分算作通过。
+- `./build.sh cross` 已从占位接为已安装工具链入口，默认 aarch64-unknown-linux-musl；复用本机现有 OpenWrt 25.12.5 musl sysroot 与主机可执行 LLVM/lld 包装器，Rust std target 已安装。标准 LINKER/CC/AR 可覆盖，参数、缺工具/目标、主机编译器误用及 Cargo 失败退出码均受命令桩验证。没有下载 SDK、切换服务或安装系统软件；详见 `tools/openwrt-build.md`。
+- 最终主机 Release **6748752B**，较 ab54ebf 的 6632240B 增加 **116512B（约 1.76%）**；aarch64 musl Release **6681296B**，ELF64/LSB/AArch64，静态链接，无 INTERP 或 NEEDED。格式验证不能代替设备功能和 ABI 验收。
+- 最终二进制在 miwifi 私有临时目录运行：仅合成认证、Meta 数据库和临时 loopback uhttpd 目标；`-t`、HTTP forward、SOCKS5、CONNECT 各完整传输 70001B、HTTP 407 认证拒绝、SIGTERM 退出通过。代理进程一次采样 **VmRSS 4340KiB、4 threads、11 fds**；该样本含小型合成数据库，不能外推真实 13MiB 库、并发上限或负载峰值。测试实例/源站已退出，临时目录与代理进程路径已核对清理；现用 Nikki 配置及实例没有替换。
+- 设备本批未验收 TPROXY/TUN、UDP、TLS 信任、真实数据库、IPv6 实际流量、吞吐或长稳；DNS/Fake-IP、控制面、MRS/provider 与其余迁移工作继续保持未完成。
+- 最终 AddressSanitizer、ThreadSanitizer 各 **246 项**通过、命令退出 0，无诊断报告；范围为 geodata/rules/core/app 四包（含 app 进程测试），沿用 nightly、重建 std、相同 RUSTFLAGS/RUSTDOCFLAGS，不增加豁免。并非全 workspace 或第三方 C/汇编全量插桩。
+- 最终十个互通脚本顺序执行均退出 0：GEOIP 122、TCP 80、HTTP 30、UDP 39、SS 84、常规 TLS 25、Reality 118、普通 Vision 56、WS 248、VMess 520，共 **1322 项共同严格用例、47 项 Rust 独立策略**。本轮没有失败、请求重试或截止时间调整；历史已记录的 VMess 偶发失败仍保留，不据本轮通过解释或关闭其根因。共同数包括 Go→Go 基线与明确标注的本地夹具，既有策略差异仍单列。

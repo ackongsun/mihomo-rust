@@ -1,0 +1,10 @@
+[package]
+name = "mihomo-geodata"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+maxminddb.workspace = true
+serde.workspace = true

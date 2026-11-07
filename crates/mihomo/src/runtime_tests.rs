@@ -496,3 +496,39 @@ async fn shutdown_cancels_reject_drop_delay() {
     finish(stop, task).await;
     assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn geoip_resources_are_loaded_from_explicit_directory_and_shared_by_runtime() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "mihomo-geoip-runtime-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(
+        directory.join("geoip.metadb"),
+        include_bytes!("../../mihomo-geodata/tests/data/meta.mmdb"),
+    )
+    .unwrap();
+    let config = parse_config_str("rules: ['GEOIP,zz,REJECT', 'MATCH,DIRECT']").unwrap();
+    let server = ProxyServer::bind_in_dir(&config, &directory).await.unwrap();
+    std::fs::remove_file(directory.join("geoip.metadb")).unwrap();
+    let flow = FlowMetadata::new(
+        Network::Tcp,
+        Destination::Ip(Ipv4Addr::LOCALHOST.into()),
+        443,
+    );
+    assert_eq!(
+        server.snapshot.resolve_route(&flow, None, None).unwrap(),
+        Some("REJECT")
+    );
+    assert_eq!(
+        server.snapshot.connect_tcp(&flow).await.unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(server.local_addrs().unwrap().is_empty());
+    drop(server);
+    std::fs::remove_dir(directory).unwrap();
+}

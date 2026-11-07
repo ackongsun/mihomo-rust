@@ -35,6 +35,11 @@ pub enum Rule {
         target: String,
         no_resolve: bool,
     },
+    GeoIp {
+        country: String,
+        target: String,
+        no_resolve: bool,
+    },
 }
 
 impl Rule {
@@ -46,7 +51,8 @@ impl Rule {
             | Rule::DomainSuffix { target, .. }
             | Rule::DomainKeyword { target, .. }
             | Rule::IpCidr { target, .. }
-            | Rule::SrcIpCidr { target, .. } => target,
+            | Rule::SrcIpCidr { target, .. }
+            | Rule::GeoIp { target, .. } => target,
         }
     }
 }
@@ -76,14 +82,16 @@ fn target_or_err(raw: &str, target: &str) -> Result<String, RuleError> {
 }
 
 fn is_ip_type(t: &str) -> bool {
-    matches!(t, "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR")
+    matches!(t, "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "GEOIP")
 }
 
 /// Parse a mihomo rule string of the form `TYPE,ARGUMENT,TARGET[,no-resolve]`.
 ///
 /// Supported types: `MATCH`, `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`,
-/// `IP-CIDR` (IPv4), `IP-CIDR6` (IPv6), `SRC-IP-CIDR` (IPv4/IPv6). Type tokens are
-/// case-insensitive. Any other type yields [`RuleError::Unsupported`].
+/// `IP-CIDR` (IPv4), `IP-CIDR6` (IPv6), `SRC-IP-CIDR` (IPv4/IPv6), `GEOIP`.
+/// Type tokens are case-insensitive. GeoIP labels are lowercased without
+/// restricting them to ISO codes: Meta databases may contain arbitrary tags.
+/// Parsing never opens a GeoIP database. Other types yield [`RuleError::Unsupported`].
 pub fn parse_rule(raw: &str) -> Result<Rule, RuleError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -106,7 +114,7 @@ pub fn parse_rule(raw: &str) -> Result<Rule, RuleError> {
     if no_resolve && !is_ip_type(&type_token) {
         return Err(invalid(
             raw,
-            "'no-resolve' is only valid on IP-CIDR/IP-CIDR6/SRC-IP-CIDR",
+            "'no-resolve' is only valid on IP-CIDR/IP-CIDR6/SRC-IP-CIDR/GEOIP",
         ));
     }
 
@@ -145,6 +153,22 @@ pub fn parse_rule(raw: &str) -> Result<Rule, RuleError> {
                     keyword: arg_lower,
                     target,
                 },
+            })
+        }
+        "GEOIP" => {
+            if tokens.len() != 3 {
+                return Err(invalid(
+                    raw,
+                    "GEOIP expects TYPE,COUNTRY,TARGET[,no-resolve]",
+                ));
+            }
+            if tokens[1].is_empty() {
+                return Err(invalid(raw, "empty GeoIP country or tag"));
+            }
+            Ok(Rule::GeoIp {
+                country: tokens[1].to_lowercase(),
+                target: target_or_err(raw, tokens[2])?,
+                no_resolve,
             })
         }
         "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" => {
@@ -325,8 +349,8 @@ mod tests {
 
     #[test]
     fn unknown_type_is_unsupported() {
-        match parse_rule("GEOIP,CN,DIRECT").unwrap_err() {
-            RuleError::Unsupported(t) => assert_eq!(t, "GEOIP"),
+        match parse_rule("UNKNOWN,CN,DIRECT").unwrap_err() {
+            RuleError::Unsupported(t) => assert_eq!(t, "UNKNOWN"),
             other => panic!("unexpected error: {other:?}"),
         }
         assert!(matches!(

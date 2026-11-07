@@ -64,9 +64,17 @@ impl ProxyServer {
 
     /// Compile configuration and bind every enabled TCP listener.
     pub async fn bind(config: &Config) -> anyhow::Result<Self> {
+        Self::bind_in_dir(config, std::path::Path::new(".")).await
+    }
+
+    /// Initialize required local resources relative to the configured run directory.
+    pub async fn bind_in_dir(config: &Config, directory: &std::path::Path) -> anyhow::Result<Self> {
         use anyhow::Context;
 
         let (snapshot, authenticator) = Self::compile(config)?;
+        snapshot
+            .initialize_geoip(directory)
+            .context("initializing GEOIP resources")?;
         snapshot
             .initialize_tls()
             .context("initializing TLS trust resources")?;

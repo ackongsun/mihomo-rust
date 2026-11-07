@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use mihomo_common::{Destination, FlowMetadata, Network};
 use mihomo_config::{Config, ConfigError, ProxyNode};
+use mihomo_geodata::CountryMatcher;
 use mihomo_outbound::{
     http_connect, socks5_connect, AdapterType, Entry, Kind, OutboundRegistry, RegistryError,
     RouteId, TunnelStream, DIRECT_ROUTE, FIRST_ADAPTER_ROUTE, REJECT_DROP_ROUTE, REJECT_ROUTE,
@@ -23,6 +24,7 @@ use mihomo_transport::{
     connect_destination, valid_tls_server_name, AddressResolver, ProxyStream, TlsClient,
 };
 
+mod geoip;
 mod ss;
 mod udp;
 mod vless;
@@ -97,6 +99,7 @@ pub struct RuntimeSnapshot {
     resolver: OnceLock<io::Result<AddressResolver>>,
     tls: OnceLock<io::Result<TlsClient>>,
     ss: OnceLock<SsContext>,
+    geoip: OnceLock<io::Result<CountryMatcher>>,
 }
 
 impl fmt::Debug for RuntimeSnapshot {
@@ -196,6 +199,7 @@ impl RuntimeSnapshot {
             resolver: OnceLock::new(),
             tls: OnceLock::new(),
             ss: OnceLock::new(),
+            geoip: OnceLock::new(),
         })
     }
 
@@ -307,9 +311,9 @@ impl RuntimeSnapshot {
         flow: &FlowMetadata,
         sniffed_host: Option<&str>,
         resolved_ip: Option<IpAddr>,
-    ) -> Option<&str> {
+    ) -> io::Result<Option<&str>> {
         if self.direct_mode {
-            return Some("DIRECT");
+            return Ok(Some("DIRECT"));
         }
         let mut sniffed_flow;
         let flow = if let Some(host) = sniffed_host.filter(|host| !host.is_empty()) {
@@ -320,12 +324,19 @@ impl RuntimeSnapshot {
             flow
         };
         let resolved_ip = builtin_host_ip(&flow.destination).or(resolved_ip);
-        self.rules.resolve_with(flow, resolved_ip, |target| {
-            self.routes
-                .lookup(target)
+        for rule in self.rules.rules() {
+            if rule.matches_with_geoip(flow, resolved_ip, |ip, country| {
+                self.geoip_matches(ip, country)
+            })? && self
+                .routes
+                .lookup(rule.target())
                 .and_then(|route| self.available_route(route, flow.network))
                 .is_some()
-        })
+            {
+                return Ok(Some(rule.target()));
+            }
+        }
+        Ok(None)
     }
 
     fn available_route(&self, route: RouteId, network: Network) -> Option<RouteId> {
@@ -377,7 +388,9 @@ impl RuntimeSnapshot {
                         .and_then(|addresses| addresses.into_iter().next());
                 }
             }
-            if rule.matches(flow, resolved_ip) {
+            if rule.matches_with_geoip(flow, resolved_ip, |ip, country| {
+                self.geoip_matches(ip, country)
+            })? {
                 return Ok((leaf, resolved_ip));
             }
         }
@@ -683,6 +696,9 @@ fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
 }
 
 #[cfg(test)]
+mod geoip_tests;
+
+#[cfg(test)]
 mod tcp_tests;
 
 #[cfg(test)]
@@ -818,11 +834,15 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            snapshot.resolve_route(&tcp_domain("a.com", 443), None, None),
+            snapshot
+                .resolve_route(&tcp_domain("a.com", 443), None, None)
+                .unwrap(),
             Some("PROXY")
         );
         assert_eq!(
-            snapshot.resolve_route(&tcp_domain("b.com", 443), None, None),
+            snapshot
+                .resolve_route(&tcp_domain("b.com", 443), None, None)
+                .unwrap(),
             Some("DIRECT")
         );
     }
@@ -836,10 +856,15 @@ mod tests {
         .unwrap();
         let flow = tcp_ip(Ipv4Addr::new(1, 2, 3, 4).into(), 443);
         // Without a sniff the IP destination falls through to MATCH.
-        assert_eq!(snapshot.resolve_route(&flow, None, None), Some("DIRECT"));
+        assert_eq!(
+            snapshot.resolve_route(&flow, None, None).unwrap(),
+            Some("DIRECT")
+        );
         // A sniffed domain overrides the IP and hits the DOMAIN rule.
         assert_eq!(
-            snapshot.resolve_route(&flow, Some("example.com"), None),
+            snapshot
+                .resolve_route(&flow, Some("example.com"), None)
+                .unwrap(),
             Some("PROXY")
         );
     }
@@ -853,7 +878,7 @@ mod tests {
         .unwrap();
         let flow = tcp_domain("a.com", 443);
         assert_eq!(
-            snapshot.resolve_route(&flow, Some(""), None),
+            snapshot.resolve_route(&flow, Some(""), None).unwrap(),
             Some("PROXY"),
             "empty sniff must not override the real destination"
         );
@@ -869,7 +894,9 @@ mod tests {
         let flow = tcp_ip(Ipv4Addr::new(1, 2, 3, 4).into(), 443)
             .with_source_ip(Ipv4Addr::new(192, 168, 5, 5).into());
         assert_eq!(
-            snapshot.resolve_route(&flow, Some("example.com"), None),
+            snapshot
+                .resolve_route(&flow, Some("example.com"), None)
+                .unwrap(),
             Some("LAN"),
             "source IP must survive the sniff override"
         );
@@ -883,9 +910,14 @@ mod tests {
         ))
         .unwrap();
         let flow = tcp_domain("a.com", 443);
-        assert_eq!(snapshot.resolve_route(&flow, None, None), Some("PROXY"));
         assert_eq!(
-            snapshot.resolve_route(&flow, None, Some(Ipv4Addr::new(1, 2, 3, 9).into())),
+            snapshot.resolve_route(&flow, None, None).unwrap(),
+            Some("PROXY")
+        );
+        assert_eq!(
+            snapshot
+                .resolve_route(&flow, None, Some(Ipv4Addr::new(1, 2, 3, 9).into()))
+                .unwrap(),
             Some("DIRECT")
         );
     }
@@ -896,7 +928,9 @@ mod tests {
             RuntimeSnapshot::from_config(&config(["DOMAIN,a.com,PROXY"], [("PROXY", "socks5")]))
                 .unwrap();
         assert_eq!(
-            snapshot.resolve_route(&tcp_domain("b.com", 443), None, None),
+            snapshot
+                .resolve_route(&tcp_domain("b.com", 443), None, None)
+                .unwrap(),
             None
         );
     }

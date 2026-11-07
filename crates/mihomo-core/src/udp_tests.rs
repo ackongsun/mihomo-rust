@@ -164,7 +164,7 @@ async fn udp_proxy_or_isolated_target_never_falls_through_to_direct() {
         for target in ["proxy", "choice"] {
             let state = snapshot(&format!("proxies: [{node}]\nproxy-groups: [{{name: choice, type: select, proxies: [proxy, DIRECT]}}]\nrules: ['DOMAIN,private.invalid,{target}', 'MATCH,DIRECT']"));
             let flow = domain("private.invalid");
-            assert_eq!(state.resolve_route(&flow, None, None), Some(target));
+            assert_eq!(state.resolve_route(&flow, None, None).unwrap(), Some(target));
             let error = state.udp_destination(&flow).await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::Unsupported);
             assert!(!error.to_string().contains("secret"));
@@ -536,4 +536,36 @@ async fn udp_dns_timeout_is_bounded_without_same_datagram_retry() {
     assert!(started.elapsed() < Duration::from_secs(7));
     tokio::time::resume();
     state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn geoip_udp_resolution_retains_one_result_and_retries_next_datagram() {
+    let dns = LocalDns::start(DnsReply::Address(Ipv4Addr::LOCALHOST)).await;
+    let state =
+        snapshot("rules: ['GEOIP,missing,REJECT', 'GEOIP,zz,DIRECT,no-resolve', 'MATCH,REJECT']");
+    dns.install(&state);
+    assert!(state
+        .geoip
+        .set(mihomo_geodata::CountryMatcher::from_bytes(
+            include_bytes!("../../mihomo-geodata/tests/data/meta.mmdb").to_vec()
+        ))
+        .is_ok());
+    let mut request = domain("geoip.test");
+    request.destination_port = 443;
+    assert_eq!(
+        state.udp_route(&request).await.unwrap(),
+        UdpRoute::Direct("127.0.0.1:443".parse().unwrap())
+    );
+    assert_eq!(
+        dns.queries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|name| name.as_str() == "geoip.test.")
+            .count(),
+        1
+    );
+    *dns.reply.lock().unwrap() = DnsReply::Missing;
+    assert_eq!(state.udp_route(&request).await.unwrap(), UdpRoute::Drop);
+    assert!(dns.queries.lock().unwrap().len() > 1);
 }

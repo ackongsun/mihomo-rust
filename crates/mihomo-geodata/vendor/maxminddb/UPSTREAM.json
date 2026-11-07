@@ -1,0 +1,21 @@
+{
+  "crate": "maxminddb",
+  "version": "0.29.0",
+  "source": "https://crates.io/api/v1/crates/maxminddb/0.29.0/download",
+  "checksum": "65e84ef32bcbf18a95548989e880db4af6fafd563463753afb4b9a149fb2782c",
+  "files": {
+    "Cargo.toml": "e8960a7539ae6833e28ad66a29d87d3c96805d99668a6c74f6ad07a813327fbe",
+    "LICENSE": "798ec93a28c76d881f412b285b07a2cbeb8c03ca29c25da9d46aa147448d5741",
+    "README.md": "440769e9a14ccbbc3d7daf91b859d9fd0544b499cd6b9428abd05a8ab1d75197",
+    "UPGRADING.md": "57f73c99078737e1855ce7fcb7be6db3285073586946fe7cf29747f3ba293f9b",
+    "src/decoder.rs": "eb09107a60add53b8c83db62cac79a6657cfc67c09a5d7db29a80ecfaed12ead",
+    "src/error.rs": "2fa8f8f5a3dae0e29c4c2ae6b164d3e0126e96baf929542f5a4980679fc4f9b1",
+    "src/geoip2.rs": "764b177ab92f6dcf6ea0eea02b6bb5a654d8a66aa18938fbfda264788e3c0b28",
+    "src/lib.rs": "b3bcb4326ebfc006720c3c53dcb89bfafe23fe1462854b96c91885732e7f94b4",
+    "src/metadata.rs": "4484568e3ad531a0d665ca1f0ec88b99d9f273abe86a7ed0e051d4254a45d900",
+    "src/reader.rs": "d5a8519172fbfb96e66e23ef866c68f6ac9fb1d26529ba91242e0433304f0ced",
+    "src/reader_test.rs": "5bafef1db35df84f2fc32dbef34db8abf132dd6576fc894849e0697de37c8311",
+    "src/result.rs": "f26885f71c432be79b49fa224d9c76718aa875da12c3567bbb19cd4c121fb1a5",
+    "src/within.rs": "810553b09542b284ad5a6456ddedac8ff7c0be4175f0254f235253750a6e1e47"
+  }
+}

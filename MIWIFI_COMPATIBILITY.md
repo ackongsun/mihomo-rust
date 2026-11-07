@@ -1,6 +1,6 @@
 # miwifi 已下载订阅与 Rust 迁移缺口
 
-核对时间：2026-11-08。Rust 基线：`ab54ebf`。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
+核对时间：2026-11-08。审计基线：`ab54ebf`；以下缺口表保留该时点，后续进展见末节。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
 
 ## 实际使用与订阅范围
 
@@ -55,3 +55,10 @@
 - 仅含脱敏统计的本地材料：`target/miwifi-subscription-features.json`、`target/miwifi-subscription-details.json`；原始配置只经内存读取，没有写入本地或版本库。
 
 本次是实际配置的静态/编译审计，没有运行真实节点可达性、吞吐、路由器部署或长期稳定性测试；未修改生产源码或路由器状态。
+
+
+## 后续迁移进展（2026-11-08）
+
+- 已接通本地 MMDB GEOIP 的 TCP/UDP 规则匹配及启动资源加载，并完成合成数据库的 Go/Rust 122 项验证；GeoIP2/sing/Meta、LAN/no-resolve、错误 fail-closed 均已接线。GeoIP.dat、GeoSite、MRS 仍未完成。原审计表中 GEOIP 阻塞已取得这一范围的进展，不能据此称整份 Nikki 配置已可用。
+- `./build.sh cross` 已可构建 aarch64 musl 静态 ELF，miwifi 隔离实例完成合成 GEOIP/认证及 HTTP/SOCKS/CONNECT 70001B 基础验证和退出；原表中的“cross 占位”属于审计时点，现已关闭。当前没有生产服务安装/切换、透明入口或负载/长稳验收。
+- DNS/Fake-IP、TCP TPROXY/UDP TUN、IPv6 接管、控制接口和其余配置兼容仍按表中优先级推进；详细验证范围和资源限制以 `COMPATIBILITY.md` 最新阶段记录为准。

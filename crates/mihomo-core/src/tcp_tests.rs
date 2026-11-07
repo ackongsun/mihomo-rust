@@ -173,7 +173,7 @@ async fn builtin_localhost_is_available_to_ip_rules_without_dns() {
                 (DIRECT_ROUTE, Some(Ipv4Addr::LOCALHOST.into()))
             );
             assert_eq!(
-                state.resolve_route(&domain(host), None, None),
+                state.resolve_route(&domain(host), None, None).unwrap(),
                 Some("DIRECT")
             );
         }
@@ -190,7 +190,9 @@ async fn builtin_localhost_preserves_domain_matching_and_explicit_ipv6() {
         REJECT_ROUTE
     );
     assert_eq!(
-        state.resolve_route(&domain("localhost"), None, None),
+        state
+            .resolve_route(&domain("localhost"), None, None)
+            .unwrap(),
         Some("REJECT")
     );
     let ipv6 = FlowMetadata::new(
@@ -202,7 +204,10 @@ async fn builtin_localhost_preserves_domain_matching_and_explicit_ipv6() {
         state.tcp_decision(&ipv6).await.unwrap(),
         (REJECT_DROP_ROUTE, None)
     );
-    assert_eq!(state.resolve_route(&ipv6, None, None), Some("REJECT-DROP"));
+    assert_eq!(
+        state.resolve_route(&ipv6, None, None).unwrap(),
+        Some("REJECT-DROP")
+    );
 }
 
 #[test]
@@ -216,25 +221,29 @@ fn builtin_localhost_follows_exact_hosts_name_and_sniff_override() {
         "unresolved.invalid",
     ] {
         assert_eq!(
-            state.resolve_route(&domain(host), None, None),
+            state.resolve_route(&domain(host), None, None).unwrap(),
             Some("DIRECT")
         );
     }
     let flow = domain("unresolved.invalid");
     assert_eq!(
-        state.resolve_route(&flow, Some("LOCALHOST"), None),
+        state.resolve_route(&flow, Some("LOCALHOST"), None).unwrap(),
         Some("REJECT")
     );
     assert_eq!(
-        state.resolve_route(
-            &domain("localhost"),
-            None,
-            Some(std::net::Ipv6Addr::LOCALHOST.into())
-        ),
+        state
+            .resolve_route(
+                &domain("localhost"),
+                None,
+                Some(std::net::Ipv6Addr::LOCALHOST.into())
+            )
+            .unwrap(),
         Some("REJECT")
     );
     assert_eq!(
-        state.resolve_route(&domain("localhost"), Some("unresolved.invalid"), None),
+        state
+            .resolve_route(&domain("localhost"), Some("unresolved.invalid"), None)
+            .unwrap(),
         Some("DIRECT")
     );
 }
@@ -565,4 +574,57 @@ async fn rule_dns_does_not_hide_resolver_initialization_failures() {
         io::ErrorKind::PermissionDenied
     );
     state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn geoip_resolves_only_when_reached_and_preserves_pin_and_no_resolve() {
+    let dns = LocalDns::start(true).await;
+    let bytes = include_bytes!("../../mihomo-geodata/tests/data/meta.mmdb");
+    for (rules, expected, needs_dns) in [
+        (
+            "['DOMAIN,geoip.test,REJECT', 'GEOIP,zz,DIRECT']",
+            REJECT_ROUTE,
+            false,
+        ),
+        (
+            "['GEOIP,zz,DIRECT,no-resolve', 'MATCH,REJECT']",
+            REJECT_ROUTE,
+            false,
+        ),
+        (
+            "['GEOIP,missing,REJECT', 'GEOIP,zz,DIRECT,no-resolve', 'MATCH,REJECT']",
+            DIRECT_ROUTE,
+            true,
+        ),
+    ] {
+        let state = snapshot(&format!("rules: {rules}"));
+        dns.install(&state);
+        assert!(state
+            .geoip
+            .set(mihomo_geodata::CountryMatcher::from_bytes(bytes.to_vec()))
+            .is_ok());
+        let before = dns.queries.lock().unwrap().len();
+        let (route, pinned) = state.tcp_decision(&domain("geoip.test")).await.unwrap();
+        assert_eq!(route, expected);
+        assert_eq!(pinned, needs_dns.then_some(Ipv4Addr::LOCALHOST.into()));
+        assert_eq!(dns.queries.lock().unwrap().len() > before, needs_dns);
+    }
+    let state = snapshot("rules: ['GEOIP,zz,DIRECT', 'MATCH,REJECT']");
+    dns.install(&state);
+    assert!(state
+        .geoip
+        .set(mihomo_geodata::CountryMatcher::from_bytes(bytes.to_vec()))
+        .is_ok());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut request = domain("geoip.test");
+    request.destination_port = listener.local_addr().unwrap().port();
+    let connected = state.connect_tcp(&request).await.unwrap();
+    let (_accepted, _) = listener.accept().await.unwrap();
+    drop(connected);
+    assert!(dns
+        .queries
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|name| name == "geoip.test."));
 }

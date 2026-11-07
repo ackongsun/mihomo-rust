@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["crates/mihomo-reality/vendor/rustls"]
+exclude = ["crates/mihomo-reality/vendor/rustls", "crates/mihomo-geodata/vendor/maxminddb"]
 members = [
     "crates/mihomo-common",
     "crates/mihomo-config",
@@ -18,6 +18,7 @@ members = [
     "crates/mihomo-vless",
     "crates/mihomo-reality",
     "crates/mihomo-tls",
+    "crates/mihomo-geodata",
     "crates/mihomo",
 ]
 
@@ -51,6 +52,7 @@ webpki-roots = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 shadowsocks = { version = "=1.24.0", default-features = false, features = ["aead-cipher", "security-replay-attack-detect"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+maxminddb = { version = "=0.29.0", default-features = false }
 
 mihomo-common = { path = "crates/mihomo-common", version = "0.1.0" }
 mihomo-config = { path = "crates/mihomo-config", version = "0.1.0" }
@@ -68,9 +70,11 @@ mihomo-vmess = { path = "crates/mihomo-vmess", version = "0.1.0" }
 mihomo-vless = { path = "crates/mihomo-vless", version = "0.1.0" }
 mihomo-reality = { path = "crates/mihomo-reality", version = "0.1.0" }
 mihomo-tls = { path = "crates/mihomo-tls", version = "0.1.0" }
+mihomo-geodata = { path = "crates/mihomo-geodata", version = "0.1.0" }
 
 [patch.crates-io]
 rustls = { path = "crates/mihomo-reality/vendor/rustls" }
+maxminddb = { path = "crates/mihomo-geodata/vendor/maxminddb" }
 
 [profile.release]
 lto = "thin"

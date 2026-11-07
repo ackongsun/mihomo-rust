@@ -107,7 +107,9 @@ impl RuntimeSnapshot {
                     .as_ref()
                     .and_then(|result| result.as_ref().ok())
                     .copied();
-                if rule.matches(flow, resolved_ip) {
+                if rule.matches_with_geoip(flow, resolved_ip, |ip, country| {
+                    self.geoip_matches(ip, country)
+                })? {
                     route = self.available_route(*target, Network::Udp).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::Unsupported, "UDP route is unavailable")
                     })?;

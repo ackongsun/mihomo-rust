@@ -112,10 +112,20 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 普通 HTTP 客户端 FIN 按 Go 的背景 EOF 取消语义终止上游；CONNECT/101 接管后用 Tokio 双向中继传播半关闭。认证按连接缓存 trusted，代理认证及 hop-by-hop 字段不转发到 origin；非法 Host 不允许静默回退 URI 目标。
 - 已识别并单独记录的策略差异：Rust 原始头上限 8 KiB、正确剥离混合 close 的 Connection 命名字段、升级后的完整半关闭。无需复刻 Go 已观察到的头泄漏或半关闭缺陷；它们不计为差分相同。
 
+## GeoIP 规则与本地数据库选型（2026-11-08）
+
+- 新建 `mihomo-geodata` 隔离数据库 schema 与资源边界，复用 `maxminddb 0.29`（关闭默认功能）和已有 serde。`Reader<Vec<u8>>` 持有最多 64 MiB 的只读文件数据，读取按有限块增长，不按不可信文件声明长度预分配；快照内共享一次，不逐节点/连接复制。没有 mmap、自动下载、额外线程、任务或运行时。这是数据库输入预算，不是进程 RSS 上限，目标设备仍需测量。
+- 选型审查确认原版解码器另有资源风险：metadata 的 owned String 经 MMDB 指针重复引用时可反复复制，未知字段的指针 DAG 可在跳过时反复展开；文件大小上限、指针深度和业务层借用字段都不能独立约束这两条路径。因此在 `mihomo-geodata/vendor/` 隔离维护小补丁，对每次 decode 设置 65536 次 header/pointer/skip 操作和累计 1 MiB 字符串/bytes 处理预算，继续复用上游 MMDB 树查找和 serde 解码接口。补丁只有 decoder.rs 的生产代码变更，上游哈希与完整 diff 保留；精确预算边界及重复指针放大的定向验证见兼容记录，不将生态默认行为视为全部内存/工作量保证；Meta 256 标签限制仍为独立业务边界。
+- 按 Go metadata 类型分支：`sing-geoip` 解码字符串，`Meta-geoip0` 解码字符串或字符串数组，其余类型按 GeoIP2 的 `country.iso_code` 读取，包含 Country/City 兼容库；不回退到 `registered_country`。规则国家/标签统一转小写且不限定两字母 ISO；GeoIP2 返回值转小写，Meta/sing 保留库内大小写。Meta 多标签任一相等即匹配，但仍校验全部元素；最多 256 个借用字符串引用，不按声明数组长度分配标签 Vec/String。
+- `GEOIP,LAN,target[,no-resolve]` 直接匹配 Go 的私有、未指定、回环、组播和链路本地分类，免数据库；CGNAT、文档、benchmark 等特殊地址不自动归 LAN。`PRIVATE` 没有特殊分支，作为普通数据库标签查询。IPv4/IPv6、已有解析 IP、大小写和多标签均由合成数据受测，不读取真实订阅或国家库。
+- `Rule::needs_geoip` 与 `RuleSet::needs_geoip` 只扫描配置。进程入口使用 `ProxyServer::bind_in_dir`，在监听绑定前按 `-d` 目录初始化所需数据库一次；LAN-only 不读目录或文件。`Country.mmdb`、`geoip.db`、`geoip.metadb` 按大小写不敏感别名匹配，多个候选按实际目录文件名称词典序选择，对齐 Go；没有候选时采用 `geoip.metadb` 路径并报告缺失。`-t` 保留纯配置编译，不检查库是否存在或有效；`geodata-mode: true` 与 GeoIP.dat 模式明确拒绝。
+- 初始化校验 metadata/布局，不声称遍历校验整库；查找时发现坏记录、错误 schema 或超出标签预算必须返回错误，未知地址/标签才是不匹配。`Rule::matches_with_geoip` 通过 caller-owned fallible callback 查询，core 的 `resolve_route` 返回 `io::Result<Option<&str>>`，TCP/UDP 按序首匹配与域名 lazy DNS 接线保留；不得吞错后继续后续 MATCH/DIRECT。旧 `Rule::matches`、`RuleSet::resolve` 等纯 bool/Option 接口不访问数据库，非 LAN GEOIP 在这些接口中不匹配，生产路由必须使用可传播错误的接口。
+- `tools/geoip_interop.py` 复制合成 MMDB 到临时运行目录，以两个 loopback SOCKS marker 端点核对 TCP/UDP 路由。文档/私有 IP 只作为协议中的目标元数据，端点不解析或拨号请求目标；数据库损坏和资源边界另有定向测试。GeoSite、MRS/规则提供器、DNS 服务/Fake-IP 和透明入口不随本批开放；验证结果统一记录在 `COMPATIBILITY.md`。aarch64 musl 静态构建和 miwifi 隔离实例的合成 GEOIP/认证/HTTP/SOCKS/CONNECT 基础运行已验证；真实数据库、透明入口与完整设备负载验收仍待后续批次。
+
 ## 异步地址解析与拨号资源预算（2026-11-07）
 
 - 采用 `hickory-resolver 0.26.3`（Cargo 最低 0.26.1），仅启用 `tokio/system-config`，许可为 MIT/Apache-2.0，兼容项目 GPL；不启用 DNSSEC、TLS、DoH/DoQ，也不增加第二运行时。使用该纯 Rust 客户端是为避免 Tokio 域名解析进入不可取消的 getaddrinfo 阻塞任务和无背压等待队列；不是开放 mihomo DNS 服务。
-- 配置编译保持纯计算。正常 `ProxyServer::bind` 在绑定监听前显式初始化 resolver，读取系统 DNS 与 hosts 的失败向启动方返回，不回退公共 DNS。快照以 OnceLock 共享此实例，IP 规则、DIRECT、代理服务器域名都走同一入口；socket connect 只接收 SocketAddr，不再有隐藏的 Tokio 域名解析。
+- 配置编译保持纯计算。正常 `ProxyServer::bind_in_dir` 在绑定监听前显式初始化所需 GeoIP、TLS 资源及 resolver，读取系统 DNS 与 hosts 的失败向启动方返回，不回退公共 DNS。快照以 OnceLock 共享此实例，IP/GEOIP 规则、DIRECT、代理服务器域名都走同一入口；socket connect 只接收 SocketAddr，不再有隐藏的 Tokio 域名解析。
 - 查询工作额度固定 16，满额立即 WouldBlock，没有额外 admission 队列。额度随自有查询任务保留至完成或 5 秒总截止；连接调用者取消只丢结果，不能借此提前释放工作额度。关闭缓存、单查询 nameserver 并发和重试均为 1，每次返回去重后最多 64 个地址；系统配置限 16 个 nameserver 协议记录（最多 8 对 UDP/TCP）和 6 个 search 域。
 - 查询任务集保留在 resolver 本体的异步锁中。shutdown 先关 admission，再释放内部 Hickory handle 并取消/排空查询；并发关闭串行，中途取消关闭后下一次关闭仍能排空，不能把任务集取到局部后丢失所有权。服务先回收连接任务，再关闭 resolver；第三方 DNS 的逐包日志关闭，错误通过有界应用边界返回，避免坏包日志放大。
 - 0.26 升级移除 RUSTSEC-2026-0119 的受影响版本（DNS 消息编码名称压缩 CPU 放大）。新 `hickory-net` 的 UDP 默认内层并发重发由 42 行 `DnsConnectionProvider` 限制为一次；其他协议委托生态实现。保留系统 nameserver 的负答回退，EDNS 显式关闭，TCP driver 活动请求数设 16；系统配置仍限总共 16 个 UDP/TCP 连接配置，不能误按新版的 IP 分组数放宽一倍。
@@ -139,7 +149,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 | openssl（+reality_hook.patch） | TLS、加密、Reality/uTLS | `rustls` + `tokio-rustls` + `ring`；Reality 单独定制包 | 常规 TLS 已接入；Reality 为独立包与受限指纹，验收范围见兼容记录 |
 | blake3 | SS2022 密钥派生 | `blake3` | 未接入 |
 | cares | 异步 DNS 解析 | `hickory-resolver` | TCP/UDP 地址解析客户端已接入；DNS 服务/cache/fake-ip 待实现 |
-| maxminddb | GeoIP/GeoSite | `maxminddb` | 未接入 |
+| maxminddb | GeoIP MMDB | `maxminddb 0.29` + `mihomo-geodata`，隔离 vendor 解码预算补丁 | 本地 GeoIP2/sing/Meta 库及 GEOIP 规则已接线；GeoSite/MRS/GeoIP.dat 待实现 |
 | miniz / zlib | 压缩、ZIP（provider/geo 下载） | `flate2`（+ `zip` 如需） | 未接入 |
 | re2 | 正则规则 | `regex` | 未接入 |
 | picohttpparser / llhttp | HTTP 解析 | `httparse` + `hyper` | 已接入（值握手、HTTP/1 数据面与窄兼容适配） |
@@ -161,14 +171,14 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表、普通 SOCKS5/HTTP CONNECT 异步握手与 TunnelStream 已受测；TCP 工厂、UDP 计划及 SOCKS5 BND 初始化在 core 统一装配，普通 HTTP/SOCKS5 TLS 已接入；经典 SS AEAD TCP/UDP 已接入；其他代理 packet/加密代理待接入 |
 | `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（仅 200 成功）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，经典 SS 由独立适配 crate 承接；其余协议（SS2022/VMess/VLESS/Trojan）待接入 |
 | `outbound`（SS 适配） | 经典 AEAD TCP、UDP 密码边界与重放 | `mihomo-shadowsocks` | 🟡 复用成熟生态三种 cipher，TCP 首写与 UDP checked 解析边界独立测试；AEAD2022/插件待接入 |
-| `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` | 🟡 文本规则解析+首匹配 matcher 已实现+测试（GEOIP/GEOSITE/PROCESS/正则/sub-rules 待接入） |
+| `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` | 🟡 基础规则与 GEOIP/LAN 解析、首匹配及 fallible GeoIP callback 已接线+测试；GEOSITE/PROCESS/正则/sub-rules 待接入 |
 | `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | 🟡 有界组图、环/名称/边校验、手动 select 与能力过滤已受测并接入；自动策略待接入 |
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` | ⬜ 规划 |
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-provider` | ⬜ 规划 |
 | `controller` | REST/WebSocket 兼容 API | `mihomo-controller` | ⬜ 规划 |
 | `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT/SOCKS5 UDP 决策与节点隔离已接线；连接跟踪/原子重载待接入 |
 | `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mihomo-sniff` | 🟡 TLS SNI + HTTP Host 已实现+测试（QUIC 待接入） |
-| `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geo` | ⬜ 规划 |
+| `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geodata` | 🟡 有界只读 GeoIP2/sing/Meta MMDB 已接线；资源启动前加载、坏记录错误传播；GeoIP.dat/GeoSite/MRS/下载更新待实现 |
 | `storage`（bbolt） | Fake-IP/selected 持久化，Go cache.db 兼容 | `mihomo-storage` | ⬜ 规划 |
 | `auth` | inbound 认证 | `mihomo-auth` | 🟡 用户名/口令 + HTTP Basic（常数时间比较）已实现+测试 |
 | `health` | 健康探测策略/执行 | `mihomo-health` | ⬜ 规划 |

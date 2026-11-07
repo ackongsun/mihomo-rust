@@ -1,0 +1,79 @@
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -40,0 +41,5 @@
++
++// Local resource limits, reset for each metadata/record/path decoder. Pointer
++// reuse is charged each time, before serde visitors can clone borrowed data.
++const MAXIMUM_DECODE_STEPS: usize = 65_536;
++const MAXIMUM_DECODE_BYTES: usize = 1024 * 1024;
+@@ -113,0 +119,2 @@
++    steps_left: usize,
++    bytes_left: usize,
+@@ -128 +135,21 @@
+-        }
++            steps_left: MAXIMUM_DECODE_STEPS,
++            bytes_left: MAXIMUM_DECODE_BYTES,
++        }
++    }
++
++    #[inline]
++    fn charge_step(&mut self) -> DecodeResult<()> {
++        if self.steps_left == 0 {
++            return Err(self.invalid_db_error("decode step budget exceeded"));
++        }
++        self.steps_left -= 1;
++        Ok(())
++    }
++
++    #[inline]
++    fn charge_bytes(&mut self, size: usize) -> DecodeResult<()> {
++        if size > self.bytes_left {
++            return Err(self.invalid_db_error("decode byte budget exceeded"));
++        }
++        self.bytes_left -= size;
++        Ok(())
+@@ -238,0 +266 @@
++        self.charge_step()?;
+@@ -308 +336 @@
+-                let new_ptr = self.decode_pointer(size);
++                let new_ptr = self.decode_pointer(size)?;
+@@ -351,0 +380 @@
++        self.charge_bytes(size)?;
+@@ -451 +480,2 @@
+-    fn decode_pointer(&mut self, size: usize) -> usize {
++    fn decode_pointer(&mut self, size: usize) -> DecodeResult<usize> {
++        self.charge_step()?;
+@@ -462 +492 @@
+-                return limit;
++                return Ok(limit);
+@@ -475 +505 @@
+-        unpacked + pointer_value_offset[pointer_size]
++        Ok(unpacked + pointer_value_offset[pointer_size])
+@@ -482,0 +513 @@
++        self.charge_bytes(size)?;
+@@ -503,0 +535 @@
++        self.charge_bytes(size)?;
+@@ -543 +575 @@
+-            self.current_ptr = self.decode_pointer(size);
++            self.current_ptr = self.decode_pointer(size)?;
+@@ -567 +599 @@
+-        self.current_ptr = self.decode_pointer(size);
++        self.current_ptr = self.decode_pointer(size)?;
+@@ -590 +622 @@
+-                let new_ptr = self.decode_pointer(size);
++                let new_ptr = self.decode_pointer(size)?;
+@@ -621,0 +654 @@
++        self.charge_bytes(size)?;
+@@ -633 +666 @@
+-                let new_ptr = self.decode_pointer(size);
++                let new_ptr = self.decode_pointer(size)?;
+@@ -662 +695 @@
+-                let new_ptr = self.decode_pointer(size);
++                let new_ptr = self.decode_pointer(size)?;
+@@ -734,0 +768 @@
++        self.charge_step()?;
+@@ -741 +775 @@
+-                    let new_ptr = self.decode_pointer(size);
++                    let new_ptr = self.decode_pointer(size)?;
+@@ -757,0 +792 @@
++                self.charge_bytes(size)?;

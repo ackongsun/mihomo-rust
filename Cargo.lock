@@ -1091,6 +1091,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipnetwork"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1208,6 +1214,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "maxminddb"
+version = "0.29.0"
+dependencies = [
+ "ipnetwork",
+ "log",
+ "memchr",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "md-5"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1278,6 +1295,7 @@ dependencies = [
  "hickory-resolver",
  "mihomo-common",
  "mihomo-config",
+ "mihomo-geodata",
  "mihomo-outbound",
  "mihomo-protocol",
  "mihomo-reality",
@@ -1294,6 +1312,14 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "mihomo-geodata"
+version = "0.1.0"
+dependencies = [
+ "maxminddb",
+ "serde",
 ]
 
 [[package]]

@@ -1,4 +1,5 @@
-use std::net::IpAddr;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
 
 use mihomo_common::FlowMetadata;
 
@@ -48,7 +49,15 @@ impl RuleSet {
         self.rules.iter().map(Rule::target)
     }
 
-    /// Return the first matching target without triggering DNS resolution.
+    /// Whether startup must initialize a GeoIP database. LAN is a local
+    /// address classification and does not require any external resource.
+    pub fn needs_geoip(&self) -> bool {
+        self.rules.iter().any(Rule::needs_geoip)
+    }
+
+    /// Return the first matching target without DNS or database access.
+    /// Database-backed GeoIP rules do not match through this pure interface;
+    /// resource-owning callers must evaluate [`Rule::matches_with_geoip`].
     pub fn resolve(&self, flow: &FlowMetadata, resolved_ip: Option<IpAddr>) -> Option<&str> {
         self.resolve_with(flow, resolved_ip, |_| true)
     }
@@ -88,12 +97,40 @@ impl Rule {
             Self::IpCidr {
                 no_resolve: false,
                 ..
+            } | Self::GeoIp {
+                no_resolve: false,
+                ..
             }
         )
     }
 
+    pub fn needs_geoip(&self) -> bool {
+        matches!(self, Self::GeoIp { country, .. } if country != "lan")
+    }
+
+    /// Match through a caller-owned database. Missing IPs and unknown labels
+    /// are nonmatches; lookup failures propagate rather than changing routes.
+    /// No DNS, file IO, cache or per-flow allocation is introduced here.
+    pub fn matches_with_geoip(
+        &self,
+        flow: &FlowMetadata,
+        resolved_ip: Option<IpAddr>,
+        mut lookup: impl FnMut(IpAddr, &str) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        if let Self::GeoIp { country, .. } = self {
+            let Some(ip) = flow.destination.as_ip().or(resolved_ip) else {
+                return Ok(false);
+            };
+            if country != "lan" {
+                return lookup(ip, country);
+            }
+        }
+        Ok(self.matches(flow, resolved_ip))
+    }
+
     /// Match normalized flow metadata and an optional IP already resolved by
     /// the caller. Matching itself never performs network I/O or allocates.
+    /// Database-backed GeoIP rules are false; LAN is evaluated locally.
     pub fn matches(&self, flow: &FlowMetadata, resolved_ip: Option<IpAddr>) -> bool {
         let host = flow.destination.as_domain();
         match self {
@@ -117,7 +154,31 @@ impl Rule {
                 .or(resolved_ip)
                 .is_some_and(|ip| net.contains(&ip)),
             Self::SrcIpCidr { net, .. } => flow.source_ip.is_some_and(|ip| net.contains(&ip)),
+            Self::GeoIp { country, .. } => {
+                country == "lan" && flow.destination.as_ip().or(resolved_ip).is_some_and(is_lan)
+            }
         }
+    }
+}
+
+fn is_lan(ip: IpAddr) -> bool {
+    fn ipv4_lan(ip: Ipv4Addr) -> bool {
+        ip.is_private() || ip.is_loopback() || ip.is_multicast() || ip.is_link_local()
+    }
+    match ip {
+        IpAddr::V4(ip) => ip.is_unspecified() || ipv4_lan(ip),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            // Go netip predicates unmap these four categories, but its
+            // IsUnspecified does not classify ::ffff:0.0.0.0 as unspecified.
+            Some(ip) => ipv4_lan(ip),
+            None => {
+                ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_multicast()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+            }
+        },
     }
 }
 

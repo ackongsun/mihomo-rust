@@ -9,3 +9,6 @@ mod rule;
 
 pub use matcher::RuleSet;
 pub use rule::{parse_rule, Rule, RuleError};
+
+#[cfg(test)]
+mod geoip_tests;

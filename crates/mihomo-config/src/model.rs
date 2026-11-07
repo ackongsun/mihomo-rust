@@ -44,6 +44,8 @@ impl<'de> Deserialize<'de> for Config {
             #[serde(default)]
             general: Option<serde_yaml::Value>,
             #[serde(default)]
+            geodata_mode: bool,
+            #[serde(default)]
             tun: TunInput,
             #[serde(default)]
             listeners: Vec<serde_yaml::Value>,
@@ -53,6 +55,11 @@ impl<'de> Deserialize<'de> for Config {
             hosts: BTreeMap<String, serde_yaml::Value>,
         }
         let input = Input::deserialize(deserializer)?;
+        if input.geodata_mode {
+            return Err(serde::de::Error::custom(
+                "geodata-mode GeoIP.dat is not yet supported; use a local MMDB",
+            ));
+        }
         if input.general.is_some() {
             return Err(serde::de::Error::custom(
                 "general options must be at the YAML top level; nested general is not supported",
@@ -420,6 +427,16 @@ mod tests {
 
     fn config_from(yaml: &str) -> Config {
         serde_yaml::from_str(yaml).expect("yaml deserializes")
+    }
+
+    #[test]
+    fn geoip_database_mode_is_explicitly_limited_to_mmdb() {
+        assert!(
+            serde_yaml::from_str::<Config>("geodata-mode: false\nrules: ['GEOIP,CN,DIRECT']")
+                .is_ok()
+        );
+        assert!(serde_yaml::from_str::<Config>("geodata-mode: true").is_err());
+        assert!(serde_yaml::from_str::<Config>("geodata-mode: [false]").is_err());
     }
 
     #[test]

@@ -64,7 +64,7 @@ async fn run() -> Result<ExitCode> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT watcher")?;
     let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM watcher")?;
-    let server = ProxyServer::bind(&config)
+    let server = ProxyServer::bind_in_dir(&config, &args.dir)
         .await
         .context("initializing the TCP proxy")?;
     let listener_count = server.local_addrs()?.len();
@@ -135,7 +135,7 @@ fn log_filter(level: Option<&str>) -> tracing_subscriber::EnvFilter {
     // Errors return through bounded application owners; wire traffic must not
     // amplify logs or bypass these boundaries, even at debug level.
     tracing_subscriber::EnvFilter::new(format!(
-        "{level},hickory_proto=off,hickory_net=off,hickory_resolver=off,shadowsocks=off,shadowsocks_crypto=off,tungstenite=off"
+        "{level},hickory_proto=off,hickory_net=off,hickory_resolver=off,shadowsocks=off,shadowsocks_crypto=off,tungstenite=off,maxminddb=off"
     ))
 }
 
@@ -185,6 +185,7 @@ mod tests {
                 tracing::debug!(target: "shadowsocks::security::replay", "ss-wire-packet");
                 tracing::warn!(target: "shadowsocks_crypto", "ss-wire-packet");
                 tracing::warn!(target: "tungstenite::protocol::frame", "ws-wire-packet");
+                tracing::debug!(target: "maxminddb::decoder", "geoip-record");
             });
             let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
             assert_eq!(text.contains("application-info"), info);
@@ -193,6 +194,7 @@ mod tests {
             assert!(!text.contains("dns-wire-packet"));
             assert!(!text.contains("ss-wire-packet"));
             assert!(!text.contains("ws-wire-packet"));
+            assert!(!text.contains("geoip-record"));
         }
     }
 }

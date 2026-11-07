@@ -2,7 +2,7 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
-> 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础规则和 select 组已接入 DIRECT、SOCKS5/HTTP、经典 Shadowsocks AEAD、VMess AEAD 与 VLESS/Reality 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT/SOCKS5/经典 Shadowsocks AEAD/VMess/XUDP 出站。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
+> 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础/GEOIP 规则和 select 组已接入 DIRECT、SOCKS5/HTTP、经典 Shadowsocks AEAD、VMess AEAD 与 VLESS/Reality 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT/SOCKS5/经典 Shadowsocks AEAD/VMess/XUDP 出站。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
 ## 技术栈
 
@@ -12,6 +12,7 @@
 - **日志**：`tracing` + `tracing-appender`（有界滚动文件）
 - **TLS**：`rustls` + `tokio-rustls`（常规代理传输）；`mihomo-tls` 保留精确 TLS 记录供 VLESS Vision 交接原始流，Reality 独立定制 ClientHello 与认证，均保留 rustls 验证引擎
 - **地址解析**：`hickory-resolver`（共享有界客户端，DNS 服务仍未接入）
+- **GeoIP**：`maxminddb`（本地只读数据库，独立 vendor 解码预算补丁；GeoSite/MRS 尚未接入）
 - **序列化/配置**：`serde` + `serde_yaml`
 
 基础工具优先复用稳定、已验证的 Rust 生态；确实需要定制时再在 `crates/` 下单独建包。详见 [ARCHITECTURE.md](ARCHITECTURE.md) 的依赖映射表。
@@ -31,6 +32,7 @@ mihomo-rust/
 │   ├── mihomo-inbound/        # 增量入站握手状态机
 │   ├── mihomo-sniff/          # TLS SNI / HTTP Host 嗅探（尚未接线）
 │   ├── mihomo-rules/          # 规则编译和匹配
+│   ├── mihomo-geodata/        # GeoIP2/sing/Meta 本地 MMDB 读取与标签匹配
 │   ├── mihomo-routing/        # 代理组图、手动成员选择
 │   ├── mihomo-outbound/       # 注册表、SOCKS5/HTTP 客户端握手
 │   ├── mihomo-shadowsocks/    # 经典 AEAD 生态适配、UDP 和有界重放过滤
@@ -58,6 +60,7 @@ mihomo-rust/
 ./build.sh clippy       # cargo clippy --workspace --all-targets -- -D warnings
 ./build.sh fmt          # cargo fmt --all
 ./build.sh check        # 批次门禁：fmt-check + clippy(-D warnings) + test
+./build.sh cross        # 已安装工具链的 aarch64 Linux musl Release 构建
 ```
 
 本地互通验收只使用合成配置和 loopback 服务；需预先准备固定基线的 Go 二进制，不会读取真实配置：
@@ -72,6 +75,7 @@ python3 tools/vmess_interop.py --rust-binary target/release/mihomo --go-binary <
 python3 tools/reality_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 python3 tools/vision_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 python3 tools/ws_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
+python3 tools/geoip_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 ```
 
 脚本将严格功能用例与已知应答差异分别报告，差异不计为通过；进程关闭超时或需要强杀会使验收失败。Go 基线提交和验证范围见 `COMPATIBILITY.md`。
@@ -105,6 +109,10 @@ rules:
 ```
 
 可配置 `port`（HTTP 转发与 CONNECT）、`socks-port`、`authentication: ["user:password"]`，以及普通 `http`/`socks5` 代理节点和静态 `select` 组。普通 SOCKS5 节点显式设置 `udp: true` 后支持 UDP 代理出站。默认规则未匹配时 DIRECT；手动切换组成员目前仅有库 API，控制面尚未接入。
+
+GEOIP 规则使用 `GEOIP,CN,DIRECT`，可追加 `,no-resolve` 禁止该规则触发域名解析；已有目标 IP 仍参与匹配。`LAN` 本地识别私有、未指定、回环、组播和链路本地地址，不需要数据库；`PRIVATE` 是普通数据库标签。国家/标签规则转小写；支持 GeoIP2 的 `country.iso_code`、sing-geoip 字符串与 Meta-geoip0 单值/多值标签，Meta/sing 保留库内大小写。
+
+非 LAN GEOIP 规则需在 `-d` 运行目录放置最多 64 MiB 的本地 `Country.mmdb`、`geoip.db` 或 `geoip.metadb`：文件名大小写不敏感，多个文件按实际名称词典序选择。正常启动在绑定监听前加载一次，缺失或无效元数据使启动失败；`-t` 仍只校验配置，不读取数据库。加载不代表逐条记录校验，遇到坏记录时匹配报错、连接/数据报失败，不转成未命中或直连；不自动下载。`geodata-mode: true`、GeoIP.dat、GeoSite 和 MRS/规则提供器仍未接入。
 
 连接总数上限 256。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析最多 16 项在途工作，单查询 5 秒、最多 64 个结果；调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。日志异步队列上限 1024 行，按日滚动保留最多 7 个文件。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。启用 DNS 服务、TUN/透明入口或未实现代理组策略会明确拒绝。其他 UDP 代理出站、https 绝对 URL 转发、尚未列出的加密代理协议、provider、控制 API 和 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
 
@@ -162,16 +170,16 @@ proxies:
 
 握手请求/响应分别限 8 KiB、64 字段；early-data 只取 HTTP 头容量容纳的首段，剩余数据继续用普通帧发送。巨帧流式读取，不按声明长度分配完整消息；不支持的压缩扩展明确拒绝。保留半关闭后尾回复、Ping/Pong 和分片处理；服务停止或取消拥有者会回收握手与 socket。正常客户端 FIN 可以是合法半关闭，不会单凭它中断尚未完成的上游握手，建立阶段仍受 10 秒总期限限制。
 
-## OpenWrt 交叉编译（规划）
+## OpenWrt 交叉编译
 
-设备批次落地时启用：
+入口复用已安装的 musl 工具链，默认构建 `aarch64-unknown-linux-musl`：
 
 ```bash
 rustup target add aarch64-unknown-linux-musl
-cargo build --release --target aarch64-unknown-linux-musl
+./build.sh cross
 ```
 
-交叉链接器/sysroot 与部署脚本参照 `../mihomo-cpp/toolchains/openwrt` 与 `../mihomo-cpp/deploy/openwrt`，在本项目内以受测方式重建。
+工具链发现、显式 linker/CC/AR、产物检查及独立设备验收步骤见 [tools/openwrt-build.md](tools/openwrt-build.md)。入口不安装 SDK、不上传或替换现用服务。已完成 aarch64 musl 静态构建及 miwifi 隔离实例的合成 GEOIP、认证、HTTP/SOCKS/CONNECT 基础运行。详细范围见 [COMPATIBILITY.md](COMPATIBILITY.md)；透明接管、真实数据库、设备 UDP/TLS 与负载/长稳仍待验收。
 
 ## 许可
 
