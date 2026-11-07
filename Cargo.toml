@@ -17,6 +17,7 @@ members = [
     "crates/mihomo-vmess",
     "crates/mihomo-vless",
     "crates/mihomo-reality",
+    "crates/mihomo-tls",
     "crates/mihomo",
 ]
 
@@ -66,6 +67,7 @@ mihomo-shadowsocks = { path = "crates/mihomo-shadowsocks", version = "0.1.0" }
 mihomo-vmess = { path = "crates/mihomo-vmess", version = "0.1.0" }
 mihomo-vless = { path = "crates/mihomo-vless", version = "0.1.0" }
 mihomo-reality = { path = "crates/mihomo-reality", version = "0.1.0" }
+mihomo-tls = { path = "crates/mihomo-tls", version = "0.1.0" }
 
 [patch.crates-io]
 rustls = { path = "crates/mihomo-reality/vendor/rustls" }

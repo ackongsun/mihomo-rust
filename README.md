@@ -10,7 +10,7 @@
 - **HTTP 数据面**：`hyper` + `hyper-util` + `http-body-util`（HTTP/1）
 - **控制面**：`axum`（REST/WebSocket，待接入）
 - **日志**：`tracing` + `tracing-appender`（有界滚动文件）
-- **TLS**：`rustls` + `tokio-rustls`（HTTP/SOCKS5 代理传输）；VLESS Reality 在独立 crate 中定制 ClientHello 与认证，并保留 rustls 验证引擎
+- **TLS**：`rustls` + `tokio-rustls`（常规代理传输）；`mihomo-tls` 保留精确 TLS 记录供 VLESS Vision 交接原始流，Reality 独立定制 ClientHello 与认证，均保留 rustls 验证引擎
 - **地址解析**：`hickory-resolver`（共享有界客户端，DNS 服务仍未接入）
 - **序列化/配置**：`serde` + `serde_yaml`
 
@@ -36,7 +36,8 @@ mihomo-rust/
 │   ├── mihomo-shadowsocks/    # 经典 AEAD 生态适配、UDP 和有界重放过滤
 │   ├── mihomo-vmess/          # VMess AEAD、固定目标 UDP 隧道
 │   ├── mihomo-vless/          # VLESS、Vision、有界多目标 XUDP
-│   ├── mihomo-reality/        # Reality 认证、固定浏览器指纹、TLS/raw 交接
+│   ├── mihomo-tls/            # 共享有界 TLS 记录与双向独立 raw 交接
+│   ├── mihomo-reality/        # Reality 认证、固定浏览器指纹、认证连接入口
 │   ├── mihomo-transport/      # Tokio 拨号、有界监听、中继与 WS 字节流
 │   ├── mihomo-core/           # 规则/组/出站的统一运行时快照
 │   └── mihomo/                # 进程入口和 TCP/UDP 服务编排
@@ -69,12 +70,13 @@ python3 tools/tls_interop.py --rust-binary target/release/mihomo --go-binary <go
 python3 tools/ss_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 python3 tools/vmess_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 python3 tools/reality_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
+python3 tools/vision_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 python3 tools/ws_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 ```
 
 脚本将严格功能用例与已知应答差异分别报告，差异不计为通过；进程关闭超时或需要强杀会使验收失败。Go 基线提交和验证范围见 `COMPATIBILITY.md`。
 
-VMess、Reality 与 WS 工具通过透明 TCP 夹具连接原生 Go 后端，为 Go-facing TCP 源端口临时保留同号 UDP 端口，隔离固定 Go 在同机测试中的跨协议端口误判。夹具不解析或改写协议字节，不终止 TLS，也不关闭 Go 防护。WS 自定义 header/path early-data 的归一化夹具另外标注，不当作 Go 原生入站能力。
+VMess、Reality、普通 TLS Vision 与 WS 工具通过透明 TCP 夹具连接原生 Go 后端，为 Go-facing TCP 源端口临时保留同号 UDP 端口，隔离固定 Go 在同机测试中的跨协议端口误判。夹具不解析或改写协议字节，不终止 TLS，也不关闭 Go 防护。WS 自定义 header/path early-data 的归一化夹具另外标注，不当作 Go 原生入站能力。
 
 测试设施自身可用标准库验证：
 
@@ -114,7 +116,9 @@ Shadowsocks 节点使用 `type: ss`、`cipher`、非空 `password` 与服务器�
 
 VMess 节点使用 `type: vmess`、`uuid`，支持 TCP 和 `tls: true`，TLS 可配 `servername`、`skip-cert-verify`。仅支持 AEAD 请求头和 `alterId: 0`，`cipher` 可选 `auto`（默认）、`aes-128-gcm`、`chacha20-poly1305`、`none`、`zero`，可配 `global-padding`；显式 `udp: true` 开放固定目标 UDP 隧道。每个目标占用一个共享 UDP 缓存槽，不复用到其他目标；`none`/`zero` 空 UDP 明确拒绝；AEAD 空包可送达目标，但固定 Go 回程不返回空包，相关送达/恢复行为单独验收。H2/gRPC、旧 alterId 与 authenticated-length 尚未接入，相关节点隔离。
 
-VLESS 支持普通 TCP、无 flow 的常规 TLS，以及 Reality 的无 flow/`xtls-rprx-vision` 两种模式。Reality 必须 `tls: true`，通过 `reality-opts.public-key`、`short-id` 和 `servername` 认证；`client-fingerprint` 支持 `chrome`/`chrome120`（固定 Chrome120）及 `firefox`/`firefox120`。不代表当前 Chrome Auto/PQ 指纹。显式 `udp: true` 开放 Command3 XUDP，可在一个通道内访问多个目标。XUDP 空帧在 codec 中保留，固定 Go mux 服务端会丢弃空包，空包回显不计为互通通过。普通 TLS＋Vision、H2/gRPC、packetaddr、PQ 和其他指纹仍隔离；本批不提供 VMess/VLESS 入站。
+VLESS 支持普通 TCP、常规 TLS，以及 Reality。常规 TLS 无 flow 时支持 TLS 1.2/1.3；设置 `flow: xtls-rprx-vision` 时要求 `tls: true`、`network: tcp`（或省略 network）及 TLS 1.3，TCP 和显式开启的 XUDP 共用通过认证的记录传输。可配 `servername` 和 `skip-cert-verify`，默认校验证书；TLS 认证完成前不发送 VLESS 身份或应用数据。普通 PKI Vision 节点沿用下方示例的 `tls`、`flow`、`uuid`、`servername` 等字段，省略 `reality-opts` 和 `client-fingerprint`。
+
+Reality 支持无 flow/`xtls-rprx-vision`，必须 `tls: true`，通过 `reality-opts.public-key`、`short-id` 和 `servername` 认证；`client-fingerprint` 支持 `chrome`/`chrome120`（固定 Chrome120）及 `firefox`/`firefox120`。不代表当前 Chrome Auto/PQ 指纹。显式 `udp: true` 开放 Command3 XUDP，可在一个通道内访问多个目标。XUDP 空帧在 codec 中保留，固定 Go mux 服务端会丢弃空包，空包回显不计为互通通过。Vision＋WS、普通 TLS 浏览器指纹、显式 ALPN、H2/gRPC、packetaddr、PQ 和其他指纹仍隔离；本批不提供 VMess/VLESS 入站。
 
 ```yaml
 proxies:

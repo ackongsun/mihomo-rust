@@ -8,7 +8,7 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 724 项测试；Rust 1.99.1，aarch64-apple-darwin |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 743 项测试；Rust 1.99.1，aarch64-apple-darwin |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 11 项测试；容量检查、紧凑、复用 |
 | config | Go 顶层 port/socks-port/mixed-port、监听地址、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 26 项测试；4 MiB 文档上限及集合容量；旧 general 嵌套明确拒绝；未建模顶层字段仍有容忍范围 |
 | config | DNS enhanced-mode 子集 | ✅ 模型验证通过 | fake-ip/normal 仅可解析，不代表服务已实现；启用 dns.enable 会在运行时编译阶段拒绝 |
@@ -23,14 +23,14 @@
 | outbound | HTTP/SOCKS5 TLS、SOCKS5 UDP 的 TLS control | 🟡 本地真实 Go 互通通过 | ring + rustls/Tokio；TLS12/13、HTTP SNI、默认 roots、skip-verify 保留签名检查；mTLS/pin/uTLS 尚未实现 |
 | outbound | 经典 Shadowsocks AEAD TCP/UDP | 🟡 本地真实 Go 互通通过 | 三 cipher，9 组独立 codec 测试及 core/relay 验收；仅显式 udp:true；bounded replay 和 fail-closed 策略单列 |
 | outbound | VMess AEAD TCP/TLS 与 UDP | 🟡 本地真实 Go 互通通过 | 13 组独立 codec 测试，alterId0、五种 security/global-padding；UDP 固定目标，route+target 缓存，真实 Go 结果见阶段记录 |
-| outbound | VLESS TCP/TLS、Reality、Vision、XUDP | 🟡 本地真实 Go 互通通过 | VLESS 30 组、Reality 11 组独立测试；Chrome120/Firefox120；普通 TLS+Vision/WS/PQ 继续隔离，真实 Go 结果见阶段记录 |
+| outbound | VLESS TCP/TLS、Reality、Vision、XUDP | 🟡 本地真实 Go 互通通过 | VLESS 30 组、Reality 11 组、共享 record TLS 13 组独立测试；Chrome120/Firefox120；普通 PKI TLS13+Vision 已接线；Vision+WS/PQ 继续隔离，真实 Go 结果见阶段记录 |
 | transport/outbound | VMess/VLESS WS、WSS 与 early-data | 🟡 本地真实 Go 互通通过 | 无 flow 的 VLESS/VMess TCP 与 UDP/XUDP；HTTP/1 ALPN、Host/SNI、partial ED、stream framing；原生/本地适配设施与独立策略分列，下文有验收边界 |
 | outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
-| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 68 项测试；含 18 组 WS 与 HTTP/1 ALPN；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
+| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 70 项测试；含 18 组 WS、HTTP/1 ALPN 与普通 Vision TLS13 策略；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、no-resolve | 🟡 已接入 TCP/UDP | 31 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、静态 select、能力过滤 | 🟡 已接入 TCP/UDP | 23 项测试；环/边/名称校验，组初始选择第一个成员；切换仅库 API，控制 API 尚未接入；额外组选项明确拒绝 |
-| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 95 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
+| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 99 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机回归通过 | Hickory 0.26.3；16 查询/5 秒/64 结果/cache0；仅数据面地址解析，不等于 DNS 服务 |
 | DNS/provider/geo/storage | DNS 服务、fake-ip、provider、GeoIP/GeoSite、持久化 | ⬜ 未实现 | dns.enable 仍拒绝；未开放服务监听或 fake-ip |
@@ -191,3 +191,19 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - AddressSanitizer、ThreadSanitizer 各 **217 项**通过：core/transport/VMess/VLESS/Reality 五包，nightly 与重建 std、RUSTFLAGS/RUSTDOCFLAGS 一致，未增加豁免；运行方式与上阶段相同，增加 `-p mihomo-core`。不等于第三方 C/汇编全量插桩或设备验证。
 - 相同 stable/Release 参数下，主机二进制由 6548128B 增至 6615920B，增加 67792B（约 1.04%）；该结果不代表 musl 二进制体积或设备 RSS。原有根信任、并发额度、UDP 四槽、源授权、nonce/replay 和取消所有权边界保留。控制 API、H2/gRPC、musl/OpenWrt 及长稳仍未验收。
 - 端口隔离与分配检查接入后，八个完整端到端脚本顺序运行均退出 0：WS 248、VMess 520、VLESS/Reality 118、TCP 80、HTTP 30、SOCKS UDP 39、常规 TLS 25、SS 84，共 **1144 项共同严格用例**；另有 **46 项 Rust 独立策略**（WS 8、VMess 32、SS 6）。共同数含 Go→Go 基线及明确标注的本地夹具，不全部等于 Rust→Go；既有策略差异仍按观察保留，没有增加请求重试或放宽超时。
+
+
+## 普通 PKI TLS＋VLESS Vision 阶段验证（2026-11-08）
+
+- 开放普通 `tls: true`、`flow: xtls-rprx-vision` 的 VLESS TCP 与显式开启的 XUDP；外层强制 TLS 1.3，支持 `servername`、默认根校验和显式 `skip-cert-verify`。无 flow 的普通 TLS 仍支持 TLS 1.2/1.3；Vision+WS、普通浏览器指纹和显式 ALPN 继续隔离。
+- 新建 `mihomo-tls` 共享按记录读取的 TLS/raw 引擎，供普通 Vision 与 Reality 使用；transport 不依赖 Reality。Reality 包装仍在完整 rustls 握手后检查认证 HMAC 和 TLS13，认证代码与六文件 vendor 补丁未改变。提取时修复共享底层唤醒、shutdown Pending 后重复 flush 和首次写错误未持久保存的问题；记录/输出预算及连接 owner 取消边界保留。
+- `./build.sh check` 全量通过：**743 项 Rust workspace 测试**，其中共享 TLS 13、transport 70、core 99、Reality 11。批量覆盖 PKI、TLS12/13 策略、分片/部分写入、半关闭、取消后 raw 交接、双向唤醒，以及普通/raw 写入各错误入口。独立 Finished 负例使用测试内存中的临时握手 secret，保留合法证书、CertificateVerify 与记录 AEAD tag，只改 Finished verify_data 后拒绝；未修改对照通过。此前记录的坏 Finished 独立负例缺口已闭合，未声称执行完整 rustls 上游测试。
+- `tools/vision_interop.py` 完整验收退出 0：**56 项共同严格用例**（两候选各 28 项：各 27 项使用原生 Go 后端，另各 1 项使用本地 TLS12 捕获端）及 **1 项 Rust 独立策略**通过；Go-only 另行 28 项通过。固定 Go 原生 VLESS/Vision 后端、透明源端口隔离夹具、临时证书及本地目标；未使用真实节点。覆盖 70001B/域名/server-first/半关闭、HTTP CL/chunked/trailers、XUDP 8192B/双目标、正确根、坏名称/根/身份无直连回退、显式 skip。
+- 内层 TLS 1.3 的 70001B 传输通过独立 wire audit 匹配完整内层密文记录：两候选均确认上行 4 条、下行 6 条原始记录出现在外层 TCP，证实两个方向实际 raw handoff。内层 TLS 1.2 同样完成功能传输，raw 匹配均为 0，保留外层封装；不按“业务传输成功”推断切换已发生。
+- 两项外层 TLS12 观察单列：Go 先协商 TLS12 再拒绝 Vision，Rust 在协商阶段拒绝；两者都未发送 VLESS 应用字节且未直连目标。Rust 额外验证不在 TLS13 完成前发送身份数据。SNI 从最多 8KiB 的未消费原始 ClientHello 独立校验，不能因握手回调未执行而误判缺失。Go Vision 用户接受无 flow 请求、无 flow 用户拒绝 Vision 请求，按实际单向契约验收。
+- 信任注入边界明确区分：Rust 子进程使用临时 `SSL_CERT_FILE`；Go 使用其 `tls.custom-certifactes` 配置（上游拼写），因为 macOS Go 不读取该环境变量。证明各自验证连接，不据此声称平台信任来源完全相同。
+- AddressSanitizer、ThreadSanitizer 各 **236 项**通过并退出 0，无诊断报告；六包为 mihomo-tls/core/transport/vmess/vless/reality。沿用上文 nightly、重建 std、匹配 RUSTFLAGS/RUSTDOCFLAGS 的方法，不新增豁免；并非全 workspace 或第三方 C/汇编全量插桩。
+- 主机 Release 通过，文件由 6615920B 增至 **6632240B**，增加 **16320B（约 0.247%）**。未执行 musl/OpenWrt 交叉构建、设备 RSS/吞吐与长稳验收；H2/gRPC、控制面与完整迁移继续推进。
+- 既有回归逐个顺序运行：Reality 118、WS 248、常规 TLS 25、TCP 80、HTTP 30、UDP 39、SS 84 均退出 0。VMess 首轮为 519 项严格通过、1 项失败、31 项独立策略通过：`tls/aes-128-gcm/padding-false/rust-outbound-to-go-inbound/udp-valid-after-empty` 在原 2 秒期限内未收到回复；该关联失败后的空包送达策略未被计为通过。失败日志保留在 `target/vision-final-vmess.log`。
+- 针对该组合进行了限定 100 个独立关联的诊断，保持长活 Go/Rust 前后端及原截止时间，无请求重发；100 项均确认空包/有效包各送达目标一次，回复最长 6.588ms，双向 TLS 记录完整且 Go-facing TCP 同号 UDP reservation 存在。未发现 TLS/loopback 错误，但诊断增加了透明 UDP tap、未重建完整组合历史，**原失败根因仍未确定**，不能归因于旧端口碰撞或据此宣称长期稳定。
+- 随后仅复跑失败的完整 VMess 目标，退出 0：520 项共同严格用例及 32 项独立策略通过。与其余七个已通过的目标及新 Vision 合计，成功验收集合为 **1200 项共同严格用例、47 项 Rust 独立策略**；该数字不包含首次失败或 100 项诊断，不抹除首次失败。共同数包括 Go→Go 基线及各工具明确标注的本地夹具。设施标准库测试 24 项通过；既有 HTTP/UDP 策略差异继续分列，无断言、截止时间或生产代码为重跑而调整。

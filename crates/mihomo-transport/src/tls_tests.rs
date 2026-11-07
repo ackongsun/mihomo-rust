@@ -162,6 +162,78 @@ impl Drop for Server {
 }
 
 #[tokio::test]
+async fn vision_tls_profile_requires_tls13_and_preserves_verification_policy() {
+    let material = Material::new(&["proxy.test"], false);
+    let client = TlsClient::from_roots(material.roots()).unwrap();
+    for skip in [false, true] {
+        let mut server = Server::start(material.server(&rustls::version::TLS13, false)).await;
+        let socket = TcpStream::connect(server.address).await.unwrap();
+        let mut stream = client
+            .connect_vision(socket, "proxy.test", skip)
+            .await
+            .unwrap();
+        assert_eq!(stream.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+        assert_eq!(server.metadata().await.alpn, None);
+        stream
+            .write_all(b"verified-record-transport")
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        stream.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed, b"verified-record-transport");
+        server.finish().await.unwrap();
+    }
+    for skip in [false, true] {
+        let mut server = Server::start(material.server(&rustls::version::TLS12, false)).await;
+        let socket = TcpStream::connect(server.address).await.unwrap();
+        assert!(client
+            .connect_vision(socket, "proxy.test", skip)
+            .await
+            .is_err());
+        assert!(server.finish().await.is_err());
+    }
+    for config in [&client.vision_verified, &client.vision_insecure] {
+        assert!(config.alpn_protocols.is_empty());
+        assert!(!config.enable_early_data);
+        assert!(config.cert_decompressors.is_empty());
+        assert!(config.cert_compressors.is_empty());
+        assert!(config.reality_callback.is_none());
+        assert!(config.client_hello_callback.is_none());
+        assert_eq!(Arc::strong_count(config), 1);
+    }
+}
+
+#[tokio::test]
+async fn vision_record_transport_rejects_bad_identity_roots_and_forged_handshake() {
+    let material = Material::new(&["proxy.test"], false);
+    for (trusted, name, skip, mismatch, success) in [
+        (true, "wrong.test", false, false, false),
+        (false, "proxy.test", false, false, false),
+        (false, "wrong.test", true, true, false),
+        (false, "wrong.test", true, false, true),
+    ] {
+        let client = TlsClient::from_roots(if trusted {
+            material.roots()
+        } else {
+            RootCertStore::empty()
+        })
+        .unwrap();
+        let mut server = Server::start(material.server(&rustls::version::TLS13, mismatch)).await;
+        let socket = TcpStream::connect(server.address).await.unwrap();
+        let result = client.connect_vision(socket, name, skip).await;
+        assert_eq!(result.is_ok(), success);
+        if let Ok(mut stream) = result {
+            stream.shutdown().await.unwrap();
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+            server.finish().await.unwrap();
+        } else {
+            assert!(server.finish().await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn http1_tls_profile_negotiates_http1_without_changing_ordinary_tls() {
     let material = Material::new(&["proxy.test"], false);
     let client = TlsClient::from_roots(material.roots()).unwrap();

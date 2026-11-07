@@ -23,10 +23,11 @@ pub(super) struct VlessSettings {
     pub(super) udp: bool,
 }
 
-// The raw-capable variant retains its concrete transport. An ordinary TLS
-// stream is never extracted or handed to Vision's direct TCP methods.
+// Raw-capable variants retain their record-preserving concrete transport.
+// Generic proxy streams never hand a tokio-rustls buffered socket to Vision.
 enum VlessEndpoint {
     Ordinary(ProxyStream),
+    RecordTls(Box<mihomo_tls::TlsRecordStream<tokio::net::TcpStream>>),
     Reality(Box<RealityStream>),
 }
 
@@ -38,6 +39,7 @@ impl AsyncRead for VlessEndpoint {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Ordinary(stream) => Pin::new(stream).poll_read(cx, output),
+            Self::RecordTls(stream) => Pin::new(stream.as_mut()).poll_read(cx, output),
             Self::Reality(stream) => Pin::new(stream.as_mut()).poll_read(cx, output),
         }
     }
@@ -51,18 +53,21 @@ impl AsyncWrite for VlessEndpoint {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Ordinary(stream) => Pin::new(stream).poll_write(cx, bytes),
+            Self::RecordTls(stream) => Pin::new(stream.as_mut()).poll_write(cx, bytes),
             Self::Reality(stream) => Pin::new(stream.as_mut()).poll_write(cx, bytes),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Ordinary(stream) => Pin::new(stream).poll_flush(cx),
+            Self::RecordTls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
             Self::Reality(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
         }
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Ordinary(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::RecordTls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
             Self::Reality(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
     }
@@ -76,6 +81,7 @@ impl VisionTransport for VlessEndpoint {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Reality(stream) => Pin::new(stream.as_mut()).poll_read_direct(cx, output),
+            Self::RecordTls(stream) => Pin::new(stream.as_mut()).poll_read_direct(cx, output),
             Self::Ordinary(_) => Poll::Ready(Err(unsupported_direct())),
         }
     }
@@ -86,18 +92,21 @@ impl VisionTransport for VlessEndpoint {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Reality(stream) => Pin::new(stream.as_mut()).poll_write_direct(cx, bytes),
+            Self::RecordTls(stream) => Pin::new(stream.as_mut()).poll_write_direct(cx, bytes),
             Self::Ordinary(_) => Poll::Ready(Err(unsupported_direct())),
         }
     }
     fn poll_flush_direct(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Reality(stream) => Pin::new(stream.as_mut()).poll_flush_direct(cx),
+            Self::RecordTls(stream) => Pin::new(stream.as_mut()).poll_flush_direct(cx),
             Self::Ordinary(_) => Poll::Ready(Err(unsupported_direct())),
         }
     }
     fn poll_shutdown_direct(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Reality(stream) => Pin::new(stream.as_mut()).poll_shutdown_direct(cx),
+            Self::RecordTls(stream) => Pin::new(stream.as_mut()).poll_shutdown_direct(cx),
             Self::Ordinary(_) => Poll::Ready(Err(unsupported_direct())),
         }
     }
@@ -159,6 +168,29 @@ impl RuntimeSnapshot {
             let peer = socket.peer_addr()?;
             let authenticated = mihomo_reality::connect(socket, reality).await?;
             Ok((VlessEndpoint::Reality(Box::new(authenticated)), local, peer))
+        } else if settings.config.is_vision() {
+            let tls = settings
+                .endpoint
+                .tls
+                .as_ref()
+                .ok_or_else(unsupported_direct)?;
+            let socket = connect_destination(
+                self.resolver()?,
+                &settings.endpoint.server,
+                settings.endpoint.port,
+            )
+            .await?;
+            let local = socket.local_addr()?;
+            let peer = socket.peer_addr()?;
+            let authenticated = self
+                .tls_client()?
+                .connect_vision(socket, &tls.server_name, tls.skip_cert_verify)
+                .await?;
+            Ok((
+                VlessEndpoint::RecordTls(Box::new(authenticated)),
+                local,
+                peer,
+            ))
         } else {
             let stream = self
                 .connect_ws_proxy(&settings.endpoint, settings.websocket.as_ref())
@@ -330,8 +362,11 @@ pub(super) fn compile_vless(node: &ProxyNode) -> TcpAdapter {
     } else {
         None
     };
-    if config.is_vision() && reality.is_none() {
-        return unsupported("Vision over ordinary TLS requires a record-preserving transport");
+    if config.is_vision() && websocket.is_some() {
+        return unsupported("Vision over WebSocket is not supported");
+    }
+    if config.is_vision() && !node.tls {
+        return unsupported("Vision requires TLS");
     }
     if reality.is_none() && text("client-fingerprint").is_some_and(|value| !value.is_empty()) {
         return unsupported("VLESS ordinary TLS browser fingerprints are not yet supported");

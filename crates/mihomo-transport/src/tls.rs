@@ -30,6 +30,8 @@ pub struct TlsClient {
     insecure: Arc<ClientConfig>,
     http1_verified: Arc<ClientConfig>,
     http1_insecure: Arc<ClientConfig>,
+    vision_verified: Arc<ClientConfig>,
+    vision_insecure: Arc<ClientConfig>,
 }
 
 impl fmt::Debug for TlsClient {
@@ -53,18 +55,38 @@ impl TlsClient {
     /// An empty store is valid, and rejects verified handshakes as untrusted.
     pub fn from_roots(roots: RootCertStore) -> io::Result<Self> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let roots = Arc::new(roots);
+        let skip_verifier = Arc::new(SkipChainVerification {
+            provider: provider.clone(),
+        });
         let builder = ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|_| io::Error::other("cannot configure TLS protocol versions"))?;
         let mut verified = builder
             .clone()
-            .with_root_certificates(roots)
+            .with_root_certificates(roots.clone())
             .with_no_client_auth();
         let mut insecure = builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SkipChainVerification { provider }))
+            .with_custom_certificate_verifier(skip_verifier.clone())
             .with_no_client_auth();
-        for config in [&mut verified, &mut insecure] {
+        let vision_builder = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|_| io::Error::other("cannot configure Vision TLS protocol version"))?;
+        let mut vision_verified = vision_builder
+            .clone()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut vision_insecure = vision_builder
+            .dangerous()
+            .with_custom_certificate_verifier(skip_verifier)
+            .with_no_client_auth();
+        for config in [
+            &mut verified,
+            &mut insecure,
+            &mut vision_verified,
+            &mut vision_insecure,
+        ] {
             config.resumption = rustls::client::Resumption::disabled();
             config.enable_early_data = false;
             config.alpn_protocols.clear();
@@ -83,6 +105,8 @@ impl TlsClient {
             insecure: Arc::new(insecure),
             http1_verified: Arc::new(http1_verified),
             http1_insecure: Arc::new(http1_insecure),
+            vision_verified: Arc::new(vision_verified),
+            vision_insecure: Arc::new(vision_insecure),
         })
     }
 
@@ -116,6 +140,28 @@ impl TlsClient {
             &self.http1_verified
         };
         Self::connect_with_config(stream, server_name, config.clone()).await
+    }
+
+    /// Authenticate TLS 1.3 while preserving record boundaries for Vision's
+    /// later raw handoff. No VLESS/application bytes are sent by this method.
+    pub async fn connect_vision(
+        &self,
+        stream: TcpStream,
+        server_name: &str,
+        skip_verify: bool,
+    ) -> io::Result<mihomo_tls::TlsRecordStream<TcpStream>> {
+        let name = ServerName::try_from(server_name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?
+            .to_owned();
+        let config = if skip_verify {
+            &self.vision_insecure
+        } else {
+            &self.vision_verified
+        };
+        let mut connection = rustls::ClientConnection::new(config.clone(), name)
+            .map_err(|_| io::Error::other("cannot initialize Vision TLS client"))?;
+        connection.set_buffer_limit(Some(WRITE_BUFFER_LIMIT));
+        mihomo_tls::connect(stream, connection).await
     }
 
     async fn connect_with_config(

@@ -8,7 +8,9 @@ const USER: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const KEY: &str = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo";
 
 fn state(options: &str) -> RuntimeSnapshot {
-    let yaml = format!("proxies: [{{name: proxy, type: vless, server: 127.0.0.1, port: 8388, uuid: {USER}{options}}}]\nproxy-groups: [{{name: choice, type: select, proxies: [proxy,DIRECT]}}]\nrules: ['MATCH,choice']");
+    let yaml = format!(
+        "proxies: [{{name: proxy, type: vless, server: 127.0.0.1, port: 8388, uuid: {USER}{options}}}]\nproxy-groups: [{{name: choice, type: select, proxies: [proxy,DIRECT]}}]\nrules: ['MATCH,choice']"
+    );
     RuntimeSnapshot::from_config(&parse_config_str(&yaml).unwrap()).unwrap()
 }
 
@@ -18,6 +20,9 @@ fn compiles_vless_reality_vision_and_ordinary_streams_without_io() {
         "".to_string(),
         ", network: tcp, encryption: none, udp: true".into(),
         ", tls: true, servername: proxy.test".into(),
+        ", tls: true, servername: proxy.test, flow: xtls-rprx-vision".into(),
+        ", tls: true, network: tcp, servername: proxy.test, flow: xtls-rprx-vision, udp: true".into(),
+        ", tls: true, network: '', servername: proxy.test, flow: xtls-rprx-vision, skip-cert-verify: true".into(),
         format!(", tls: true, servername: example.test, reality-opts: {{public-key: {KEY}}}"),
         format!(", tls: true, servername: example.test, reality-opts: {{public-key: {KEY}, short-id: ab12}}, client-fingerprint: firefox, flow: xtls-rprx-vision, udp: true, packet-encoding: xudp"),
     ] {
@@ -46,7 +51,10 @@ fn vless_websocket_tcp_and_xudp_compile_and_tls_uses_host_fallback() {
         let state = state(options);
         assert!(state.unsupported_proxies().is_empty(), "{options}");
         let route = state.registry.resolve_name("proxy").unwrap();
-        assert_eq!(state.registry.describe(route).udp, options.contains("udp: true"));
+        assert_eq!(
+            state.registry.describe(route).udp,
+            options.contains("udp: true")
+        );
         assert!(state.resolver.get().is_none());
         assert!(state.tls.get().is_none());
     }
@@ -65,15 +73,26 @@ async fn websocket_cannot_enable_reality_or_vision_raw_handoff() {
     for options in [
         ", network: ws, flow: xtls-rprx-vision".to_owned(),
         ", network: ws, tls: true, flow: xtls-rprx-vision".into(),
-        format!(", network: ws, tls: true, servername: example.test, reality-opts: {{public-key: {KEY}}}"),
-        format!(", network: ws, tls: true, servername: example.test, flow: xtls-rprx-vision, reality-opts: {{public-key: {KEY}}}"),
+        format!(
+            ", network: ws, tls: true, servername: example.test, reality-opts: {{public-key: {KEY}}}"
+        ),
+        format!(
+            ", network: ws, tls: true, servername: example.test, flow: xtls-rprx-vision, reality-opts: {{public-key: {KEY}}}"
+        ),
         ", network: ws, ws-opts: {v2ray-http-upgrade: true}".into(),
         ", network: ws, ws-opts: {headers: {X-Fixture: false}}".into(),
     ] {
         let state = state(&options);
         assert_eq!(state.unsupported_proxies().len(), 1, "{options}");
-        let flow = FlowMetadata::new(Network::Tcp, Destination::Domain("private.invalid".into()), 443);
-        assert_eq!(state.connect_tcp(&flow).await.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        let flow = FlowMetadata::new(
+            Network::Tcp,
+            Destination::Domain("private.invalid".into()),
+            443,
+        );
+        assert_eq!(
+            state.connect_tcp(&flow).await.unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
         assert!(state.resolver.get().is_none());
         assert!(state.tls.get().is_none());
     }
@@ -87,7 +106,6 @@ async fn unsupported_vless_options_remain_isolated_and_fail_before_dns() {
         ", network: 7".into(),
         ", flow: xtls-rprx-direct".into(),
         ", flow: xtls-rprx-vision".into(),
-        ", tls: true, flow: xtls-rprx-vision".into(),
         ", encryption: aes-128-gcm".into(),
         ", udp: 'true'".into(),
         ", packet-encoding: packetaddr".into(),
@@ -201,7 +219,10 @@ async fn vless_tls_finishes_before_request_and_uses_requested_server_name() {
     )
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let yaml = format!("proxies: [{{name: proxy, type: vless, server: 127.0.0.1, port: {}, uuid: {USER}, tls: true, servername: proxy.test, skip-cert-verify: true}}]\nrules: ['MATCH,proxy']", listener.local_addr().unwrap().port());
+    let yaml = format!(
+        "proxies: [{{name: proxy, type: vless, server: 127.0.0.1, port: {}, uuid: {USER}, tls: true, servername: proxy.test, skip-cert-verify: true}}]\nrules: ['MATCH,proxy']",
+        listener.local_addr().unwrap().port()
+    );
     let state = RuntimeSnapshot::from_config(&parse_config_str(&yaml).unwrap()).unwrap();
     let client = async {
         let flow = FlowMetadata::new(
@@ -243,7 +264,10 @@ async fn vless_xudp_runtime_carries_two_targets_and_empty_datagrams_on_one_conne
     use mihomo_protocol::Parse;
     use mihomo_vless::xudp::{encode_xudp, parse_xudp, XudpEncode, XudpHost, XudpStatus};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let yaml = format!("proxies: [{{name: proxy, type: vless, server: 127.0.0.1, port: {}, uuid: {USER}, udp: true}}]\nrules: ['MATCH,proxy']", listener.local_addr().unwrap().port());
+    let yaml = format!(
+        "proxies: [{{name: proxy, type: vless, server: 127.0.0.1, port: {}, uuid: {USER}, udp: true}}]\nrules: ['MATCH,proxy']",
+        listener.local_addr().unwrap().port()
+    );
     let state = RuntimeSnapshot::from_config(&parse_config_str(&yaml).unwrap()).unwrap();
     let route = state.registry.resolve_name("proxy").unwrap();
     let targets = [
@@ -314,4 +338,328 @@ async fn vless_xudp_runtime_carries_two_targets_and_empty_datagrams_on_one_conne
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn ordinary_tls_vision_participates_in_tls_resource_scan_without_initializing_it() {
+    for (options, need_verified) in [
+        (", tls: true, flow: xtls-rprx-vision", true),
+        (
+            ", tls: true, flow: xtls-rprx-vision, skip-cert-verify: false, udp: true",
+            true,
+        ),
+        (
+            ", tls: true, flow: xtls-rprx-vision, skip-cert-verify: true, udp: true",
+            false,
+        ),
+    ] {
+        let state = state(options);
+        assert!(state.unsupported_proxies().is_empty());
+        assert_eq!(state.tls_requirement(), Some(need_verified));
+        assert!(state.tls.get().is_none());
+        assert!(state.resolver.get().is_none());
+    }
+    for options in [
+        ", flow: xtls-rprx-vision",
+        ", tls: true, network: ws, flow: xtls-rprx-vision",
+        ", tls: true, flow: xtls-rprx-vision, alpn: [h2]",
+        ", tls: true, flow: xtls-rprx-direct",
+    ] {
+        let state = state(options);
+        assert_eq!(state.unsupported_proxies().len(), 1);
+        assert_eq!(state.tls_requirement(), None);
+        assert!(state.tls.get().is_none());
+    }
+}
+
+const USER_BYTES: [u8; 16] = [
+    0xb8, 0x31, 0x38, 0x1d, 0x63, 0x24, 0x4d, 0x53, 0xad, 0x4f, 0x8c, 0xda, 0x48, 0xb3, 0x08, 0x11,
+];
+
+fn vision_tls_server(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> (
+    rustls::ServerConfig,
+    rustls::pki_types::CertificateDer<'static>,
+) {
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use std::sync::Arc;
+    let generated = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
+    let certificate = generated.cert.der().clone();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(versions)
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certificate.clone()],
+        PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into(),
+    )
+    .unwrap();
+    // Offering these server-side detects an accidental HTTP/1 Vision profile.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    (config, certificate)
+}
+
+fn vision_tls_state(port: u16, extra: &str, roots: rustls::RootCertStore) -> RuntimeSnapshot {
+    let yaml = format!(
+        "proxies: [{{name: proxy, type: vless, server: 127.0.0.1, port: {port}, uuid: {USER}, tls: true, flow: xtls-rprx-vision{extra}}}]\nrules: ['MATCH,proxy']"
+    );
+    let state = RuntimeSnapshot::from_config(&parse_config_str(&yaml).unwrap()).unwrap();
+    assert!(state.unsupported_proxies().is_empty());
+    // Tests use only synthetic roots, never the machine's trust store.
+    state
+        .tls
+        .set(Ok(TlsClient::from_roots(roots).unwrap()))
+        .unwrap();
+    state
+}
+
+async fn read_vision_request<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, mux: bool) {
+    let mut expected = vec![0];
+    expected.extend_from_slice(&USER_BYTES);
+    expected.extend_from_slice(&[18, 10, 16]);
+    expected.extend_from_slice(b"xtls-rprx-vision");
+    expected.push(if mux { 3 } else { 1 });
+    if !mux {
+        expected.extend_from_slice(&[1, 187, 2, 15]);
+        expected.extend_from_slice(b"private.invalid");
+    }
+    let mut request = vec![0; expected.len()];
+    stream.read_exact(&mut request).await.unwrap();
+    assert_eq!(request, expected);
+    let (content, _) = read_vision_frame(stream, true).await;
+    assert!(
+        content.is_empty(),
+        "initial Vision padding must precede application data"
+    );
+}
+
+async fn read_vision_frame<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    first: bool,
+) -> (Vec<u8>, u8) {
+    if first {
+        let mut uuid = [0; 16];
+        stream.read_exact(&mut uuid).await.unwrap();
+        assert_eq!(uuid, USER_BYTES);
+    }
+    let mut header = [0; 5];
+    stream.read_exact(&mut header).await.unwrap();
+    assert!(header[0] <= 2);
+    let length = usize::from(u16::from_be_bytes([header[1], header[2]]));
+    let padding = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    assert!(length <= 4096);
+    assert!(padding < 1400);
+    let mut content = vec![0; length];
+    stream.read_exact(&mut content).await.unwrap();
+    let mut discarded = vec![0; padding];
+    stream.read_exact(&mut discarded).await.unwrap();
+    (content, header[0])
+}
+
+fn vision_response(first: bool, command: u8, content: &[u8]) -> Vec<u8> {
+    let mut response = Vec::new();
+    if first {
+        response.extend_from_slice(&[0, 0]); // VLESS response precedes Vision.
+        response.extend_from_slice(&USER_BYTES);
+    }
+    response.push(command);
+    response.extend_from_slice(&(content.len() as u16).to_be_bytes());
+    response.extend_from_slice(&[0, 3]);
+    response.extend_from_slice(content);
+    response.extend_from_slice(&[0; 3]);
+    response
+}
+
+#[tokio::test]
+async fn ordinary_tls_vision_tcp_authenticates_then_sends_flow_and_server_first_padding() {
+    use std::sync::Arc;
+    for skip_verify in [false, true] {
+        let (config, certificate) = vision_tls_server(&[&rustls::version::TLS13]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        if !skip_verify {
+            roots.add(certificate).unwrap();
+        }
+        let state = vision_tls_state(
+            listener.local_addr().unwrap().port(),
+            &format!(", servername: proxy.test, skip-cert-verify: {skip_verify}"),
+            roots,
+        );
+        let client = async {
+            let flow = FlowMetadata::new(
+                Network::Tcp,
+                Destination::Domain("private.invalid".into()),
+                443,
+            );
+            let mut stream = state.connect_tcp(&flow).await.unwrap();
+            let mut greeting = [0; 5];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(&greeting, b"hello");
+            stream.write_all(b"ping").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = [0; 8];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pongtail");
+        };
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+                .accept(socket)
+                .await
+                .unwrap();
+            assert_eq!(
+                stream.get_ref().1.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            assert_eq!(stream.get_ref().1.server_name(), Some("proxy.test"));
+            assert!(stream.get_ref().1.alpn_protocol().is_none());
+            read_vision_request(&mut stream, false).await;
+            stream
+                .write_all(&vision_response(true, 0, b"hello"))
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            assert_eq!(read_vision_frame(&mut stream, false).await.0, b"ping");
+            let mut response = vision_response(false, 1, b"pong");
+            response.extend_from_slice(b"tail");
+            stream.write_all(&response).await.unwrap();
+            stream.flush().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client, server);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ordinary_tls_vision_xudp_shares_authenticated_endpoint_for_two_targets() {
+    use mihomo_protocol::Parse;
+    use mihomo_vless::xudp::{encode_xudp, parse_xudp, XudpEncode, XudpHost, XudpStatus};
+    use std::sync::Arc;
+    let (config, certificate) = vision_tls_server(&[&rustls::version::TLS13]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    let state = vision_tls_state(
+        listener.local_addr().unwrap().port(),
+        ", servername: proxy.test, udp: true",
+        roots,
+    );
+    let route = state.registry.resolve_name("proxy").unwrap();
+    let targets: [std::net::SocketAddr; 2] = [
+        "192.0.2.1:53".parse().unwrap(),
+        "[2001:db8::2]:5353".parse().unwrap(),
+    ];
+    let client = async {
+        let mut proxy = state.connect_vless_udp_proxy(route).await.unwrap();
+        for (index, target) in targets.into_iter().enumerate() {
+            let payload: &[u8] = if index == 0 { b"one" } else { b"" };
+            proxy.send(target, payload).await.unwrap();
+            let mut reply = [0; 32];
+            let (length, source) = proxy.recv(&mut reply).await.unwrap().unwrap();
+            assert_eq!(source, target);
+            assert_eq!(&reply[..length], payload);
+        }
+    };
+    let server = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+            .accept(socket)
+            .await
+            .unwrap();
+        assert!(stream.get_ref().1.alpn_protocol().is_none());
+        read_vision_request(&mut stream, true).await;
+        for (index, target) in targets.into_iter().enumerate() {
+            let (frame, _) = read_vision_frame(&mut stream, false).await;
+            let Parse::Ready((parsed, consumed)) = parse_xudp(&frame) else {
+                panic!("complete XUDP request");
+            };
+            assert_eq!(consumed, frame.len());
+            assert_eq!(parsed.target.unwrap().host, XudpHost::Ip(target.ip()));
+            let destination = Destination::Ip(target.ip());
+            let mut reply = [0; 1024];
+            let length = encode_xudp(
+                &XudpEncode {
+                    session: 0,
+                    status: XudpStatus::Keep,
+                    error: false,
+                    target: Some((&destination, target.port())),
+                    global_id: None,
+                    payload: parsed.payload,
+                },
+                &mut reply,
+            )
+            .unwrap();
+            stream
+                .write_all(&vision_response(
+                    index == 0,
+                    if index == 0 { 0 } else { 1 },
+                    &reply[..length],
+                ))
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(client, server);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_tls_vision_rejects_untrusted_wrong_name_and_tls12_before_vless_bytes() {
+    use std::sync::Arc;
+    for case in ["untrusted", "wrong-name", "tls12"] {
+        let version = if case == "tls12" {
+            &rustls::version::TLS12
+        } else {
+            &rustls::version::TLS13
+        };
+        let (config, certificate) = vision_tls_server(&[version]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        if case == "wrong-name" {
+            roots.add(certificate).unwrap();
+        }
+        let extra = if case == "wrong-name" {
+            ", servername: wrong.test"
+        } else if case == "tls12" {
+            ", servername: proxy.test, skip-cert-verify: true"
+        } else {
+            ", servername: proxy.test"
+        };
+        let state = vision_tls_state(listener.local_addr().unwrap().port(), extra, roots);
+        let client = async {
+            let flow = FlowMetadata::new(
+                Network::Tcp,
+                Destination::Domain("private.invalid".into()),
+                443,
+            );
+            assert!(state.connect_tcp(&flow).await.is_err(), "{case}");
+        };
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            if let Ok(mut stream) = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+                .accept(socket)
+                .await
+            {
+                assert!(
+                    stream.read_u8().await.is_err(),
+                    "VLESS request leaked after {case}"
+                );
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client, server);
+        })
+        .await
+        .unwrap();
+    }
 }

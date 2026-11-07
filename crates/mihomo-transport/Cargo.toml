@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 mihomo-common.workspace = true
 mihomo-shadowsocks.workspace = true
+mihomo-tls.workspace = true
 tokio.workspace = true
 hickory-resolver.workspace = true
 rustls.workspace = true
