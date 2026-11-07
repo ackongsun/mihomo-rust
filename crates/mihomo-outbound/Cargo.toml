@@ -1,0 +1,10 @@
+[package]
+name = "mihomo-outbound"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mihomo-common.workspace = true
+thiserror.workspace = true

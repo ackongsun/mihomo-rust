@@ -191,6 +191,17 @@ pub fn encode_socks5_reply(status: u8, bound: &Destination, port: u16) -> Option
     encode_header(0x05, status, bound, port)
 }
 
+/// Encode a SOCKS5 CONNECT request (`VER CMD RSV ATYP DST.ADDR DST.PORT`).
+///
+/// Port zero is rejected, matching the outbound constructor guard in mihomo-cpp
+/// (`!destination.port`); returns `None` if the destination cannot be encoded.
+pub fn encode_socks5_connect_request(dest: &Destination, port: u16) -> Option<Socks5Header> {
+    if port == 0 {
+        return None;
+    }
+    encode_header(0x05, 0x01, dest, port)
+}
+
 /// Encode a SOCKS5 UDP datagram header (`RSV FRAG ATYP DST.ADDR DST.PORT`).
 ///
 /// RSV and FRAG are both zero (fragmentation is unsupported). Returns `None` if

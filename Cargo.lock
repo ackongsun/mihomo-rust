@@ -191,6 +191,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mihomo-outbound"
+version = "0.1.0"
+dependencies = [
+ "mihomo-common",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "mihomo-protocol"
 version = "0.1.0"
 dependencies = [

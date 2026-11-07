@@ -16,9 +16,9 @@ use mihomo_common::{Destination, FlowMetadata};
 use mihomo_config::{Config, ConfigError};
 use mihomo_rules::{RuleError, RuleSet};
 
-/// Outbound names always present in the name space, matching the Go mihomo
-/// built-in `DIRECT`/`REJECT` adapters.
-const BUILTIN_OUTBOUNDS: [&str; 2] = ["DIRECT", "REJECT"];
+/// Outbound names always present in the name space, matching the mihomo-cpp
+/// built-in `DIRECT`/`REJECT`/`REJECT-DROP` adapters (RouteId 0/1/2).
+const BUILTIN_OUTBOUNDS: [&str; 3] = ["DIRECT", "REJECT", "REJECT-DROP"];
 
 /// Errors produced while building a [`RuntimeSnapshot`].
 #[derive(Debug, thiserror::Error)]
@@ -169,10 +169,11 @@ mod tests {
         ))
         .expect("valid config builds");
         assert_eq!(snapshot.rule_count(), 2);
-        // DIRECT + REJECT built-ins + p1 + p2.
-        assert_eq!(snapshot.outbound_count(), 4);
+        // DIRECT + REJECT + REJECT-DROP built-ins + p1 + p2.
+        assert_eq!(snapshot.outbound_count(), 5);
         assert!(snapshot.known_outbound("DIRECT"));
         assert!(snapshot.known_outbound("REJECT"));
+        assert!(snapshot.known_outbound("REJECT-DROP"));
         assert!(snapshot.known_outbound("p1"));
         assert!(snapshot.known_outbound("p2"));
         assert!(!snapshot.known_outbound("missing"));
@@ -181,9 +182,10 @@ mod tests {
     #[test]
     fn builtin_only_name_space_when_no_proxies() {
         let snapshot = RuntimeSnapshot::from_config(&config(["MATCH,DIRECT"], [])).unwrap();
-        assert_eq!(snapshot.outbound_count(), 2);
+        assert_eq!(snapshot.outbound_count(), 3);
         assert!(snapshot.known_outbound("DIRECT"));
         assert!(snapshot.known_outbound("REJECT"));
+        assert!(snapshot.known_outbound("REJECT-DROP"));
     }
 
     #[test]

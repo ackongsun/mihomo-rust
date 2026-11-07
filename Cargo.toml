@@ -9,6 +9,7 @@ members = [
     "crates/mihomo-core",
     "crates/mihomo-protocol",
     "crates/mihomo-inbound",
+    "crates/mihomo-outbound",
     "crates/mihomo",
 ]
 
@@ -40,6 +41,7 @@ mihomo-auth = { path = "crates/mihomo-auth", version = "0.1.0" }
 mihomo-core = { path = "crates/mihomo-core", version = "0.1.0" }
 mihomo-protocol = { path = "crates/mihomo-protocol", version = "0.1.0" }
 mihomo-inbound = { path = "crates/mihomo-inbound", version = "0.1.0" }
+mihomo-outbound = { path = "crates/mihomo-outbound", version = "0.1.0" }
 
 [profile.release]
 lto = "thin"

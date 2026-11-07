@@ -7,12 +7,15 @@
 //! encoders write into fixed storage and never allocate on the hot path.
 //!
 //! This first slice covers SOCKS5 (RFC 1928) address/request/UDP-datagram
-//! parsing and reply/UDP-header encoding, plus SOCKS4/4a CONNECT parsing and
-//! reply encoding. Method negotiation and username password authentication
-//! (RFC 1929) land with the inbound handshake batch.
+//! parsing and reply/UDP-header encoding, SOCKS4/4a CONNECT parsing and reply
+//! encoding, and the SOCKS5 client-side (outbound) handshake codecs: greeting
+//! and RFC 1929 auth-request encoding plus method/auth/CONNECT reply parsing.
+//! Method negotiation and username password authentication land with the
+//! inbound handshake batch.
 
 mod socks4;
 mod socks5;
+mod socks5_client;
 mod socks_address;
 
 pub use socks4::{
@@ -20,8 +23,14 @@ pub use socks4::{
     SOCKS4_REJECTED, SOCKS4_VERSION,
 };
 pub use socks5::{
-    encode_socks5_reply, encode_socks5_udp_header, parse_socks5_request, parse_socks5_udp_datagram,
-    Socks5Command, Socks5Header, Socks5Request, Socks5Udp, MAX_SOCKS5_HEADER,
+    encode_socks5_connect_request, encode_socks5_reply, encode_socks5_udp_header,
+    parse_socks5_request, parse_socks5_udp_datagram, Socks5Command, Socks5Header, Socks5Request,
+    Socks5Udp, MAX_SOCKS5_HEADER,
+};
+pub use socks5_client::{
+    encode_auth_request, encode_greeting, parse_auth_reply, parse_connect_reply,
+    parse_method_reply, ConnectReply, MethodReply, ReplyCode, MAX_AUTH_FIELD_BYTES, SOCKS5_NO_AUTH,
+    SOCKS5_PASSWORD,
 };
 pub use socks_address::{
     parse_socks_address, socks_address_to_destination, SocksAddress, ATYP_DOMAIN, ATYP_IPV4,

@@ -21,11 +21,12 @@
 | inbound | mixed 端口首字节协议分类（0x05→SOCKS5、0x04→SOCKS4、其余→HTTP） | ✅ 定向验证通过 | 6 项单测；kind 专属拒绝与 HTTP absolute-form forward 待接入 |
 | inbound | HTTP CONNECT 服务端握手：`httparse` 解析、8 KiB/64 头上限、authority 先于认证校验（对齐 cpp 解析顺序）、Basic 认证状态（匿名 200 / 缺失或非 Basic 407 challenge / 凭据错误 403）、截断返回 `NeedMore`、终态拒绝；拨号后 200/502 应答由调用方组帧（对齐 cpp `FinalTcpReply`，407/403 内联） | ✅ 定向验证通过 | 29 项单测；HTTP absolute-form forward（body/keep-alive/upgrade 重写）待接入；尚未接入 listener/dialer |
 | auth | inbound 用户名/口令 + HTTP Basic 认证（`subtle` 常数时间比较、匿名放行、未知用户假比较、非 UTF-8 拒绝） | ✅ 定向验证通过 | 21 项单测；尚未接入 listener |
-| outbound | DIRECT/REJECT 及全部代理协议 | ⬜ 未实现 | |
+| outbound | 注册表骨架：`RouteId` 冻结顺序（内建 DIRECT/REJECT/REJECT-DROP + 配置顺序）、名字校验（非空/≤512B/无 NUL/去重含保留名/≤1024 项/至少一种网络）、`decide`（内建直答、未知/越界 fail-closed REJECT、网络能力缺报 Unsupported）、`describe`、大小写敏感 name 解析 | ✅ 定向验证通过 | 12 项单测；对齐 cpp `outbound_registry`；connect/packet factory 与 `DialPlan` 待 transport 批次 |
+| protocol | SOCKS5 客户端出站握手编解码：问候（`{5,1,0}`/`{5,1,2}`）、RFC1929 认证请求（字段 ≤255B，越界拒绝）、方法/认证应答解析（仅 0/2 方法、`{1,0}` 成功，0xff/未知/错版本拒绝）、CONNECT 应答解析（REP=0 解析 BND（三态，提前负载不消费）、REP 1-8 语义化 `ReplyCode`、未知 REP/RSV/错版本拒绝）、CONNECT 请求编码（CMD=1、禁 port 0） | ✅ 定向验证通过 | 24 项单测（协议 crate 合计 75）；对齐 cpp `socks5_outbound.cc` wire 语义（errno 映射延至 transport 层）；尚未接入 dialer |
 | protocol | SOCKS5 wire 编解码：地址/请求/UDP 数据报解析（三态 `Parse`）、应答/UDP 头固定 262B 无分配编码；对齐 cpp 的 VER/RSV/CMD/ATYP、CONNECT 禁 port 0、UDP 非零 RSV/FRAG 拒绝、域名 `:[]%`/NUL 拒绝 | ✅ 定向验证通过 | 51 项单测；新增 SOCKS4/4a CONNECT 解析（256B 字段上限、空域回退 marker IP、非 UTF-8 域收紧为拒绝）+ 8B 应答编码；方法协商 + RFC1929 认证已在 `mihomo-inbound` 批次落地；SS/VMess/VLESS/Trojan 待接入 |
 | rules | 文本规则解析（MATCH/DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/IP-CIDR/IP-CIDR6/SRC-IP-CIDR，含 `no-resolve`）+ 首匹配 matcher | ✅ 定向验证通过 | 29 项单测；GEOIP/GEOSITE/PROCESS/正则/sub-rules 待接入 |
 | routing | 组解析、能力过滤、选路 | ⬜ 未实现 | |
-| core | `RuntimeSnapshot`：规则编译、内建+代理名称空间去重、折入 sniff 域名的首匹配路由决策 | ✅ 定向验证通过 | 13 项单测；连接跟踪/原子重载/出站注册表待接入 |
+| core | `RuntimeSnapshot`：规则编译、内建（DIRECT/REJECT/REJECT-DROP）+代理名称空间去重、折入 sniff 域名的首匹配路由决策 | ✅ 定向验证通过 | 13 项单测；连接跟踪/原子重载/出站注册表待接入 |
 | dns | resolver/cache/fake-ip/DoH/DoT/DoQ | ⬜ 未实现 | |
 | provider | proxy/rule provider、健康检查、持久化 | ⬜ 未实现 | |
 | storage | Fake-IP/selected 持久化、Go cache.db 兼容 | ⬜ 未实现 | |
@@ -42,6 +43,7 @@
 - **第五批 SOCKS5 入站握手定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：新增 `mihomo-inbound`（28 项单测），实现 SOCKS5 服务端握手状态机（方法协商、RFC1929 认证复用 `mihomo-auth`、CONNECT/UDP ASSOCIATE 请求解析复用 `mihomo-protocol`），值语义增量、截断返回 `NeedMore`、终态拒绝；非 UTF-8 凭据相对 cpp 收紧为拒绝（已在代码注明）。一次集中门禁 `./build.sh check` 全绿，workspace 合计 184 项单测通过；本批无新增外部依赖。
 - **第六批 SOCKS4 + mixed 检测定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：`mihomo-protocol` 新增 SOCKS4/4a wire 编解码（14 项，合计 51），`mihomo-inbound` 新增 SOCKS4/4a 服务端握手（11 项）与 mixed 首字节协议分类器（6 项，合计 45）。SOCKS4 语义对齐 cpp `//src/protocol/socks4` 与 inbound 的 SOCKS4 分支：CD 仅 CONNECT、字段 256B 上限、SOCKS4a（DSTIP=0.0.0.x）域名解析、空域回退 marker IP、userid 以空口令认证、应答回显请求 endpoint（granted 90/rejected 93）、域名去尾点归一化；非 UTF-8 域名/userid 相对 cpp 收紧为拒绝（已在代码注明）。mixed 分类器 0x05→SOCKS5、0x04→SOCKS4、其余→HTTP，kind 专属拒绝与 HTTP handler 待后续批次。一次集中门禁 `./build.sh check` 全绿，workspace 合计 215 项单测通过；本批无新增外部依赖。
 - **第七批 HTTP CONNECT 握手定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：`mihomo-inbound` 新增 HTTP CONNECT 服务端握手（29 项，合计 74），新增依赖 `httparse`（稳定生态）。语义对齐 cpp `//src/protocol/http_proxy_request` 与 inbound 的 HTTP 分支：8 KiB 头上限（`kHttp1MaximumHeadBytes`）、64 头上限（`kHttp1MaximumFields`）、仅 HTTP/1.0/1.1、CONNECT authority-form 校验（拒绝 `@`/裸 IPv6/非法 host 文本/port 0/空 port）、authority 先于认证校验、首个 `Proxy-Authorization` 头生效、Basic 认证三态（匿名 200 / 缺失或非 `Basic ` 前缀 407 challenge / base64 解码失败、无冒号或凭据错误 403）、非 CONNECT（absolute-form forward 未接线）无应答关闭；拨号后 200/502 由调用方组帧（对齐 cpp `FinalTcpReply`）。一次集中门禁 `./build.sh check` 全绿，workspace 合计 244 项单测通过。
+- **第八批出站基础定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：三切片一次门禁。`mihomo-core` 内建名称空间对齐 cpp 补入 `REJECT-DROP`（RouteId 2）。`mihomo-protocol` 新增 SOCKS5 客户端出站握手编解码（24 项，合计 75）：问候/RFC1929 认证请求编码（字段 ≤255B）、方法/认证应答解析（仅接受已提供的 0/2 方法、`{1,0}` 成功；0xff/未知方法/错版本拒绝）、CONNECT 应答解析（REP=0 三态解析 BND 且不消费提前负载、REP 1-8 映射语义化 `ReplyCode`（对齐 cpp `ReplyError` 的 errno 表，映射延至 transport 层）、未知 REP/非零 RSV/错版本/非 UTF-8 域拒绝）、CONNECT 请求编码（CMD=1、禁 port 0）。新建 `mihomo-outbound`（12 项）：`RouteId` 冻结顺序、名字校验（非空/≤512B/无 NUL/去重含保留名/≤1024 项/至少一种网络）、`decide`（内建直答、越界 fail-closed REJECT、网络能力缺 Unsupported）、`describe`、大小写敏感 `resolve_name`，对齐 cpp `outbound_registry`。一次集中门禁 `./build.sh check` 全绿，workspace 合计 280 项单测通过；本批无新增外部依赖。
 - 尚未执行：全量 Release 交叉构建、sanitizer（unsafe/FFI 目前无）、任何 Go/Rust 差分或互通、OpenWrt 设备验收。
 
 ## 已知约束与后续
