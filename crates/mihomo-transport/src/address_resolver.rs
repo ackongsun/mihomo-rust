@@ -11,13 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hickory_resolver::config::{
-    LookupIpStrategy, NameServerConfigGroup, ResolveHosts, ResolverConfig, ResolverOpts,
+    LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
 };
-use hickory_resolver::name_server::TokioConnectionProvider;
-use hickory_resolver::proto::ProtoErrorKind;
-use hickory_resolver::{Hosts, TokioResolver};
+use hickory_resolver::net::NetError;
+use hickory_resolver::{Hosts, Resolver};
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore, TryAcquireError};
 use tokio::task::JoinSet;
+
+use crate::dns_provider::DnsConnectionProvider;
 
 const MAXIMUM_LOOKUPS: usize = 16;
 const MAXIMUM_ADDRESSES: usize = 64;
@@ -29,7 +30,7 @@ const MAXIMUM_SEARCH_DOMAINS: usize = 6;
 /// shutdown. Cloning an Arc to this value does not create another DNS pool.
 pub struct AddressResolver {
     budget: Arc<Semaphore>,
-    resolver: Mutex<Option<TokioResolver>>,
+    resolver: Mutex<Option<Resolver<DnsConnectionProvider>>>,
     jobs: AsyncMutex<JoinSet<()>>,
 }
 
@@ -53,46 +54,80 @@ impl AddressResolver {
                     "cannot load system DNS configuration",
                 )
             })?;
-        if config.name_servers().len() > MAXIMUM_NAME_SERVERS
-            || config.search().len() > MAXIMUM_SEARCH_DOMAINS
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "system DNS configuration exceeds resolver capacity",
-            ));
-        }
         let hosts = Hosts::from_system()?;
-        Ok(Self::from_parts(config, options, hosts))
+        Self::from_parts(system_config(config), options, hosts)
     }
 
     /// Use one explicit UDP/TCP nameserver with the same resource budget.
     /// This constructor does not read system DNS or hosts configuration.
-    pub fn from_nameserver(address: SocketAddr) -> Self {
-        let servers = NameServerConfigGroup::from_ips_clear(&[address.ip()], address.port(), true);
-        let config = ResolverConfig::from_parts(None, Vec::new(), servers);
+    pub fn from_nameserver(address: SocketAddr) -> io::Result<Self> {
+        if address.port() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DNS server port is zero",
+            ));
+        }
+        let mut server = NameServerConfig::udp_and_tcp(address.ip());
+        for connection in &mut server.connections {
+            connection.port = address.port();
+        }
+        let config = ResolverConfig::from_parts(None, Vec::new(), vec![server]);
         Self::from_parts(config, ResolverOpts::default(), Hosts::default())
     }
 
-    fn from_parts(config: ResolverConfig, mut options: ResolverOpts, hosts: Hosts) -> Self {
+    fn from_parts(
+        config: ResolverConfig,
+        mut options: ResolverOpts,
+        hosts: Hosts,
+    ) -> io::Result<Self> {
+        if config.name_servers().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DNS configuration has no servers",
+            ));
+        }
+        if config.name_servers().len() > MAXIMUM_NAME_SERVERS
+            || config
+                .name_servers()
+                .iter()
+                .flat_map(|server| &server.connections)
+                .count()
+                > MAXIMUM_NAME_SERVERS
+            || config.search().len() > MAXIMUM_SEARCH_DOMAINS
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS configuration exceeds resolver capacity",
+            ));
+        }
         options.cache_size = 0;
         options.num_concurrent_reqs = 1;
+        options.max_active_requests = MAXIMUM_LOOKUPS;
         options.attempts = 1;
         options.timeout = LOOKUP_TIMEOUT;
+        // This bounded stub uses ordinary UDP/TCP DNS. Keep EDNS disabled on
+        // both system and explicit nameservers rather than inheriting defaults.
+        options.edns0 = false;
         options.ip_strategy = LookupIpStrategy::Ipv4thenIpv6;
         options.preserve_intermediates = false;
         // Load hosts explicitly above rather than using Hickory's built-in
         // best-effort loader, which intentionally suppresses file errors.
         options.use_hosts_file = ResolveHosts::Never;
-        let mut resolver =
-            TokioResolver::builder_with_config(config, TokioConnectionProvider::default())
-                .with_options(options)
-                .build();
+        let mut resolver = Resolver::builder_with_config(config, DnsConnectionProvider::default())
+            .with_options(options)
+            .build()
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot initialize DNS resolver",
+                )
+            })?;
         resolver.set_hosts(Arc::new(hosts));
-        Self {
+        Ok(Self {
             budget: Arc::new(Semaphore::new(MAXIMUM_LOOKUPS)),
             resolver: Mutex::new(Some(resolver)),
             jobs: AsyncMutex::new(JoinSet::new()),
-        }
+        })
     }
 
     /// Resolve at most 64 addresses. A saturated budget fails immediately;
@@ -150,14 +185,10 @@ impl AddressResolver {
                             "DNS lookup deadline exceeded",
                         )),
                         Ok(Err(error)) => {
-                            let kind = if error.proto().is_some_and(|error| {
-                                matches!(error.kind(), ProtoErrorKind::Timeout)
-                            }) {
-                                io::ErrorKind::TimedOut
-                            } else if error.proto().is_some_and(|error| error.is_busy()) {
-                                io::ErrorKind::WouldBlock
-                            } else {
-                                io::ErrorKind::NotFound
+                            let kind = match error {
+                                NetError::Timeout => io::ErrorKind::TimedOut,
+                                NetError::Busy => io::ErrorKind::WouldBlock,
+                                _ => io::ErrorKind::NotFound,
                             };
                             Err(io::Error::new(kind, "DNS lookup failed"))
                         }
@@ -213,6 +244,16 @@ impl Drop for AddressResolver {
     }
 }
 
+fn system_config(config: ResolverConfig) -> ResolverConfig {
+    let (domain, search, mut servers) = config.into_parts();
+    // Preserve the system-path policy from Hickory 0.25: a negative answer
+    // from one configured server does not prevent trying the remaining ones.
+    for server in &mut servers {
+        server.trust_negative_responses = false;
+    }
+    ResolverConfig::from_parts(domain, search, servers)
+}
+
 fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "address resolver is shut down")
 }
@@ -220,13 +261,76 @@ fn closed() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_resolver::proto::op::{Message, MessageType};
+    use hickory_resolver::proto::op::Message;
     use hickory_resolver::proto::rr::{rdata::A, RData, Record, RecordType};
     use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Poll;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UdpSocket};
+
+    #[test]
+    fn nameserver_initialization_rejects_missing_servers_and_zero_ports() {
+        assert_eq!(
+            AddressResolver::from_nameserver("127.0.0.1:0".parse().unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput,
+        );
+        assert!(AddressResolver::from_parts(
+            ResolverConfig::from_parts(None, Vec::new(), Vec::new()),
+            ResolverOpts::default(),
+            Hosts::default(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn nameserver_capacity_counts_udp_and_tcp_connections_separately() {
+        let servers = vec![NameServerConfig::udp_and_tcp(Ipv4Addr::LOCALHOST.into()); 8];
+        let at_limit = ResolverConfig::from_parts(None, Vec::new(), servers.clone());
+        assert!(
+            AddressResolver::from_parts(at_limit, ResolverOpts::default(), Hosts::default())
+                .is_ok()
+        );
+        let mut too_many = servers;
+        too_many.push(NameServerConfig::udp_and_tcp(Ipv4Addr::LOCALHOST.into()));
+        assert!(AddressResolver::from_parts(
+            ResolverConfig::from_parts(None, Vec::new(), too_many),
+            ResolverOpts::default(),
+            Hosts::default(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn system_nameservers_keep_untrusted_negative_responses() {
+        let server = NameServerConfig::udp_and_tcp(Ipv4Addr::LOCALHOST.into());
+        assert!(server.trust_negative_responses);
+        let config = system_config(ResolverConfig::from_parts(
+            Some("base.test.".parse().unwrap()),
+            vec!["search.test.".parse().unwrap()],
+            vec![server],
+        ));
+        assert_eq!(config.domain().unwrap().to_ascii(), "base.test.");
+        assert_eq!(config.search()[0].to_ascii(), "search.test.");
+        assert_eq!(config.name_servers().len(), 1);
+        assert!(!config.name_servers()[0].trust_negative_responses);
+        assert_eq!(config.name_servers()[0].connections.len(), 2);
+    }
+
+    #[test]
+    fn nameserver_options_disable_edns_and_bound_multiplexed_requests() {
+        let resolver = AddressResolver::from_nameserver("127.0.0.1:53".parse().unwrap()).unwrap();
+        let pool = resolver.resolver.lock().unwrap();
+        let options = pool.as_ref().unwrap().options();
+        assert!(!options.edns0);
+        assert_eq!(options.max_active_requests, MAXIMUM_LOOKUPS);
+        assert_eq!(options.cache_size, 0);
+        assert_eq!(options.num_concurrent_reqs, 1);
+        assert_eq!(options.attempts, 1);
+        assert_eq!(options.timeout, LOOKUP_TIMEOUT);
+    }
 
     struct UdpFixture {
         address: SocketAddr,
@@ -270,14 +374,11 @@ mod tests {
     }
 
     fn response(request: &Message, addresses: &[Ipv4Addr], truncated: bool) -> Message {
-        let mut reply = Message::new();
-        reply
-            .set_id(request.id())
-            .set_message_type(MessageType::Response)
-            .set_recursion_desired(true)
-            .set_recursion_available(true)
-            .set_truncated(truncated);
-        for query in request.queries() {
+        let mut reply = Message::response(request.id, request.op_code);
+        reply.metadata.recursion_desired = true;
+        reply.metadata.recursion_available = true;
+        reply.metadata.truncation = truncated;
+        for query in &request.queries {
             reply.add_query(query.clone());
             if !truncated && query.query_type() == RecordType::A {
                 for address in addresses {
@@ -305,7 +406,7 @@ mod tests {
     #[tokio::test]
     async fn local_dns_answers_and_cache_is_disabled() {
         let fixture = UdpFixture::new(true).await;
-        let resolver = AddressResolver::from_nameserver(fixture.address);
+        let resolver = AddressResolver::from_nameserver(fixture.address).unwrap();
         for _ in 0..2 {
             assert_eq!(
                 resolver.lookup_ip("synthetic.test.").await.unwrap(),
@@ -317,9 +418,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_lookup_does_not_fan_out_udp_retries_after_the_retry_floor() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let resolver =
+                Arc::new(AddressResolver::from_nameserver(socket.local_addr().unwrap()).unwrap());
+            let owned = resolver.clone();
+            let caller = tokio::spawn(async move { owned.lookup_ip("single-send.test.").await });
+            let mut packet = [0; 2048];
+            let (length, _) = socket.recv_from(&mut packet).await.unwrap();
+            assert!(Message::from_vec(&packet[..length]).unwrap().edns.is_none());
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::time::resume();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), socket.recv_from(&mut packet))
+                    .await
+                    .is_err()
+            );
+            resolver.shutdown().await;
+            assert_eq!(
+                caller.await.unwrap().unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+            assert_eq!(resolver.budget.available_permits(), MAXIMUM_LOOKUPS);
+        })
+        .await
+        .expect("one admitted lookup must not create speculative UDP sends");
+    }
+
+    #[tokio::test]
     async fn literals_and_builtin_localhost_never_use_dns() {
         let fixture = UdpFixture::new(false).await;
-        let resolver = AddressResolver::from_nameserver(fixture.address);
+        let resolver = AddressResolver::from_nameserver(fixture.address).unwrap();
         for host in ["localhost", "LOCALHOST", "LocalHost", "127.0.0.1"] {
             assert_eq!(
                 resolver.lookup_ip(host).await.unwrap(),
@@ -337,7 +468,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn repeated_caller_cancellation_cannot_release_dns_work_budget() {
         let fixture = UdpFixture::new(false).await;
-        let resolver = Arc::new(AddressResolver::from_nameserver(fixture.address));
+        let resolver = Arc::new(AddressResolver::from_nameserver(fixture.address).unwrap());
         for index in 0..MAXIMUM_LOOKUPS {
             let owned = resolver.clone();
             let caller =
@@ -366,7 +497,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn whole_lookup_deadline_releases_owned_budget() {
         let fixture = UdpFixture::new(false).await;
-        let resolver = Arc::new(AddressResolver::from_nameserver(fixture.address));
+        let resolver = Arc::new(AddressResolver::from_nameserver(fixture.address).unwrap());
         let owned = resolver.clone();
         let caller = tokio::spawn(async move { owned.lookup_ip("deadline.test.").await });
         wait_for_admission(&resolver, MAXIMUM_LOOKUPS - 1).await;
@@ -414,7 +545,7 @@ mod tests {
             let eof = stream.read(&mut [0; 1]).await.unwrap();
             let _ = closed.send(eof);
         });
-        let resolver = AddressResolver::from_nameserver(address);
+        let resolver = AddressResolver::from_nameserver(address).unwrap();
         let addresses = resolver.lookup_ip("many-answers.test.").await.unwrap();
         assert_eq!(addresses.len(), MAXIMUM_ADDRESSES);
         assert_eq!(addresses[0], IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
@@ -435,9 +566,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_truncated_lookups_close_every_pooled_tcp_connection_on_shutdown() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let udp = UdpSocket::bind(address).await.unwrap();
+            let udp_task = tokio::spawn(async move {
+                let mut packet = [0; 2048];
+                loop {
+                    let (length, peer) = udp.recv_from(&mut packet).await.unwrap();
+                    let request = Message::from_vec(&packet[..length]).unwrap();
+                    udp.send_to(&response(&request, &[], true).to_vec().unwrap(), peer).await.unwrap();
+                }
+            });
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let closed = Arc::new(AtomicUsize::new(0));
+            let answered = Arc::new(AtomicUsize::new(0));
+            let tcp_accepted = accepted.clone();
+            let tcp_closed = closed.clone();
+            let tcp_answered = answered.clone();
+            let (stop, stopped) = oneshot::channel();
+            let tcp_task = tokio::spawn(async move {
+                let mut connections = JoinSet::new();
+                tokio::pin!(stopped);
+                loop {
+                    tokio::select! {
+                        _ = &mut stopped => break,
+                        result = connections.join_next(), if !connections.is_empty() => {
+                            result.unwrap().unwrap();
+                        }
+                        connection = listener.accept() => {
+                            let (mut stream, _) = connection.unwrap();
+                            assert!(tcp_accepted.fetch_add(1, Ordering::Relaxed) < MAXIMUM_LOOKUPS);
+                            let closed = tcp_closed.clone();
+                            let answered = tcp_answered.clone();
+                            connections.spawn(async move {
+                                let mut packet = [0; 2048];
+                                loop {
+                                    let high = match stream.read_u8().await {
+                                        Ok(byte) => byte,
+                                        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                                            closed.fetch_add(1, Ordering::Relaxed);
+                                            return;
+                                        }
+                                        Err(error) => panic!("TCP DNS connection must close with EOF: {error}"),
+                                    };
+                                    let low = stream.read_u8().await.unwrap();
+                                    let length = usize::from(u16::from_be_bytes([high, low]));
+                                    assert!(length <= packet.len());
+                                    stream.read_exact(&mut packet[..length]).await.unwrap();
+                                    let request = Message::from_vec(&packet[..length]).unwrap();
+                                    let reply = response(&request, &[Ipv4Addr::LOCALHOST], false).to_vec().unwrap();
+                                    stream.write_u16(u16::try_from(reply.len()).unwrap()).await.unwrap();
+                                    stream.write_all(&reply).await.unwrap();
+                                    answered.fetch_add(1, Ordering::Relaxed);
+                                }
+                            });
+                        }
+                    }
+                }
+                while let Some(result) = connections.join_next().await {
+                    result.unwrap();
+                }
+            });
+            let resolver = Arc::new(AddressResolver::from_nameserver(address).unwrap());
+            let mut lookups = JoinSet::new();
+            for index in 0..MAXIMUM_LOOKUPS {
+                let owned = resolver.clone();
+                lookups.spawn(async move { owned.lookup_ip(&format!("parallel-{index}.test.")).await });
+            }
+            while let Some(result) = lookups.join_next().await {
+                assert_eq!(result.unwrap().unwrap(), [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+            }
+            assert_eq!(answered.load(Ordering::Relaxed), MAXIMUM_LOOKUPS);
+            let count = accepted.load(Ordering::Relaxed);
+            assert!((1..=MAXIMUM_LOOKUPS).contains(&count));
+            assert_eq!(closed.load(Ordering::Relaxed), 0, "healthy TCP connections should remain pooled before shutdown");
+            resolver.shutdown().await;
+            stop.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), tcp_task).await.expect("shutdown must close all TCP pool sockets").unwrap();
+            assert_eq!(closed.load(Ordering::Relaxed), count);
+            assert_eq!(resolver.budget.available_permits(), MAXIMUM_LOOKUPS);
+            assert!(resolver.resolver.lock().unwrap().is_none());
+            udp_task.abort();
+            assert!(udp_task.await.unwrap_err().is_cancelled());
+        }).await.expect("parallel TCP fallback and its owned fixtures must stay bounded");
+    }
+
+    #[tokio::test]
     async fn shutdown_cancels_pending_receivers_and_rejects_new_work() {
         let fixture = UdpFixture::new(false).await;
-        let resolver = Arc::new(AddressResolver::from_nameserver(fixture.address));
+        let resolver = Arc::new(AddressResolver::from_nameserver(fixture.address).unwrap());
         let owned = resolver.clone();
         let caller = tokio::spawn(async move { owned.lookup_ip("pending.test.").await });
         wait_for_admission(&resolver, MAXIMUM_LOOKUPS - 1).await;
@@ -461,7 +680,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_resolver_aborts_jobs_after_their_callers_were_cancelled() {
         let fixture = UdpFixture::new(false).await;
-        let resolver = Arc::new(AddressResolver::from_nameserver(fixture.address));
+        let resolver = Arc::new(AddressResolver::from_nameserver(fixture.address).unwrap());
         let budget = resolver.budget.clone();
         let owned = resolver.clone();
         let caller = tokio::spawn(async move { owned.lookup_ip("drop-owner.test.").await });
@@ -482,7 +701,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn concurrent_shutdown_still_drains_after_first_shutdown_is_cancelled() {
         let fixture = UdpFixture::new(false).await;
-        let resolver = Arc::new(AddressResolver::from_nameserver(fixture.address));
+        let resolver = Arc::new(AddressResolver::from_nameserver(fixture.address).unwrap());
         let mut callers = Vec::new();
         for index in 0..MAXIMUM_LOOKUPS {
             let owned = resolver.clone();

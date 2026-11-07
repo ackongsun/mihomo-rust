@@ -116,7 +116,7 @@ mod tests {
     fn resolver() -> AddressResolver {
         // All tests below use literals or the built-in localhost mapping.
         // This loopback nameserver is never queried.
-        AddressResolver::from_nameserver("127.0.0.1:9".parse().unwrap())
+        AddressResolver::from_nameserver("127.0.0.1:9".parse().unwrap()).unwrap()
     }
 
     async fn listener_address() -> std::net::SocketAddr {
@@ -157,25 +157,22 @@ mod tests {
 
     #[tokio::test]
     async fn retries_later_dns_addresses_after_a_connect_failure() {
-        use hickory_resolver::proto::op::{Message, MessageType};
+        use hickory_resolver::proto::op::Message;
         use hickory_resolver::proto::rr::{rdata::A, RData, Record};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let resolver = AddressResolver::from_nameserver(dns.local_addr().unwrap());
+        let resolver = AddressResolver::from_nameserver(dns.local_addr().unwrap()).unwrap();
         let server = tokio::spawn(async move {
             let mut packet = vec![0; u16::MAX as usize];
             let (length, peer) = dns.recv_from(&mut packet).await.unwrap();
             let query = Message::from_vec(&packet[..length]).unwrap();
-            let question = query.queries()[0].clone();
-            let mut reply = Message::new();
-            reply
-                .set_id(query.id())
-                .set_message_type(MessageType::Response)
-                .set_recursion_desired(true)
-                .set_recursion_available(true)
-                .add_query(question.clone());
+            let question = query.queries[0].clone();
+            let mut reply = Message::response(query.id, query.op_code);
+            reply.metadata.recursion_desired = true;
+            reply.metadata.recursion_available = true;
+            reply.add_query(question.clone());
             for ip in [Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::LOCALHOST] {
                 reply.add_answer(Record::from_rdata(
                     question.name().clone(),

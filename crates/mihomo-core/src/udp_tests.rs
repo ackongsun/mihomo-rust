@@ -1,5 +1,5 @@
 use super::*;
-use hickory_resolver::proto::op::{Message, MessageType, ResponseCode};
+use hickory_resolver::proto::op::{Message, ResponseCode};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
 use mihomo_config::parse_config_str;
 use std::net::{Ipv6Addr, SocketAddr};
@@ -286,7 +286,7 @@ impl LocalDns {
             loop {
                 let (length, source) = socket.recv_from(&mut packet).await.unwrap();
                 let request = Message::from_vec(&packet[..length]).unwrap();
-                for query in request.queries() {
+                for query in &request.queries {
                     let mut queries = received.lock().unwrap();
                     assert!(queries.len() < 128, "fixture query budget exceeded");
                     queries.push(query.name().to_ascii().to_ascii_lowercase());
@@ -296,20 +296,17 @@ impl LocalDns {
                 if matches!(reply, DnsReply::Silent) {
                     continue;
                 }
-                let mut response = Message::new();
-                response
-                    .set_id(request.id())
-                    .set_message_type(MessageType::Response)
-                    .set_recursion_desired(request.recursion_desired())
-                    .set_recursion_available(true)
-                    .set_response_code(if matches!(reply, DnsReply::Missing) {
-                        ResponseCode::NXDomain
-                    } else {
-                        ResponseCode::NoError
-                    })
-                    .add_queries(request.queries().to_vec());
+                let mut response = Message::response(request.id, request.op_code);
+                response.metadata.recursion_desired = request.recursion_desired;
+                response.metadata.recursion_available = true;
+                response.metadata.response_code = if matches!(reply, DnsReply::Missing) {
+                    ResponseCode::NXDomain
+                } else {
+                    ResponseCode::NoError
+                };
+                response.add_queries(request.queries.clone());
                 if let DnsReply::Address(ip) = reply {
-                    for query in request.queries() {
+                    for query in &request.queries {
                         if query.query_type() == RecordType::A {
                             response.add_answer(Record::from_rdata(
                                 query.name().clone(),
@@ -337,7 +334,7 @@ impl LocalDns {
     fn install(&self, state: &RuntimeSnapshot) {
         assert!(state
             .resolver
-            .set(Ok(AddressResolver::from_nameserver(self.address)))
+            .set(AddressResolver::from_nameserver(self.address))
             .is_ok());
     }
 }

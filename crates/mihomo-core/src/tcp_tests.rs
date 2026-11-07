@@ -383,7 +383,7 @@ struct LocalDns {
 
 impl LocalDns {
     async fn start(answer: bool) -> Self {
-        use hickory_resolver::proto::op::{Message, MessageType, ResponseCode};
+        use hickory_resolver::proto::op::{Message, ResponseCode};
         use hickory_resolver::proto::rr::{RData, Record, RecordType};
 
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -397,7 +397,7 @@ impl LocalDns {
             loop {
                 let (length, source) = socket.recv_from(&mut packet).await.unwrap();
                 let request = Message::from_vec(&packet[..length]).unwrap();
-                for query in request.queries() {
+                for query in &request.queries {
                     let mut received = received.lock().unwrap();
                     assert!(received.len() < 64, "fixture query budget exceeded");
                     received.push(query.name().to_ascii().to_ascii_lowercase());
@@ -406,15 +406,12 @@ impl LocalDns {
                 if !answer {
                     continue;
                 }
-                let mut response = Message::new();
-                response
-                    .set_id(request.id())
-                    .set_message_type(MessageType::Response)
-                    .set_recursion_desired(request.recursion_desired())
-                    .set_recursion_available(true)
-                    .set_response_code(ResponseCode::NoError)
-                    .add_queries(request.queries().to_vec());
-                for query in request.queries() {
+                let mut response = Message::response(request.id, request.op_code);
+                response.metadata.recursion_desired = request.recursion_desired;
+                response.metadata.recursion_available = true;
+                response.metadata.response_code = ResponseCode::NoError;
+                response.add_queries(request.queries.clone());
+                for query in &request.queries {
                     if query.query_type() == RecordType::A {
                         response.add_answer(Record::from_rdata(
                             query.name().clone(),
@@ -440,7 +437,7 @@ impl LocalDns {
     fn install(&self, state: &RuntimeSnapshot) {
         assert!(state
             .resolver
-            .set(Ok(AddressResolver::from_nameserver(self.address)))
+            .set(AddressResolver::from_nameserver(self.address))
             .is_ok());
     }
 }

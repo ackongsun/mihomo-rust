@@ -134,7 +134,9 @@ fn log_filter(level: Option<&str>) -> tracing_subscriber::EnvFilter {
     // Hickory can warn per malformed wire packet. Query errors return through
     // our bounded resolver; packet text must not amplify logs or bypass the
     // application's diagnostic boundaries, even at debug level.
-    tracing_subscriber::EnvFilter::new(format!("{level},hickory_proto=off,hickory_resolver=off"))
+    tracing_subscriber::EnvFilter::new(format!(
+        "{level},hickory_proto=off,hickory_net=off,hickory_resolver=off"
+    ))
 }
 
 #[cfg(test)]
@@ -178,6 +180,7 @@ mod tests {
                 tracing::error!("application-error");
                 tracing::warn!(target: "hickory_proto::udp::udp_client_stream", "dns-wire-packet");
                 tracing::error!(target: "hickory_resolver::name_server", "dns-wire-packet");
+                tracing::warn!(target: "hickory_net::udp::udp_client_stream", "dns-wire-packet");
             });
             let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
             assert_eq!(text.contains("application-info"), info);

@@ -8,7 +8,7 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 603 项测试；Rust 1.99.1，aarch64-apple-darwin |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 609 项测试；Rust 1.99.1，aarch64-apple-darwin |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 11 项测试；容量检查、紧凑、复用 |
 | config | Go 顶层 port/socks-port/mixed-port、监听地址、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 26 项测试；4 MiB 文档上限及集合容量；旧 general 嵌套明确拒绝；未建模顶层字段仍有容忍范围 |
 | config | DNS enhanced-mode 子集 | ✅ 模型验证通过 | fake-ip/normal 仅可解析，不代表服务已实现；启用 dns.enable 会在运行时编译阶段拒绝 |
@@ -22,13 +22,13 @@
 | outbound | 普通 SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 仅显式 udp:true；支持认证/异端口 BND/未指定地址/双栈，域名 BND 为 Rust 扩展；每关联 4 条 LRU 通道，取消/EOF/空闲回收 |
 | outbound | HTTP/SOCKS5 TLS、SOCKS5 UDP 的 TLS control | 🟡 本地真实 Go 互通通过 | ring + rustls/Tokio；TLS12/13、HTTP SNI、默认 roots、skip-verify 保留签名检查；mTLS/pin/uTLS 尚未实现 |
 | outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
-| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 43 项测试；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
+| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 49 项测试；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、no-resolve | 🟡 已接入 TCP/UDP | 31 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、静态 select、能力过滤 | 🟡 已接入 TCP/UDP | 23 项测试；环/边/名称校验，组初始选择第一个成员；切换仅库 API，控制 API 尚未接入；额外组选项明确拒绝 |
 | core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 70 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
-| DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机回归通过 | Hickory；16 查询/5 秒/64 结果/cache0；仅数据面地址解析，不等于 DNS 服务 |
+| DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机回归通过 | Hickory 0.26.3；16 查询/5 秒/64 结果/cache0；仅数据面地址解析，不等于 DNS 服务 |
 | DNS/provider/geo/storage | DNS 服务、fake-ip、provider、GeoIP/GeoSite、持久化 | ⬜ 未实现 | dns.enable 仍拒绝；未开放服务监听或 fake-ip |
 | 控制面/自动组 | REST/WebSocket、health、url-test/fallback/load-balance | ⬜ 未实现 | 本批仅静态手动 select；global 模式明确拒绝 |
 | 加密代理/透明入口 | SS/VMess/VLESS/Trojan、redir/TPROXY/TUN | ⬜ 未实现 | 启用已识别的未实现入口明确拒绝；不因类型标签或配置字段存在而计为支持 |
@@ -123,3 +123,13 @@
 - 显式策略差异：系统信任导入失败会拒绝启动，而 Go 会回退内置根；内置根集合与平台信任语义也不同。HTTP 使用 sni/server；SOCKS5 固定 server；未支持的 sni/servername/其他组选项按隔离策略处理，不据此宣称完整配置兼容。
 - 依赖锁定 rustls 0.23.46、tokio-rustls 0.26.6、native-certs 0.8.5、webpki-roots 1.0.11、ring 0.17.14；实际 runtime tree 无 aws-lc、rcgen 或 x509-parser，后两者属于测试/锁文件范围。主机 Release 文件从 3,814,256B（225cc8c）到 5,009,904B，增加 1,195,648B（约 1.14 MiB）；记录在 `target/tls-binary-metrics.json`。该数字是本批代码与依赖的主机文件增量，非 OpenWrt 体积或 RSS。
 - 16KiB 只限制 TLS writer，rustls 另有 64KiB 握手消息上限与记录缓冲，未把它们称为整连接总内存。业务 crate 无新增 unsafe/FFI 实现；ring 与 macOS 系统信任依赖包含底层 C/平台 FFI。本批未执行 sanitizer、musl/OpenWrt 或设备资源验收。
+
+## DNS 依赖安全升级（2026-11-07）
+
+- 根据 [RUSTSEC-2026-0119](https://rustsec.org/advisories/RUSTSEC-2026-0119.html)，hickory-proto 的 DNS 消息编码名称压缩存在 O(n²) CPU 放大，修复版本为 >=0.26.1。本批将 resolver/proto 升至锁定的 0.26.3，并使用其新拆分的 hickory-net；当前 stub 仅编码有限查询、不转发不可信 DNS 响应，本记录证明移除了受影响依赖版本，不宣称复现了本应用的远程攻击路径。
+- 适配新版 fallible builder、网络错误类型和 DNS fixture 元数据 API；nameserver 工厂现在返回初始化错误，空服务器列表及零端口明确拒绝。容量仍按每个 UDP/TCP 连接配置计算，8 对到界、9 对拒绝，避免 API 从旧协议记录改成 IP 分组后隐式放宽限制。
+- 新版 UDP 内部默认可保留三个并发发送 future，本项目通过小型 ConnectionProvider 限制为一个；不 fork 库，不新增运行时或 detached 任务。保持 16 owned jobs、5 秒总截止、64 个结果、cache0，明确 EDNS=false 与 TCP max_active_requests=16；系统负答继续向后续 nameserver 回退，显式单 nameserver 仍信任负答。
+- 新增 6 项测试：缺失/零端口、双协议容量、系统 domain/search/负答保留、固定 opts、实际 UDP 不带 EDNS 且不内层重发，以及 16 并发 UDP 截断转 TCP 后全部连接 EOF。保留原取消、反复取消后工作额度、关池、结果上限及共享 DNS 接线断言。`./build.sh check`：fmt、clippy `-D warnings`、609 项测试通过。
+- 新版 TCP pool 可能缓存每 nameserver 多个冷启动并发连接，按当前固定查询/配置预算保守界限约 128 个 socket；新回归验证回收全部已接受连接。未将 16 活动查询额度描述为 16 个总 DNS socket。Unix 系统 resolv.conf 对部分无效行改为忽略有效部分，应用 YAML 校验范围未因此放宽；无 nameserver 仍失败，无公共 DNS 回退。
+- `./build.sh release` 主机 Release 通过；同一二进制复跑 TCP 80、HTTP 30、UDP 39、TLS 25 项严格用例均通过，四工具退出 0。记录在 `target/dns-security-check.log`、`target/dns-security-release.log` 与 `target/dns-security-*-interop.log`，既有策略差异继续单列。
+- 日志过滤新增 hickory_net，与 proto/resolver 一并关闭第三方逐包事件，应用日志级别保留。Shadowsocks 的新代码和工具仍在准备阶段，本次安全升级不计其功能完成。

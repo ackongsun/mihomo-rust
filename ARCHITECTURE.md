@@ -69,10 +69,12 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## 异步地址解析与拨号资源预算（2026-11-07）
 
-- 采用 `hickory-resolver 0.25.2`，仅启用 `tokio/system-config`，许可为 MIT/Apache-2.0，兼容项目 GPL；不启用 DNSSEC、TLS、DoH/DoQ，也不增加第二运行时。使用该纯 Rust 客户端是为避免 Tokio 域名解析进入不可取消的 getaddrinfo 阻塞任务和无背压等待队列；不是开放 mihomo DNS 服务。
+- 采用 `hickory-resolver 0.26.3`（Cargo 最低 0.26.1），仅启用 `tokio/system-config`，许可为 MIT/Apache-2.0，兼容项目 GPL；不启用 DNSSEC、TLS、DoH/DoQ，也不增加第二运行时。使用该纯 Rust 客户端是为避免 Tokio 域名解析进入不可取消的 getaddrinfo 阻塞任务和无背压等待队列；不是开放 mihomo DNS 服务。
 - 配置编译保持纯计算。正常 `ProxyServer::bind` 在绑定监听前显式初始化 resolver，读取系统 DNS 与 hosts 的失败向启动方返回，不回退公共 DNS。快照以 OnceLock 共享此实例，IP 规则、DIRECT、代理服务器域名都走同一入口；socket connect 只接收 SocketAddr，不再有隐藏的 Tokio 域名解析。
 - 查询工作额度固定 16，满额立即 WouldBlock，没有额外 admission 队列。额度随自有查询任务保留至完成或 5 秒总截止；连接调用者取消只丢结果，不能借此提前释放工作额度。关闭缓存、单查询 nameserver 并发和重试均为 1，每次返回去重后最多 64 个地址；系统配置限 16 个 nameserver 协议记录（最多 8 对 UDP/TCP）和 6 个 search 域。
 - 查询任务集保留在 resolver 本体的异步锁中。shutdown 先关 admission，再释放内部 Hickory handle 并取消/排空查询；并发关闭串行，中途取消关闭后下一次关闭仍能排空，不能把任务集取到局部后丢失所有权。服务先回收连接任务，再关闭 resolver；第三方 DNS 的逐包日志关闭，错误通过有界应用边界返回，避免坏包日志放大。
+- 0.26 升级移除 RUSTSEC-2026-0119 的受影响版本（DNS 消息编码名称压缩 CPU 放大）。新 `hickory-net` 的 UDP 默认内层并发重发由 42 行 `DnsConnectionProvider` 限制为一次；其他协议委托生态实现。保留系统 nameserver 的负答回退，EDNS 显式关闭，TCP driver 活动请求数设 16；系统配置仍限总共 16 个 UDP/TCP 连接配置，不能误按新版的 IP 分组数放宽一倍。
+- Hickory 0.26 的 TCP pool 可在冷启动并发时保留多个同 nameserver 连接。在 16 活动查询、最多 8 对 nameserver 的配置下，保守估计最多 128 个已建立 TCP pool socket；并发本地回归验证关闭后所有已接受连接均 EOF。该值是代码路径推导，非设备 RSS；原有 16 查询工作额度不等于最多 16 个 idle TCP socket。
 - 普通域名拨号最多同时 2 个临时 socket，间隔 250ms，单尝试最多 3 秒；失败立即补位，成功取消并等待其他尝试，整个连接建立仍受上层 10 秒期限限制。IP 规则已经选定的 IP 不重解析或跨地址重选，以免拨号偏离规则决策。
 - `Ipv4thenIpv6` 在 A 成功时不查 AAAA，地址回退不声称完整 IPv6 Happy Eyeballs。Hickory 特殊用途域名语义与完整 OS NSS/mDNS 不同；完整 DNS 配置、缓存、fake-ip 与设备验收留在后续批次。
 
