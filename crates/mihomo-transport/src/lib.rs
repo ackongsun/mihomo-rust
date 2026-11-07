@@ -1,0 +1,17 @@
+//! Transport primitives for mihomo-rust.
+//!
+//! The async equivalents of mihomo-cpp `//src/transport` data-plane pieces:
+//! bidirectional stream relay with half-close propagation, destination-aware
+//! TCP dialing, and a bounded-concurrency accept loop. Where cpp drives
+//! non-blocking sockets through explicit Fiber pumps, this crate uses
+//! `tokio`'s async primitives for the same behavioral semantics — bounded
+//! buffers and concurrency, orderly half-close — without translating the pump
+//! mechanics.
+
+pub mod stream_relay;
+pub mod tcp_dial;
+pub mod tcp_server;
+
+pub use stream_relay::{relay_bidirectional, RelayStats};
+pub use tcp_dial::connect_destination;
+pub use tcp_server::serve;

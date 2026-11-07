@@ -10,6 +10,7 @@ members = [
     "crates/mihomo-protocol",
     "crates/mihomo-inbound",
     "crates/mihomo-outbound",
+    "crates/mihomo-transport",
     "crates/mihomo",
 ]
 
@@ -27,7 +28,7 @@ anyhow = "1"
 ipnet = "2"
 base64 = "0.22"
 subtle = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "io-util", "time", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
@@ -42,6 +43,7 @@ mihomo-core = { path = "crates/mihomo-core", version = "0.1.0" }
 mihomo-protocol = { path = "crates/mihomo-protocol", version = "0.1.0" }
 mihomo-inbound = { path = "crates/mihomo-inbound", version = "0.1.0" }
 mihomo-outbound = { path = "crates/mihomo-outbound", version = "0.1.0" }
+mihomo-transport = { path = "crates/mihomo-transport", version = "0.1.0" }
 
 [profile.release]
 lto = "thin"

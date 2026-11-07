@@ -33,7 +33,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 | mihomo-cpp third_party | 用途 | mihomo-rust crate | 状态 |
 |---|---|---|---|
-| trpc_cpp | Fiber Reactor 运行时 / HTTP 控制面 / 日志 | `tokio` + `axum`/`hyper` + `tracing` | 运行时已接入（app 入口）；控制面待接入 |
+| trpc_cpp | Fiber Reactor 运行时 / HTTP 控制面 / 日志 | `tokio` + `axum`/`hyper` + `tracing` | 运行时已接入（app 入口 + transport TCP 切片）；控制面待接入 |
 | openssl（+reality_hook.patch） | TLS、加密、Reality/uTLS | `rustls` + `aws-lc-rs`/`ring`；Reality 单独定制包 | 未接入 |
 | blake3 | SS2022 密钥派生 | `blake3` | 未接入 |
 | cares | 异步 DNS 解析 | `hickory-resolver` | 未接入 |
@@ -53,7 +53,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `common` | FlowMetadata、有界缓冲、通用类型 | `mihomo-common` | ✅ 首批已实现+测试 |
 | `config` | YAML schema、默认值、语义校验、快照构建 | `mihomo-config` | 🟡 子集已实现+测试 |
 | `app` | 进程入口、启动/关闭编排 | `mihomo`（bin） | 🟡 入口垂直已实现 |
-| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | ⬜ 规划 |
+| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | 🟡 TCP 切片已实现+测试（双向中继 `copy_bidirectional` 半关闭传播+字节计数、目标感知拨号（IP 直连/域名 resolver、禁 port 0）、有界并发 accept 循环（满额即关、handler panic 隔离））；TLS/UDP/TUN/TPROXY 待接入 |
 | `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 + SOCKS4/4a + HTTP CONNECT 服务端握手、mixed 首字节协议分类已实现+测试（认证复用 `mihomo-auth`、wire 解析复用 `mihomo-protocol`、HTTP 解析用 `httparse`，值语义增量状态机；8 KiB/64 头上限、authority 先于认证校验、407/403/200 认证状态对齐 cpp）；HTTP absolute-form forward（body/keep-alive/upgrade 重写）、redir/TPROXY/TUN 待接入 |
 | `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表骨架已实现+测试（`RouteId` 0/1/2 内建 DIRECT/REJECT/REJECT-DROP + 配置顺序冻结、名字校验（非空/≤512B/无 NUL/去重含保留名/≤1024 项/至少一种网络）、`decide` fail-closed 决策、`describe` 能力描述、大小写敏感 name 解析）；connect/packet factory 与 `DialPlan` 随 transport 批次接入 |
 | `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（仅 200 成功）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，其余协议（SS/VMess/VLESS/Trojan）待接入 |
@@ -73,7 +73,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 
 迁移顺序（对齐 cpp）：
 
-1. 配置模型、`FlowMetadata`、运行时快照与差分测试框架。**（进行中：common + config 子集、rules 文本解析/matcher、sniff TLS+HTTP、auth 认证、core 运行时快照（含 REJECT-DROP 内建）、protocol SOCKS5/SOCKS4 编解码 + SOCKS5/HTTP CONNECT 客户端握手编解码、inbound SOCKS5/SOCKS4/HTTP CONNECT 握手 + mixed 首字节检测、outbound 注册表骨架切片已落地）**
+1. 配置模型、`FlowMetadata`、运行时快照与差分测试框架。**（进行中：common + config 子集、rules 文本解析/matcher、sniff TLS+HTTP、auth 认证、core 运行时快照（含 REJECT-DROP 内建）、protocol SOCKS5/SOCKS4 编解码 + SOCKS5/HTTP CONNECT 客户端握手编解码、inbound SOCKS5/SOCKS4/HTTP CONNECT 握手 + mixed 首字节检测、outbound 注册表骨架、transport TCP 切片（中继/拨号/有界 accept）已落地）**
 2. OpenWrt 必需入口：mixed、redir、TPROXY、TUN，补齐 TCP/UDP 和认证。
 3. 常用出站：SOCKS5、HTTP、Shadowsocks、VMess、VLESS、Trojan，并建立协议互操作测试。
 4. provider 动态成员、自动组选择持久化、DNS/fake-ip、完整规则与 rule/provider。
