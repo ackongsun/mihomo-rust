@@ -175,6 +175,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mihomo-protocol"
+version = "0.1.0"
+dependencies = [
+ "mihomo-common",
+]
+
+[[package]]
 name = "mihomo-rules"
 version = "0.1.0"
 dependencies = [

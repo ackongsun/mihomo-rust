@@ -55,7 +55,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `app` | 进程入口、启动/关闭编排 | `mihomo`（bin） | 🟡 入口垂直已实现 |
 | `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | ⬜ 规划 |
 | `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | ⬜ 规划 |
-| `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | ⬜ 规划 |
+| `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码）；方法协商+RFC1929 认证随 inbound 批次，其余协议待接入 |
 | `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` | 🟡 文本规则解析+首匹配 matcher 已实现+测试（GEOIP/GEOSITE/PROCESS/正则/sub-rules 待接入） |
 | `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | ⬜ 规划 |
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` | ⬜ 规划 |
