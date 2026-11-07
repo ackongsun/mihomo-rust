@@ -75,6 +75,113 @@ fn vmess_methods_defaults_and_tls_options_compile_without_io() {
     }
 }
 
+#[test]
+fn vmess_websocket_options_compile_without_dialing_and_keep_sni_separate_from_host() {
+    for options in [
+        ", network: ws",
+        ", network: ws, ws-opts: {}",
+        ", network: ws, ws-opts: {path: 'relative/path?query=kept', headers: {Host: cdn.example, X-Fixture: synthetic-secret}}",
+        ", network: ws, udp: true, ws-opts: {path: /proxy, max-early-data: 256, early-data-header-name: Sec-WebSocket-Protocol}",
+        ", network: ws, ws-opts: {path: '/proxy?ed=2048&other=kept'}",
+    ] {
+        let state = snapshot(options, "rules: ['MATCH,proxy']");
+        assert!(state.unsupported_proxies().is_empty(), "{options}");
+        assert!(state.resolver.get().is_none());
+        assert!(state.tls.get().is_none());
+        assert!(!format!("{state:?}").contains("synthetic-secret"));
+    }
+    for (options, expected) in [
+        (", network: ws, tls: true", "127.0.0.1"),
+        (", network: ws, tls: true, ws-opts: {headers: {Host: cdn.example}}", "cdn.example"),
+        (", network: ws, tls: true, ws-opts: {headers: {host: cdn.example}}", "cdn.example"),
+        (", network: ws, tls: true, servername: sni.example, ws-opts: {headers: {Host: cdn.example}}", "sni.example"),
+    ] {
+        let state = snapshot(options, "rules: ['MATCH,proxy']");
+        assert!(state.unsupported_proxies().is_empty(), "{options}");
+        let TcpAdapter::Vmess(settings) = &state.adapters[0] else { panic!("VMess websocket settings"); };
+        assert_eq!(settings.endpoint.tls.as_ref().unwrap().server_name, expected);
+        assert!(state.resolver.get().is_none());
+        assert!(state.tls.get().is_none());
+    }
+}
+
+#[tokio::test]
+async fn malformed_and_unsupported_websocket_options_are_isolated_before_dns() {
+    for options in [
+        ", network: ws, ws-opts: false",
+        ", network: ws, ws-opts: {path: false}",
+        ", network: ws, ws-opts: {headers: false}",
+        ", network: ws, ws-opts: {headers: {X-Fixture: false}}",
+        ", network: ws, ws-opts: {headers: {X-Fixture: \"bad\\r\\nInjected: secret\"}}",
+        ", network: ws, ws-opts: {max-early-data: -1}",
+        ", network: ws, ws-opts: {max-early-data: '256'}",
+        ", network: ws, ws-opts: {early-data-header-name: false}",
+        ", network: ws, ws-opts: {v2ray-http-upgrade: true}",
+        ", network: ws, ws-opts: {v2ray-http-upgrade-fast-open: true}",
+        ", network: ws, ws-opts: {unknown-option: true}",
+        ", network: tcp, ws-opts: {path: /ignored}",
+    ] {
+        let state = snapshot(options, "rules: ['MATCH,proxy']");
+        assert_eq!(state.unsupported_proxies().len(), 1, "{options}");
+        let error = state
+            .connect_tcp(&request(Network::Tcp, "private.invalid"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{options}");
+        assert!(state.resolver.get().is_none());
+        assert!(state.tls.get().is_none());
+    }
+}
+
+#[tokio::test]
+async fn websocket_runtime_sends_upgrade_for_both_protocols_and_networks_and_rejects_non_101() {
+    use tokio::io::AsyncWriteExt;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for kind in ["vmess", "vless"] {
+            for udp in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let yaml = format!("proxies: [{{name: proxy, type: {kind}, server: 127.0.0.1, port: {}, uuid: {USER}, network: ws, udp: true, ws-opts: {{path: '/runtime/path?query=kept', headers: {{Host: ws.example, X-Fixture: accepted}}}}}}]\nrules: ['MATCH,proxy']", listener.local_addr().unwrap().port());
+                let state = RuntimeSnapshot::from_config(&parse_config_str(&yaml).unwrap()).unwrap();
+                assert!(state.unsupported_proxies().is_empty());
+                let route = state.registry.resolve_name("proxy").unwrap();
+                let client = async {
+                    let result = if udp {
+                        if kind == "vmess" {
+                            state.connect_vmess_udp_proxy(route, "192.0.2.1:53".parse().unwrap()).await.map(|_| ())
+                        } else {
+                            state.connect_vless_udp_proxy(route).await.map(|_| ())
+                        }
+                    } else {
+                        state.connect_tcp(&request(Network::Tcp, "private.invalid")).await.map(|_| ())
+                    };
+                    assert!(result.is_err(), "a rejected upgrade cannot enable a codec or DIRECT fallback");
+                };
+                let server = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut head = Vec::new();
+                    let end = loop {
+                        let mut part = [0; 256];
+                        let count = socket.read(&mut part).await.unwrap();
+                        assert_ne!(count, 0);
+                        head.extend_from_slice(&part[..count]);
+                        assert!(head.len() <= 8192);
+                        if let Some(end) = head.windows(4).position(|part| part == b"\r\n\r\n") { break end + 4; }
+                    };
+                    assert_eq!(end, head.len(), "protocol bytes must wait for a valid upgrade");
+                    let head = std::str::from_utf8(&head).unwrap().to_ascii_lowercase();
+                    assert!(head.starts_with("get /runtime/path?query=kept http/1.1\r\n"));
+                    assert!(head.contains("\r\nhost: ws.example\r\n"));
+                    assert!(head.contains("\r\nx-fixture: accepted\r\n"));
+                    assert!(head.contains("\r\nupgrade: websocket\r\n"));
+                    socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    socket.shutdown().await.unwrap();
+                };
+                tokio::join!(client, server);
+            }
+        }
+    }).await.expect("WebSocket upgrade rejection must finish on every runtime path");
+}
+
 #[tokio::test]
 async fn vmess_unsupported_options_are_isolated_before_dns_and_never_fall_back() {
     for options in [
@@ -89,7 +196,7 @@ async fn vmess_unsupported_options_are_isolated_before_dns_and_never_fall_back()
         ", global-padding: 'true'",
         ", authenticated-length: true",
         ", authenticated-length: 'false'",
-        ", network: ws",
+        ", network: http",
         ", network: grpc",
         ", network: h2",
         ", network: true",

@@ -4,11 +4,11 @@
 
 区分四个层级并如实标注：**用例已编写** / **定向验证通过** / **全量回归通过** / **真实 Go 互通通过**。当前处于 0.1 TCP/UDP 运行时切片阶段；主机回归通过不代表完整 Go 兼容或设备验收完成。
 
-## 当前状态（2026-11-07）
+## 当前状态（2026-11-08）
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 700 项测试；Rust 1.99.1，aarch64-apple-darwin |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 724 项测试；Rust 1.99.1，aarch64-apple-darwin |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 11 项测试；容量检查、紧凑、复用 |
 | config | Go 顶层 port/socks-port/mixed-port、监听地址、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 26 项测试；4 MiB 文档上限及集合容量；旧 general 嵌套明确拒绝；未建模顶层字段仍有容忍范围 |
 | config | DNS enhanced-mode 子集 | ✅ 模型验证通过 | fake-ip/normal 仅可解析，不代表服务已实现；启用 dns.enable 会在运行时编译阶段拒绝 |
@@ -24,12 +24,13 @@
 | outbound | 经典 Shadowsocks AEAD TCP/UDP | 🟡 本地真实 Go 互通通过 | 三 cipher，9 组独立 codec 测试及 core/relay 验收；仅显式 udp:true；bounded replay 和 fail-closed 策略单列 |
 | outbound | VMess AEAD TCP/TLS 与 UDP | 🟡 本地真实 Go 互通通过 | 13 组独立 codec 测试，alterId0、五种 security/global-padding；UDP 固定目标，route+target 缓存，真实 Go 结果见阶段记录 |
 | outbound | VLESS TCP/TLS、Reality、Vision、XUDP | 🟡 本地真实 Go 互通通过 | VLESS 30 组、Reality 11 组独立测试；Chrome120/Firefox120；普通 TLS+Vision/WS/PQ 继续隔离，真实 Go 结果见阶段记录 |
+| transport/outbound | VMess/VLESS WS、WSS 与 early-data | 🟡 本地真实 Go 互通通过 | 无 flow 的 VLESS/VMess TCP 与 UDP/XUDP；HTTP/1 ALPN、Host/SNI、partial ED、stream framing；原生/本地适配设施与独立策略分列，下文有验收边界 |
 | outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
-| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 49 项测试；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
+| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 68 项测试；含 18 组 WS 与 HTTP/1 ALPN；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、no-resolve | 🟡 已接入 TCP/UDP | 31 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、静态 select、能力过滤 | 🟡 已接入 TCP/UDP | 23 项测试；环/边/名称校验，组初始选择第一个成员；切换仅库 API，控制 API 尚未接入；额外组选项明确拒绝 |
-| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 90 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
+| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 95 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机回归通过 | Hickory 0.26.3；16 查询/5 秒/64 结果/cache0；仅数据面地址解析，不等于 DNS 服务 |
 | DNS/provider/geo/storage | DNS 服务、fake-ip、provider、GeoIP/GeoSite、持久化 | ⬜ 未实现 | dns.enable 仍拒绝；未开放服务监听或 fake-ip |
@@ -176,3 +177,17 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
   cargo +nightly test -Zbuild-std --target aarch64-apple-darwin \
   -p mihomo-vmess -p mihomo-vless -p mihomo-reality -p mihomo-transport
 ```
+
+## VMess/VLESS WebSocket 阶段验证（2026-11-08）
+
+- `./build.sh check` 全部通过：**724 项 Rust workspace 测试**，含 transport 68（WS 18 组、HTTP/1 ALPN 1 组及既有测试）、core 95。主机 Release 通过。`python3 -W error -m unittest discover -s tools -p 'test_*.py'` 的 **24 项设施测试**通过，没有 ResourceWarning。
+- 开放 VMess 与无 flow VLESS 的 `network: ws`，支持 WS/WSS 上的 TCP、VMess UDP 与 VLESS XUDP。支持 Host/custom headers、servername 优先级、标准 header/query early-data、自定义 header/path early-data、首写仅部分放入 HTTP 头。WSS 只声明 HTTP/1.1；普通 TLS 的无 ALPN profile 不改变；不复刻 Go 在未指定 Host 的明文 VLESS WS 上随机 Host/UA 的伪装。原始 path 限可见 ASCII（非 ASCII 应预先 percent-encode），片段/控制字符和不支持的 URL 形式继续拒绝。Reality+WS、Vision+WS、V2Ray HTTP Upgrade、压缩扩展、H2/gRPC 仍隔离。
+- WS 请求/响应各 8 KiB、64 字段；发送 frame 固定 16 KiB 数据，接收流式处理任意合法长度且不据声明预分配。巨帧测试仅发声明 1 GiB 帧的前 512B，即可读出内容；不把此边界测试当作已传输完整 1 GiB 或吞吐测试。测试另覆盖 coalesced banner、每个 header/payload 截点取消、partial writes、fragment/UTF-8、masked Pong、Close、双方向 waker、底层 shutdown Pending 后 Ping/尾回复及 sticky 写错误。
+- `tools/ws_interop.py` 完整验收退出 0：**248 项共同严格用例**（Rust 124、Go 基线 124），其中 172 项连接原生 Go WS/WSS 后端，76 项经额外的本地升级检查/改写夹具；**8 项 Rust 独立策略**验证 bad Accept 不发送普通协议数据及真正 owner 退出后的回收。标准 `Sec-WebSocket-Protocol`/`?ed=N` 是 Go 原生早到数据；自定义 header/path early-data 由标明的本地 gate 转换，不能称为原生 Go 入站支持。
+- 共同用例覆盖 VMess/VLESS×WS/WSS 的 early data、域名、70001B、server-first、半关闭后尾回复、HTTP CL/chunked/trailers、UDP 8192B 与双目标，另查 Host/SNI 分离、query 保留、仅 1B early prefix、分片/Ping/Pong、403/404 无回退。16 项观察分列正常 FIN 和 owner SIGTERM：正常 FIN 后 2 秒内不释放 pending handshake 是合法半关闭保留；真正 owner 退出后释放。保留原 half-close 断言，没有以 WS Close 代替 FIN 换取通过。
+- 早期完整回归出现 UDP 初包偶发未达，不能只按 2 秒 timeout 归因。限定 200 次因果诊断中两次失败恰好对应全部两次 Go-facing TCP 源端口撞历史 DIRECT UDP 源端口；同一包不重发并等至 10 秒仍不达。强制 P/Q 对照保持已有 Go UDP P 活跃：新 TCP bind P 时 origin 0，bind 非冲突 Q 时约 3.2ms 成功。源码 `component/loopback/detector.go` 的 port-only map 与两协议源元数据路径吻合。早期未记录端口历史的其他失败仍作为未逐例确认记录保留。
+- 验收现在准确标为“原生 Go 后端互通（本地透明 TCP 中继隔离源端口）”：三协议工具连接原生 Go 时，由有界透明夹具持有同号 UDP4/UDP6 reservation，防止该同机假阳性。TLS/Reality/WS 与应用字节均不改写，Go 检测保留，二进制 pin 不改；这不是直接 loopback 或 OpenWrt 验收。分配 mixed listener 端口时增加 UDP 占用检查，并用确定性夹具复现修复前 TCP 空闲/UDP 冲突的设施错误。
+- 最初“UDP 回复来源不匹配”与上述 Go 误检分开处理：保留原记录，不声称已逐例归因。确定性端口复用夹具证明旧客户端会因旧关联延迟包而拒绝已排队的当前合法回复；新增 BND 来源过滤、原 deadline、16 包预算和预算耗尽不能假装沉默等测试。合法来源/载荷/超时断言没有放宽。
+- AddressSanitizer、ThreadSanitizer 各 **217 项**通过：core/transport/VMess/VLESS/Reality 五包，nightly 与重建 std、RUSTFLAGS/RUSTDOCFLAGS 一致，未增加豁免；运行方式与上阶段相同，增加 `-p mihomo-core`。不等于第三方 C/汇编全量插桩或设备验证。
+- 相同 stable/Release 参数下，主机二进制由 6548128B 增至 6615920B，增加 67792B（约 1.04%）；该结果不代表 musl 二进制体积或设备 RSS。原有根信任、并发额度、UDP 四槽、源授权、nonce/replay 和取消所有权边界保留。控制 API、H2/gRPC、musl/OpenWrt 及长稳仍未验收。
+- 端口隔离与分配检查接入后，八个完整端到端脚本顺序运行均退出 0：WS 248、VMess 520、VLESS/Reality 118、TCP 80、HTTP 30、SOCKS UDP 39、常规 TLS 25、SS 84，共 **1144 项共同严格用例**；另有 **46 项 Rust 独立策略**（WS 8、VMess 32、SS 6）。共同数含 Go→Go 基线及明确标注的本地夹具，不全部等于 Rust→Go；既有策略差异仍按观察保留，没有增加请求重试或放宽超时。

@@ -20,6 +20,7 @@ import time
 
 import ss_interop as ss
 import udp_interop as udp
+from go_loopback import GoLoopbackBridge
 from tls_interop import Certificates, SERVER_NAME
 from tcp_interop import Candidate, Checks, binary_path, connect, emit, exact, free_port, require, socks_address
 
@@ -213,11 +214,11 @@ def ordinary_vless(checks, binaries, go, disabled):
                 listener.update({"certificate": certificates.certificate.read_text(),
                                  "private-key": certificates.key.read_text()})
             config = ss.safe_configuration(ready, disabled) + "listeners: " + json.dumps([listener]) + "\n"
-            with Candidate("vless-backend", go, ready, config):
+            with Candidate("vless-backend", go, ready, config), GoLoopbackBridge(endpoint) as bridge:
                 ss.wait_for_ss_listener(endpoint)
                 for name, binary in binaries.items():
                     port = free_port()
-                    node = {"name": "vless", "type": "vless", "server": "127.0.0.1", "port": endpoint,
+                    node = {"name": "vless", "type": "vless", "server": "127.0.0.1", "port": bridge.port,
                             "uuid": UUID, "udp": True, "tls": tls}
                     if tls:
                         node.update({"servername": SERVER_NAME, "skip-cert-verify": True})
@@ -258,7 +259,7 @@ def main():
     checks = Checks()
     private, public = keys()
     _, wrong_public = keys()
-    emit("SCOPE", backend="Go native VLESS/Reality inbound", profiles=["chrome120", "firefox120"],
+    emit("SCOPE", backend="Go native VLESS/Reality inbound", loopback_tcp_source_reserved=True, profiles=["chrome120", "firefox120"],
          flows=["", "xtls-rprx-vision"], transports=["tcp", "reality", "vision", "xudp"],
          external_sites=False, go_only=args.go_only)
     try:
@@ -270,7 +271,7 @@ def main():
             with TlsSite(directory) as site:
                 ready, reality_port = free_port(), free_port()
                 config = backend(ready, reality_port, site.port, private, disabled)
-                with Candidate("reality-backend", args.go_binary, ready, config):
+                with Candidate("reality-backend", args.go_binary, ready, config), GoLoopbackBridge(reality_port) as bridge:
                     ss.wait_for_ss_listener(reality_port)
                     for flow in ["", "xtls-rprx-vision"]:
                         for fingerprint in ["chrome120", "firefox120"]:
@@ -278,7 +279,7 @@ def main():
                             for name, binary in binaries.items():
                                 port = free_port()
                                 label = f"reality/{flow or 'no-flow'}/{fingerprint}/{name}-outbound-to-go"
-                                with Candidate(name, binary, port, frontend(port, reality_port, public, disabled, flow=flow, fingerprint=fingerprint)):
+                                with Candidate(name, binary, port, frontend(port, bridge.port, public, disabled, flow=flow, fingerprint=fingerprint)):
                                     with ss.PayloadOrigin() as origin:
                                         checks.case(label + "/tcp", lambda: ss.tcp_exchange(port, origin))
                                         checks.case(label + "/tcp-large-fragmented", lambda: ss.tcp_exchange(port, origin, large=True))
@@ -306,14 +307,14 @@ def main():
                     ]:
                         for name, binary in binaries.items():
                             port = free_port()
-                            with Candidate(name, binary, port, frontend(port, reality_port, public, disabled, **changes)):
+                            with Candidate(name, binary, port, frontend(port, bridge.port, public, disabled, **changes)):
                                 with ss.PayloadOrigin() as origin:
                                     checks.case(f"{name}/{label}/no-plaintext-origin", lambda: negative(port, origin, site))
                 config = config.replace('"flow": "xtls-rprx-vision"', '"flow": ""')
-                with Candidate("reality-no-flow-backend", args.go_binary, ready, config):
+                with Candidate("reality-no-flow-backend", args.go_binary, ready, config), GoLoopbackBridge(reality_port) as bridge:
                     for name, binary in binaries.items():
                         port = free_port()
-                        with Candidate(name, binary, port, frontend(port, reality_port, public, disabled, flow="xtls-rprx-vision")):
+                        with Candidate(name, binary, port, frontend(port, bridge.port, public, disabled, flow="xtls-rprx-vision")):
                             with ss.PayloadOrigin() as origin:
                                 checks.case(f"{name}/wrong-flow/no-plaintext-origin", lambda: negative(port, origin, site))
     except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as error:

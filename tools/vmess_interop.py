@@ -24,6 +24,7 @@ import uuid
 
 import http_interop as http
 import udp_interop as udp
+from go_loopback import GoLoopbackBridge
 from ss_interop import PayloadOrigin, safe_configuration, tcp_exchange, udp_policy_probe, rust_udp_policy, wait_for_ss_listener
 from tcp_interop import Candidate, Checks, binary_path, connect, emit, free_port, request_tunnel, require
 from tls_interop import Certificates, SERVER_NAME
@@ -209,14 +210,14 @@ def run_suite(checks: Checks, policies: Checks, binaries: dict[str, Path], go: P
             while endpoint == ready:
                 endpoint = free_port()
             backend = backend_configuration(ready, endpoint, user, mapped, geo, certificates if tls else None)
-            with Candidate("go-vmess-backend", go, ready, backend):
+            with Candidate("go-vmess-backend", go, ready, backend), GoLoopbackBridge(endpoint) as bridge:
                 wait_for_ss_listener(endpoint)
                 for cipher in CIPHERS:
                     for padding in (False, True):
                         for name, binary in binaries.items():
                             port = free_port()
                             label = f"vmess/{'tls' if tls else 'plain'}/{cipher}/padding-{str(padding).lower()}/{name}-outbound-to-go-inbound"
-                            config = frontend_configuration(port, endpoint, user, cipher, padding, geo, tls=tls)
+                            config = frontend_configuration(port, bridge.port, user, cipher, padding, geo, tls=tls)
                             with Candidate(name, binary, port, config):
                                 common_cases(checks, policies, label, name, port, cipher, origin, banner, half, web, echo, second)
 
@@ -226,7 +227,7 @@ def run_suite(checks: Checks, policies: Checks, binaries: dict[str, Path], go: P
                 for name, binary in binaries.items():
                     label = f"vmess/{'tls' if tls else 'plain'}/{name}"
                     port = free_port()
-                    config = frontend_configuration(port, endpoint, mapped, "aes-128-gcm", False, geo, tls=tls)
+                    config = frontend_configuration(port, bridge.port, mapped, "aes-128-gcm", False, geo, tls=tls)
                     with Candidate(name, binary, port, config):
                         checks.case(f"{label}/uuid-v5-mapped-text-tcp", lambda: tcp_exchange(port, origin))
                         checks.case(f"{label}/uuid-v5-mapped-text-udp", lambda: udp.ordinary_exchange(port, echo, False, "127.0.0.1", b"mapped-udp"))
@@ -237,7 +238,7 @@ def run_suite(checks: Checks, policies: Checks, binaries: dict[str, Path], go: P
                         if result is not None:
                             target_policies[name] = result
 
-                    wrong = frontend_configuration(port, endpoint, str(uuid.uuid4()), "aes-128-gcm", False, geo, tls=tls, recovery=True)
+                    wrong = frontend_configuration(port, bridge.port, str(uuid.uuid4()), "aes-128-gcm", False, geo, tls=tls, recovery=True)
                     with Candidate(name, binary, port, wrong):
                         result = checks.case(f"{label}/wrong-uuid-tcp-no-direct-fallback", lambda: wrong_tcp_user(port, origin))
                         if result is not None:
@@ -252,7 +253,7 @@ def run_suite(checks: Checks, policies: Checks, binaries: dict[str, Path], go: P
 
                     if name == "rust":
                         for suffix, extra in [("legacy-alterId", {"alterId": 1}), ("unknown-option", {"fixture-unknown-option": True})]:
-                            config = frontend_configuration(port, endpoint, user, "aes-128-gcm", False, geo, tls=tls, extra=extra, recovery=True)
+                            config = frontend_configuration(port, bridge.port, user, "aes-128-gcm", False, geo, tls=tls, extra=extra, recovery=True)
                             with Candidate(name, binary, port, config):
                                 policies.case(f"rust-policy/{label}/{suffix}/tcp-isolation", lambda: wrong_tcp_user(port, origin))
                                 policies.case(f"rust-policy/{label}/{suffix}/udp-fail-closed-and-recovery", lambda: rust_udp_policy(port, echo))
@@ -273,7 +274,7 @@ def main() -> int:
     if args.rust_binary is not None:
         binaries["rust"] = args.rust_binary
     checks, policies = Checks(), Checks()
-    emit("SCOPE", backend="fixed Go native VMess inbound", rust_vmess_inbound_tested=False,
+    emit("SCOPE", backend="fixed Go native VMess inbound", loopback_tcp_source_reserved=True, rust_vmess_inbound_tested=False,
          go_only=args.go_only, ciphers=CIPHERS, transports=["tcp", "tls"], websocket_tested=False,
          authenticated_length_tested=False, common_checks="strict wire behavior", rust_policy_checks="separate fail-closed/target/recovery behavior")
     try:

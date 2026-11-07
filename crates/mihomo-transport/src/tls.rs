@@ -1,6 +1,7 @@
 //! Shared Rustls configuration and owned TLS streams for proxy endpoints.
 //!
-//! TLS 1.2/1.3 use ring, with no session cache, early data or ALPN. The 16 KiB
+//! TLS 1.2/1.3 use ring, with no session cache or early data. Ordinary profiles
+//! omit ALPN; the HTTP/1 profile offers only http/1.1 for WebSocket. The 16 KiB
 //! writer limit bounds pending application writes, not total TLS memory: rustls
 //! independently limits handshake reassembly/certificate messages to 64 KiB and
 //! TLS records to their protocol limits. No task, thread or queue is spawned.
@@ -20,12 +21,15 @@ const WRITE_BUFFER_LIMIT: usize = 16 * 1024;
 
 pub use crate::proxy_stream::ProxyStream;
 
-/// Two shared immutable configurations: ordinary verification, and explicit
+/// Shared immutable configurations: ordinary verification, and explicit
 /// chain/name/expiry bypass which still verifies the peer's handshake signature.
+/// Each policy has ordinary and HTTP/1 ALPN profiles sharing its verifier.
 #[derive(Clone)]
 pub struct TlsClient {
     verified: Arc<ClientConfig>,
     insecure: Arc<ClientConfig>,
+    http1_verified: Arc<ClientConfig>,
+    http1_insecure: Arc<ClientConfig>,
 }
 
 impl fmt::Debug for TlsClient {
@@ -69,9 +73,16 @@ impl TlsClient {
             config.cert_decompressors.clear();
             config.cert_compressors.clear();
         }
+        let mut http1_verified = verified.clone();
+        let mut http1_insecure = insecure.clone();
+        for config in [&mut http1_verified, &mut http1_insecure] {
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
         Ok(Self {
             verified: Arc::new(verified),
             insecure: Arc::new(insecure),
+            http1_verified: Arc::new(http1_verified),
+            http1_insecure: Arc::new(http1_insecure),
         })
     }
 
@@ -83,14 +94,38 @@ impl TlsClient {
         server_name: &str,
         skip_verify: bool,
     ) -> io::Result<ProxyStream> {
+        let config = if skip_verify {
+            &self.insecure
+        } else {
+            &self.verified
+        };
+        Self::connect_with_config(stream, server_name, config.clone()).await
+    }
+
+    /// Use HTTP/1 ALPN for an HTTP/1 Upgrade over an already connected socket.
+    /// Certificate policy and write limits match ordinary proxy TLS.
+    pub async fn connect_http1(
+        &self,
+        stream: TcpStream,
+        server_name: &str,
+        skip_verify: bool,
+    ) -> io::Result<ProxyStream> {
+        let config = if skip_verify {
+            &self.http1_insecure
+        } else {
+            &self.http1_verified
+        };
+        Self::connect_with_config(stream, server_name, config.clone()).await
+    }
+
+    async fn connect_with_config(
+        stream: TcpStream,
+        server_name: &str,
+        config: Arc<ClientConfig>,
+    ) -> io::Result<ProxyStream> {
         let name = ServerName::try_from(server_name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?
             .to_owned();
-        let config = if skip_verify {
-            self.insecure.clone()
-        } else {
-            self.verified.clone()
-        };
         let stream = TlsConnector::from(config)
             .connect_with(name, stream, |connection| {
                 connection.set_buffer_limit(Some(WRITE_BUFFER_LIMIT));

@@ -135,7 +135,7 @@ fn log_filter(level: Option<&str>) -> tracing_subscriber::EnvFilter {
     // Errors return through bounded application owners; wire traffic must not
     // amplify logs or bypass these boundaries, even at debug level.
     tracing_subscriber::EnvFilter::new(format!(
-        "{level},hickory_proto=off,hickory_net=off,hickory_resolver=off,shadowsocks=off,shadowsocks_crypto=off"
+        "{level},hickory_proto=off,hickory_net=off,hickory_resolver=off,shadowsocks=off,shadowsocks_crypto=off,tungstenite=off"
     ))
 }
 
@@ -184,6 +184,7 @@ mod tests {
                 tracing::trace!(target: "shadowsocks::relay::tcprelay::aead", "ss-wire-packet");
                 tracing::debug!(target: "shadowsocks::security::replay", "ss-wire-packet");
                 tracing::warn!(target: "shadowsocks_crypto", "ss-wire-packet");
+                tracing::warn!(target: "tungstenite::protocol::frame", "ws-wire-packet");
             });
             let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
             assert_eq!(text.contains("application-info"), info);
@@ -191,6 +192,7 @@ mod tests {
             assert_eq!(text.contains("application-error"), error);
             assert!(!text.contains("dns-wire-packet"));
             assert!(!text.contains("ss-wire-packet"));
+            assert!(!text.contains("ws-wire-packet"));
         }
     }
 }

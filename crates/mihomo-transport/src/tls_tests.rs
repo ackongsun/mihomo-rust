@@ -102,6 +102,7 @@ impl ResolvesServerCert for MismatchedKey {
 struct Metadata {
     server_name: Option<String>,
     version: ProtocolVersion,
+    alpn: Option<Vec<u8>>,
 }
 
 struct Server {
@@ -122,6 +123,7 @@ impl Server {
             let _ = sent.send(Metadata {
                 server_name: state.server_name().map(str::to_owned),
                 version: state.protocol_version().unwrap(),
+                alpn: state.alpn_protocol().map(<[u8]>::to_vec),
             });
             let mut body = Vec::new();
             (&mut stream).take(131073).read_to_end(&mut body).await?;
@@ -156,6 +158,46 @@ impl Drop for Server {
         if let Some(task) = &self.task {
             task.abort();
         }
+    }
+}
+
+#[tokio::test]
+async fn http1_tls_profile_negotiates_http1_without_changing_ordinary_tls() {
+    let material = Material::new(&["proxy.test"], false);
+    let client = TlsClient::from_roots(material.roots()).unwrap();
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        for skip in [false, true] {
+            let mut config = material.server(version, false);
+            Arc::get_mut(&mut config).unwrap().alpn_protocols =
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            let mut server = Server::start(config).await;
+            let socket = TcpStream::connect(server.address).await.unwrap();
+            let mut stream = client
+                .connect_http1(socket, "proxy.test", skip)
+                .await
+                .unwrap();
+            assert_eq!(
+                server.metadata().await.alpn.as_deref(),
+                Some(b"http/1.1".as_slice())
+            );
+            stream.write_all(b"http1-proxy-data").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut echoed = Vec::new();
+            stream.read_to_end(&mut echoed).await.unwrap();
+            assert_eq!(echoed, b"http1-proxy-data");
+            server.finish().await.unwrap();
+        }
+    }
+    assert!(client.verified.alpn_protocols.is_empty());
+    assert!(client.insecure.alpn_protocols.is_empty());
+    for config in [&client.http1_verified, &client.http1_insecure] {
+        assert_eq!(config.alpn_protocols, [b"http/1.1".to_vec()]);
+        assert!(!config.enable_early_data);
+        assert!(config.cert_decompressors.is_empty());
+        assert!(config.cert_compressors.is_empty());
+        assert!(config.reality_callback.is_none());
+        assert!(config.client_hello_callback.is_none());
+        assert_eq!(Arc::strong_count(config), 1);
     }
 }
 

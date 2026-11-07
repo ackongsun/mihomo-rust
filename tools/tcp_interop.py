@@ -30,6 +30,8 @@ import threading
 import time
 from typing import Callable
 
+from go_loopback import _reserve_udp
+
 
 SOCKET_TIMEOUT = 12.0
 START_TIMEOUT = 15.0
@@ -38,6 +40,7 @@ MAX_PAYLOAD = 65536
 AUTH_USER = "interop"
 AUTH_PASS = "synthetic-password"
 SOCKS4_USER = "userid"
+PORT_ALLOCATION_ATTEMPTS = 32
 
 
 def require(condition: bool, message: str) -> None:
@@ -230,9 +233,23 @@ class EchoEndpoint:
 
 
 def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        return reservation.getsockname()[1]
+    # Go mixed listeners also bind UDP. Keep TCP held while probing both UDP
+    # families, then release every reservation before the caller starts its
+    # listener. This remains a probe, not an atomic cross-process allocation.
+    for _ in range(PORT_ALLOCATION_ATTEMPTS):
+        udp_reservations = []
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp_reservation:
+                tcp_reservation.bind(("127.0.0.1", 0))
+                port = tcp_reservation.getsockname()[1]
+                udp_reservations = _reserve_udp(port)
+                return port
+        except OSError:
+            continue
+        finally:
+            for reservation in udp_reservations:
+                reservation.close()
+    raise AssertionError("no TCP and IPv4/IPv6 UDP port available after 32 attempts")
 
 
 def configuration(

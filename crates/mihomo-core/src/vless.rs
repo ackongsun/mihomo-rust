@@ -9,7 +9,7 @@ use mihomo_config::ProxyNode;
 use mihomo_outbound::{Kind, RouteId, TunnelStream, FIRST_ADAPTER_ROUTE};
 use mihomo_protocol::valid_endpoint_host;
 use mihomo_reality::{RealityConfig, RealityStream};
-use mihomo_transport::{connect_destination, valid_tls_server_name, ProxyStream};
+use mihomo_transport::{connect_destination, valid_tls_server_name, ProxyStream, WebSocketConfig};
 use mihomo_vless::{VisionStream, VisionTransport, VlessConfig, VlessDatagram, VlessStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -17,6 +17,7 @@ use crate::{ProxySettings, RuntimeSnapshot, TcpAdapter, TlsSettings};
 
 pub(super) struct VlessSettings {
     pub(super) endpoint: ProxySettings,
+    websocket: Option<WebSocketConfig>,
     config: VlessConfig,
     reality: Option<RealityConfig>,
     pub(super) udp: bool,
@@ -159,7 +160,9 @@ impl RuntimeSnapshot {
             let authenticated = mihomo_reality::connect(socket, reality).await?;
             Ok((VlessEndpoint::Reality(Box::new(authenticated)), local, peer))
         } else {
-            let stream = self.connect_proxy(&settings.endpoint).await?;
+            let stream = self
+                .connect_ws_proxy(&settings.endpoint, settings.websocket.as_ref())
+                .await?;
             let local = stream.local_addr()?;
             let peer = stream.peer_addr()?;
             Ok((VlessEndpoint::Ordinary(stream), local, peer))
@@ -237,6 +240,7 @@ pub(super) fn compile_vless(node: &ProxyNode) -> TcpAdapter {
             | "packet-encoding" => value.as_str().is_none(),
             "udp" | "skip-cert-verify" | "packet-addr" | "xudp" => value.as_bool().is_none(),
             "reality-opts" => !value.is_mapping(),
+            "ws-opts" => !value.is_mapping(),
             "certificate" | "private-key" | "fingerprint" => {
                 value.as_str().is_none_or(|value| !value.is_empty())
             }
@@ -246,7 +250,7 @@ pub(super) fn compile_vless(node: &ProxyNode) -> TcpAdapter {
         return unsupported("VLESS proxy has unsupported options");
     }
     let text = |key| node.extra.get(key).and_then(|value| value.as_str());
-    if text("network").is_some_and(|value| !matches!(value, "" | "tcp")) {
+    if text("network").is_some_and(|value| !matches!(value, "" | "tcp" | "ws")) {
         return unsupported("VLESS transport is not yet supported");
     }
     if text("encryption").is_some_and(|value| !matches!(value, "" | "none")) {
@@ -271,6 +275,13 @@ pub(super) fn compile_vless(node: &ProxyNode) -> TcpAdapter {
     let Some(port) = node.port.filter(|port| *port != 0) else {
         return unsupported("VLESS proxy port is invalid");
     };
+    let websocket = match crate::vmess::compile_websocket(node, host, port) {
+        Ok(websocket) => websocket,
+        Err(reason) => return unsupported(reason),
+    };
+    if websocket.is_some() && node.extra.contains_key("reality-opts") {
+        return unsupported("Reality over WebSocket is not supported");
+    }
     let Some(uuid) = text("uuid") else {
         return unsupported("VLESS UUID is missing");
     };
@@ -279,6 +290,11 @@ pub(super) fn compile_vless(node: &ProxyNode) -> TcpAdapter {
     };
     let server_name = text("servername")
         .filter(|value| !value.is_empty())
+        .or_else(|| {
+            websocket
+                .as_ref()
+                .and_then(|_| crate::vmess::ws_host_override(node))
+        })
         .unwrap_or(host);
     let reality = if let Some(options) = node
         .extra
@@ -349,6 +365,7 @@ pub(super) fn compile_vless(node: &ProxyNode) -> TcpAdapter {
         },
         config,
         reality,
+        websocket,
         udp: node.extra.get("udp").and_then(|value| value.as_bool()) == Some(true),
     })
 }

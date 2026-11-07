@@ -52,9 +52,9 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## 常规 TLS 传输选型（2026-11-07）
 
-- 锁定版本为 rustls 0.23.46、tokio-rustls 0.26.6、native-certs 0.8.5、webpki-roots 1.0.11、ring 0.17.14（以 Cargo.lock 为准）。使用 `rustls 0.23`（仅 ring/std/tls12）与 `tokio-rustls 0.26`（仅 ring/tls12），不启用默认 aws-lc、PQ、日志或第二运行时；Reality 阶段统一启用 Brotli 解压，但常规 TLS 显式不发送 certificate compression offer；显式 crypto provider，TLS 1.2/1.3，ALPN 为空，禁用 early data 与客户端会话缓存，对齐这两个 Go adapter 的默认协议面。`ring` 含 C/汇编，musl/OpenWrt 仍需要相应交叉工具链，不能以主机构建代替目标验收。
+- 锁定版本为 rustls 0.23.46、tokio-rustls 0.26.6、native-certs 0.8.5、webpki-roots 1.0.11、ring 0.17.14（以 Cargo.lock 为准）。使用 `rustls 0.23`（仅 ring/std/tls12）与 `tokio-rustls 0.26`（仅 ring/tls12），不启用默认 aws-lc、PQ、日志或第二运行时；Reality 阶段统一启用 Brotli 解压，但常规 TLS 显式不发送 certificate compression offer；显式 crypto provider，TLS 1.2/1.3，普通 profile 的 ALPN 为空（WSS 专用 HTTP/1 profile 见下文），禁用 early data 与客户端会话缓存，对齐这两个 Go adapter 的默认协议面。`ring` 含 C/汇编，musl/OpenWrt 仍需要相应交叉工具链，不能以主机构建代替目标验收。
 - 默认 roots 为 `rustls-native-certs 0.8` 导入的系统信任加 `webpki-roots 1` 内置根，近似 Go 的系统池加内嵌 CA，但根集合及平台策略不完全相同。正常启动只加载一次；纯 `-t` 不读系统资源，全部 TLS 节点都 skip-verify 时也不加载 native roots。native loader 或导入失败按固定原因向启动方传播，不静默丢弃系统自定义根；这比 Go 出错后回退内嵌 CA 更严格。
-- 两份共享 `Arc<ClientConfig>` 承接 verified/skip-verify，避免逐节点克隆 roots 或逐连接读取系统证书。skip-verify 仅放过链/名称/有效期检查，握手签名仍经 ring 支持算法验证。SNI 使用 HTTP sni 覆盖或 server 默认值；SOCKS5 固定 server，IP 不发送 SNI。mTLS certificate/private-key 与特殊证书链 fingerprint pin 尚不实现，启用时继续隔离。
+- 普通传输两份共享 `Arc<ClientConfig>` 承接 verified/skip-verify；WSS 阶段再加两份 HTTP/1 ALPN profile，verifier/roots 共享，避免逐节点克隆 roots 或逐连接读取系统证书。skip-verify 仅放过链/名称/有效期检查，握手签名仍经 ring 支持算法验证。SNI 使用 HTTP sni 覆盖或 server 默认值；SOCKS5 固定 server，IP 不发送 SNI。mTLS certificate/private-key 与特殊证书链 fingerprint pin 尚不实现，启用时继续隔离。
 - `ProxyStream` 在 transport 层统一 plain/TLS 的异步读写和 socket 地址，TLS 变体装箱，plain 不额外堆分配。outbound 的三个现有握手接收该 stream，保留精确读写和 HTTP 预读回放；core 的 TCP 和 SOCKS5 UDP 控制通道共用连接建立路径，原有 10 秒总建立期限、取消和半关闭仍由连接 owner 承接，无额外 watcher。
 - TLS 建立前设置 16 KiB 发送缓冲限制；这只是 rustls writer 缓冲上限，不能称为 TLS 总内存。rustls 另有 64 KiB 握手消息上限及记录/解密缓冲边界；最终 RSS 与握手峰值仍需设备测量。系统 roots 信任内容属于启动资源，不随不可信流量增长。
 - 运行时依赖许可为 MIT/Apache-2.0/ISC，根证书数据为 CDLA-Permissive-2.0，兼容项目分发要求；测试用 `rcgen 0.14`（ring/pem，MIT/Apache-2.0）临时生成 CA/证书，不提交真实凭据或私钥。Go 互通只使用 loopback TLS bridge 与临时证书，不修改系统信任。
@@ -78,6 +78,23 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - Reality 每连接生成真实临时密钥，通过 X25519/HKDF/AES-GCM 绑定最终 ClientHello；验证临时 Ed25519 证书 HMAC、真实 CertificateVerify 和 rustls Finished。不会将普通 PKI 成功作为 Reality 成功，不输出认证数据。支持固定 Chrome120 与 Firefox120；chrome/firefox 别名对应这两个版本，Firefox 的 P256 第二 keyshare 保留真实私钥。未实现 Chrome133/PQ、HRR、真实 ECH、会话恢复，不能宣称当前浏览器 Auto 指纹。
 - Reality 从握手起按完整 TLS 记录精确读取，记录上限 16 KiB+256、握手累计 64 KiB、输出 64 KiB、单次明文写入 16 KiB。Vision 独立交接两个方向：读取先排空解密尾部与已读原始字节，写入先刷新 TLS；原始关闭发送 TCP FIN，不追加 TLS close_notify。普通 TLS+Vision 未接入相应 transport 时隔离。
 - 通用 `ProxyStream::with_codec` 只擦除 AsyncRead/AsyncWrite 与地址元数据，不创建协议与 transport 的循环依赖。VMess UDP 的认证目标固定在请求头，缓存键必须含 route+target；VLESS XUDP 可在 route 内多目标。它们与既有 SOCKS5/SS 共用四槽 LRU、64 项授权来源表和 60 秒空闲限制，认证/流帧失败丢弃通道，绝不降为 DIRECT。每个 XUDP 槽另有 2×65811 字节固定 codec 缓冲；Vision 另有 8192 字节待发、16384 字节 inspector 和 21 字节读头；Reality 外层有 16645 字节记录及 65536 字节输出缓冲，另加 rustls 内部状态。VMess 另有各不超过 65535/65537 字节的读/写帧缓冲；这些都是代码容量，不能视为 RSS 实测。原有 448 KiB/关联估算仅适用于旧 SOCKS5/SS 数据路径，不是新增协议的总内存预算。
+
+## WebSocket 字节流选型（2026-11-08）
+
+- 复用 `tungstenite 0.30` 的公开 FrameHeader 编解码、opcode/close code 与握手 accept-key 原语；只启用 handshake，不启用 TLS、URL resolver 或第二运行时。0.30 的 MSRV 1.85 满足 workspace 1.88；rand/getrandom 版本可复用已有锁依赖。查询 `?ed=` 的规范化只用小型 form_urlencoded，不为该功能引入另一个完整 URL 栈。
+- 比较 tokio-tungstenite 0.28、tungstenite 0.30、fastwebsockets 0.10 与 soketto 0.8.1 源码：前者按完整 message 组装；fastwebsockets 在头解析后按声明 payload reserve 并读整 frame，局部 header 状态不能直接用于反复取消的收包 future；soketto receive 同样按完整 frame 扩容并跨分片组装 message，内部流式方法不公开。这些高层 API 不能直接满足代理流的内存与取消契约。因此仅在 `mihomo-transport::websocket` 中补流式 payload/control 状态机，不自行实现加密或重复建立 Tokio/TLS/DNS。
+- WS 包装 caller-owned IO，HTTP Upgrade 与帧进度由该对象持有，无后台任务。请求与响应分别限定 8 KiB/64 字段，始终验证状态、Upgrade/Connection 与 Sec-WebSocket-Accept，不仿照固定 Go 非 DEBUG 构建跳过 accept 校验。响应过读字节先重放；拒绝未请求的压缩扩展，错误不包含请求路径、认证头或用户字段。新增 tungstenite 日志关闭规则，诊断仍由应用边界消费。
+- 每 WS 流的发送数据缓冲固定 16384+14 字节，握手过读前缀容量不超过 8192 字节，控制 payload 为固定 125 字节槽，另有 header、UTF-8、双 waker 等有限状态；不包括 TLS/上层 codec 的独立预算。数据面按输入 frame 的剩余字节流式交付，巨帧不按声明长度分配或等待整 message；fragment、text UTF-8 与控制帧分别维护有限状态。写侧分有限 binary frame、使用随机 client mask，并保留部分写入进度；Ping/Pong/Close 用有限控制空间。读侧控制回复不能把应用读永久绑在写背压上，不覆盖另一方向等待者的唤醒。
+- Early data 为首个协议写入在 Upgrade 路径/指定 header 中的 base64url 数据，不是 TLS 0-RTT。握手由首次读/写/flush 驱动，future 和已接受数据由流拥有，取消后不会错误确认新的输入。按实际 HTTP 头空间限制首个 early prefix，其余走普通 binary frames；VMess/VLESS 请求仍由各协议 crate 产生，不感知 WS 细节。
+- WSS 单独提供只声明 http/1.1 的验证/skip-verify 两份共享 ClientConfig，与普通无 ALPN 的两份配置分离，复用 verifier/roots。服务器身份优先 servername、WS Host、endpoint；HTTP Host 独立于实际拨号地址，所有服务器 DNS 与 TLS 仍经过快照已有入口。普通 TLS 的会话/压缩/写缓冲策略保留。
+- WebSocket Close 不是 TCP write-half-close：输出 shutdown 先 flush 全部 binary，再调用底层 TCP/TLS 的写关闭，读取仍可收到尾回复；收到 peer Close 另做 RFC 控制应答。正常 FIN 不能在线上与合法半关闭区分，故不能用其要求立即 abort 尚未完成的上游握手；真正 owner 取消/服务退出按资源释放测试验收。
+
+## Go 本地互通设施与端口隔离（2026-11-08）
+
+- 固定 Go 的 loopback detector 仅按端口记录 DIRECT UDP socket，而 VMess/VLESS 的 UDP 元数据包含底层 TCP 源端口。同机 TCP/UDP 端口空间相互独立，偶合会让有效首包被误拒；这不是远端节点的正常拓扑。已用端口历史与强制 P/Q 对照闭环，不给 Rust 发送路径添加重试或延迟。
+- `tools/go_loopback.py` 以一个线程、最多 32 对连接、每方向 16 KiB 缓冲透明转发字节。连接 Go 前同时占用该 TCP 源端口的 wildcard UDP4 和可用的 UDP6/V6ONLY，生命周期随 TCP 对释放，已有占用最多 32 次本地重选；不重发协议请求，不修改 Go 二进制或关闭检测。Go close callback 先删除 detector 表项再关闭 UDP socket，所以成功占用同号 UDP 端口不会遇到残留表项窗口。
+- 工具的 `free_port` 同时探测 TCP/UDP4/UDP6，避免把 TCP 空闲而 UDP 已占用的端口交给 Go mixed listener。它仍是探测式分配，返回至 listener 启动存在一般 TOCTOU，完整端到端脚本顺序运行以减少相互争用。
+- UDP 客户端只交付该关联 BND 来源的数据。在原有总 deadline 内最多丢弃 16 个外来来源包，有限计数记录；错误来源不能伪装成合法回复，耗尽预算也不能假装已确认沉默。合法 BND 的 malformed 报文继续失败。设施自身分别受端口占用、半关闭、并发、reset、取消、来源过滤及预算测试保护。
 
 ## HTTP 生态选型与兼容边界（2026-11-07）
 

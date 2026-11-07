@@ -48,6 +48,7 @@ MAX_DATAGRAM = 65535
 UDP_TIMEOUT = 2.0
 SILENCE_TIMEOUT = 0.25
 ASSOCIATION_BUDGET = 32
+RELAY_SOURCE_DROP_BUDGET = 16
 
 
 def datagram(host: str, port: int, payload: bytes) -> bytes:
@@ -136,6 +137,8 @@ class Association:
         self.socket: socket.socket | None = None
         self.endpoint: tuple[str, int] | None = None
         self.accepted = False
+        self.unexpected_relay_packets = 0
+        self.last_unexpected_relay: tuple[str, int] | None = None
 
     def __enter__(self) -> Association:
         try:
@@ -187,18 +190,52 @@ class Association:
     def receive(self, source: socket.socket | None = None, *, silence: bool = False) -> tuple[str, int, bytes] | None:
         source = self.socket if source is None else source
         require(source is not None, "association has no client UDP socket")
+        require(self.endpoint is not None, "association has no expected relay endpoint")
         previous = source.gettimeout()
-        source.settimeout(SILENCE_TIMEOUT if silence else UDP_TIMEOUT)
+        deadline = time.monotonic() + (SILENCE_TIMEOUT if silence else UDP_TIMEOUT)
+        dropped = 0
+        accepted_source = False
         try:
-            frame, sender = source.recvfrom(MAX_DATAGRAM)
-        except (socket.timeout, ConnectionRefusedError):
-            if silence:
-                return None
-            raise
+            while True:
+                remaining = deadline - time.monotonic()
+                try:
+                    if remaining <= 0:
+                        raise socket.timeout("UDP receive deadline expired")
+                    source.settimeout(remaining)
+                    frame, sender = source.recvfrom(MAX_DATAGRAM)
+                except socket.timeout as error:
+                    if silence:
+                        return None
+                    raise socket.timeout(
+                        f"UDP relay receive timed out: expected={self.endpoint}, "
+                        f"ignored_packets={dropped}, last_unexpected={self.last_unexpected_relay}"
+                    ) from error
+                except ConnectionRefusedError:
+                    if silence:
+                        return None
+                    raise
+                if sender == self.endpoint:
+                    accepted_source = True
+                    return parse_datagram(frame)
+                # A reused client port may receive a delayed old-association
+                # reply. Like a SOCKS client, accept only this association's
+                # BND source; never parse or deliver an unrelated datagram.
+                dropped += 1
+                self.unexpected_relay_packets += 1
+                self.last_unexpected_relay = sender
+                if dropped >= RELAY_SOURCE_DROP_BUDGET:
+                    if silence:
+                        raise AssertionError("UDP relay source-drop budget exhausted before silence could be established")
+                    raise socket.timeout(
+                        f"UDP relay source-drop budget exhausted: actual={sender}, "
+                        f"expected={self.endpoint}, ignored_packets={dropped}"
+                    )
         finally:
             source.settimeout(previous)
-        require(sender == self.endpoint, "reply came from an unexpected relay endpoint")
-        return parse_datagram(frame)
+            if dropped:
+                emit("FIXTURE_SOURCE_FILTER", actual=self.last_unexpected_relay,
+                     expected=self.endpoint, client=source.getsockname(),
+                     ignored_packets=dropped, accepted_relay_source=accepted_source)
 
     def exchange(self, echo: EchoEndpoint, payload: bytes, *, host: str = "127.0.0.1") -> bytes:
         self.send(datagram(host, echo.port, payload))

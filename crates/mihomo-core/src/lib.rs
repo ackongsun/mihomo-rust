@@ -248,8 +248,21 @@ impl RuntimeSnapshot {
     }
 
     async fn connect_proxy(&self, settings: &ProxySettings) -> io::Result<ProxyStream> {
+        self.connect_proxy_with_http1(settings, false).await
+    }
+
+    async fn connect_proxy_with_http1(
+        &self,
+        settings: &ProxySettings,
+        http1: bool,
+    ) -> io::Result<ProxyStream> {
         let stream = connect_destination(self.resolver()?, &settings.server, settings.port).await?;
         match &settings.tls {
+            Some(tls) if http1 => {
+                self.tls_client()?
+                    .connect_http1(stream, &tls.server_name, tls.skip_cert_verify)
+                    .await
+            }
             Some(tls) => {
                 self.tls_client()?
                     .connect(stream, &tls.server_name, tls.skip_cert_verify)

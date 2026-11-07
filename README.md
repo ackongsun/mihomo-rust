@@ -37,7 +37,7 @@ mihomo-rust/
 │   ├── mihomo-vmess/          # VMess AEAD、固定目标 UDP 隧道
 │   ├── mihomo-vless/          # VLESS、Vision、有界多目标 XUDP
 │   ├── mihomo-reality/        # Reality 认证、固定浏览器指纹、TLS/raw 交接
-│   ├── mihomo-transport/      # Tokio 拨号、有界监听、泛型双向中继
+│   ├── mihomo-transport/      # Tokio 拨号、有界监听、中继与 WS 字节流
 │   ├── mihomo-core/           # 规则/组/出站的统一运行时快照
 │   └── mihomo/                # 进程入口和 TCP/UDP 服务编排
 ├── tools/                     # 合成配置、本地 Go/Rust 互通验收
@@ -69,9 +69,18 @@ python3 tools/tls_interop.py --rust-binary target/release/mihomo --go-binary <go
 python3 tools/ss_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 python3 tools/vmess_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 python3 tools/reality_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
+python3 tools/ws_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 ```
 
 脚本将严格功能用例与已知应答差异分别报告，差异不计为通过；进程关闭超时或需要强杀会使验收失败。Go 基线提交和验证范围见 `COMPATIBILITY.md`。
+
+VMess、Reality 与 WS 工具通过透明 TCP 夹具连接原生 Go 后端，为 Go-facing TCP 源端口临时保留同号 UDP 端口，隔离固定 Go 在同机测试中的跨协议端口误判。夹具不解析或改写协议字节，不终止 TLS，也不关闭 Go 防护。WS 自定义 header/path early-data 的归一化夹具另外标注，不当作 Go 原生入站能力。
+
+测试设施自身可用标准库验证：
+
+```bash
+python3 -W error -m unittest discover -s tools -p 'test_*.py'
+```
 
 ### 运行
 
@@ -103,9 +112,9 @@ HTTP/SOCKS5 节点可设置 `tls: true`，支持 TLS 1.2/1.3 和 SOCKS5 UDP 的 
 
 Shadowsocks 节点使用 `type: ss`、`cipher`、非空 `password` 与服务器地址/端口，支持 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 的 TCP 和显式 `udp: true`。TCP 保留远端域名，UDP 目标由共享 DNS 解析；无密码确认应答，错误密码在读响应时失败。UDP 与 SOCKS5 共用每关联 4 条通道预算，无额外 TCP 控制连接，坏包静默丢弃。每快照懒建并共享约 90 KiB 的有限盐重放过滤器。AEAD2022、其他 cipher、插件、UOT、smux 及额外协议选项仍隔离；本批未开放 SS 入站。
 
-VMess 节点使用 `type: vmess`、`uuid`，支持 TCP 和 `tls: true`，TLS 可配 `servername`、`skip-cert-verify`。仅支持 AEAD 请求头和 `alterId: 0`，`cipher` 可选 `auto`（默认）、`aes-128-gcm`、`chacha20-poly1305`、`none`、`zero`，可配 `global-padding`；显式 `udp: true` 开放固定目标 UDP 隧道。每个目标占用一个共享 UDP 缓存槽，不复用到其他目标；`none`/`zero` 空 UDP 明确拒绝；AEAD 空包可送达目标，但固定 Go 回程不返回空包，相关送达/恢复行为单独验收。WebSocket/H2/gRPC、旧 alterId 与 authenticated-length 尚未接入，相关节点隔离。
+VMess 节点使用 `type: vmess`、`uuid`，支持 TCP 和 `tls: true`，TLS 可配 `servername`、`skip-cert-verify`。仅支持 AEAD 请求头和 `alterId: 0`，`cipher` 可选 `auto`（默认）、`aes-128-gcm`、`chacha20-poly1305`、`none`、`zero`，可配 `global-padding`；显式 `udp: true` 开放固定目标 UDP 隧道。每个目标占用一个共享 UDP 缓存槽，不复用到其他目标；`none`/`zero` 空 UDP 明确拒绝；AEAD 空包可送达目标，但固定 Go 回程不返回空包，相关送达/恢复行为单独验收。H2/gRPC、旧 alterId 与 authenticated-length 尚未接入，相关节点隔离。
 
-VLESS 支持普通 TCP、无 flow 的常规 TLS，以及 Reality 的无 flow/`xtls-rprx-vision` 两种模式。Reality 必须 `tls: true`，通过 `reality-opts.public-key`、`short-id` 和 `servername` 认证；`client-fingerprint` 支持 `chrome`/`chrome120`（固定 Chrome120）及 `firefox`/`firefox120`。不代表当前 Chrome Auto/PQ 指纹。显式 `udp: true` 开放 Command3 XUDP，可在一个通道内访问多个目标。XUDP 空帧在 codec 中保留，固定 Go mux 服务端会丢弃空包，空包回显不计为互通通过。普通 TLS＋Vision、WebSocket/H2/gRPC、packetaddr、PQ 和其他指纹仍隔离；本批不提供 VMess/VLESS 入站。
+VLESS 支持普通 TCP、无 flow 的常规 TLS，以及 Reality 的无 flow/`xtls-rprx-vision` 两种模式。Reality 必须 `tls: true`，通过 `reality-opts.public-key`、`short-id` 和 `servername` 认证；`client-fingerprint` 支持 `chrome`/`chrome120`（固定 Chrome120）及 `firefox`/`firefox120`。不代表当前 Chrome Auto/PQ 指纹。显式 `udp: true` 开放 Command3 XUDP，可在一个通道内访问多个目标。XUDP 空帧在 codec 中保留，固定 Go mux 服务端会丢弃空包，空包回显不计为互通通过。普通 TLS＋Vision、H2/gRPC、packetaddr、PQ 和其他指纹仍隔离；本批不提供 VMess/VLESS 入站。
 
 ```yaml
 proxies:
@@ -125,6 +134,29 @@ proxies:
 ```
 
 上述配置是字段示例，须替换服务器、身份和认证字段。VMess/VLESS 与既有 SOCKS5/SS 共用每关联 4 条 UDP 通道限制及来源授权表；新增协议另有有限帧缓冲，不能将旧 UDP 缓冲估算视为总内存。认证、帧错误或超时丢弃通道，选中失败节点不会直连。
+
+VMess 和无 flow 的 VLESS 可设置 `network: ws`，与 `tls: true` 组合为 WSS；TCP 和显式开启的 UDP/XUDP 共用此传输。`ws-opts` 支持 `path`、`headers`、`max-early-data`、`early-data-header-name`；相对路径自动补 `/`。`?ed=N` 按 Go 覆盖 early-data 设置并使用 `Sec-WebSocket-Protocol`，该 query 字段不发送给服务端；自定义 early header 为空时把 early data 追加到路径。WSS 只声明 HTTP/1.1，SNI 优先 `servername`、非空 WS Host、服务器名，实际拨号仍使用 `server`。Reality/Vision＋WS、V2Ray HTTP Upgrade、WebSocket 压缩及其他不支持选项继续隔离。
+
+```yaml
+proxies:
+  - name: vmess-wss-example
+    type: vmess
+    server: proxy.example
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811 # 替换为服务端身份
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: tls.example
+    network: ws
+    udp: true
+    ws-opts:
+      path: /proxy?ed=2048
+      headers:
+        Host: virtual.example
+```
+
+握手请求/响应分别限 8 KiB、64 字段；early-data 只取 HTTP 头容量容纳的首段，剩余数据继续用普通帧发送。巨帧流式读取，不按声明长度分配完整消息；不支持的压缩扩展明确拒绝。保留半关闭后尾回复、Ping/Pong 和分片处理；服务停止或取消拥有者会回收握手与 socket。正常客户端 FIN 可以是合法半关闭，不会单凭它中断尚未完成的上游握手，建立阶段仍受 10 秒总期限限制。
 
 ## OpenWrt 交叉编译（规划）
 

@@ -34,10 +34,55 @@ fn compiles_vless_reality_vision_and_ordinary_streams_without_io() {
     }
 }
 
+#[test]
+fn vless_websocket_tcp_and_xudp_compile_and_tls_uses_host_fallback() {
+    for options in [
+        ", network: ws",
+        ", network: ws, udp: true, ws-opts: {path: /proxy, headers: {Host: cdn.example}}",
+        ", network: ws, tls: true, servername: sni.example, ws-opts: {headers: {Host: cdn.example}}",
+        ", network: ws, ws-opts: {path: '/proxy?ed=2048'}",
+        ", network: ws, ws-opts: {max-early-data: 256, early-data-header-name: Sec-WebSocket-Protocol}",
+    ] {
+        let state = state(options);
+        assert!(state.unsupported_proxies().is_empty(), "{options}");
+        let route = state.registry.resolve_name("proxy").unwrap();
+        assert_eq!(state.registry.describe(route).udp, options.contains("udp: true"));
+        assert!(state.resolver.get().is_none());
+        assert!(state.tls.get().is_none());
+    }
+    let state = state(", network: ws, tls: true, ws-opts: {headers: {Host: cdn.example}}");
+    let TcpAdapter::Vless(settings) = &state.adapters[0] else {
+        panic!("VLESS websocket settings");
+    };
+    assert_eq!(
+        settings.endpoint.tls.as_ref().unwrap().server_name,
+        "cdn.example"
+    );
+}
+
+#[tokio::test]
+async fn websocket_cannot_enable_reality_or_vision_raw_handoff() {
+    for options in [
+        ", network: ws, flow: xtls-rprx-vision".to_owned(),
+        ", network: ws, tls: true, flow: xtls-rprx-vision".into(),
+        format!(", network: ws, tls: true, servername: example.test, reality-opts: {{public-key: {KEY}}}"),
+        format!(", network: ws, tls: true, servername: example.test, flow: xtls-rprx-vision, reality-opts: {{public-key: {KEY}}}"),
+        ", network: ws, ws-opts: {v2ray-http-upgrade: true}".into(),
+        ", network: ws, ws-opts: {headers: {X-Fixture: false}}".into(),
+    ] {
+        let state = state(&options);
+        assert_eq!(state.unsupported_proxies().len(), 1, "{options}");
+        let flow = FlowMetadata::new(Network::Tcp, Destination::Domain("private.invalid".into()), 443);
+        assert_eq!(state.connect_tcp(&flow).await.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(state.resolver.get().is_none());
+        assert!(state.tls.get().is_none());
+    }
+}
+
 #[tokio::test]
 async fn unsupported_vless_options_remain_isolated_and_fail_before_dns() {
     for options in [
-        ", network: ws".to_string(),
+        ", network: http".to_string(),
         ", network: grpc".into(),
         ", network: 7".into(),
         ", flow: xtls-rprx-direct".into(),
