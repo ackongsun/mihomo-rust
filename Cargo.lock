@@ -18,6 +18,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -77,6 +83,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipnet"
+version = "2.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -128,6 +140,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mihomo-auth"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "subtle",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "mihomo-common"
 version = "0.1.0"
 dependencies = [
@@ -142,6 +163,19 @@ dependencies = [
  "serde_yaml",
  "thiserror 1.0.69",
 ]
+
+[[package]]
+name = "mihomo-rules"
+version = "0.1.0"
+dependencies = [
+ "ipnet",
+ "mihomo-common",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "mihomo-sniff"
+version = "0.1.0"
 
 [[package]]
 name = "mio"
@@ -295,6 +329,12 @@ name = "smallvec"
 version = "1.16.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
+
+[[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "symlink"

@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/mihomo-common",
     "crates/mihomo-config",
+    "crates/mihomo-rules",
+    "crates/mihomo-sniff",
+    "crates/mihomo-auth",
     "crates/mihomo",
 ]
 
@@ -17,6 +20,9 @@ serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 thiserror = "1"
 anyhow = "1"
+ipnet = "2"
+base64 = "0.22"
+subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -24,6 +30,9 @@ tracing-appender = "0.2"
 
 mihomo-common = { path = "crates/mihomo-common", version = "0.1.0" }
 mihomo-config = { path = "crates/mihomo-config", version = "0.1.0" }
+mihomo-rules = { path = "crates/mihomo-rules", version = "0.1.0" }
+mihomo-sniff = { path = "crates/mihomo-sniff", version = "0.1.0" }
+mihomo-auth = { path = "crates/mihomo-auth", version = "0.1.0" }
 
 [profile.release]
 lto = "thin"

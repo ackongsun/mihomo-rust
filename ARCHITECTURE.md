@@ -56,23 +56,23 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | ⬜ 规划 |
 | `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | ⬜ 规划 |
 | `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | ⬜ 规划 |
-| `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` | ⬜ 规划 |
+| `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` | 🟡 文本规则解析+首匹配 matcher 已实现+测试（GEOIP/GEOSITE/PROCESS/正则/sub-rules 待接入） |
 | `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | ⬜ 规划 |
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` | ⬜ 规划 |
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-provider` | ⬜ 规划 |
 | `controller` | REST/WebSocket 兼容 API | `mihomo-controller` | ⬜ 规划 |
 | `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | ⬜ 规划 |
-| `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mihomo-sniff` | ⬜ 规划 |
+| `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mihomo-sniff` | 🟡 TLS SNI + HTTP Host 已实现+测试（QUIC 待接入） |
 | `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geo` | ⬜ 规划 |
 | `storage`（bbolt） | Fake-IP/selected 持久化，Go cache.db 兼容 | `mihomo-storage` | ⬜ 规划 |
-| `auth` | inbound 认证 | `mihomo-auth` | ⬜ 规划 |
+| `auth` | inbound 认证 | `mihomo-auth` | 🟡 用户名/口令 + HTTP Basic（常数时间比较）已实现+测试 |
 | `health` | 健康探测策略/执行 | `mihomo-health` | ⬜ 规划 |
 | `profile` | 多配置 profile | `mihomo-profile` | ⬜ 规划 |
 | `runtime_telemetry` | 指标/遥测 | `mihomo-telemetry` | ⬜ 规划 |
 
 迁移顺序（对齐 cpp）：
 
-1. 配置模型、`FlowMetadata`、运行时快照与差分测试框架。**（进行中：common + config 子集已落地）**
+1. 配置模型、`FlowMetadata`、运行时快照与差分测试框架。**（进行中：common + config 子集已落地；rules 文本解析/matcher、sniff TLS+HTTP、auth 认证切片已并行落地）**
 2. OpenWrt 必需入口：mixed、redir、TPROXY、TUN，补齐 TCP/UDP 和认证。
 3. 常用出站：SOCKS5、HTTP、Shadowsocks、VMess、VLESS、Trojan，并建立协议互操作测试。
 4. provider 动态成员、自动组选择持久化、DNS/fake-ip、完整规则与 rule/provider。

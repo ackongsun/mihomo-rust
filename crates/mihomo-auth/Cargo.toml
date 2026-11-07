@@ -1,0 +1,11 @@
+[package]
+name = "mihomo-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+base64.workspace = true
+subtle.workspace = true

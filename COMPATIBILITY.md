@@ -17,18 +17,22 @@
 | app 入口 | `-d/-t` 参数、配置加载校验、tracing 初始化、SIGINT/SIGTERM 干净关闭 | 🟡 定向验证通过 | `-t` 手测三例（合法/redir-host/缺 server）；数据面未接线 |
 | 控制面 | REST/WebSocket 兼容 API | ⬜ 未实现 | 规划 `axum`/`hyper` |
 | inbound | mixed/HTTP/SOCKS/redir/TPROXY/TUN | ⬜ 未实现 | |
+| auth | inbound 用户名/口令 + HTTP Basic 认证（`subtle` 常数时间比较、匿名放行、未知用户假比较、非 UTF-8 拒绝） | ✅ 定向验证通过 | 21 项单测；尚未接入 listener |
 | outbound | DIRECT/REJECT 及全部代理协议 | ⬜ 未实现 | |
 | protocol | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | ⬜ 未实现 | |
-| rules / routing | 规则编译匹配、组解析、能力过滤 | ⬜ 未实现 | |
+| rules | 文本规则解析（MATCH/DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/IP-CIDR/IP-CIDR6/SRC-IP-CIDR，含 `no-resolve`）+ 首匹配 matcher | ✅ 定向验证通过 | 29 项单测；GEOIP/GEOSITE/PROCESS/正则/sub-rules 待接入 |
+| routing | 组解析、能力过滤、选路 | ⬜ 未实现 | |
 | dns | resolver/cache/fake-ip/DoH/DoT/DoQ | ⬜ 未实现 | |
 | provider | proxy/rule provider、健康检查、持久化 | ⬜ 未实现 | |
 | storage | Fake-IP/selected 持久化、Go cache.db 兼容 | ⬜ 未实现 | |
-| geo / sniff | GeoIP/GeoSite、域名嗅探 | ⬜ 未实现 | |
+| sniff | TLS ClientHello SNI + HTTP `Host` 域名嗅探（全边界检查、截断/垃圾输入不 panic） | ✅ 定向验证通过 | 32 项单测；QUIC 待接入 |
+| geo | GeoIP/GeoSite 加载与匹配 | ⬜ 未实现 | |
 | OpenWrt | musl 交叉构建、设备 RSS/吞吐/长稳验收 | ⬜ 未实现 | |
 
 ## 验证记录
 
 - **首批定向验证（2026-11-07，主机 `aarch64-apple-darwin`，Rust 1.92）**：`cargo build --workspace`、`cargo test --workspace`（24 项：common 11 + config 13）、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全部通过。`mihomo -t` 手测合法/redir-host/缺 server 三例，退出码与错误语义符合预期。
+- **第二批并行迁移定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：新增 `mihomo-rules`（29）、`mihomo-sniff`（32）、`mihomo-auth`（21）三个 crate，一次集中门禁 `./build.sh check`（`cargo fmt --all --check` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace`）全绿，workspace 合计 106 项单测通过。新增依赖 `ipnet`、`base64`、`subtle`（均为稳定生态）；sniff 的 TLS/HTTP 解析为手写、零外部依赖、全边界检查。
 - 尚未执行：全量 Release 交叉构建、sanitizer（unsafe/FFI 目前无）、任何 Go/Rust 差分或互通、OpenWrt 设备验收。
 
 ## 已知约束与后续
