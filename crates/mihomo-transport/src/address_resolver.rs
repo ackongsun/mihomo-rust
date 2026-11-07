@@ -15,9 +15,11 @@ use hickory_resolver::config::{
 };
 use hickory_resolver::net::NetError;
 use hickory_resolver::{Hosts, Resolver};
+use ipnet::Ipv4Net;
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore, TryAcquireError};
 use tokio::task::JoinSet;
 
+use crate::dns_exchange::DnsClient;
 use crate::dns_provider::DnsConnectionProvider;
 
 const MAXIMUM_LOOKUPS: usize = 16;
@@ -32,6 +34,7 @@ pub struct AddressResolver {
     budget: Arc<Semaphore>,
     resolver: Mutex<Option<Resolver<DnsConnectionProvider>>>,
     jobs: AsyncMutex<JoinSet<()>>,
+    forbidden_fake_ipv4: Option<Ipv4Net>,
 }
 
 impl fmt::Debug for AddressResolver {
@@ -75,10 +78,57 @@ impl AddressResolver {
         Self::from_parts(config, ResolverOpts::default(), Hosts::default())
     }
 
-    fn from_parts(
+    /// Use the service's separately selected proxy/bootstrap role without
+    /// synthesizing Fake-IP addresses or loading system DNS/hosts. Hickory
+    /// retains CNAME/AAAA semantics; each owned address job has its own CPU
+    /// admission and takes a shared network permit only for an actual exchange.
+    pub fn from_dns_client(client: Arc<DnsClient>) -> io::Result<Self> {
+        Self::from_dns_client_with_hosts(client, Arc::new(Hosts::default()), true)
+    }
+
+    /// Reuse the runtime's bounded, startup-loaded hosts table across roles.
+    /// Disable AAAA resolution when the DNS runtime's IPv6 option is false.
+    pub fn from_dns_client_with_hosts(
+        client: Arc<DnsClient>,
+        hosts: Arc<Hosts>,
+        ipv6: bool,
+    ) -> io::Result<Self> {
+        // This is one logical Hickory connection. The Raw provider handles the
+        // literal endpoints and never opens a socket to this marker address.
+        let config = ResolverConfig::from_parts(
+            None,
+            Vec::new(),
+            vec![NameServerConfig::udp(Ipv4Addr::LOCALHOST.into())],
+        );
+        Self::from_parts_with_provider(
+            config,
+            ResolverOpts::default(),
+            hosts,
+            DnsConnectionProvider::raw(client),
+            if ipv6 {
+                LookupIpStrategy::Ipv4thenIpv6
+            } else {
+                LookupIpStrategy::Ipv4Only
+            },
+        )
+    }
+
+    fn from_parts(config: ResolverConfig, options: ResolverOpts, hosts: Hosts) -> io::Result<Self> {
+        Self::from_parts_with_provider(
+            config,
+            options,
+            Arc::new(hosts),
+            DnsConnectionProvider::default(),
+            LookupIpStrategy::Ipv4thenIpv6,
+        )
+    }
+
+    fn from_parts_with_provider(
         config: ResolverConfig,
         mut options: ResolverOpts,
-        hosts: Hosts,
+        hosts: Arc<Hosts>,
+        provider: DnsConnectionProvider,
+        strategy: LookupIpStrategy,
     ) -> io::Result<Self> {
         if config.name_servers().is_empty() {
             return Err(io::Error::new(
@@ -108,12 +158,12 @@ impl AddressResolver {
         // This bounded stub uses ordinary UDP/TCP DNS. Keep EDNS disabled on
         // both system and explicit nameservers rather than inheriting defaults.
         options.edns0 = false;
-        options.ip_strategy = LookupIpStrategy::Ipv4thenIpv6;
+        options.ip_strategy = strategy;
         options.preserve_intermediates = false;
         // Load hosts explicitly above rather than using Hickory's built-in
         // best-effort loader, which intentionally suppresses file errors.
         options.use_hosts_file = ResolveHosts::Never;
-        let mut resolver = Resolver::builder_with_config(config, DnsConnectionProvider::default())
+        let mut resolver = Resolver::builder_with_config(config, provider)
             .with_options(options)
             .build()
             .map_err(|_| {
@@ -122,12 +172,20 @@ impl AddressResolver {
                     "cannot initialize DNS resolver",
                 )
             })?;
-        resolver.set_hosts(Arc::new(hosts));
+        resolver.set_hosts(hosts);
         Ok(Self {
             budget: Arc::new(Semaphore::new(MAXIMUM_LOOKUPS)),
             resolver: Mutex::new(Some(resolver)),
             jobs: AsyncMutex::new(JoinSet::new()),
+            forbidden_fake_ipv4: None,
         })
+    }
+
+    /// Keep real-address roles from resolving back into the runtime's Fake-IP
+    /// range. Configure before sharing the resolver; the native default has no
+    /// filter and retains its existing address representation.
+    pub fn forbid_fake_ipv4(&mut self, range: Ipv4Net) {
+        self.forbidden_fake_ipv4 = Some(range);
     }
 
     /// Resolve at most 64 addresses. A saturated budget fails immediately;
@@ -137,10 +195,14 @@ impl AddressResolver {
             return Err(closed());
         }
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(vec![ip]);
+            return allowed_address(ip, self.forbidden_fake_ipv4)
+                .map(|ip| vec![ip])
+                .ok_or_else(forbidden_answer);
         }
         if host.eq_ignore_ascii_case("localhost") {
-            return Ok(vec![Ipv4Addr::LOCALHOST.into()]);
+            return allowed_address(Ipv4Addr::LOCALHOST.into(), self.forbidden_fake_ipv4)
+                .map(|ip| vec![ip])
+                .ok_or_else(forbidden_answer);
         }
         if host.is_empty() || host.len() > 253 {
             return Err(io::Error::new(
@@ -175,6 +237,7 @@ impl AddressResolver {
                 .cloned()
                 .ok_or_else(closed)?;
             let hostname = host.to_owned();
+            let forbidden = self.forbidden_fake_ipv4;
             let deadline = tokio::time::Instant::now() + LOOKUP_TIMEOUT;
             jobs.spawn(async move {
                 let _permit = permit;
@@ -194,7 +257,12 @@ impl AddressResolver {
                         }
                         Ok(Ok(lookup)) => {
                             let mut addresses = Vec::new();
+                            let mut filtered = false;
                             for address in lookup.iter() {
+                                let Some(address) = allowed_address(address, forbidden) else {
+                                    filtered = true;
+                                    continue;
+                                };
                                 if !addresses.contains(&address) {
                                     addresses.push(address);
                                     if addresses.len() == MAXIMUM_ADDRESSES {
@@ -202,7 +270,9 @@ impl AddressResolver {
                                     }
                                 }
                             }
-                            if addresses.is_empty() {
+                            if addresses.is_empty() && filtered {
+                                Err(forbidden_answer())
+                            } else if addresses.is_empty() {
                                 Err(io::Error::new(
                                     io::ErrorKind::NotFound,
                                     "DNS lookup returned no addresses",
@@ -242,6 +312,24 @@ impl Drop for AddressResolver {
         // JoinSet's destructor aborts its remaining jobs. They hold only a
         // Hickory clone and their permit, never an Arc<AddressResolver>.
     }
+}
+
+fn allowed_address(address: IpAddr, forbidden: Option<Ipv4Net>) -> Option<IpAddr> {
+    let Some(range) = forbidden else {
+        return Some(address);
+    };
+    let address = address.to_canonical();
+    match address {
+        IpAddr::V4(ip) if range.contains(&ip) => None,
+        _ => Some(address),
+    }
+}
+
+fn forbidden_answer() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "DNS lookup returned only forbidden Fake-IP addresses",
+    )
 }
 
 fn system_config(config: ResolverConfig) -> ResolverConfig {
@@ -743,5 +831,307 @@ mod tests {
             );
         }
         assert!(resolver.resolver.lock().unwrap().is_none());
+    }
+
+    async fn filter_fixture(addresses: Vec<IpAddr>) -> UdpFixture {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let count = queries.clone();
+        let task = tokio::spawn(async move {
+            let mut packet = vec![0; u16::MAX as usize];
+            loop {
+                let (length, peer) = socket.recv_from(&mut packet).await.unwrap();
+                count.fetch_add(1, Ordering::Relaxed);
+                let request = Message::from_vec(&packet[..length]).unwrap();
+                let mut reply = Message::response(request.id, request.op_code);
+                reply.metadata.recursion_available = true;
+                for query in &request.queries {
+                    reply.add_query(query.clone());
+                    for address in &addresses {
+                        let data = match (query.query_type(), address) {
+                            (RecordType::A, IpAddr::V4(ip)) => RData::A(A(*ip)),
+                            (RecordType::AAAA, IpAddr::V6(ip)) => {
+                                RData::AAAA(hickory_resolver::proto::rr::rdata::AAAA(*ip))
+                            }
+                            _ => continue,
+                        };
+                        reply.add_answer(Record::from_rdata(query.name().clone(), 30, data));
+                    }
+                }
+                socket
+                    .send_to(&reply.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        UdpFixture {
+            address,
+            queries,
+            task,
+        }
+    }
+
+    fn filtered_resolver(address: SocketAddr, range: &str) -> (AddressResolver, Arc<DnsClient>) {
+        use crate::dns_exchange::{DnsBudget, DnsEndpoint, DnsProtocol};
+        let client = Arc::new(
+            DnsClient::new(
+                vec![DnsEndpoint::new(address, DnsProtocol::Udp).unwrap()],
+                Arc::new(DnsBudget::new()),
+            )
+            .unwrap(),
+        );
+        let mut resolver = AddressResolver::from_dns_client(client.clone()).unwrap();
+        resolver.forbid_fake_ipv4(range.parse().unwrap());
+        (resolver, client)
+    }
+
+    #[tokio::test]
+    async fn fake_ipv4_filter_is_opt_in_and_rejects_only_fake_upstream_answers() {
+        let fixture = filter_fixture(vec!["198.18.0.7".parse().unwrap()]).await;
+        let native = AddressResolver::from_nameserver(fixture.address).unwrap();
+        assert_eq!(
+            native.lookup_ip("native-fake.test.").await.unwrap(),
+            vec!["198.18.0.7".parse::<IpAddr>().unwrap()]
+        );
+        native.shutdown().await;
+        let (resolver, client) = filtered_resolver(fixture.address, "198.18.0.0/16");
+        for _ in 0..2 {
+            let error = resolver.lookup_ip("fake-loop.test.").await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                error.to_string(),
+                "DNS lookup returned only forbidden Fake-IP addresses"
+            );
+        }
+        assert_eq!(resolver.budget.available_permits(), MAXIMUM_LOOKUPS);
+        resolver.shutdown().await;
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fake_ipv4_filter_keeps_real_answers_deduplicated_and_capped_at_sixty_four() {
+        let mut addresses = vec![
+            "198.18.0.7".parse().unwrap(),
+            "203.0.113.1".parse().unwrap(),
+        ];
+        addresses.extend((1..=70).map(|index| IpAddr::V4(Ipv4Addr::new(203, 0, 113, index))));
+        let fixture = filter_fixture(addresses).await;
+        let (resolver, client) = filtered_resolver(fixture.address, "198.18.0.0/16");
+        let actual = resolver.lookup_ip("mixed.test.").await.unwrap();
+        assert_eq!(actual.len(), MAXIMUM_ADDRESSES);
+        assert_eq!(actual[0], "203.0.113.1".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            actual,
+            (1..=64)
+                .map(|index| IpAddr::V4(Ipv4Addr::new(203, 0, 113, index)))
+                .collect::<Vec<_>>()
+        );
+        resolver.shutdown().await;
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fake_ipv4_filter_catches_mapped_aaaa_and_returns_canonical_real_addresses() {
+        let fixture = filter_fixture(vec!["::ffff:198.18.1.7".parse().unwrap()]).await;
+        let (resolver, client) = filtered_resolver(fixture.address, "198.18.0.0/16");
+        assert_eq!(
+            resolver
+                .lookup_ip("mapped-fake.test.")
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        resolver.shutdown().await;
+        client.shutdown().await;
+        let fixture = filter_fixture(vec![
+            "::ffff:192.0.2.7".parse().unwrap(),
+            "2001:db8::7".parse().unwrap(),
+        ])
+        .await;
+        let (resolver, client) = filtered_resolver(fixture.address, "198.18.0.0/16");
+        assert_eq!(
+            resolver.lookup_ip("mapped-real.test.").await.unwrap(),
+            vec![
+                "192.0.2.7".parse::<IpAddr>().unwrap(),
+                "2001:db8::7".parse().unwrap()
+            ]
+        );
+        resolver.shutdown().await;
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fake_ipv4_filter_covers_literal_and_localhost_shortcuts_including_default_route() {
+        let mut resolver =
+            AddressResolver::from_nameserver("127.0.0.1:53".parse().unwrap()).unwrap();
+        let mapped = "::ffff:198.18.0.7".parse::<IpAddr>().unwrap();
+        assert_eq!(
+            resolver.lookup_ip("::ffff:198.18.0.7").await.unwrap(),
+            vec![mapped]
+        );
+        resolver.forbid_fake_ipv4("198.18.0.0/16".parse().unwrap());
+        for literal in ["198.18.0.7", "::ffff:198.18.0.7"] {
+            assert_eq!(
+                resolver.lookup_ip(literal).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(
+            resolver.lookup_ip("::ffff:192.0.2.7").await.unwrap(),
+            vec!["192.0.2.7".parse::<IpAddr>().unwrap()]
+        );
+        resolver.forbid_fake_ipv4("127.0.0.0/8".parse().unwrap());
+        for name in ["localhost", "LOCALHOST", "127.0.0.1"] {
+            assert_eq!(
+                resolver.lookup_ip(name).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        resolver.forbid_fake_ipv4("0.0.0.0/0".parse().unwrap());
+        for name in ["localhost", "192.0.2.7", "::ffff:192.0.2.7"] {
+            assert_eq!(
+                resolver.lookup_ip(name).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(
+            resolver.lookup_ip("::1").await.unwrap(),
+            vec!["::1".parse::<IpAddr>().unwrap()]
+        );
+        resolver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fake_ipv4_default_route_rejects_all_ipv4_upstream_results() {
+        let fixture = filter_fixture(vec![
+            "198.18.0.7".parse().unwrap(),
+            "192.0.2.7".parse().unwrap(),
+        ])
+        .await;
+        let (resolver, client) = filtered_resolver(fixture.address, "0.0.0.0/0");
+        assert_eq!(
+            resolver
+                .lookup_ip("all-ipv4.test.")
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        resolver.shutdown().await;
+        client.shutdown().await;
+    }
+
+    async fn ipv6_policy_fixture(
+        code: hickory_resolver::proto::op::ResponseCode,
+    ) -> (UdpFixture, Arc<Mutex<Vec<RecordType>>>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let types = Arc::new(Mutex::new(Vec::new()));
+        let observed = types.clone();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let count = queries.clone();
+        let task = tokio::spawn(async move {
+            let mut packet = vec![0; u16::MAX as usize];
+            loop {
+                let (size, peer) = socket.recv_from(&mut packet).await.unwrap();
+                count.fetch_add(1, Ordering::Relaxed);
+                let request = Message::from_vec(&packet[..size]).unwrap();
+                let mut response = Message::response(request.id, request.op_code);
+                response.metadata.recursion_available = true;
+                response.metadata.response_code = code;
+                for query in &request.queries {
+                    observed.lock().unwrap().push(query.query_type());
+                    response.add_query(query.clone());
+                    if query.query_type() == RecordType::AAAA
+                        && code == hickory_resolver::proto::op::ResponseCode::NoError
+                    {
+                        response.add_answer(Record::from_rdata(
+                            query.name().clone(),
+                            30,
+                            RData::AAAA(hickory_resolver::proto::rr::rdata::AAAA(
+                                std::net::Ipv6Addr::LOCALHOST,
+                            )),
+                        ));
+                    }
+                }
+                socket
+                    .send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        (
+            UdpFixture {
+                address,
+                task,
+                queries,
+            },
+            types,
+        )
+    }
+
+    #[tokio::test]
+    async fn raw_ipv6_disabled_never_falls_back_to_aaaa_after_nodata_or_nxdomain() {
+        use crate::dns_exchange::{DnsBudget, DnsEndpoint, DnsProtocol};
+        use hickory_resolver::proto::op::ResponseCode;
+        for code in [ResponseCode::NoError, ResponseCode::NXDomain] {
+            let (fixture, types) = ipv6_policy_fixture(code).await;
+            let client = Arc::new(
+                DnsClient::new(
+                    vec![DnsEndpoint::new(fixture.address, DnsProtocol::Udp).unwrap()],
+                    Arc::new(DnsBudget::new()),
+                )
+                .unwrap(),
+            );
+            let resolver = AddressResolver::from_dns_client_with_hosts(
+                client.clone(),
+                Arc::new(Hosts::default()),
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                resolver
+                    .lookup_ip("ipv4-only.test.")
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(*types.lock().unwrap(), vec![RecordType::A]);
+            resolver.shutdown().await;
+            client.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_ipv6_enabled_preserves_aaaa_fallback_after_a_nodata() {
+        use crate::dns_exchange::{DnsBudget, DnsEndpoint, DnsProtocol};
+        let (fixture, types) =
+            ipv6_policy_fixture(hickory_resolver::proto::op::ResponseCode::NoError).await;
+        let client = Arc::new(
+            DnsClient::new(
+                vec![DnsEndpoint::new(fixture.address, DnsProtocol::Udp).unwrap()],
+                Arc::new(DnsBudget::new()),
+            )
+            .unwrap(),
+        );
+        let resolver = AddressResolver::from_dns_client_with_hosts(
+            client.clone(),
+            Arc::new(Hosts::default()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            resolver.lookup_ip("ipv6-fallback.test.").await.unwrap(),
+            vec!["::1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            *types.lock().unwrap(),
+            vec![RecordType::A, RecordType::AAAA]
+        );
+        resolver.shutdown().await;
+        client.shutdown().await;
     }
 }

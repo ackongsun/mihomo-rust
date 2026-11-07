@@ -1,0 +1,17 @@
+[package]
+name = "mihomo-dns"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mihomo-config.workspace = true
+mihomo-transport.workspace = true
+hickory-resolver.workspace = true
+ipnet.workspace = true
+lru.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

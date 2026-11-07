@@ -32,6 +32,7 @@ impl Association {
     async fn open_on(yaml: &str, budget: Arc<Semaphore>, ip: IpAddr) -> Self {
         let snapshot =
             Arc::new(RuntimeSnapshot::from_config(&parse_config_str(yaml).unwrap()).unwrap());
+        snapshot.initialize_dns(std::path::Path::new(".")).unwrap();
         let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
         let mut control = TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -618,3 +619,82 @@ mod proxy_tests;
 
 #[path = "ss_relay_tests.rs"]
 mod ss_tests;
+
+#[tokio::test]
+async fn fake_domains_sharing_one_real_endpoint_keep_reply_namespaces_separate() {
+    use hickory_resolver::proto::op::Message;
+    use hickory_resolver::proto::rr::{RData, Record};
+    let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let nameserver = dns.local_addr().unwrap();
+    let dns_task = tokio::spawn(async move {
+        let mut bytes = [0; 2048];
+        loop {
+            let (n, peer) = dns.recv_from(&mut bytes).await.unwrap();
+            let query = Message::from_vec(&bytes[..n]).unwrap();
+            let mut answer = Message::response(query.id, query.op_code);
+            answer.queries = query.queries.clone();
+            answer.metadata.recursion_available = true;
+            answer.add_answer(Record::from_rdata(
+                query.queries[0].name().clone(),
+                0,
+                RData::A(Ipv4Addr::LOCALHOST.into()),
+            ));
+            dns.send_to(&answer.to_vec().unwrap(), peer).await.unwrap();
+        }
+    });
+    let association=Association::ready(&format!("dns: {{enable: true, enhanced-mode: fake-ip, use-hosts: false, use-system-hosts: false, nameserver: ['{nameserver}']}}\nrules: ['MATCH,DIRECT']"),Arc::new(Semaphore::new(1))).await;
+    let pool = association
+        .snapshot
+        .dns_runtime()
+        .unwrap()
+        .unwrap()
+        .pool()
+        .unwrap();
+    let first = pool.allocate("first.test").unwrap();
+    let second = pool.allocate("second.test").unwrap();
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = origin.local_addr().unwrap().port();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client
+        .send_to(
+            &packet(&Destination::Ip(first.into()), port, b"first"),
+            association.endpoint,
+        )
+        .await
+        .unwrap();
+    let (first_packet, first_peer) = receive(&origin).await;
+    assert_eq!(first_packet, b"first");
+    client
+        .send_to(
+            &packet(&Destination::Domain(format!("{second}.")), port, b"second"),
+            association.endpoint,
+        )
+        .await
+        .unwrap();
+    let (second_packet, second_peer) = receive(&origin).await;
+    assert_eq!(second_packet, b"second");
+    assert_ne!(first_peer, second_peer);
+    // Deliberately send the first request's reply after the second request;
+    // a single shared real-target map would relabel it as the second fake IP.
+    origin.send_to(b"first-reply", first_peer).await.unwrap();
+    origin.send_to(b"second-reply", second_peer).await.unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let (bytes, source) = receive(&client).await;
+        assert_eq!(source, association.endpoint);
+        let reply = parse_socks5_udp_datagram(&bytes).unwrap();
+        let expected = match reply.payload {
+            b"first-reply" => first,
+            b"second-reply" => second,
+            _ => panic!("unexpected synthetic UDP reply"),
+        };
+        assert!(seen.insert(expected), "duplicate synthetic UDP reply");
+        assert_eq!(
+            socks_address_to_destination(&reply.address),
+            Some(Destination::Ip(expected.into()))
+        );
+        assert_eq!(reply.address.port, port);
+    }
+    association.finish().await;
+    dns_task.abort();
+}

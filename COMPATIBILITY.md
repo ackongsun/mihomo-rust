@@ -6,13 +6,15 @@
 
 ## 当前状态（2026-11-08）
 
+本批 DNS/Fake-IP、角色解析与 UDP 回复别名隔离已通过修后完整门禁：850项Rust、34项Python设施、Release/musl、Go DNS190/190、ASan/TSan各352项；miwifi隔离TCP DNS/Fake-IP选路传输/重启持久化短测通过。普通10工具992项严格/15项策略通过；VMess完整矩阵520项严格/32项策略仅在debug日志/采样的诊断条件下通过，初轮失败根因未解，不合并称1512/47普通整轮全通过。设备UDP DNS/透明/IPv6/负载长稳未验收。
+
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 782 项测试；Rust 1.99.1，aarch64-apple-darwin |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 850 项测试；Rust 1.99.1，aarch64-apple-darwin |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 11 项测试；容量检查、紧凑、复用 |
-| config | Go 顶层 port/socks-port/mixed-port、监听地址、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 27 项测试；4 MiB 文档上限及集合容量；旧 general 嵌套明确拒绝；未建模顶层字段仍有容忍范围 |
-| config | DNS enhanced-mode 子集 | ✅ 模型验证通过 | fake-ip/normal 仅可解析，不代表服务已实现；启用 dns.enable 会在运行时编译阶段拒绝 |
-| app | 启动全部必需 listener、编译完整快照、-t、信号关闭 | 🟡 主机全量回归通过 | 74 项 app 库测试（19 runtime + 15 HTTP + 6 适配 + 34 UDP）+ 6 项进程测试；-t 编译规则/组/出站但不绑定端口；必需资源失败向启动方传播 |
+| config | Go 顶层 port/socks-port/mixed-port、监听地址、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 36 项测试（含 DNS/profile）；4 MiB 文档上限及集合容量；旧 general 嵌套明确拒绝；未建模顶层字段仍有容忍范围 |
+| config | DNS/profile 子集 | 🟡 主机全量回归通过 | normal/fake-ip、普通 IP 上游/角色、IPv6 真实解析选项、filter、store-fake-ip；Vec<String> 严格拒绝数值/bool，未支持选项明确拒绝 |
+| app | 启动全部必需 listener、编译完整快照、-t、信号关闭 | 🟡 主机全量回归通过 | 80 项 app 库测试 + 1 项 main + 6 项进程测试；含 DNS/代理监听及保存生命周期；-t 不绑定端口/读缓存，必需资源失败向启动方传播 |
 | 日志 | tracing 异步滚动文件 | 🟡 已接线 | 队列 1024 行，最多 7 个日文件，日志级别支持 Go 常用值；隔离诊断仅输出索引和固定原因；无逐连接失败日志 |
 | inbound | mixed、HTTP CONNECT、SOCKS4/4a/5 TCP | 🟡 主机全量回归通过 | 77 项值握手测试，另有运行时端到端测试；纯 HTTP/SOCKS 端口拒绝异类协议；成功应答时机/BND/HTTP 版本已对齐下述固定 Go 契约 |
 | inbound | HTTP absolute-form forward、keep-alive、101 Upgrade | 🟡 本地真实 Go 互通通过 | Hyper 流式 body、chunked/trailers、Host 选路、认证缓存及取消；不支持 https 绝对 URL；资源策略差异单独记录 |
@@ -26,18 +28,19 @@
 | outbound | VLESS TCP/TLS、Reality、Vision、XUDP | 🟡 本地真实 Go 互通通过 | VLESS 30 组、Reality 11 组、共享 record TLS 13 组独立测试；Chrome120/Firefox120；普通 PKI TLS13+Vision 已接线；Vision+WS/PQ 继续隔离，真实 Go 结果见阶段记录 |
 | transport/outbound | VMess/VLESS WS、WSS 与 early-data | 🟡 本地真实 Go 互通通过 | 无 flow 的 VLESS/VMess TCP 与 UDP/XUDP；HTTP/1 ALPN、Host/SNI、partial ED、stream framing；原生/本地适配设施与独立策略分列，下文有验收边界 |
 | outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
-| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 70 项测试；含 18 组 WS、HTTP/1 ALPN 与普通 Vision TLS13 策略；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
+| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 94 项测试；含 DNS 完整消息/资源/角色解析、WS、HTTP/1 ALPN 与普通 Vision TLS13 策略；Tokio 中继处理部分写入/背压/半关闭，显式关闭等待清理 |
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、GEOIP/LAN、no-resolve | 🟡 已接入 TCP/UDP | 41 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、静态 select、能力过滤 | 🟡 已接入 TCP/UDP | 23 项测试；环/边/名称校验，组初始选择第一个成员；切换仅库 API，控制 API 尚未接入；额外组选项明确拒绝 |
-| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 106 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
+| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 111 项测试；含 Fake-IP 恢复/数字 Domain/未知地址拒绝；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
-| DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机回归通过 | Hickory 0.26.3；16 查询/5 秒/64 结果/cache0；仅数据面地址解析，不等于 DNS 服务 |
+| DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机全量回归通过 | Hickory 0.26.3；每角色 16 查询/5 秒/64 结果/cache0；显式 main/proxy/direct，跨角色 16 个网络尝试 |
 | geodata | 本地 MMDB GEOIP、LAN、GeoIP2/sing/Meta | 🟡 本地真实 Go 互通通过 | 18 组资源/格式测试；TCP/UDP 接线；64MiB 原始文件、每解码 65536 步/1MiB payload、256 Meta 标签；非全库预校验 |
-| DNS/provider/geo/storage | DNS 服务、fake-ip、provider、GeoSite/GeoIP.dat、持久化 | ⬜ 未实现 | dns.enable 仍拒绝；未开放服务监听或 fake-ip |
+| DNS/Fake-IP | 普通 UDP/TCP 服务、IPv4 合成/反查/filter/持久化 | 🟡 本地 Go 与设备 TCP 短测通过 | DNS 包 24 项及 core/app 接线测试；Go DNS 190/190；1000 条/512KiB快照/5 秒单writer；设备 UDP DNS、IPv6 Fake-IP/普通 cache/加密 DNS仍未验收或实现 |
+| provider/geo/storage | provider、GeoSite/GeoIP.dat、MRS、选择持久化 | ⬜ 未实现 | Fake-IP 专用快照不等于 Go bbolt 文件兼容、通用 storage 或 provider 功能 |
 | 控制面/自动组 | REST/WebSocket、health、url-test/fallback/load-balance | ⬜ 未实现 | 本批仅静态手动 select；global 模式明确拒绝 |
 | 其他加密代理/透明入口 | SS2022/Trojan、redir/TPROXY/TUN | ⬜ 未实现 | 启用已识别的未实现入口明确拒绝；不因类型标签或配置字段存在而计为支持 |
-| OpenWrt | aarch64 musl 构建与设备基础运行 | 🟡 构建及隔离短测通过 | miwifi 合成配置/本地 HTTP、SOCKS、CONNECT、GEOIP/认证/退出；透明接管、设备 UDP/TLS、真实数据库及负载/长稳未验收 |
+| OpenWrt | aarch64 musl 构建与设备基础运行 | 🟡 构建及隔离短测通过 | miwifi 合成 HTTP/SOCKS/CONNECT/GEOIP，以及新增 TCP DNS/Fake-IP/重启持久化；设备 UDP DNS/代理、TLS、透明接管、IPv6、真实数据库及负载长稳未验收 |
 
 ## 固定 Go 基线与已知差异
 
@@ -224,3 +227,24 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - 设备本批未验收 TPROXY/TUN、UDP、TLS 信任、真实数据库、IPv6 实际流量、吞吐或长稳；DNS/Fake-IP、控制面、MRS/provider 与其余迁移工作继续保持未完成。
 - 最终 AddressSanitizer、ThreadSanitizer 各 **246 项**通过、命令退出 0，无诊断报告；范围为 geodata/rules/core/app 四包（含 app 进程测试），沿用 nightly、重建 std、相同 RUSTFLAGS/RUSTDOCFLAGS，不增加豁免。并非全 workspace 或第三方 C/汇编全量插桩。
 - 最终十个互通脚本顺序执行均退出 0：GEOIP 122、TCP 80、HTTP 30、UDP 39、SS 84、常规 TLS 25、Reality 118、普通 Vision 56、WS 248、VMess 520，共 **1322 项共同严格用例、47 项 Rust 独立策略**。本轮没有失败、请求重试或截止时间调整；历史已记录的 VMess 偶发失败仍保留，不据本轮通过解释或关闭其根因。共同数包括 Go→Go 基线与明确标注的本地夹具，既有策略差异仍单列。
+
+## DNS/Fake-IP 验证阶段（2026-11-08）
+
+- 此批继续处理 miwifi 已下载配置中的 P0 DNS 缺口，未改订阅、未连接真实代理节点。`mihomo-dns` 已接普通 UDP/TCP DNS 监听、Hickory 全消息编解码、normal/fake-ip、hosts 优先及 main/proxy-server/direct 显式上游角色；literal IPv4/IPv6 UDP/TCP 端点、TC→TCP 回退和取消/关闭由 transport 承接。独立 DIRECT 角色不被前置 IP 规则的主角色结果覆盖。
+- 普通缓存固定为 0，不能把 Fake-IP 映射当作普通 DNS 缓存。Go 默认缓存/stale、随机应答/地址选择、IPv4 优先策略及有界配额差异需由工具单列观察，不能计为严格相同。每角色最多 8 个端点和 16 个 owned client jobs，跨角色最多 16 个网络尝试；完整消息≤65535B、记录≤1024、异常响应≤16次，查询总截止 5 秒。DNS 服务最多 32 个请求/16 个 TCP 客户端，任务记录也有硬上限，TCP 每帧读取 15 秒。
+- IPv4 Fake-IP 默认掩码 `198.18.0.1/16`、从 `.4` 顺序分配，保留前四及最后地址，池容量 `min(1000,可用地址)`、域名≤253B。正反查刷新同一 LRU、TTL 不使映射过期；DNS 服务和 TCP/UDP 规则/出站共享一个 `Arc` 池。恢复域名后再匹配和发送，IPv4-mapped 及 SOCKS ATYP_DOMAIN 中含尾点的数字 IP 同样识别；整个配置 CIDR 中无映射均拒绝，包括 gateway/broadcast，属于比 Go 更严格的地址保留策略。
+- filter 支持 exact、整标签 `*`、前导 `.`/`+.` 及 blacklist/whitelist。合成范围内 AAAA/HTTPS/SVCB 空应答，A 返回合成地址，其余类型和被排除域名走真实上游；已分配地址的 PTR 仍走上游。仅 IPv4 Fake-IP；`dns.ipv6` 控制真实地址解析及普通 AAAA，不代表 IPv6 合成或 TUN/劫持。非 IN 类、签名及非 QUERY opcode 不进入合成路径。
+- UDP 回复先校验成功发送过的真实完整来源，再恢复 Fake-IP header。别名纳入四槽缓存 namespace；Fake-IP DIRECT 按真实目标/别名使用独立 connected socket，代理通道亦按别名隔离。同真实 IP/端口的两个域名不会直接覆盖对方回复别名；四槽/64 授权来源/60 秒上限属于本项目资源策略，不等于 Go 的全局 NAT 生命周期。
+- `profile.store-fake-ip` 是有界 Rust 版本化快照：1000 条池容量不因开启保存而放宽，文件≤512KiB，校验版本/CIDR/cursor/保留地址/重复/长度并保存 LRU 次序。监听前加载并原子保存以验证权限；单writer每5秒合并，Unix0600临时文件、sync、同目录rename，generation 防止写盘时的新变化被清除。正常停机排空 listener/周期 writer 后最终保存。坏缓存/IO错误向启动或服务调用方传播；不读取 Go bbolt 缓存，不保证进程强杀后最后5秒变化仍在。
+- 配置编译与 `-t` 不读写 hosts/缓存，不绑定端口；正常启动失败回收已绑定监听。可识别的自身上游回环拒绝，真实 resolver 过滤合成范围，避免递归回 Fake-IP。DoH/DoT/DoQ、域名 bootstrap、redir-host、nameserver-policy、fallback、respect-rules、IPv6 Fake-IP、rule/geosite/provider 过滤、自定义顶层 hosts 与 profile 选择持久化均未开放。
+- 修后最终 `./build.sh check` 完整退出 0，fmt、clippy `-D warnings` 和 **850 项 Rust workspace 测试**通过：app 80 + main 1 + process 6，config 36、core 111、DNS 24、transport 94；其余为 auth 21、common 11、geodata 18、inbound 77、outbound 60、protocol 139、Reality 11、routing 23、rules 41、SS 9、sniff 32、TLS 13、VLESS 30、VMess 13。中间 849 项通过后新增完整 wire 消费回归一项；Python 设施以 `-W error` 执行 **34 项**全部通过。
+- 用例覆盖 pool/格式/并发/资源、角色解析、完整 DNS wire、core 恢复和 app 生命周期。实际 UDP 回归让两个 Fake-IP 指向同一真实端点，并延迟首个回复；第二个请求使用带尾点数字 ATYP_DOMAIN，验证 socket/回复别名隔离，mapped/未知/保留地址亦有 core 回归。设备 UDP DNS 与代理 UDP、透明接管/IPv6、真实配置、负载长稳和本批 sanitizer 仍待验收，不沿用上一批协议或设备数字证明新增功能。
+- 保留本批最初失败及设施修正：配置负例发现 serde_yaml 将 bool/数值自动转为 String，DNS 四类字符串列表已改严格反序列化并加入矩阵；原记录 `target/dns-check.log`。raw resolver 夹具误用 `.invalid` 被 Hickory 特殊用途规则拦截，产生一项失败、另一项等待超过 60 秒后停止，改用 `.test` 并加测试整体 15 秒期限，记录在 `target/dns-focused.log`。DNS server 夹具 UDP 端口 0 偶然碰到已占用 TCP 端口；仅在启动 serve 前对 AddrInUse 做最多 32 次端口分配重试，摘要为 `target/dns-fixture-allocation-failure.md`，原始 full log 已被后续 check 复用，不能把摘要称为原日志。没有添加业务请求重试，也未延长生产 DNS 的 5 秒截止。
+- `tools/dns_interop.py` 初轮 **188/190**，两项失败均为 Rust 无 EDNS、512B 大应答出现 `trailing DNS wire data`，记录保留在 `target/dns-interop.log`。定位为 Hickory BinEncoder rollback 只恢复 offset、未裁去 Vec 尾部；先补跨 TXT 长度和 EDNS/512/1232/4096/65535 的完整 wire 消费回归复现失败，再在输出前调用公开 `trim()` 后通过，无自定义 codec/vendor。修后 Go DNS **190/190**，日志另存 `target/dns-stage-dns-interop.log`，不抹去初轮失败。普通缓存观察仍为重复查询时 **Go 上游1次、Rust2次**，该差异单列，未通过打开缓存换取相同。
+- 修后主机 Release **7,166,416B**、aarch64 musl Release **7,101,440B**；cross 构建通过，产物为静态 AArch64 ELF，无 INTERP/NEEDED。两种产物均在编码修复后重建，格式/体积不是设备运行或 RSS 上限的证明。
+- 新二进制在 miwifi 隔离实例完成 **6 项验收**：真实 TCP DNS 报文；Fake-IP `.4/.5` 分配；Fake-IP→域名规则匹配并经合成 TCP 上游访问设备 uhttpd、传输70001B；退出重启保留 `.4/.5`、cursor继续 `.6` 并再次传输 payload；最终关闭；按实例身份核对后清理。单次采样 **VmRSS 4364KiB、4 threads、13 fds**，仅小型合成配置样本，非并发/长稳峰值。未替换现用 Nikki 服务或连接真实代理节点。
+- 设备初两轮在夹具停止环节失败：BusyBox sleep 不支持 `0.05`，verbose 诊断确认后改整秒等待，业务断言未改变。失败、诊断与最终结果均保留于 `target/dns-device*`。设备无 socat，且没有可用的显式端口 nslookup 路径，**设备 UDP DNS 未验**；不能把主机 UDP DNS/UDP alias 测试写成设备通过。
+- 本批 AddressSanitizer、ThreadSanitizer 各 **352 项全部通过**、命令退出0，无新增豁免。范围为config、dns、transport、core、mihomo五包（含app/main/process）；使用nightly重建std，RUSTFLAGS/RUSTDOCFLAGS一致，复用独立 `target/protocol-asan` / `target/protocol-tsan`。日志为 `target/dns-asan-final.log` / `target/dns-tsan-final.log`；不等于全workspace或第三方C/汇编全量插桩，也不替代设备并发/长稳。
+- 普通工具回归已通过TCP80、HTTP30、UDP39、常规TLS25、SS84+6项Rust策略、Reality118、WS248+8项策略、Vision56+1项策略、GeoIP122，加上DNS190，合计 **10个工具992项共同严格用例、15项Rust独立策略**（`target/dns-stage-...`日志）。不包含下列VMess诊断条件结果。
+- 本轮VMess普通初轮有 **3项严格用例和1项策略失败**，完整初轮日志保留；诊断包含Go→Go失败及持续大量背景UDP干扰，尚不能据此认定所有失败根因。16组Go-only TLS/chacha单次诊断 **208项通过**，不能关闭原失败。随后对原 `run_suite` 完整矩阵作一次诊断包装，**520项严格用例、32项策略全部通过**，54个candidate均正常退出；256个UDP包的有界source/length/hash采样覆盖首尾，未观察到自echo或跨case增长。证据为 `target/vmess-dns-full-diagnostic-1794079856489623000/evidence.jsonl` 与 `target/vmess-dns-full-diagnose.log`。
+- VMess诊断包装把Go/Rust `log-level` 从silent改为debug，增加日志线程/采样，**改变调度，不能视为普通工具同等时序条件**。本批DNS代码没有为该诊断继续修改；诊断通过不解释或覆盖初轮3项严格/1项策略失败，原失败根因仍未解。普通992/15与诊断520/32分开报告，**不能无条件宣称1512/47普通整轮全部通过**，也不据此宣称长期稳定。

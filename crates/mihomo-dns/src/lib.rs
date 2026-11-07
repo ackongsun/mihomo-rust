@@ -1,0 +1,11 @@
+//! Bounded DNS service and shared Fake-IP state. Real address resolution uses
+//! separate upstream clients; synthesized addresses never enter those clients.
+
+mod fakeip;
+mod filter;
+mod runtime;
+mod server;
+
+pub use fakeip::FakeIpPool;
+pub use runtime::DnsRuntime;
+pub use server::DnsServer;

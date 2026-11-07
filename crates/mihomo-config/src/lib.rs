@@ -8,12 +8,18 @@
 //! General listener options use the Go top-level layout. TCP proxy options,
 //! inbound authentication and select-group structure are modeled here; rule
 //! semantics and supported outbound capabilities are compiled by the runtime.
-//! Full DNS and providers remain outside this subset.
+//! DNS models the bounded normal/fake-IP service subset; advanced transports,
+//! policies and providers remain outside this subset.
 
+mod dns;
 pub mod error;
 pub mod model;
 pub mod parse;
 
+pub use dns::{DnsTransport, DnsUpstream, FakeIpFilterMode, Profile};
 pub use error::ConfigError;
 pub use model::{Config, Dns, EnhancedMode, General, ProxyGroup, ProxyNode};
 pub use parse::{load_config_file, parse_config_str};
+
+#[cfg(test)]
+mod dns_tests;

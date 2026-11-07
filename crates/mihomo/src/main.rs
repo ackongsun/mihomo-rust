@@ -68,13 +68,15 @@ async fn run() -> Result<ExitCode> {
         .await
         .context("initializing the TCP proxy")?;
     let listener_count = server.local_addrs()?.len();
+    let dns_listening = server.dns_addr()?.is_some();
     let _logging = init_tracing(&args.dir, config.general.log_level.as_deref())
         .context("initializing logging")?;
     tracing::info!(
         proxies = config.proxies.len(),
         rules = config.rules.len(),
         listeners = listener_count,
-        "mihomo TCP proxy started"
+        dns_listening,
+        "mihomo proxy runtime started"
     );
     for proxy in server.unsupported_proxies() {
         tracing::warn!(
@@ -90,7 +92,7 @@ async fn run() -> Result<ExitCode> {
         }
     };
     if let Err(error) = server.serve(shutdown).await {
-        tracing::error!(kind = ?error.kind(), "TCP proxy stopped after a listener failure");
+        tracing::error!(kind = ?error.kind(), "proxy runtime stopped after a subsystem failure");
         return Ok(ExitCode::FAILURE);
     }
     tracing::info!("mihomo shutting down");

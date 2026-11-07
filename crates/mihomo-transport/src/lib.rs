@@ -9,6 +9,7 @@
 //! mechanics.
 
 pub mod address_resolver;
+pub mod dns_exchange;
 mod dns_provider;
 pub mod proxy_stream;
 pub mod stream_relay;

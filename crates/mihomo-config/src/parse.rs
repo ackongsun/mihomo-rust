@@ -45,7 +45,7 @@ mod tests {
     #[test]
     fn parse_valid_config_reports_modeled_fields() {
         let cfg = parse_config_str(
-            "mixed-port: 7890\nlog-level: warning\ndns:\n  enable: true\n  enhanced-mode: fake-ip\nproxies:\n  - {name: DIRECT, type: direct}\nrules:\n  - MATCH,DIRECT\n",
+            "mixed-port: 7890\nlog-level: warning\ndns:\n  enable: true\n  nameserver: [127.0.0.1]\n  enhanced-mode: fake-ip\nproxies:\n  - {name: DIRECT, type: direct}\nrules:\n  - MATCH,DIRECT\n",
         )
         .expect("valid config parses");
         assert_eq!(cfg.general.mixed_port, Some(7890));

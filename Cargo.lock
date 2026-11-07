@@ -1205,6 +1205,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lru"
+version = "0.18.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1245,6 +1251,7 @@ name = "mihomo"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hickory-resolver",
  "http-body-util",
  "httparse",
  "hyper",
@@ -1253,6 +1260,7 @@ dependencies = [
  "mihomo-common",
  "mihomo-config",
  "mihomo-core",
+ "mihomo-dns",
  "mihomo-inbound",
  "mihomo-protocol",
  "mihomo-shadowsocks",
@@ -1283,6 +1291,7 @@ dependencies = [
 name = "mihomo-config"
 version = "0.1.0"
 dependencies = [
+ "ipnet",
  "serde",
  "serde_yaml",
  "thiserror 1.0.69",
@@ -1295,6 +1304,7 @@ dependencies = [
  "hickory-resolver",
  "mihomo-common",
  "mihomo-config",
+ "mihomo-dns",
  "mihomo-geodata",
  "mihomo-outbound",
  "mihomo-protocol",
@@ -1312,6 +1322,18 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "mihomo-dns"
+version = "0.1.0"
+dependencies = [
+ "hickory-resolver",
+ "ipnet",
+ "lru",
+ "mihomo-config",
+ "mihomo-transport",
+ "tokio",
 ]
 
 [[package]]
@@ -1419,9 +1441,11 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "form_urlencoded",
+ "futures-util",
  "getrandom 0.3.4",
  "hickory-resolver",
  "httparse",
+ "ipnet",
  "mihomo-common",
  "mihomo-shadowsocks",
  "mihomo-tls",

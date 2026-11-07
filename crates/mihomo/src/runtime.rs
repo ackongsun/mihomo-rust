@@ -42,6 +42,7 @@ pub struct ProxyServer {
     listeners: Vec<(TcpListener, ListenerKind)>,
     snapshot: Arc<RuntimeSnapshot>,
     authenticator: Arc<Authenticator>,
+    dns: Option<mihomo_dns::DnsServer>,
 }
 
 impl ProxyServer {
@@ -52,9 +53,6 @@ impl ProxyServer {
 
     fn compile(config: &Config) -> anyhow::Result<(Arc<RuntimeSnapshot>, Arc<Authenticator>)> {
         let snapshot = Arc::new(RuntimeSnapshot::from_config(config)?);
-        if config.dns.enable {
-            anyhow::bail!("the DNS service is not implemented in this TCP batch");
-        }
         let authenticator = Arc::new(
             Authenticator::from_credentials(&config.authentication)
                 .map_err(|_| anyhow::anyhow!("invalid inbound authentication entry"))?,
@@ -72,6 +70,9 @@ impl ProxyServer {
         use anyhow::Context;
 
         let (snapshot, authenticator) = Self::compile(config)?;
+        snapshot
+            .initialize_dns(directory)
+            .context("initializing DNS resources")?;
         snapshot
             .initialize_geoip(directory)
             .context("initializing GEOIP resources")?;
@@ -105,10 +106,23 @@ impl ProxyServer {
                 listeners.push((listener, kind));
             }
         }
+        let dns = if let Some(runtime) = snapshot.dns_runtime()? {
+            match config.dns.listen_address()? {
+                Some(address) => Some(
+                    mihomo_dns::DnsServer::bind(address, runtime.clone())
+                        .await
+                        .context("binding required DNS listeners")?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
         Ok(Self {
             listeners,
             snapshot,
             authenticator,
+            dns,
         })
     }
 
@@ -118,6 +132,13 @@ impl ProxyServer {
             .iter()
             .map(|(listener, _)| listener.local_addr())
             .collect()
+    }
+
+    pub fn dns_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.dns
+            .as_ref()
+            .map(mihomo_dns::DnsServer::local_addr)
+            .transpose()
     }
 
     /// Number of configured proxy nodes isolated from the usable data path.
@@ -132,6 +153,19 @@ impl ProxyServer {
         let budget = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let udp_budget = Arc::new(Semaphore::new(MAX_UDP_ASSOCIATIONS));
         let (stop, stopped) = watch::channel(false);
+        if let Some(dns) = self.dns {
+            let mut stopped = stopped.clone();
+            listeners.spawn(dns.serve(async move {
+                let _ = stopped.changed().await;
+            }));
+        }
+        if let Some(runtime) = self
+            .snapshot
+            .dns_runtime()?
+            .filter(|runtime| runtime.has_persistence())
+        {
+            listeners.spawn(runtime.clone().serve_persistence(stopped.clone()));
+        }
         for (listener, kind) in self.listeners {
             let snapshot = self.snapshot.clone();
             let authenticator = self.authenticator.clone();
@@ -157,7 +191,7 @@ impl ProxyServer {
             ));
         }
         tokio::pin!(shutdown);
-        let result = tokio::select! {
+        let mut result = tokio::select! {
             _ = &mut shutdown => Ok(()),
             result = listeners.join_next(), if !listeners.is_empty() => match result {
                 Some(Ok(result)) => result,
@@ -166,7 +200,20 @@ impl ProxyServer {
             },
         };
         let _ = stop.send(true);
-        while listeners.join_next().await.is_some() {}
+        while let Some(stopped) = listeners.join_next().await {
+            if result.is_ok() {
+                result = match stopped {
+                    Ok(result) => result,
+                    Err(_) => Err(io::Error::other("runtime task failed during shutdown")),
+                };
+            }
+        }
+        if let Some(runtime) = self.snapshot.dns_runtime()? {
+            let saved = runtime.flush_final().await;
+            if result.is_ok() {
+                result = saved;
+            }
+        }
         self.snapshot.shutdown_resolver().await;
         result
     }

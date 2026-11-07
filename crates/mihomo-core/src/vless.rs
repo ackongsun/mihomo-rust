@@ -159,7 +159,7 @@ impl RuntimeSnapshot {
     ) -> io::Result<(VlessEndpoint, SocketAddr, SocketAddr)> {
         if let Some(reality) = &settings.reality {
             let socket = connect_destination(
-                self.resolver()?,
+                self.proxy_resolver()?,
                 &settings.endpoint.server,
                 settings.endpoint.port,
             )
@@ -175,7 +175,7 @@ impl RuntimeSnapshot {
                 .as_ref()
                 .ok_or_else(unsupported_direct)?;
             let socket = connect_destination(
-                self.resolver()?,
+                self.proxy_resolver()?,
                 &settings.endpoint.server,
                 settings.endpoint.port,
             )

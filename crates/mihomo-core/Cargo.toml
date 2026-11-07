@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 mihomo-tls.workspace = true
 mihomo-geodata.workspace = true
+mihomo-dns.workspace = true
 mihomo-common.workspace = true
 mihomo-config.workspace = true
 mihomo-rules.workspace = true

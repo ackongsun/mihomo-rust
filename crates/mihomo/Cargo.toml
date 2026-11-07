@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+mihomo-dns.workspace = true
 mihomo-config.workspace = true
 mihomo-common.workspace = true
 mihomo-core.workspace = true
@@ -24,5 +25,6 @@ http-body-util.workspace = true
 httparse.workspace = true
 
 [dev-dependencies]
+hickory-resolver.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 mihomo-shadowsocks.workspace = true

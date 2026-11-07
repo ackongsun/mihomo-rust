@@ -24,6 +24,7 @@ use mihomo_transport::{
     connect_destination, valid_tls_server_name, AddressResolver, ProxyStream, TlsClient,
 };
 
+mod dns;
 mod geoip;
 mod ss;
 mod udp;
@@ -100,6 +101,8 @@ pub struct RuntimeSnapshot {
     tls: OnceLock<io::Result<TlsClient>>,
     ss: OnceLock<SsContext>,
     geoip: OnceLock<io::Result<CountryMatcher>>,
+    dns_config: Option<(mihomo_config::Dns, mihomo_config::Profile)>,
+    dns: OnceLock<io::Result<std::sync::Arc<mihomo_dns::DnsRuntime>>>,
 }
 
 impl fmt::Debug for RuntimeSnapshot {
@@ -116,6 +119,13 @@ impl RuntimeSnapshot {
     /// Validate and compile the complete name space before listeners start.
     pub fn from_config(config: &Config) -> Result<Self, CoreError> {
         config.validate()?;
+        if config.dns.enable {
+            mihomo_dns::DnsRuntime::validate(&config.dns).map_err(|_| {
+                CoreError::Config(ConfigError::Unsupported(
+                    "DNS runtime options are invalid or unsupported".into(),
+                ))
+            })?;
+        }
         let rules = RuleSet::from_strings(&config.rules)?;
         let mut names: Vec<&str> = mihomo_outbound::BUILTIN_NAMES.into_iter().collect();
         names.extend(config.proxies.iter().map(|node| node.name.as_str()));
@@ -200,6 +210,11 @@ impl RuntimeSnapshot {
             tls: OnceLock::new(),
             ss: OnceLock::new(),
             geoip: OnceLock::new(),
+            dns_config: config
+                .dns
+                .enable
+                .then(|| (config.dns.clone(), config.profile.clone())),
+            dns: OnceLock::new(),
         })
     }
 
@@ -210,6 +225,9 @@ impl RuntimeSnapshot {
     }
 
     fn resolver(&self) -> io::Result<&AddressResolver> {
+        if let Some(runtime) = self.dns_runtime()? {
+            return Ok(runtime.route_resolver());
+        }
         match self.resolver.get_or_init(AddressResolver::from_system) {
             Ok(resolver) => Ok(resolver),
             Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
@@ -260,7 +278,8 @@ impl RuntimeSnapshot {
         settings: &ProxySettings,
         http1: bool,
     ) -> io::Result<ProxyStream> {
-        let stream = connect_destination(self.resolver()?, &settings.server, settings.port).await?;
+        let stream =
+            connect_destination(self.proxy_resolver()?, &settings.server, settings.port).await?;
         match &settings.tls {
             Some(tls) if http1 => {
                 self.tls_client()?
@@ -279,6 +298,9 @@ impl RuntimeSnapshot {
     /// Cancel and drain owned DNS work after connection tasks have stopped.
     /// An unused snapshot never initializes its resolver during shutdown.
     pub async fn shutdown_resolver(&self) {
+        if let Ok(Some(runtime)) = self.dns_runtime() {
+            runtime.shutdown().await;
+        }
         if let Some(Ok(resolver)) = self.resolver.get() {
             resolver.shutdown().await;
         }
@@ -312,6 +334,13 @@ impl RuntimeSnapshot {
         sniffed_host: Option<&str>,
         resolved_ip: Option<IpAddr>,
     ) -> io::Result<Option<&str>> {
+        let restored = self.restore_fake_destination(flow)?;
+        let resolved_ip = if matches!(restored, std::borrow::Cow::Owned(_)) {
+            None
+        } else {
+            resolved_ip
+        };
+        let flow = restored.as_ref();
         if self.direct_mode {
             return Ok(Some("DIRECT"));
         }
@@ -359,6 +388,8 @@ impl RuntimeSnapshot {
     }
 
     async fn tcp_decision(&self, flow: &FlowMetadata) -> io::Result<(RouteId, Option<IpAddr>)> {
+        let restored = self.restore_fake_destination(flow)?;
+        let flow = restored.as_ref();
         if flow.network != Network::Tcp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -401,6 +432,8 @@ impl RuntimeSnapshot {
     /// to the owning connection task. Use [`is_reject_drop`] to distinguish a
     /// policy-requested silent close from an upstream connection failure.
     pub async fn connect_tcp(&self, flow: &FlowMetadata) -> io::Result<TunnelStream> {
+        let restored = self.restore_fake_destination(flow)?;
+        let flow = restored.as_ref();
         if flow.destination_port == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -409,7 +442,7 @@ impl RuntimeSnapshot {
         }
         let (route, resolved_ip) = self.tcp_decision(flow).await?;
         match route {
-            DIRECT_ROUTE => return direct(self.resolver()?, flow, resolved_ip).await,
+            DIRECT_ROUTE => return self.connect_direct(flow, resolved_ip).await,
             REJECT_ROUTE => return Err(rejected(false)),
             REJECT_DROP_ROUTE => return Err(rejected(true)),
             _ => {}
@@ -418,7 +451,7 @@ impl RuntimeSnapshot {
             return Err(rejected(false));
         };
         match adapter {
-            TcpAdapter::Direct => direct(self.resolver()?, flow, resolved_ip).await,
+            TcpAdapter::Direct => self.connect_direct(flow, resolved_ip).await,
             TcpAdapter::Reject => Err(rejected(false)),
             TcpAdapter::Unsupported(reason) => {
                 Err(io::Error::new(io::ErrorKind::Unsupported, *reason))
@@ -694,6 +727,9 @@ fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
         TcpAdapter::Socks5(settings)
     }
 }
+
+#[cfg(test)]
+mod dns_tests;
 
 #[cfg(test)]
 mod geoip_tests;

@@ -75,6 +75,8 @@ impl RuntimeSnapshot {
     /// the next datagram may try DNS again. An earlier DNS failure does not
     /// prevent a later domain/source/MATCH rule from rejecting the datagram.
     pub async fn udp_route(&self, flow: &FlowMetadata) -> io::Result<UdpRoute> {
+        let restored = self.restore_fake_destination(flow)?;
+        let flow = restored.as_ref();
         if flow.network != Network::Udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -169,10 +171,26 @@ impl RuntimeSnapshot {
             }
         };
 
+        if matches!(proxy, UdpProxyKind::Direct)
+            && flow.destination.as_domain().is_some()
+            && self.direct_overrides_main()?
+        {
+            resolution = None;
+        }
         let ip = match resolution {
             Some(result) => result?,
             None => match &flow.destination {
-                Destination::Domain(host) => lookup_first(self.resolver()?, host).await?,
+                Destination::Domain(host) => {
+                    lookup_first(
+                        if matches!(proxy, UdpProxyKind::Direct) {
+                            self.direct_resolver()?
+                        } else {
+                            self.resolver()?
+                        },
+                        host,
+                    )
+                    .await?
+                }
                 Destination::Ip(ip) => *ip,
             },
         };
@@ -224,7 +242,7 @@ impl RuntimeSnapshot {
         let ip = match handshake.bound {
             Destination::Ip(ip) if ip.is_unspecified() => handshake.control.peer_addr()?.ip(),
             Destination::Ip(ip) => ip,
-            Destination::Domain(host) => lookup_first(self.resolver()?, &host).await?,
+            Destination::Domain(host) => lookup_first(self.proxy_resolver()?, &host).await?,
         };
         let bind_ip = if ip.is_ipv4() {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)

@@ -1,0 +1,390 @@
+use std::io::{self, Read};
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hickory_resolver::proto::op::{Edns, Message, Query};
+use hickory_resolver::proto::rr::{RData, Record, RecordType};
+use hickory_resolver::Hosts;
+use mihomo_config::{Dns, EnhancedMode, FakeIpFilterMode, Profile};
+use mihomo_transport::dns_exchange::{DnsBudget, DnsClient, DnsEndpoint};
+use mihomo_transport::AddressResolver;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+use crate::filter::DomainFilter;
+use crate::FakeIpPool;
+
+pub struct DnsRuntime {
+    config: Dns,
+    main: Arc<DnsClient>,
+    proxy: Arc<DnsClient>,
+    direct: Arc<DnsClient>,
+    route_resolver: Arc<AddressResolver>,
+    proxy_resolver: Arc<AddressResolver>,
+    direct_resolver: Arc<AddressResolver>,
+    hosts: Arc<Hosts>,
+    filter: DomainFilter,
+    pool: Option<Arc<FakeIpPool>>,
+    persistence: Option<PathBuf>,
+    closed: AtomicBool,
+}
+
+impl DnsRuntime {
+    /// Pure configuration compilation; performs no resource IO.
+    pub fn validate(config: &Dns) -> io::Result<()> {
+        config.validate().map_err(|_| invalid_options())?;
+        if let Some(listen) = config.listen_address().map_err(|_| invalid_options())? {
+            for endpoint in config
+                .nameserver
+                .iter()
+                .chain(&config.proxy_server_nameserver)
+                .chain(&config.direct_nameserver)
+            {
+                let endpoint = DnsEndpoint::parse(endpoint)?;
+                if endpoint.address.port() == listen.port()
+                    && (endpoint.address.ip().to_canonical() == listen.ip().to_canonical()
+                        || listen.ip().is_unspecified()
+                            && (endpoint.address.ip().is_loopback()
+                                || endpoint.address.ip().is_unspecified()))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "DNS upstream refers to its own listener",
+                    ));
+                }
+            }
+        }
+        DomainFilter::new(
+            &config.fake_ip_filter,
+            matches!(
+                config
+                    .resolved_filter_mode()
+                    .map_err(|_| invalid_options())?,
+                FakeIpFilterMode::Whitelist
+            ),
+        )?;
+        Ok(())
+    }
+
+    pub fn from_config(config: &Dns, profile: &Profile, directory: &Path) -> io::Result<Arc<Self>> {
+        Self::validate(config)?;
+        let budget = Arc::new(DnsBudget::new());
+        let endpoints = |list: &[String]| {
+            list.iter()
+                .map(|text| DnsEndpoint::parse(text))
+                .collect::<io::Result<Vec<_>>>()
+        };
+        let main = Arc::new(DnsClient::new(
+            endpoints(&config.nameserver)?,
+            budget.clone(),
+        )?);
+        let proxy = if config.proxy_server_nameserver.is_empty()
+            || config.proxy_server_nameserver == config.nameserver
+        {
+            main.clone()
+        } else {
+            Arc::new(DnsClient::new(
+                endpoints(&config.proxy_server_nameserver)?,
+                budget.clone(),
+            )?)
+        };
+        let direct = if config.direct_nameserver.is_empty()
+            || config.direct_nameserver == config.nameserver
+        {
+            main.clone()
+        } else if config.direct_nameserver == config.proxy_server_nameserver {
+            proxy.clone()
+        } else {
+            Arc::new(DnsClient::new(
+                endpoints(&config.direct_nameserver)?,
+                budget,
+            )?)
+        };
+        let mut hosts = Hosts::default();
+        if config.use_hosts && config.use_system_hosts {
+            let mut bytes = Vec::new();
+            std::fs::File::open("/etc/hosts")
+                .and_then(|file| file.take(1024 * 1024 + 1).read_to_end(&mut bytes))
+                .map_err(|error| io::Error::new(error.kind(), "cannot load DNS system hosts"))?;
+            if bytes.len() > 1024 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "DNS system hosts exceed their capacity",
+                ));
+            }
+            hosts
+                .read_hosts_conf(bytes.as_slice())
+                .map_err(|error| io::Error::new(error.kind(), "cannot parse DNS system hosts"))?;
+        }
+        let hosts = Arc::new(hosts);
+        let fake = matches!(
+            config
+                .resolved_enhanced_mode()
+                .map_err(|_| invalid_options())?,
+            Some(EnhancedMode::FakeIp)
+        );
+        let fake_range = if fake {
+            Some(config.fake_ip_network().map_err(|_| invalid_options())?)
+        } else {
+            None
+        };
+        let resolver_for = |client: Arc<DnsClient>| -> io::Result<Arc<AddressResolver>> {
+            let mut resolver =
+                AddressResolver::from_dns_client_with_hosts(client, hosts.clone(), config.ipv6)?;
+            if let Some(range) = fake_range {
+                resolver.forbid_fake_ipv4(range);
+            }
+            Ok(Arc::new(resolver))
+        };
+        let route_resolver = resolver_for(main.clone())?;
+        let proxy_resolver = if Arc::ptr_eq(&main, &proxy) {
+            route_resolver.clone()
+        } else {
+            resolver_for(proxy.clone())?
+        };
+        let direct_resolver = if Arc::ptr_eq(&main, &direct) {
+            route_resolver.clone()
+        } else if Arc::ptr_eq(&proxy, &direct) {
+            proxy_resolver.clone()
+        } else {
+            resolver_for(direct.clone())?
+        };
+        let persistence = (fake && profile.store_fake_ip).then(|| directory.join("fake-ip-cache"));
+        let pool = if fake {
+            let range = config.fake_ip_network().map_err(|_| invalid_options())?;
+            let pool = Arc::new(match &persistence {
+                Some(path) => FakeIpPool::load(range, path)?,
+                None => FakeIpPool::new(range)?,
+            });
+            if let Some(path) = &persistence {
+                pool.flush(path)?;
+            }
+            Some(pool)
+        } else {
+            None
+        };
+        Ok(Arc::new(Self {
+            config: config.clone(),
+            main,
+            proxy,
+            direct,
+            route_resolver,
+            proxy_resolver,
+            direct_resolver,
+            hosts,
+            filter: DomainFilter::new(
+                &config.fake_ip_filter,
+                matches!(
+                    config
+                        .resolved_filter_mode()
+                        .map_err(|_| invalid_options())?,
+                    FakeIpFilterMode::Whitelist
+                ),
+            )?,
+            pool,
+            persistence,
+            closed: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn pool(&self) -> Option<&Arc<FakeIpPool>> {
+        self.pool.as_ref()
+    }
+    pub fn route_resolver(&self) -> &AddressResolver {
+        &self.route_resolver
+    }
+    pub fn proxy_resolver(&self) -> &AddressResolver {
+        &self.proxy_resolver
+    }
+    pub fn direct_resolver(&self) -> &AddressResolver {
+        &self.direct_resolver
+    }
+    pub fn has_persistence(&self) -> bool {
+        self.persistence.is_some()
+    }
+    pub fn direct_overrides_main(&self) -> bool {
+        !Arc::ptr_eq(&self.direct, &self.main)
+    }
+
+    pub async fn answer(&self, request: Message) -> io::Result<Message> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "DNS runtime is shut down",
+            ));
+        }
+        if request.queries.len() != 1 {
+            return Err(invalid_options());
+        }
+        let query = &request.queries[0];
+        if query.query_class() != hickory_resolver::proto::rr::DNSClass::IN {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DNS question class is unsupported",
+            ));
+        }
+        let host = query.name().to_ascii();
+        if self.config.use_hosts && matches!(query.query_type(), RecordType::A | RecordType::AAAA) {
+            if host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+                let mut response = empty_answer(&request);
+                if query.query_type() == RecordType::A {
+                    response.add_answer(Record::from_rdata(
+                        query.name().clone(),
+                        10,
+                        RData::A(Ipv4Addr::LOCALHOST.into()),
+                    ));
+                }
+                return Ok(response);
+            }
+            if self.config.use_system_hosts {
+                let a = Query::query(query.name().clone(), RecordType::A);
+                let aaaa = Query::query(query.name().clone(), RecordType::AAAA);
+                if self.hosts.lookup_static_host(&a).is_some()
+                    || self.hosts.lookup_static_host(&aaaa).is_some()
+                {
+                    let mut response = empty_answer(&request);
+                    if let Some(records) = self.hosts.lookup_static_host(query) {
+                        for record in records.answers().iter().take(65) {
+                            if response.answers.len() == 64 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "DNS hosts answer exceeds its capacity",
+                                ));
+                            }
+                            let mut record = record.clone();
+                            record.ttl = 10;
+                            response.add_answer(record);
+                        }
+                    }
+                    return Ok(response);
+                }
+            }
+        }
+        if let Some(pool) = &self.pool {
+            if self.filter.should_fake(&host) {
+                match query.query_type() {
+                    RecordType::A => {
+                        let address = pool.allocate(&host)?;
+                        let mut response = empty_answer(&request);
+                        response.add_answer(Record::from_rdata(
+                            query.name().clone(),
+                            self.config.fake_ip_ttl.max(1),
+                            RData::A(address.into()),
+                        ));
+                        return Ok(response);
+                    }
+                    RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB => {
+                        return Ok(empty_suppressed(&request))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !self.config.ipv6 && query.query_type() == RecordType::AAAA {
+            return Ok(empty_suppressed(&request));
+        }
+        let mut response = self.main.exchange(request.clone()).await?;
+        response.metadata.id = request.id;
+        response.metadata.message_type = hickory_resolver::proto::op::MessageType::Response;
+        response.metadata.recursion_desired = request.recursion_desired;
+        response.metadata.checking_disabled = request.checking_disabled;
+        response.metadata.authoritative = true;
+        response.queries = request.queries.clone();
+        add_edns_if_missing(&request, &mut response);
+        Ok(response)
+    }
+
+    /// Exactly one writer is owned by this future. DNS changes only mark the
+    /// finite pool dirty; no query spawns a filesystem task or enqueues a save.
+    pub async fn serve_persistence(
+        self: Arc<Self>,
+        mut stopped: watch::Receiver<bool>,
+    ) -> io::Result<()> {
+        let (Some(pool), Some(path)) = (&self.pool, &self.persistence) else {
+            while !*stopped.borrow_and_update() {
+                if stopped.changed().await.is_err() {
+                    break;
+                }
+            }
+            return Ok(());
+        };
+        let mut writer = JoinSet::new();
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while !*stopped.borrow_and_update() {
+            tokio::select! {
+                changed=stopped.changed()=> {if changed.is_err() || *stopped.borrow_and_update(){break;}},
+                result=writer.join_next(),if !writer.is_empty()=>{result.ok_or_else(||io::Error::other("DNS cache writer disappeared"))?.map_err(|_|io::Error::other("DNS cache writer failed"))??;},
+                _=interval.tick(),if writer.is_empty()=> {
+                    if pool.is_dirty() {let pool=pool.clone();let path=path.clone();writer.spawn_blocking(move||pool.flush(path));}
+                }
+            }
+        }
+        while let Some(result) = writer.join_next().await {
+            result.map_err(|_| io::Error::other("DNS cache writer failed"))??;
+        }
+        Ok(())
+    }
+
+    pub async fn flush_final(self: &Arc<Self>) -> io::Result<()> {
+        let (Some(pool), Some(path)) = (&self.pool, &self.persistence) else {
+            return Ok(());
+        };
+        let pool = pool.clone();
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || pool.flush(path))
+            .await
+            .map_err(|_| io::Error::other("DNS cache writer failed"))?
+    }
+
+    pub async fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.route_resolver.shutdown().await;
+        self.proxy_resolver.shutdown().await;
+        self.direct_resolver.shutdown().await;
+        self.main.shutdown().await;
+        self.proxy.shutdown().await;
+        self.direct.shutdown().await;
+    }
+}
+
+pub(super) fn empty_answer(request: &Message) -> Message {
+    let mut response = Message::response(request.id, request.op_code);
+    response.metadata.recursion_desired = request.recursion_desired;
+    response.metadata.checking_disabled = request.checking_disabled;
+    response.metadata.authoritative = true;
+    response.metadata.recursion_available = true;
+    response.queries = request.queries.clone();
+    response.edns = request.edns.clone();
+    response
+}
+fn empty_suppressed(request: &Message) -> Message {
+    let mut response = empty_answer(request);
+    response.edns = None;
+    add_edns_if_missing(request, &mut response);
+    response
+}
+pub(super) fn add_edns_if_missing(request: &Message, response: &mut Message) {
+    if response.edns.is_none() {
+        if let Some(original) = &request.edns {
+            let mut edns = Edns::new();
+            edns.set_max_payload(1232);
+            edns.set_dnssec_ok(original.flags().dnssec_ok);
+            response.set_edns(edns);
+        }
+    }
+}
+fn invalid_options() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "invalid or unsupported DNS options",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    include!("runtime_tests.rs");
+}

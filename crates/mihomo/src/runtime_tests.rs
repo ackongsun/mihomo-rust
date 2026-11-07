@@ -285,13 +285,12 @@ async fn shutdown_closes_incomplete_handshakes() {
 }
 
 #[tokio::test]
-async fn startup_rejects_busy_ports_and_disabled_features() {
+async fn startup_rejects_busy_ports_and_invalid_dns_options() {
     let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = reserved.local_addr().unwrap().port();
     let config = parse_config_str(&format!("mixed-port: {port}")).unwrap();
     assert!(ProxyServer::bind(&config).await.is_err());
-    let config = parse_config_str("dns: {enable: true}").unwrap();
-    assert!(ProxyServer::bind(&config).await.is_err());
+    assert!(parse_config_str("dns: {enable: true}").is_err());
     let config = parse_config_str("mixed-port: 0\nport: 0\nsocks-port: 0").unwrap();
     assert!(ProxyServer::bind(&config)
         .await
@@ -531,4 +530,251 @@ async fn geoip_resources_are_loaded_from_explicit_directory_and_shared_by_runtim
     assert!(server.local_addrs().unwrap().is_empty());
     drop(server);
     std::fs::remove_dir(directory).unwrap();
+}
+
+struct DnsDirectory(std::path::PathBuf);
+
+impl DnsDirectory {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "mihomo-dns-runtime-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for DnsDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fake_dns_config(listen: Option<SocketAddr>, persist: bool) -> mihomo_config::Config {
+    let mut config = parse_config_str(
+        "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  use-hosts: false\n  use-system-hosts: false\n  nameserver: ['127.0.0.1:9']",
+    )
+    .unwrap();
+    config.dns.listen = listen.map_or_else(String::new, |address| address.to_string());
+    config.profile.store_fake_ip = persist;
+    config
+}
+
+fn fake_dns_question(host: &str) -> hickory_resolver::proto::op::Message {
+    use hickory_resolver::proto::op::{Message, Query};
+    use hickory_resolver::proto::rr::{Name, RecordType};
+    let mut query = Message::query();
+    query.metadata.id = 0x7412;
+    query.add_query(Query::query(Name::from_ascii(host).unwrap(), RecordType::A));
+    query
+}
+
+async fn fake_dns_query(address: SocketAddr, host: &str) -> Ipv4Addr {
+    use hickory_resolver::proto::op::{Message, ResponseCode};
+    use hickory_resolver::proto::rr::RData;
+    use tokio::net::UdpSocket;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let query = fake_dns_question(host);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket
+            .send_to(&query.to_vec().unwrap(), address)
+            .await
+            .unwrap();
+        let mut bytes = [0; 512];
+        let (length, source) = socket.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(source, address);
+        let response = Message::from_vec(&bytes[..length]).unwrap();
+        assert_eq!(response.id, query.id);
+        assert_eq!(response.queries, query.queries);
+        assert_eq!(response.response_code, ResponseCode::NoError);
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(response.answers[0].ttl, 1);
+        let RData::A(address) = &response.answers[0].data else {
+            panic!("expected a Fake-IP A answer");
+        };
+        address.0
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn dns_bind_failure_rolls_back_required_proxy_and_dns_sockets() {
+    use tokio::net::UdpSocket;
+    for busy_tcp in [false, true] {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dns_address = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(dns_address).await.unwrap();
+        let (tcp, udp) = if busy_tcp {
+            drop(udp);
+            (Some(tcp), None)
+        } else {
+            drop(tcp);
+            (None, Some(udp))
+        };
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = proxy.local_addr().unwrap();
+        let mut config = fake_dns_config(Some(dns_address), false);
+        config.general.mixed_port = Some(proxy_address.port());
+        drop(proxy);
+        let error = ProxyServer::bind(&config).await.err().unwrap();
+        assert!(error.to_string().contains("binding required DNS listeners"));
+        let _proxy = TcpListener::bind(proxy_address).await.unwrap();
+        if busy_tcp {
+            // A failed second (TCP) bind also releases the first (UDP) socket.
+            let _udp = UdpSocket::bind(dns_address).await.unwrap();
+        } else {
+            let _tcp = TcpListener::bind(dns_address).await.unwrap();
+        }
+        drop((tcp, udp));
+    }
+}
+
+#[tokio::test]
+async fn enabled_fake_dns_without_listener_is_initialized_and_shut_down() {
+    let config = fake_dns_config(None, false);
+    let server = ProxyServer::bind(&config).await.unwrap();
+    assert!(server.local_addrs().unwrap().is_empty());
+    assert!(server.dns_addr().unwrap().is_none());
+    let runtime = server.snapshot.dns_runtime().unwrap().unwrap().clone();
+    assert!(runtime.pool().is_some());
+    assert_eq!(
+        runtime
+            .answer(fake_dns_question("listenerless.synthetic.test."))
+            .await
+            .unwrap()
+            .answers
+            .len(),
+        1
+    );
+    tokio::time::timeout(Duration::from_secs(2), server.serve(async {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        runtime
+            .answer(fake_dns_question("after-stop.synthetic.test."))
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotConnected
+    );
+}
+
+#[tokio::test]
+async fn fake_dns_cache_format_and_filesystem_failures_reach_startup_caller() {
+    let directory = DnsDirectory::new();
+    let cache = directory.0.join("fake-ip-cache");
+    let config = fake_dns_config(None, true);
+    std::fs::write(&cache, b"invalid synthetic cache").unwrap();
+    let error = ProxyServer::bind_in_dir(&config, &directory.0)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("initializing DNS resources"));
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(std::fs::read(&cache).unwrap(), b"invalid synthetic cache");
+    std::fs::remove_file(&cache).unwrap();
+    std::fs::create_dir(&cache).unwrap();
+    assert!(ProxyServer::bind_in_dir(&config, &directory.0)
+        .await
+        .is_err());
+    // A regular file used as the run directory cannot store a cache. This
+    // remains an IO failure even when tests run with elevated permissions.
+    let file = directory.0.join("not-a-directory");
+    std::fs::write(&file, b"synthetic file").unwrap();
+    assert!(ProxyServer::bind_in_dir(&config, &file).await.is_err());
+}
+
+#[tokio::test]
+async fn dns_shutdown_flushes_mapping_and_cursor_before_restart_and_closes_clients() {
+    use tokio::net::UdpSocket;
+    let directory = DnsDirectory::new();
+    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = reservation.local_addr().unwrap();
+    let udp = UdpSocket::bind(address).await.unwrap();
+    let config = fake_dns_config(Some(address), true);
+    drop((reservation, udp));
+    let server = ProxyServer::bind_in_dir(&config, &directory.0)
+        .await
+        .unwrap();
+    assert_eq!(server.dns_addr().unwrap(), Some(address));
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(server.serve(async {
+        let _ = stopped.await;
+    }));
+    assert_eq!(
+        fake_dns_query(address, "first.synthetic.test.").await,
+        Ipv4Addr::new(198, 18, 0, 4)
+    );
+    assert_eq!(
+        fake_dns_query(address, "second.synthetic.test.").await,
+        Ipv4Addr::new(198, 18, 0, 5)
+    );
+    let mut partial = TcpStream::connect(address).await.unwrap();
+    partial.write_all(&[0]).await.unwrap();
+    finish(stop, task).await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), partial.read(&mut [0]))
+        .await
+        .unwrap();
+    assert!(matches!(closed, Ok(0)) || closed.is_err());
+    let tcp = TcpListener::bind(address).await.unwrap();
+    let udp = UdpSocket::bind(address).await.unwrap();
+    drop((tcp, udp));
+    let server = ProxyServer::bind_in_dir(&config, &directory.0)
+        .await
+        .unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(server.serve(async {
+        let _ = stopped.await;
+    }));
+    assert_eq!(
+        fake_dns_query(address, "FIRST.synthetic.test.").await,
+        Ipv4Addr::new(198, 18, 0, 4)
+    );
+    assert_eq!(
+        fake_dns_query(address, "second.synthetic.test.").await,
+        Ipv4Addr::new(198, 18, 0, 5)
+    );
+    assert_eq!(
+        fake_dns_query(address, "third.synthetic.test.").await,
+        Ipv4Addr::new(198, 18, 0, 6)
+    );
+    finish(stop, task).await;
+}
+
+#[tokio::test]
+async fn dns_final_cache_failure_is_returned_and_runtime_still_shuts_down() {
+    let directory = DnsDirectory::new();
+    let config = fake_dns_config(None, true);
+    let server = ProxyServer::bind_in_dir(&config, &directory.0)
+        .await
+        .unwrap();
+    let runtime = server.snapshot.dns_runtime().unwrap().unwrap().clone();
+    runtime
+        .answer(fake_dns_question("unsaved.synthetic.test."))
+        .await
+        .unwrap();
+    let cache = directory.0.join("fake-ip-cache");
+    std::fs::remove_file(&cache).unwrap();
+    std::fs::create_dir(&cache).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), server.serve(async {}))
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    assert_eq!(
+        runtime
+            .answer(fake_dns_question("after-error.synthetic.test."))
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotConnected
+    );
 }

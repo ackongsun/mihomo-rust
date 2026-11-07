@@ -92,7 +92,7 @@ fn canonical_address(address: SocketAddr) -> SocketAddr {
 }
 
 struct PeerHistory {
-    entries: Vec<(SocketAddr, Instant)>,
+    entries: Vec<(SocketAddr, SocketAddr, Instant)>,
 }
 
 impl PeerHistory {
@@ -102,22 +102,36 @@ impl PeerHistory {
         }
     }
 
+    #[cfg(test)]
     fn record(&mut self, peer: SocketAddr) {
+        self.record_alias(peer, peer);
+    }
+
+    fn record_alias(&mut self, peer: SocketAddr, response: SocketAddr) {
         let peer = canonical_address(peer);
         let now = Instant::now();
-        self.entries
-            .retain(|(address, sent)| *address != peer && now.duration_since(*sent) < IDLE_TIMEOUT);
+        self.entries.retain(|(address, _, sent)| {
+            *address != peer && now.duration_since(*sent) < IDLE_TIMEOUT
+        });
         if self.entries.len() == MAXIMUM_PEERS {
             self.entries.remove(0);
         }
-        self.entries.push((peer, now));
+        self.entries.push((peer, canonical_address(response), now));
     }
 
-    fn contains(&self, peer: SocketAddr) -> bool {
+    fn response_source(&self, peer: SocketAddr) -> Option<SocketAddr> {
         let peer = canonical_address(peer);
-        self.entries.iter().any(|(address, sent)| {
-            *address == peer && Instant::now().duration_since(*sent) < IDLE_TIMEOUT
-        })
+        self.entries
+            .iter()
+            .find(|(address, _, sent)| {
+                *address == peer && Instant::now().duration_since(*sent) < IDLE_TIMEOUT
+            })
+            .map(|(_, response, _)| *response)
+    }
+
+    #[cfg(test)]
+    fn contains(&self, peer: SocketAddr) -> bool {
+        self.response_source(peer).is_some()
     }
 }
 
@@ -146,6 +160,7 @@ async fn receive(upstream: &mut Option<Upstream>) -> io::Result<(usize, SocketAd
 struct ProxyChannel {
     route: u16,
     target: Option<SocketAddr>,
+    response_alias: Option<SocketAddr>,
     proxy: PacketProxy,
     buffer: Vec<u8>,
     peers: PeerHistory,
@@ -154,6 +169,7 @@ struct ProxyChannel {
 
 #[derive(Clone, Copy)]
 enum ProxyKind {
+    Direct,
     Socks5,
     Shadowsocks,
     Vmess,
@@ -161,6 +177,10 @@ enum ProxyKind {
 }
 
 enum PacketProxy {
+    Direct {
+        socket: UdpSocket,
+        target: SocketAddr,
+    },
     Socks5(UdpProxy),
     Shadowsocks(SsUdpProxy),
     Vmess(Box<VmessUdpProxy>),
@@ -173,6 +193,7 @@ enum PacketProxy {
 impl PacketProxy {
     async fn send(&mut self, target: SocketAddr, payload: &[u8]) -> io::Result<()> {
         match self {
+            Self::Direct { socket, .. } => send_packet(socket, payload).await,
             Self::Vmess(proxy) => proxy.transport.send_packet(payload).await,
             Self::Vless { proxy, .. } => proxy.send(target, payload).await,
             Self::Socks5(proxy) => send_packet(&proxy.socket, payload).await,
@@ -187,7 +208,7 @@ impl PacketProxy {
         payload: Range<usize>,
     ) -> Option<usize> {
         match self {
-            Self::Vmess(_) | Self::Vless { .. } => {
+            Self::Direct { .. } | Self::Vmess(_) | Self::Vless { .. } => {
                 buffer.copy_within(payload.clone(), 0);
                 Some(payload.len())
             }
@@ -212,6 +233,7 @@ impl PacketProxy {
 
     fn decode(&self, buffer: &mut [u8]) -> Option<(SocketAddr, Range<usize>)> {
         match self {
+            Self::Direct { target, .. } => Some((*target, 0..buffer.len())),
             Self::Vmess(proxy) => Some((proxy.target, 0..buffer.len())),
             Self::Vless { source, .. } => source.map(|source| (source, 0..buffer.len())),
             Self::Shadowsocks(proxy) => proxy.context.decode_udp(&proxy.config, buffer).ok(),
@@ -246,6 +268,7 @@ async fn receive_proxy(channel: &mut Option<ProxyChannel>) -> ProxyRead {
         return pending().await;
     };
     let received = match &mut channel.proxy {
+        PacketProxy::Direct { socket, .. } => socket.recv(&mut channel.buffer).await,
         PacketProxy::Socks5(proxy) => tokio::select! {
             received = proxy.socket.recv(&mut channel.buffer) => received,
             _ = discard_control(&mut proxy.control) => return ProxyRead::Closed,
@@ -360,13 +383,17 @@ impl Relay {
                 let Some(upstream) = upstream else {
                     return false;
                 };
-                if length == DATAGRAM_CAPACITY || !self.peers.contains(source) {
+                if length == DATAGRAM_CAPACITY {
                     return false;
                 }
                 let source = canonical_address(source);
-                let Some(header) =
-                    encode_socks5_udp_header(&Destination::Ip(source.ip()), source.port())
-                else {
+                let Some(response_source) = self.peers.response_source(source) else {
+                    return false;
+                };
+                let Some(header) = encode_socks5_udp_header(
+                    &Destination::Ip(response_source.ip()),
+                    response_source.port(),
+                ) else {
                     return false;
                 };
                 let header = header.as_bytes();
@@ -383,7 +410,7 @@ impl Relay {
                     .ok()
                     == Some(total);
                 if forwarded {
-                    self.peers.record(source);
+                    self.peers.record_alias(source, response_source);
                 }
                 forwarded
             }
@@ -416,30 +443,73 @@ impl Relay {
         let flow = FlowMetadata::new(Network::Udp, destination, packet.address.port)
             .with_source_ip(self.source_ip);
         let payload_start = length - packet.payload.len();
+        let Ok(response_source) = self.snapshot.fake_reply_target(&flow) else {
+            return false;
+        };
         let Ok(route) = self.snapshot.udp_route(&flow).await else {
             return false;
         };
         let target = match route {
             UdpRoute::Drop => return false,
+            UdpRoute::Direct(target) if response_source.is_some() => {
+                return self
+                    .send_proxy(
+                        ProxyKind::Direct,
+                        0,
+                        target,
+                        response_source,
+                        payload_start,
+                        length,
+                    )
+                    .await;
+            }
             UdpRoute::Direct(target) => target,
             UdpRoute::Socks5 { route, target } => {
                 return self
-                    .send_proxy(ProxyKind::Socks5, route, target, payload_start, length)
+                    .send_proxy(
+                        ProxyKind::Socks5,
+                        route,
+                        target,
+                        response_source,
+                        payload_start,
+                        length,
+                    )
                     .await;
             }
             UdpRoute::Shadowsocks { route, target } => {
                 return self
-                    .send_proxy(ProxyKind::Shadowsocks, route, target, payload_start, length)
+                    .send_proxy(
+                        ProxyKind::Shadowsocks,
+                        route,
+                        target,
+                        response_source,
+                        payload_start,
+                        length,
+                    )
                     .await;
             }
             UdpRoute::Vmess { route, target } => {
                 return self
-                    .send_proxy(ProxyKind::Vmess, route, target, payload_start, length)
+                    .send_proxy(
+                        ProxyKind::Vmess,
+                        route,
+                        target,
+                        response_source,
+                        payload_start,
+                        length,
+                    )
                     .await;
             }
             UdpRoute::Vless { route, target } => {
                 return self
-                    .send_proxy(ProxyKind::Vless, route, target, payload_start, length)
+                    .send_proxy(
+                        ProxyKind::Vless,
+                        route,
+                        target,
+                        response_source,
+                        payload_start,
+                        length,
+                    )
                     .await;
             }
         };
@@ -460,7 +530,8 @@ impl Relay {
         if socket.send_to(payload, target).await.ok() != Some(payload.len()) {
             return false;
         }
-        self.peers.record(target);
+        self.peers
+            .record_alias(target, response_source.unwrap_or(target));
         true
     }
 
@@ -469,17 +540,20 @@ impl Relay {
         kind: ProxyKind,
         route: u16,
         target: SocketAddr,
+        response_source: Option<SocketAddr>,
         payload_start: usize,
         length: usize,
     ) -> bool {
         let target = canonical_address(target);
         // CommandUDP VMess tunnels authenticate one destination in their
         // header. A different target must never reuse that byte stream.
-        let cache_target = matches!(kind, ProxyKind::Vmess).then_some(target);
+        let cache_target = matches!(kind, ProxyKind::Vmess | ProxyKind::Direct).then_some(target);
         let cached = self.proxies.iter().position(|channel| {
-            channel
-                .as_ref()
-                .is_some_and(|channel| channel.route == route && channel.target == cache_target)
+            channel.as_ref().is_some_and(|channel| {
+                channel.route == route
+                    && channel.target == cache_target
+                    && channel.response_alias == response_source
+            })
         });
         let index = match cached {
             Some(index) => index,
@@ -503,6 +577,16 @@ impl Relay {
                 self.proxies[index] = None;
                 let Ok(Ok(proxy)) = tokio::time::timeout(PROXY_SETUP_TIMEOUT, async {
                     match kind {
+                        ProxyKind::Direct => {
+                            let bind_ip = if target.is_ipv4() {
+                                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                            } else {
+                                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                            };
+                            let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+                            socket.connect(target).await?;
+                            Ok(PacketProxy::Direct { socket, target })
+                        }
                         ProxyKind::Socks5 => self
                             .snapshot
                             .connect_udp_proxy(route)
@@ -536,6 +620,7 @@ impl Relay {
                 self.proxies[index] = Some(ProxyChannel {
                     route,
                     target: cache_target,
+                    response_alias: response_source,
                     proxy,
                     buffer: vec![0; DATAGRAM_CAPACITY],
                     peers: PeerHistory::new(),
@@ -564,7 +649,9 @@ impl Relay {
             self.proxies[index] = None;
             return false;
         }
-        channel.peers.record(target);
+        channel
+            .peers
+            .record_alias(target, response_source.unwrap_or(target));
         channel.last_activity = Instant::now();
         true
     }
@@ -583,11 +670,13 @@ impl Relay {
             return false;
         };
         let source = canonical_address(source);
-        if !channel.peers.contains(source) {
+        let Some(response_source) = channel.peers.response_source(source) else {
             return false;
-        }
-        let Some(header) = encode_socks5_udp_header(&Destination::Ip(source.ip()), source.port())
-        else {
+        };
+        let Some(header) = encode_socks5_udp_header(
+            &Destination::Ip(response_source.ip()),
+            response_source.port(),
+        ) else {
             return false;
         };
         let header = header.as_bytes();
@@ -607,7 +696,7 @@ impl Relay {
             return false;
         }
         channel.last_activity = Instant::now();
-        channel.peers.record(source);
+        channel.peers.record_alias(source, response_source);
         true
     }
 }

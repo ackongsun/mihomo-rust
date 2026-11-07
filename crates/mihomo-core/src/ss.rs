@@ -38,7 +38,8 @@ impl RuntimeSnapshot {
         settings: &SsSettings,
         flow: &FlowMetadata,
     ) -> io::Result<TunnelStream> {
-        let socket = connect_destination(self.resolver()?, &settings.server, settings.port).await?;
+        let socket =
+            connect_destination(self.proxy_resolver()?, &settings.server, settings.port).await?;
         let stream = self
             .ss_context()
             .connect(
@@ -78,7 +79,7 @@ impl RuntimeSnapshot {
             })?;
         let ip = match &settings.server {
             Destination::Ip(ip) => *ip,
-            Destination::Domain(host) => lookup_first(self.resolver()?, host).await?,
+            Destination::Domain(host) => lookup_first(self.proxy_resolver()?, host).await?,
         };
         let bind_ip = if ip.is_ipv4() {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)

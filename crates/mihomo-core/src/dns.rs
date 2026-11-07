@@ -1,0 +1,128 @@
+use std::borrow::Cow;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::RuntimeSnapshot;
+use mihomo_common::{Destination, FlowMetadata};
+use mihomo_config::EnhancedMode;
+use mihomo_dns::DnsRuntime;
+use mihomo_transport::AddressResolver;
+
+impl RuntimeSnapshot {
+    pub fn initialize_dns(&self, directory: &Path) -> io::Result<()> {
+        let Some((config, profile)) = &self.dns_config else {
+            return Ok(());
+        };
+        self.dns
+            .get_or_init(|| DnsRuntime::from_config(config, profile, directory))
+            .as_ref()
+            .map(|_| ())
+            .map_err(copy_error)
+    }
+    pub fn dns_runtime(&self) -> io::Result<Option<&Arc<DnsRuntime>>> {
+        if self.dns_config.is_none() {
+            return Ok(None);
+        }
+        self.dns
+            .get()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "DNS runtime is not initialized",
+                )
+            })?
+            .as_ref()
+            .map(Some)
+            .map_err(copy_error)
+    }
+    pub(super) fn proxy_resolver(&self) -> io::Result<&AddressResolver> {
+        match self.dns_runtime()? {
+            Some(runtime) => Ok(runtime.proxy_resolver()),
+            None => self.resolver(),
+        }
+    }
+    pub(super) async fn connect_direct(
+        &self,
+        flow: &FlowMetadata,
+        resolved: Option<IpAddr>,
+    ) -> io::Result<mihomo_outbound::TunnelStream> {
+        let pinned = if flow.destination.as_domain().is_some() && self.direct_overrides_main()? {
+            None
+        } else {
+            resolved
+        };
+        crate::direct(self.direct_resolver()?, flow, pinned).await
+    }
+    pub(super) fn direct_overrides_main(&self) -> io::Result<bool> {
+        Ok(self
+            .dns_runtime()?
+            .is_some_and(|runtime| runtime.direct_overrides_main()))
+    }
+    pub(super) fn direct_resolver(&self) -> io::Result<&AddressResolver> {
+        match self.dns_runtime()? {
+            Some(runtime) => Ok(runtime.direct_resolver()),
+            None => self.resolver(),
+        }
+    }
+    pub(super) fn restore_fake_destination<'a>(
+        &self,
+        flow: &'a FlowMetadata,
+    ) -> io::Result<Cow<'a, FlowMetadata>> {
+        let Some(ip) = destination_ip(&flow.destination) else {
+            return Ok(Cow::Borrowed(flow));
+        };
+        let fake = self.dns_config.as_ref().is_some_and(|(config, _)| {
+            matches!(
+                config.resolved_enhanced_mode(),
+                Ok(Some(EnhancedMode::FakeIp))
+            )
+        });
+        if !fake {
+            return Ok(Cow::Borrowed(flow));
+        }
+        let runtime = self.dns_runtime()?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "DNS runtime is not initialized",
+            )
+        })?;
+        let Some(pool) = runtime.pool() else {
+            return Ok(Cow::Borrowed(flow));
+        };
+        if !pool.contains_range(ip) {
+            return Ok(Cow::Borrowed(flow));
+        }
+        let host = pool.reverse(ip).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "unknown fake-IP destination")
+        })?;
+        let mut restored = flow.clone();
+        restored.destination = Destination::Domain(host.to_string());
+        Ok(Cow::Owned(restored))
+    }
+    /// The client-facing response alias is recorded only after an authorized
+    /// upstream send. This never authorizes an upstream peer by itself.
+    pub fn fake_reply_target(&self, flow: &FlowMetadata) -> io::Result<Option<SocketAddr>> {
+        let Some(ip) = destination_ip(&flow.destination) else {
+            return Ok(None);
+        };
+        Ok(self
+            .dns_runtime()?
+            .and_then(|runtime| runtime.pool())
+            .filter(|pool| pool.contains_range(ip))
+            .map(|_| SocketAddr::new(ip.to_canonical(), flow.destination_port)))
+    }
+}
+fn copy_error(error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), error.to_string())
+}
+
+// SOCKS domain-form addresses may still contain IP literals. Apply the same
+// Fake-IP guard and reply alias to these as to ATYP_IPV4/ATYP_IPV6 addresses.
+fn destination_ip(destination: &Destination) -> Option<IpAddr> {
+    match destination {
+        Destination::Ip(ip) => Some(*ip),
+        Destination::Domain(host) => host.trim_end_matches('.').parse().ok(),
+    }
+}

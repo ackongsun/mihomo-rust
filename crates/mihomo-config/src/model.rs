@@ -4,6 +4,8 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Deserializer};
 
+pub use crate::dns::Dns;
+use crate::dns::Profile;
 use crate::error::ConfigError;
 
 /// Modeled mihomo configuration. General options use the upstream top-level
@@ -12,6 +14,7 @@ use crate::error::ConfigError;
 pub struct Config {
     pub general: General,
     pub dns: Dns,
+    pub profile: Profile,
     pub proxies: Vec<ProxyNode>,
     pub rules: Vec<String>,
     pub authentication: Vec<String>,
@@ -31,8 +34,10 @@ impl<'de> Deserialize<'de> for Config {
         struct Input {
             #[serde(flatten)]
             general_options: General,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "crate::dns::deserialize_redacted")]
             dns: Dns,
+            #[serde(default, deserialize_with = "crate::dns::deserialize_redacted")]
+            profile: Profile,
             #[serde(default)]
             proxies: Vec<ProxyNode>,
             #[serde(default)]
@@ -85,6 +90,7 @@ impl<'de> Deserialize<'de> for Config {
         Ok(Self {
             general: input.general_options,
             dns: input.dns,
+            profile: input.profile,
             proxies: input.proxies,
             rules: input.rules,
             authentication: input.authentication,
@@ -98,6 +104,7 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("general", &self.general)
             .field("dns", &self.dns)
+            .field("profile", &self.profile)
             .field("proxies", &self.proxies)
             .field("rules", &self.rules)
             .field("authentication_count", &self.authentication.len())
@@ -150,39 +157,17 @@ pub enum EnhancedMode {
 impl EnhancedMode {
     /// Map a raw YAML scalar to a supported mode, or a precise error.
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
-        match raw {
+        match raw.to_ascii_lowercase().as_str() {
             "fake-ip" => Ok(EnhancedMode::FakeIp),
             "normal" => Ok(EnhancedMode::Normal),
             "redir-host" => Err(ConfigError::Unsupported(
                 "dns.enhanced-mode redir-host is not yet supported".into(),
             )),
-            other => Err(ConfigError::validation(
+            _ => Err(ConfigError::validation(
                 "dns.enhanced-mode",
-                format!("unsupported value '{other}'"),
+                "expected normal or fake-ip",
             )),
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Dns {
-    #[serde(default)]
-    pub enable: bool,
-    /// Kept as the raw scalar so validation can emit a precise reason.
-    #[serde(default)]
-    pub enhanced_mode: Option<String>,
-    #[serde(default)]
-    pub fake_ip_range: Option<String>,
-}
-
-impl Dns {
-    /// Resolved enhanced-mode, or `None` when unset.
-    pub fn resolved_enhanced_mode(&self) -> Result<Option<EnhancedMode>, ConfigError> {
-        self.enhanced_mode
-            .as_deref()
-            .map(EnhancedMode::parse)
-            .transpose()
     }
 }
 
@@ -294,7 +279,8 @@ impl Config {
                 "expected debug, info, warning, error or silent",
             ));
         }
-        self.dns.resolved_enhanced_mode()?;
+        self.dns.validate()?;
+        self.profile.validate()?;
         for (path, len, limit) in [
             ("proxies", self.proxies.len(), 1024),
             ("proxy-groups", self.proxy_groups.len(), 256),
@@ -466,7 +452,7 @@ mod tests {
 
     #[test]
     fn validate_accepts_minimal_fake_ip_config() {
-        let cfg = config_from("mixed-port: 7890\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n");
+        let cfg = config_from("mixed-port: 7890\ndns:\n  enable: true\n  nameserver: [127.0.0.1]\n  enhanced-mode: fake-ip\n");
         assert!(cfg.validate().is_ok());
     }
 
@@ -511,7 +497,7 @@ mod tests {
         // A real mihomo config carries sections this batch does not model yet;
         // they must not break parsing of the modeled subset.
         let cfg: Config = serde_yaml::from_str(
-            "mixed-port: 7890\nproxy-groups:\n  - {name: g, type: select, proxies: [DIRECT]}\nprofile:\n  store-selected: true\n",
+            "mixed-port: 7890\nproxy-groups:\n  - {name: g, type: select, proxies: [DIRECT]}\nexperimental:\n  unrelated-option: true\n",
         )
         .expect("parses with unmodeled sections present");
         assert_eq!(cfg.general.mixed_port, Some(7890));
