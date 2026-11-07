@@ -276,8 +276,9 @@ def configuration(
 
 
 class Candidate:
-    def __init__(self, name: str, binary: Path, port: int, config: str):
+    def __init__(self, name: str, binary: Path, port: int, config: str, *, environment: dict[str, str] | None = None):
         self.name, self.binary, self.port, self.config = name, binary, port, config
+        self.environment = environment or {}
 
     def __enter__(self) -> Candidate:
         self.directory = tempfile.TemporaryDirectory(prefix=f"mihomo-{self.name}-interop-")
@@ -291,6 +292,7 @@ class Candidate:
             and key.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
         }
         environment["NO_PROXY"] = "*"
+        environment.update(self.environment)
         try:
             self.process = subprocess.Popen(
                 [str(self.binary), "-d", str(directory)],

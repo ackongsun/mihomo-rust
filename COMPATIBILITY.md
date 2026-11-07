@@ -8,29 +8,30 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 573 项测试；Rust 1.99.1，aarch64-apple-darwin |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 603 项测试；Rust 1.99.1，aarch64-apple-darwin |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 11 项测试；容量检查、紧凑、复用 |
 | config | Go 顶层 port/socks-port/mixed-port、监听地址、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 26 项测试；4 MiB 文档上限及集合容量；旧 general 嵌套明确拒绝；未建模顶层字段仍有容忍范围 |
 | config | DNS enhanced-mode 子集 | ✅ 模型验证通过 | fake-ip/normal 仅可解析，不代表服务已实现；启用 dns.enable 会在运行时编译阶段拒绝 |
-| app | 启动全部必需 listener、编译完整快照、-t、信号关闭 | 🟡 主机全量回归通过 | 65 项 app 库测试（18 runtime + 15 HTTP + 6 适配 + 26 UDP）+ 2 项进程测试；-t 编译规则/组/出站但不绑定端口；必需资源失败向启动方传播 |
+| app | 启动全部必需 listener、编译完整快照、-t、信号关闭 | 🟡 主机全量回归通过 | 65 项 app 库测试（18 runtime + 15 HTTP + 6 适配 + 26 UDP）+ 4 项进程测试；-t 编译规则/组/出站但不绑定端口；必需资源失败向启动方传播 |
 | 日志 | tracing 异步滚动文件 | 🟡 已接线 | 队列 1024 行，最多 7 个日文件，日志级别支持 Go 常用值；隔离诊断仅输出索引和固定原因；无逐连接失败日志 |
 | inbound | mixed、HTTP CONNECT、SOCKS4/4a/5 TCP | 🟡 主机全量回归通过 | 77 项值握手测试，另有运行时端到端测试；纯 HTTP/SOCKS 端口拒绝异类协议；成功应答时机/BND/HTTP 版本已对齐下述固定 Go 契约 |
 | inbound | HTTP absolute-form forward、keep-alive、101 Upgrade | 🟡 本地真实 Go 互通通过 | Hyper 流式 body、chunked/trailers、Host 选路、认证缓存及取消；不支持 https 绝对 URL；资源策略差异单独记录 |
 | inbound | SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 已接入 mixed/SOCKS 认证、规则/select → DIRECT/REJECT/plain SOCKS5；双栈/域名/空报文；32 关联、60 秒空闲、客户端及上游源过滤 |
 | auth | 用户名/口令、HTTP Basic | 🟡 已接入 TCP/UDP 会话 | 21 项测试及运行时认证用例；Debug 隐藏配置凭据，错误不回显认证项 |
-| outbound | 注册表、普通 SOCKS5/HTTP CONNECT、TunnelStream | 🟡 主机全量回归通过 | 54 项测试；凭据/自定义 HTTP headers、早到下行重放、错误码；TLS/未知协议/额外语义固定原因隔离，选中失败而不直连 |
+| outbound | 注册表、普通 SOCKS5/HTTP CONNECT、TunnelStream | 🟡 主机全量回归通过 | 60 项测试；凭据/自定义 HTTP headers、早到下行重放、错误码；mTLS/pin/未知协议/额外语义固定原因隔离，选中失败而不直连 |
 | outbound | 普通 SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 仅显式 udp:true；支持认证/异端口 BND/未指定地址/双栈，域名 BND 为 Rust 扩展；每关联 4 条 LRU 通道，取消/EOF/空闲回收 |
+| outbound | HTTP/SOCKS5 TLS、SOCKS5 UDP 的 TLS control | 🟡 本地真实 Go 互通通过 | ring + rustls/Tokio；TLS12/13、HTTP SNI、默认 roots、skip-verify 保留签名检查；mTLS/pin/uTLS 尚未实现 |
 | outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
-| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 29 项测试；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
+| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 43 项测试；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、no-resolve | 🟡 已接入 TCP/UDP | 31 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、静态 select、能力过滤 | 🟡 已接入 TCP/UDP | 23 项测试；环/边/名称校验，组初始选择第一个成员；切换仅库 API，控制 API 尚未接入；额外组选项明确拒绝 |
-| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 62 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
+| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 70 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机回归通过 | Hickory；16 查询/5 秒/64 结果/cache0；仅数据面地址解析，不等于 DNS 服务 |
 | DNS/provider/geo/storage | DNS 服务、fake-ip、provider、GeoIP/GeoSite、持久化 | ⬜ 未实现 | dns.enable 仍拒绝；未开放服务监听或 fake-ip |
 | 控制面/自动组 | REST/WebSocket、health、url-test/fallback/load-balance | ⬜ 未实现 | 本批仅静态手动 select；global 模式明确拒绝 |
-| TLS/加密代理/透明入口 | TLS、SS/VMess/VLESS/Trojan、redir/TPROXY/TUN | ⬜ 未实现 | 启用已识别的未实现入口明确拒绝；不因类型标签或配置字段存在而计为支持 |
+| 加密代理/透明入口 | SS/VMess/VLESS/Trojan、redir/TPROXY/TUN | ⬜ 未实现 | 启用已识别的未实现入口明确拒绝；不因类型标签或配置字段存在而计为支持 |
 | OpenWrt | musl 交叉构建、设备 RSS/吞吐/长稳验收 | ⬜ 未实现 | 主机 Release 构建不等于 OpenWrt 验收 |
 
 ## 固定 Go 基线与已知差异
@@ -111,3 +112,14 @@
 - 同一新 Release 二进制复跑 TCP 80 项、HTTP 30 项严格用例全部通过，两工具均退出 0；HTTP 3 项已知差异仍单列。记录：`target/udp-proxy-check.log`、`target/udp-proxy-release.log`、`target/udp-proxy-interop.log`、`target/udp-proxy-tcp-regression.log`、`target/udp-proxy-http-regression.log`。
 - 本批只放开 plain SOCKS5 的显式 `udp: true`；BND 域名解析是 Rust 扩展，Go 不支持该 BND 类型，故只做本地合成 fixture 验证，不计为 Go 同行为。与 Go 仍有已记录的 6 项安全/资源/逐报策略差异；4 通道缓存上限及其 LRU 生命周期也不宣称与 Go 完全一致。
 - 24KB 报文仍受本机发送 `EMSGSIZE` 限制；未将容量检查、9KB 本地测试或 8KB 代理链验证宣称为完整 64KB/截断路径验收。本批无新增依赖、unsafe 或 FFI，未执行 sanitizer；musl/OpenWrt、TLS/UDP-over-TCP、其他 UDP 代理协议和完整 DNS 服务仍待后续批次。
+
+## 常规 TLS 代理传输阶段验证（2026-11-07）
+
+- `./build.sh check`：fmt、clippy `-D warnings`、603 项 workspace 测试通过；`./build.sh release` 主机 Release 通过。新增 transport 14、outbound 6、core 8、进程 2 项测试，覆盖临时 CA、正确/错误名称与 IP、过期/不信任证书、skip-verify 仍拒绝伪签名、TLS12/13、SNI/IP 无 SNI、认证、预读、64KiB 与半关闭、写缓冲限制、超时/取消/引用回收、超大握手声明、根导入与启动错误传播。
+- 进程测试使用不存在的 SSL_CERT_FILE/DIR 路径，确认 `-t` 不读系统信任且不写日志；正常 verified TLS 启动在监听前失败，固定诊断不回显信任路径。正常启动默认读 roots、全 skip-verify 不读 native；测试未全局修改环境或系统信任。
+- `tools/tls_interop.py` 退出 0：25 项严格通过。其中 22 项覆盖 Go/Rust TLS 出站经同一 loopback Python/OpenSSL TLS bridge 进入另一候选的真实认证 HTTP/SOCKS 入站，含 TLS12/13、早到负载、半关闭、错误证书、错误代理认证不回退直连、HTTP CL/chunked 流式上传及响应 trailers、SOCKS UDP TLS control/域名/空报文/8192B。其余 3 项为 Rust 子进程指定临时 CA 文件后的 verified HTTP、SOCKS TCP 和 SOCKS UDP，证明真实 native roots 初始化和证书校验接线；不计为 Go 平台信任行为相同。
+- 同一 Release 二进制复跑 TCP 80、HTTP 30、UDP 39 项严格用例全部通过，工具均退出 0；既有 HTTP 3 项与 UDP 6 项策略差异仍独立记录。日志：`target/tls-check.log`、`target/tls-release.log`、`target/tls-interop.log`、`target/tls-tcp-regression.log`、`target/tls-http-regression.log`、`target/tls-udp-regression.log`。
+- TLS 终结端由 Python/OpenSSL 合成 fixture 提供，后端 Go/Rust 入站仍为 plain；当前验收范围为 TLS 代理出站，TLS 入站待实现。SOCKS5 的 UDP 数据仍走标准 UDP 封装，TLS 只保护控制连接。mTLS、特殊证书链 pinning、Reality/uTLS、UDP-over-TCP 尚未开放。
+- 显式策略差异：系统信任导入失败会拒绝启动，而 Go 会回退内置根；内置根集合与平台信任语义也不同。HTTP 使用 sni/server；SOCKS5 固定 server；未支持的 sni/servername/其他组选项按隔离策略处理，不据此宣称完整配置兼容。
+- 依赖锁定 rustls 0.23.46、tokio-rustls 0.26.6、native-certs 0.8.5、webpki-roots 1.0.11、ring 0.17.14；实际 runtime tree 无 aws-lc、rcgen 或 x509-parser，后两者属于测试/锁文件范围。主机 Release 文件从 3,814,256B（225cc8c）到 5,009,904B，增加 1,195,648B（约 1.14 MiB）；记录在 `target/tls-binary-metrics.json`。该数字是本批代码与依赖的主机文件增量，非 OpenWrt 体积或 RSS。
+- 16KiB 只限制 TLS writer，rustls 另有 64KiB 握手消息上限与记录缓冲，未把它们称为整连接总内存。业务 crate 无新增 unsafe/FFI 实现；ring 与 macOS 系统信任依赖包含底层 C/平台 FFI。本批未执行 sanitizer、musl/OpenWrt 或设备资源验收。

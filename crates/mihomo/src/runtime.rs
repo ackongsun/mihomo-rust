@@ -68,6 +68,9 @@ impl ProxyServer {
 
         let (snapshot, authenticator) = Self::compile(config)?;
         snapshot
+            .initialize_tls()
+            .context("initializing TLS trust resources")?;
+        snapshot
             .initialize_resolver()
             .context("initializing the system address resolver")?;
         let ip: IpAddr = if !config.general.allow_lan {

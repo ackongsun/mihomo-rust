@@ -18,7 +18,9 @@ use mihomo_outbound::{
 use mihomo_protocol::{basic_authorization, encode_connect_request, valid_endpoint_host};
 use mihomo_routing::{GroupKind, GroupSpec, RouteNameLayout, RouteTable, RouteTableError};
 use mihomo_rules::{RuleError, RuleSet};
-use mihomo_transport::{connect_destination, AddressResolver};
+use mihomo_transport::{
+    connect_destination, valid_tls_server_name, AddressResolver, ProxyStream, TlsClient,
+};
 
 mod udp;
 pub use udp::{UdpProxy, UdpRoute};
@@ -53,6 +55,12 @@ struct ProxySettings {
     username: Option<String>,
     password: Option<String>,
     headers: Vec<(String, String)>,
+    tls: Option<TlsSettings>,
+}
+
+struct TlsSettings {
+    server_name: String,
+    skip_cert_verify: bool,
 }
 
 enum TcpAdapter {
@@ -74,6 +82,7 @@ pub struct RuntimeSnapshot {
     unsupported: Vec<UnsupportedProxy>,
     direct_mode: bool,
     resolver: OnceLock<io::Result<AddressResolver>>,
+    tls: OnceLock<io::Result<TlsClient>>,
 }
 
 impl fmt::Debug for RuntimeSnapshot {
@@ -165,6 +174,7 @@ impl RuntimeSnapshot {
             unsupported,
             direct_mode: config.general.mode == "direct",
             resolver: OnceLock::new(),
+            tls: OnceLock::new(),
         })
     }
 
@@ -178,6 +188,51 @@ impl RuntimeSnapshot {
         match self.resolver.get_or_init(AddressResolver::from_system) {
             Ok(resolver) => Ok(resolver),
             Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        }
+    }
+
+    /// Initialize shared proxy TLS configuration before binding listeners.
+    /// Plain and isolated nodes do not load system trust. Pure configuration
+    /// compilation never accesses the native certificate store.
+    pub fn initialize_tls(&self) -> io::Result<()> {
+        if self.tls_requirement().is_some() {
+            self.tls_client().map(|_| ())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn tls_requirement(&self) -> Option<bool> {
+        let mut settings = self.adapters.iter().filter_map(|adapter| match adapter {
+            TcpAdapter::Http(settings) | TcpAdapter::Socks5(settings) => settings.tls.as_ref(),
+            _ => None,
+        });
+        let first = settings.next()?;
+        Some(!first.skip_cert_verify || settings.any(|tls| !tls.skip_cert_verify))
+    }
+
+    fn tls_client(&self) -> io::Result<&TlsClient> {
+        match self
+            .tls
+            .get_or_init(|| TlsClient::from_system(self.tls_requirement().unwrap_or(false)))
+        {
+            Ok(client) => Ok(client),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                "cannot initialize proxy TLS client",
+            )),
+        }
+    }
+
+    async fn connect_proxy(&self, settings: &ProxySettings) -> io::Result<ProxyStream> {
+        let stream = connect_destination(self.resolver()?, &settings.server, settings.port).await?;
+        match &settings.tls {
+            Some(tls) => {
+                self.tls_client()?
+                    .connect(stream, &tls.server_name, tls.skip_cert_verify)
+                    .await
+            }
+            None => Ok(stream.into()),
         }
     }
 
@@ -320,8 +375,7 @@ impl RuntimeSnapshot {
                 Err(io::Error::new(io::ErrorKind::Unsupported, *reason))
             }
             TcpAdapter::Socks5(settings) => {
-                let socket =
-                    connect_destination(self.resolver()?, &settings.server, settings.port).await?;
+                let socket = self.connect_proxy(settings).await?;
                 let credentials = settings
                     .username
                     .as_deref()
@@ -336,8 +390,7 @@ impl RuntimeSnapshot {
                 .await
             }
             TcpAdapter::Http(settings) => {
-                let socket =
-                    connect_destination(self.resolver()?, &settings.server, settings.port).await?;
+                let socket = self.connect_proxy(settings).await?;
                 let headers: Vec<_> = settings
                     .headers
                     .iter()
@@ -417,18 +470,45 @@ fn rejected(drop: bool) -> io::Error {
 
 fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
     let unsupported = TcpAdapter::Unsupported;
-    if node.tls {
-        return unsupported("TLS proxy transport is not yet supported");
+    if node.tls && !matches!(node.kind.as_str(), "http" | "socks5") {
+        return unsupported("TLS is not supported for this proxy protocol");
     }
-    if node.extra.iter().any(|(key, value)| {
-        key != "udp"
-            || match value.as_bool() {
-                Some(false) => false,
-                Some(true) => node.kind != "socks5",
-                None => true,
-            }
+    if node.extra.iter().any(|(key, value)| match key.as_str() {
+        "udp" => match value.as_bool() {
+            Some(false) => false,
+            Some(true) => node.kind != "socks5",
+            None => true,
+        },
+        "skip-cert-verify" if matches!(node.kind.as_str(), "http" | "socks5") => {
+            value.as_bool().is_none()
+        }
+        "sni" if node.kind == "http" => value.as_str().is_none(),
+        "certificate" | "private-key" | "fingerprint"
+            if matches!(node.kind.as_str(), "http" | "socks5") =>
+        {
+            value.as_str().is_none()
+        }
+        _ => true,
     }) {
         return unsupported("proxy has unsupported options");
+    }
+    if node.tls {
+        if ["certificate", "private-key"].iter().any(|key| {
+            node.extra
+                .get(*key)
+                .and_then(|value| value.as_str())
+                .is_some_and(|value| !value.is_empty())
+        }) {
+            return unsupported("proxy TLS client certificates are not yet supported");
+        }
+        if node
+            .extra
+            .get("fingerprint")
+            .and_then(|value| value.as_str())
+            .is_some_and(|value| !value.is_empty())
+        {
+            return unsupported("proxy TLS certificate fingerprint pinning is not yet supported");
+        }
     }
     if matches!(node.kind.as_str(), "direct" | "reject")
         && (node
@@ -458,6 +538,27 @@ fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
     };
     let Some(port) = node.port.filter(|port| *port != 0) else {
         return unsupported("proxy port is invalid");
+    };
+    let tls = if node.tls {
+        let server_name = node
+            .extra
+            .get("sni")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(server);
+        if !valid_tls_server_name(server_name) {
+            return unsupported("proxy TLS server name is invalid");
+        }
+        Some(TlsSettings {
+            server_name: server_name.to_string(),
+            skip_cert_verify: node
+                .extra
+                .get("skip-cert-verify")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
+        })
+    } else {
+        None
     };
     match (node.username.as_deref(), node.password.as_deref()) {
         (None, None) => {}
@@ -524,6 +625,7 @@ fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
             .iter()
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
+        tls,
     };
     if node.kind == "http" {
         TcpAdapter::Http(settings)
@@ -534,6 +636,9 @@ fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
 
 #[cfg(test)]
 mod tcp_tests;
+
+#[cfg(test)]
+mod tls_tests;
 
 #[cfg(test)]
 mod udp_tests;

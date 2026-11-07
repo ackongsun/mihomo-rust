@@ -1,4 +1,4 @@
-//! An established outbound tunnel: a connected [`TcpStream`] plus any bytes a
+//! An established outbound tunnel: a connected [`ProxyStream`] plus any bytes a
 //! dial handshake read beyond its protocol reply.
 //!
 //! cpp keeps such over-read bytes in the channel's internal buffer and drains
@@ -9,8 +9,8 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use mihomo_transport::ProxyStream;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 
 /// A connected TCP stream with an optional handshake over-read prefix.
 ///
@@ -18,7 +18,7 @@ use tokio::net::TcpStream;
 /// once it is exhausted; writes go straight to the socket.
 #[derive(Debug)]
 pub struct TunnelStream {
-    inner: TcpStream,
+    inner: ProxyStream,
     prefix: Vec<u8>,
     prefix_offset: usize,
 }
@@ -30,9 +30,9 @@ impl TunnelStream {
     }
 
     /// Wrap `inner`, replaying `prefix` before any socket bytes.
-    pub fn new(inner: TcpStream, prefix: Vec<u8>) -> Self {
+    pub fn new(inner: impl Into<ProxyStream>, prefix: Vec<u8>) -> Self {
         Self {
-            inner,
+            inner: inner.into(),
             prefix,
             prefix_offset: 0,
         }
@@ -89,7 +89,7 @@ impl AsyncWrite for TunnelStream {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     #[tokio::test]
     async fn prefix_is_served_before_socket_bytes() {

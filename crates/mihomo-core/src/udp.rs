@@ -6,8 +6,8 @@ use mihomo_outbound::{
     socks5_udp_associate, Kind, RouteId, DIRECT_ROUTE, FIRST_ADAPTER_ROUTE, REJECT_DROP_ROUTE,
     REJECT_ROUTE,
 };
-use mihomo_transport::connect_destination;
-use tokio::net::{TcpStream, UdpSocket};
+use mihomo_transport::ProxyStream;
+use tokio::net::UdpSocket;
 
 use crate::{builtin_host_ip, RuntimeSnapshot, TcpAdapter};
 
@@ -25,7 +25,7 @@ pub enum UdpRoute {
 /// value closes both sockets; no background task is created by initialization.
 #[derive(Debug)]
 pub struct UdpProxy {
-    pub control: TcpStream,
+    pub control: ProxyStream,
     pub socket: UdpSocket,
 }
 
@@ -134,7 +134,7 @@ impl RuntimeSnapshot {
         }
     }
 
-    /// Initialize an explicitly UDP-enabled plain SOCKS5 leaf. The caller owns
+    /// Initialize an explicitly UDP-enabled SOCKS5 leaf. The caller owns
     /// the setup deadline and cancellation. The returned UDP socket is bound
     /// to the relay's address family and connected to BND, filtering replies
     /// from other endpoints. BND domains use the shared bounded resolver.
@@ -156,7 +156,7 @@ impl RuntimeSnapshot {
                     "route does not provide a SOCKS5 UDP transport",
                 )
             })?;
-        let stream = connect_destination(self.resolver()?, &settings.server, settings.port).await?;
+        let stream = self.connect_proxy(settings).await?;
         let credentials = settings
             .username
             .as_deref()

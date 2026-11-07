@@ -156,7 +156,7 @@ async fn udp_proxy_or_isolated_target_never_falls_through_to_direct() {
         "{name: proxy, type: ss, server: proxy.invalid, port: 8388}",
         "{name: proxy, type: http, server: proxy.invalid, port: 8080, tls: true}",
         "{name: proxy, type: http, server: proxy.invalid, port: 8080, udp: true}",
-        "{name: proxy, type: socks5, server: proxy.invalid, port: 1080, udp: true, tls: true}",
+        "{name: proxy, type: socks5, server: proxy.invalid, port: 1080, udp: true, tls: true, fingerprint: synthetic-pin}",
         "{name: proxy, type: socks5, server: proxy.invalid, port: 1080, udp: true, dialer-proxy: secret}",
         "{name: proxy, type: direct, password: secret}",
         "{name: proxy, type: reject, udp: true}",

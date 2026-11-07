@@ -23,7 +23,9 @@ use mihomo_protocol::{
     encode_socks5_udp_associate_request, parse_connect_reply, ConnectReply, Parse, ReplyCode,
     Socks5Header, MAX_SOCKS5_HEADER, SOCKS5_NO_AUTH, SOCKS5_PASSWORD,
 };
+use mihomo_transport::ProxyStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
 use tokio::net::TcpStream;
 
 use crate::tunnel_stream::TunnelStream;
@@ -63,11 +65,12 @@ fn denial_error(code: ReplyCode) -> io::Error {
 /// `has_credentials_(!username.empty())`. Credential fields over 255 bytes
 /// fail before touching the wire.
 pub async fn socks5_connect(
-    mut stream: TcpStream,
+    stream: impl Into<ProxyStream>,
     destination: &Destination,
     port: u16,
     credentials: Option<(&[u8], &[u8])>,
 ) -> io::Result<TunnelStream> {
+    let mut stream = stream.into();
     negotiate(&mut stream, credentials).await?;
     let request = encode_socks5_connect_request(destination, port).ok_or_else(|| {
         io::Error::new(
@@ -84,7 +87,7 @@ pub async fn socks5_connect(
 /// and closes its UDP channel when `control` reaches EOF or is dropped.
 #[derive(Debug)]
 pub struct Socks5UdpHandshake {
-    pub control: TcpStream,
+    pub control: ProxyStream,
     pub bound: Destination,
     pub port: u16,
 }
@@ -95,9 +98,10 @@ pub struct Socks5UdpHandshake {
 /// subsequent control bytes. A caller owns setup deadlines and cancellation.
 /// Credential limits and method fallback match [`socks5_connect`].
 pub async fn socks5_udp_associate(
-    mut stream: TcpStream,
+    stream: impl Into<ProxyStream>,
     credentials: Option<(&[u8], &[u8])>,
 ) -> io::Result<Socks5UdpHandshake> {
+    let mut stream = stream.into();
     negotiate(&mut stream, credentials).await?;
     let (bound, port) = request_reply(&mut stream, &encode_socks5_udp_associate_request()).await?;
     if port == 0 {
@@ -113,7 +117,10 @@ pub async fn socks5_udp_associate(
     })
 }
 
-async fn negotiate(stream: &mut TcpStream, credentials: Option<(&[u8], &[u8])>) -> io::Result<()> {
+async fn negotiate(
+    stream: &mut ProxyStream,
+    credentials: Option<(&[u8], &[u8])>,
+) -> io::Result<()> {
     let credentials = credentials.filter(|(username, _)| !username.is_empty());
     let auth_request = credentials
         .map(|(username, password)| {
@@ -179,7 +186,7 @@ async fn negotiate(stream: &mut TcpStream, credentials: Option<(&[u8], &[u8])>) 
 }
 
 async fn request_reply(
-    stream: &mut TcpStream,
+    stream: &mut ProxyStream,
     request: &Socks5Header,
 ) -> io::Result<(Destination, u16)> {
     stream.write_all(request.as_bytes()).await?;

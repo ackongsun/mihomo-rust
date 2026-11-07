@@ -16,6 +16,9 @@ mod http_connect_dial;
 mod socks5_dial;
 mod tunnel_stream;
 
+#[cfg(test)]
+mod tls_tests;
+
 pub use http_connect_dial::http_connect;
 pub use socks5_dial::{socks5_connect, socks5_udp_associate, Socks5UdpHandshake};
 pub use tunnel_stream::TunnelStream;

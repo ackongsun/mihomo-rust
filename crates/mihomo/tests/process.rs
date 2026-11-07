@@ -71,3 +71,57 @@ fn test_mode_rejects_invalid_routes_and_unwired_services() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("private-secret"));
     }
 }
+
+#[test]
+fn tls_test_mode_does_not_load_system_trust_resources() {
+    let directory = RunDirectory::new(
+        "proxies: [{name: proxy, type: http, server: 127.0.0.1, port: 9, tls: true}]\nrules: ['MATCH,proxy']",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_mihomo"))
+        .args(["-d", directory.0.to_str().unwrap(), "-t"])
+        .env("SSL_CERT_FILE", directory.0.join("absent-root.pem"))
+        .env("SSL_CERT_DIR", directory.0.join("absent-root-directory"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"configuration OK\n");
+    assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+}
+
+#[test]
+fn required_tls_trust_failure_propagates_before_listening_or_logging() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let directory = RunDirectory::new(
+        "proxies: [{name: proxy, type: socks5, server: 127.0.0.1, port: 9, tls: true}]\nrules: ['MATCH,proxy']",
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mihomo"))
+        .args(["-d", directory.0.to_str().unwrap()])
+        .env("SSL_CERT_FILE", directory.0.join("private-absent-root.pem"))
+        .env("SSL_CERT_DIR", directory.0.join("absent-root-directory"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("TLS trust initialization must fail before serving");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("initializing TLS trust resources"));
+    assert!(!error.contains("private-absent-root"));
+    assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+}

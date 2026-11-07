@@ -55,7 +55,7 @@ fn invalid_group_edges_and_cycles_fail_at_startup() {
 #[test]
 fn unsupported_nodes_are_isolated_with_safe_fixed_reasons() {
     let state = snapshot(
-        "proxies:\n- {name: ss, type: ss, server: localhost, port: 1234, password: secret}\n- {name: secure, type: http, server: localhost, port: 1234, tls: true}\n- {name: extra, type: socks5, server: localhost, port: 1234, dialer-proxy: secret}\n- {name: valid, type: socks5, server: localhost, port: 1234}\nrules: ['MATCH,DIRECT']",
+        "proxies:\n- {name: ss, type: ss, server: localhost, port: 1234, password: secret}\n- {name: secure, type: http, server: localhost, port: 1234, tls: true, certificate: secret}\n- {name: extra, type: socks5, server: localhost, port: 1234, dialer-proxy: secret}\n- {name: valid, type: socks5, server: localhost, port: 1234}\nrules: ['MATCH,DIRECT']",
     );
     assert_eq!(state.unsupported_proxies().len(), 3);
     assert_eq!(state.unsupported_proxies()[0].index, 0);

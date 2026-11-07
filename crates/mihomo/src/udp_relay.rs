@@ -68,7 +68,7 @@ async fn reply(control: &mut TcpStream, status: u8, bound: SocketAddr) -> io::Re
     tokio::time::timeout(SETUP_TIMEOUT, control.write_all(bytes.as_bytes())).await?
 }
 
-async fn discard_control(control: &mut TcpStream) -> io::Result<()> {
+async fn discard_control(control: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<()> {
     let mut bytes = [0; 1024];
     while control.read(&mut bytes).await? != 0 {}
     Ok(())

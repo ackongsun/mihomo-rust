@@ -12,8 +12,10 @@ pub mod address_resolver;
 pub mod stream_relay;
 pub mod tcp_dial;
 pub mod tcp_server;
+pub mod tls;
 
 pub use address_resolver::AddressResolver;
 pub use stream_relay::{relay_bidirectional, RelayStats};
 pub use tcp_dial::connect_destination;
 pub use tcp_server::{serve, serve_with_shutdown};
+pub use tls::{valid_tls_server_name, ProxyStream, TlsClient};

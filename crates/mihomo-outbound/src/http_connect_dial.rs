@@ -23,7 +23,9 @@ use mihomo_protocol::{
     basic_authorization, encode_connect_request, parse_connect_response, ConnectResponse, Parse,
     MAX_HEADER_BYTES, MAX_HEADER_NAME_BYTES, MAX_HEADER_VALUE_BYTES,
 };
+use mihomo_transport::ProxyStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
 use tokio::net::TcpStream;
 
 use crate::tunnel_stream::TunnelStream;
@@ -111,12 +113,13 @@ fn find_terminator(input: &[u8]) -> Option<usize> {
 /// `headers` are custom request headers; `credentials` adds Basic
 /// `Proxy-Authorization` when both fields are non-empty.
 pub async fn http_connect(
-    mut stream: TcpStream,
+    stream: impl Into<ProxyStream>,
     destination: &Destination,
     port: u16,
     headers: &[(&str, &str)],
     credentials: Option<(&str, &str)>,
 ) -> io::Result<TunnelStream> {
+    let mut stream = stream.into();
     let headers = finalize_headers(headers, credentials)?;
     let borrowed: Vec<(&str, &str)> = headers
         .iter()
