@@ -131,11 +131,11 @@ fn log_filter(level: Option<&str>) -> tracing_subscriber::EnvFilter {
         "silent" => tracing::level_filters::LevelFilter::OFF,
         _ => tracing::level_filters::LevelFilter::INFO,
     };
-    // Hickory can warn per malformed wire packet. Query errors return through
-    // our bounded resolver; packet text must not amplify logs or bypass the
-    // application's diagnostic boundaries, even at debug level.
+    // Vendor diagnostics can include malformed DNS packets or cipher salts.
+    // Errors return through bounded application owners; wire traffic must not
+    // amplify logs or bypass these boundaries, even at debug level.
     tracing_subscriber::EnvFilter::new(format!(
-        "{level},hickory_proto=off,hickory_net=off,hickory_resolver=off"
+        "{level},hickory_proto=off,hickory_net=off,hickory_resolver=off,shadowsocks=off,shadowsocks_crypto=off"
     ))
 }
 
@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn dns_wire_logs_are_suppressed_while_application_levels_are_preserved() {
+    fn vendor_wire_logs_are_suppressed_while_application_levels_are_preserved() {
         for (level, info, warn, error) in [
             (None, true, true, true),
             (Some("debug"), true, true, true),
@@ -181,12 +181,16 @@ mod tests {
                 tracing::warn!(target: "hickory_proto::udp::udp_client_stream", "dns-wire-packet");
                 tracing::error!(target: "hickory_resolver::name_server", "dns-wire-packet");
                 tracing::warn!(target: "hickory_net::udp::udp_client_stream", "dns-wire-packet");
+                tracing::trace!(target: "shadowsocks::relay::tcprelay::aead", "ss-wire-packet");
+                tracing::debug!(target: "shadowsocks::security::replay", "ss-wire-packet");
+                tracing::warn!(target: "shadowsocks_crypto", "ss-wire-packet");
             });
             let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
             assert_eq!(text.contains("application-info"), info);
             assert_eq!(text.contains("application-warn"), warn);
             assert_eq!(text.contains("application-error"), error);
             assert!(!text.contains("dns-wire-packet"));
+            assert!(!text.contains("ss-wire-packet"));
         }
     }
 }

@@ -12,6 +12,7 @@ members = [
     "crates/mihomo-outbound",
     "crates/mihomo-routing",
     "crates/mihomo-transport",
+    "crates/mihomo-shadowsocks",
     "crates/mihomo",
 ]
 
@@ -43,6 +44,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls-native-certs = "0.8"
 webpki-roots = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+shadowsocks = { version = "=1.24.0", default-features = false, features = ["aead-cipher", "security-replay-attack-detect"] }
 
 mihomo-common = { path = "crates/mihomo-common", version = "0.1.0" }
 mihomo-config = { path = "crates/mihomo-config", version = "0.1.0" }
@@ -55,6 +57,7 @@ mihomo-inbound = { path = "crates/mihomo-inbound", version = "0.1.0" }
 mihomo-outbound = { path = "crates/mihomo-outbound", version = "0.1.0" }
 mihomo-routing = { path = "crates/mihomo-routing", version = "0.1.0" }
 mihomo-transport = { path = "crates/mihomo-transport", version = "0.1.0" }
+mihomo-shadowsocks = { path = "crates/mihomo-shadowsocks", version = "0.1.0" }
 
 [profile.release]
 lto = "thin"

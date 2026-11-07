@@ -18,11 +18,15 @@ use mihomo_outbound::{
 use mihomo_protocol::{basic_authorization, encode_connect_request, valid_endpoint_host};
 use mihomo_routing::{GroupKind, GroupSpec, RouteNameLayout, RouteTable, RouteTableError};
 use mihomo_rules::{RuleError, RuleSet};
+use mihomo_shadowsocks::SsContext;
 use mihomo_transport::{
     connect_destination, valid_tls_server_name, AddressResolver, ProxyStream, TlsClient,
 };
 
+mod ss;
 mod udp;
+use ss::SsSettings;
+pub use ss::SsUdpProxy;
 pub use udp::{UdpProxy, UdpRoute};
 
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +72,7 @@ enum TcpAdapter {
     Reject,
     Socks5(ProxySettings),
     Http(ProxySettings),
+    Shadowsocks(SsSettings),
     Unsupported(&'static str),
 }
 
@@ -83,6 +88,7 @@ pub struct RuntimeSnapshot {
     direct_mode: bool,
     resolver: OnceLock<io::Result<AddressResolver>>,
     tls: OnceLock<io::Result<TlsClient>>,
+    ss: OnceLock<SsContext>,
 }
 
 impl fmt::Debug for RuntimeSnapshot {
@@ -130,12 +136,14 @@ impl RuntimeSnapshot {
                     adapter_type: match node.kind.as_str() {
                         "http" => AdapterType::Http,
                         "socks5" => AdapterType::Socks5,
+                        "ss" => AdapterType::Shadowsocks,
                         _ => AdapterType::Unknown,
                     },
                     // Even isolated entries have a rejecting TCP factory; admitting
                     // their identity here must never turn them into DIRECT fallback.
                     tcp: true,
                     udp: matches!(adapter, TcpAdapter::Direct | TcpAdapter::Reject)
+                        || matches!(adapter, TcpAdapter::Shadowsocks(settings) if settings.udp)
                         || (matches!(adapter, TcpAdapter::Socks5(_))
                             && node.extra.get("udp").and_then(|value| value.as_bool())
                                 == Some(true)),
@@ -175,6 +183,7 @@ impl RuntimeSnapshot {
             direct_mode: config.general.mode == "direct",
             resolver: OnceLock::new(),
             tls: OnceLock::new(),
+            ss: OnceLock::new(),
         })
     }
 
@@ -374,6 +383,7 @@ impl RuntimeSnapshot {
             TcpAdapter::Unsupported(reason) => {
                 Err(io::Error::new(io::ErrorKind::Unsupported, *reason))
             }
+            TcpAdapter::Shadowsocks(settings) => self.connect_ss_tcp(settings, flow).await,
             TcpAdapter::Socks5(settings) => {
                 let socket = self.connect_proxy(settings).await?;
                 let credentials = settings
@@ -469,6 +479,9 @@ fn rejected(drop: bool) -> io::Error {
 }
 
 fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
+    if node.kind == "ss" {
+        return ss::compile_ss(node);
+    }
     let unsupported = TcpAdapter::Unsupported;
     if node.tls && !matches!(node.kind.as_str(), "http" | "socks5") {
         return unsupported("TLS is not supported for this proxy protocol");
@@ -636,6 +649,9 @@ fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
 
 #[cfg(test)]
 mod tcp_tests;
+
+#[cfg(test)]
+mod ss_tests;
 
 #[cfg(test)]
 mod tls_tests;

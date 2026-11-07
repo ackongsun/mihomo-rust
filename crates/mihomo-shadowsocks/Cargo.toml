@@ -1,0 +1,15 @@
+[package]
+name = "mihomo-shadowsocks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mihomo-common.workspace = true
+mihomo-protocol.workspace = true
+tokio.workspace = true
+shadowsocks.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -8,30 +8,31 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 609 项测试；Rust 1.99.1，aarch64-apple-darwin |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 635 项测试；Rust 1.99.1，aarch64-apple-darwin |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 11 项测试；容量检查、紧凑、复用 |
 | config | Go 顶层 port/socks-port/mixed-port、监听地址、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 26 项测试；4 MiB 文档上限及集合容量；旧 general 嵌套明确拒绝；未建模顶层字段仍有容忍范围 |
 | config | DNS enhanced-mode 子集 | ✅ 模型验证通过 | fake-ip/normal 仅可解析，不代表服务已实现；启用 dns.enable 会在运行时编译阶段拒绝 |
-| app | 启动全部必需 listener、编译完整快照、-t、信号关闭 | 🟡 主机全量回归通过 | 65 项 app 库测试（18 runtime + 15 HTTP + 6 适配 + 26 UDP）+ 4 项进程测试；-t 编译规则/组/出站但不绑定端口；必需资源失败向启动方传播 |
+| app | 启动全部必需 listener、编译完整快照、-t、信号关闭 | 🟡 主机全量回归通过 | 73 项 app 库测试（18 runtime + 15 HTTP + 6 适配 + 34 UDP）+ 4 项进程测试；-t 编译规则/组/出站但不绑定端口；必需资源失败向启动方传播 |
 | 日志 | tracing 异步滚动文件 | 🟡 已接线 | 队列 1024 行，最多 7 个日文件，日志级别支持 Go 常用值；隔离诊断仅输出索引和固定原因；无逐连接失败日志 |
 | inbound | mixed、HTTP CONNECT、SOCKS4/4a/5 TCP | 🟡 主机全量回归通过 | 77 项值握手测试，另有运行时端到端测试；纯 HTTP/SOCKS 端口拒绝异类协议；成功应答时机/BND/HTTP 版本已对齐下述固定 Go 契约 |
 | inbound | HTTP absolute-form forward、keep-alive、101 Upgrade | 🟡 本地真实 Go 互通通过 | Hyper 流式 body、chunked/trailers、Host 选路、认证缓存及取消；不支持 https 绝对 URL；资源策略差异单独记录 |
-| inbound | SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 已接入 mixed/SOCKS 认证、规则/select → DIRECT/REJECT/plain SOCKS5；双栈/域名/空报文；32 关联、60 秒空闲、客户端及上游源过滤 |
+| inbound | SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 已接入 mixed/SOCKS 认证、规则/select → DIRECT/REJECT/SOCKS5/经典 SS；双栈/域名/空报文；32 关联、60 秒空闲、客户端及上游源过滤 |
 | auth | 用户名/口令、HTTP Basic | 🟡 已接入 TCP/UDP 会话 | 21 项测试及运行时认证用例；Debug 隐藏配置凭据，错误不回显认证项 |
 | outbound | 注册表、普通 SOCKS5/HTTP CONNECT、TunnelStream | 🟡 主机全量回归通过 | 60 项测试；凭据/自定义 HTTP headers、早到下行重放、错误码；mTLS/pin/未知协议/额外语义固定原因隔离，选中失败而不直连 |
 | outbound | 普通 SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 仅显式 udp:true；支持认证/异端口 BND/未指定地址/双栈，域名 BND 为 Rust 扩展；每关联 4 条 LRU 通道，取消/EOF/空闲回收 |
 | outbound | HTTP/SOCKS5 TLS、SOCKS5 UDP 的 TLS control | 🟡 本地真实 Go 互通通过 | ring + rustls/Tokio；TLS12/13、HTTP SNI、默认 roots、skip-verify 保留签名检查；mTLS/pin/uTLS 尚未实现 |
+| outbound | 经典 Shadowsocks AEAD TCP/UDP | 🟡 本地真实 Go 互通通过 | 三 cipher，9 组独立 codec 测试及 core/relay 验收；仅显式 udp:true；bounded replay 和 fail-closed 策略单列 |
 | outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
 | transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 49 项测试；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、no-resolve | 🟡 已接入 TCP/UDP | 31 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、静态 select、能力过滤 | 🟡 已接入 TCP/UDP | 23 项测试；环/边/名称校验，组初始选择第一个成员；切换仅库 API，控制 API 尚未接入；额外组选项明确拒绝 |
-| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 70 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
+| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 79 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机回归通过 | Hickory 0.26.3；16 查询/5 秒/64 结果/cache0；仅数据面地址解析，不等于 DNS 服务 |
 | DNS/provider/geo/storage | DNS 服务、fake-ip、provider、GeoIP/GeoSite、持久化 | ⬜ 未实现 | dns.enable 仍拒绝；未开放服务监听或 fake-ip |
 | 控制面/自动组 | REST/WebSocket、health、url-test/fallback/load-balance | ⬜ 未实现 | 本批仅静态手动 select；global 模式明确拒绝 |
-| 加密代理/透明入口 | SS/VMess/VLESS/Trojan、redir/TPROXY/TUN | ⬜ 未实现 | 启用已识别的未实现入口明确拒绝；不因类型标签或配置字段存在而计为支持 |
+| 其他加密代理/透明入口 | SS2022/VMess/VLESS/Trojan、redir/TPROXY/TUN | ⬜ 未实现 | 启用已识别的未实现入口明确拒绝；不因类型标签或配置字段存在而计为支持 |
 | OpenWrt | musl 交叉构建、设备 RSS/吞吐/长稳验收 | ⬜ 未实现 | 主机 Release 构建不等于 OpenWrt 验收 |
 
 ## 固定 Go 基线与已知差异
@@ -133,3 +134,14 @@
 - 新版 TCP pool 可能缓存每 nameserver 多个冷启动并发连接，按当前固定查询/配置预算保守界限约 128 个 socket；新回归验证回收全部已接受连接。未将 16 活动查询额度描述为 16 个总 DNS socket。Unix 系统 resolv.conf 对部分无效行改为忽略有效部分，应用 YAML 校验范围未因此放宽；无 nameserver 仍失败，无公共 DNS 回退。
 - `./build.sh release` 主机 Release 通过；同一二进制复跑 TCP 80、HTTP 30、UDP 39、TLS 25 项严格用例均通过，四工具退出 0。记录在 `target/dns-security-check.log`、`target/dns-security-release.log` 与 `target/dns-security-*-interop.log`，既有策略差异继续单列。
 - 日志过滤新增 hickory_net，与 proto/resolver 一并关闭第三方逐包事件，应用日志级别保留。Shadowsocks 的新代码和工具仍在准备阶段，本次安全升级不计其功能完成。
+
+## 经典 Shadowsocks AEAD 阶段验证（2026-11-07）
+
+- 支持 `type: ss` 的 aes-128-gcm、aes-256-gcm、chacha20-ietf-poly1305 TCP，以及显式 `udp: true` 的 UDP。缺失/空密码、未知 cipher、插件/UOT/smux/TLS 等额外语义按固定原因隔离；非法端口仍在配置阶段严格拒绝。未开放 SS 入站、AEAD2022 或其他 cipher。
+- `./build.sh check`：fmt、clippy `-D warnings`、635 项测试通过；`./build.sh release` 主机 Release 通过。新增独立 SS crate 9、core 9、app UDP relay 8 组测试，覆盖三种 cipher、远端域名与 DNS pin、server-first、首次 256KiB 写入、1MiB 背压、分片/部分写入/半关闭、错误标签/密码/重放/截短地址、空报文、原地 offset/65507 wire 边界、来源与通道隔离、4 槽淘汰、取消和 100 秒持续下行。
+- 保留原配置校验契约：首轮新测试将 port0 误列为节点隔离，现分别断言 port0/65536 在解析校验阶段拒绝；未放开生产校验或跳过测试。新增包日志过滤与主进程回归，第三方盐/逐包事件不进入应用运行日志，应用日志级别不受影响。
+- `tools/ss_interop.py` 退出 0：**84 项共同严格通过（42 项 Rust 出站 → 固定 Go 原生 SS 入站，及同组 42 项 Go → Go 对照）**。覆盖各 cipher 的 TCP 早到数据、localhost、70001B 分片、半关闭、先发 banner，HTTP CL/chunked 上传及请求/响应 trailers，UDP IPv4/域名/空载荷/8192B，错误密码无目标直连。未将 Go → Go 对照计为 Rust SS 入站互通。
+- **6 项 Rust 单侧策略断言通过，独立计数**：每 cipher 的禁用 UDP 不回退直连，以及错误代理后的同关联 DIRECT 恢复。9 项观察中，三种 cipher 的错误密码快速关闭相同；另 6 项（两类策略×三 cipher）不同：Go 禁用 UDP 节点可能最终 DIRECT，且首包固定路由后不逐报恢复；Rust 保持 fail-closed 与逐报规则。它们不算 Go 等同行为通过。
+- 协议与资源差异：TCP 按标准 0x3fff 帧上限，Go 完整 16 位长度/零长块接收扩展未列入等同验收；UDP wire 上限 65507B，超限完整丢弃，尚未在本机系统限制下验收完整 64KiB 端到端。Go classic 不检查盐重放，本项目使用每快照约 90KiB 的共享有限窗口；UDP 必须认证成功后才登记盐，坏包不破坏后续合法包或续期会话。
+- 生态固定 shadowsocks 1.24.0 / shadowsocks-crypto 0.6.2，复用 ring；实际 runtime tree 无 aws-lc、QUIC、AEAD2022 或第二 DNS resolver。适配显式发送首地址以规避库大首写假设，并以 checked parser 规避其高层 UDP 域名端口截短路径，均有独立回归。主机 Release 从 4,993,424B（a1eea66）至 5,062,400B，增加 68,976B（约 67KiB），见 `target/ss-binary-metrics.json`；不据此推断 OpenWrt 体积/RSS。
+- 同一 Release 复跑 TCP 80、HTTP 30、UDP 39、TLS 25 项严格用例均通过，四工具退出 0；已知观察差异保留。日志：`target/ss-check.log`、`target/ss-release.log`、`target/ss-interop.log`、`target/ss-*-regression.log`。本批无自定义 unsafe/FFI；未执行 sanitizer、musl/OpenWrt 或设备资源验收。

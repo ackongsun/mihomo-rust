@@ -25,3 +25,4 @@ httparse.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+mihomo-shadowsocks.workspace = true

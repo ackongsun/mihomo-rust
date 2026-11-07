@@ -40,13 +40,13 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 单个连接 future 串行处理数据报，外层持续监视 TCP EOF；DNS/send 等待也受空闲截止限制。无逐包任务、额外线程或应用层队列。成功上行或合法下行刷新 60 秒空闲期限；坏包、拒绝、未知来源和控制字节均不刷新。退出/取消由所有权释放所有 socket、缓冲和额度。
 - 客户端与按需建立的 IPv4/IPv6 上游各有一个 65536 字节堆缓冲，DIRECT 部分最多 192 KiB/关联；大包原地前移加头，不逐包分配大缓冲。接收填满容量或封装后超出 65535 时丢弃，绝不转发截断内容。系统 UDP 大小限制仍适用，空载荷保留为有效报文。
 - 仅成功上行后的完整目标地址可回包；LRU 至多 64 项，60 秒过期；仅成功上行或成功转发合法下行续期，查询/坏包不续期。每数据报重新按规则/select 决策，命中不支持目标保持原身份并失败，不能经过能力过滤静默降为 DIRECT。单报内 DNS 结果/失败复用，下一报可重试；后续 REJECT 可覆盖负答并静默丢弃。
-- 开放 DIRECT/REJECT/REJECT-DROP 和显式 `udp: true` 的 SOCKS5 UDP 数据路径（控制连接支持 TLS）；HTTP UDP/其他额外协议语义保持隔离。独立认证关联、源过滤、完整报文和逐报路由是明确的安全/资源策略，不复刻固定 Go 基线的全局无关联 UDP/NAT 行为；详见兼容记录。
+- 开放 DIRECT/REJECT/REJECT-DROP 和显式 `udp: true` 的 SOCKS5/经典 SS AEAD UDP 数据路径（SOCKS5 控制连接支持 TLS）；HTTP UDP/其他额外协议语义保持隔离。独立认证关联、源过滤、完整报文和逐报路由是明确的安全/资源策略，不复刻固定 Go 基线的全局无关联 UDP/NAT 行为；详见兼容记录。
 
 ## SOCKS5 UDP 代理出站（2026-11-07）
 
 - 继续使用 Tokio 与现有协议编解码，无新增 crate。`socks5_connect` 与 `socks5_udp_associate` 共享方法协商、RFC1929 和 exact-read 应答校验；新增固定 CMD3/0.0.0.0:0 编码。UDP BND port0、错误 REP/RSV/版本/ATYP 均拒绝；配置凭据超出 255B 在写 wire 前失败。保留固定 Go 的 no-auth fallback 行为。
 - SOCKS5 UDP 目标在发送前经共享 resolver 固定为 IP，对齐 Go 的 ResolveUDP，复用本报 IP 规则决策，不能绕过规则重解析。BND 使用真实应答端口；unspecified IP 改成已连接 control 的 peer IP，避免重新解析代理主机的竞态。BND 域名经同一有界 resolver 解析（Rust 扩展，Go 不支持域名 BND）。UDP socket 按 BND family 绑定并 connect，内核先过滤其他来源，内层源仍必须在该通道已成功发送的完整目标表中。
-- 每入站关联固定 4 个代理通道槽，按成功上/下行活跃时间 LRU 淘汰，先释放旧通道再建新通道，不因 setup 临时突破容量；每槽拥有控制 TCP、UDP、64 KiB 堆缓冲及 64 项来源表。通道独立闲置 60 秒回收，控制 TCP EOF/错误只淘汰该槽，后续报文可重连；其他代理和 DIRECT 可保留未完成回复。初始化共 10 秒且受关联空闲截止限制，入站 EOF/取消仍及时中断。
+- 每入站关联固定 4 个代理通道槽（SOCKS5 与 SS 共用），按成功上/下行活跃时间 LRU 淘汰，先释放旧通道再建新通道，不因 setup 临时突破容量；每槽拥有控制 TCP、UDP、64 KiB 堆缓冲及 64 项来源表。通道独立闲置 60 秒回收，控制 TCP EOF/错误只淘汰该槽，后续报文可重连；其他代理和 DIRECT 可保留未完成回复。初始化共 10 秒且受关联空闲截止限制，入站 EOF/取消仍及时中断。
 - 四槽通过同一 `select!` 轮询 control 与 UDP，不为通道或报文创建任务/队列。连同客户端及 DIRECT 双栈缓冲，最坏 7×64 KiB=448 KiB/关联、32 关联约 14 MiB 数据缓冲；此为代码预算，尚非设备 RSS 测量。SOCKS5 代理封装复用客户端缓冲原地搬移，收到代理报文验证后原样传给客户端，容量不符则完整丢弃。
 - 当前不支持 UDP-over-TCP、HTTP CONNECT-UDP 或其他代理协议 UDP。四槽缓存与逐报策略的容量/行为边界单独记录，不能声称与 Go 的无此上限 NAT 生命周期完全相同。
 
@@ -58,6 +58,16 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - `ProxyStream` 在 transport 层统一 plain/TLS 的异步读写和 socket 地址，TLS 变体装箱，plain 不额外堆分配。outbound 的三个现有握手接收该 stream，保留精确读写和 HTTP 预读回放；core 的 TCP 和 SOCKS5 UDP 控制通道共用连接建立路径，原有 10 秒总建立期限、取消和半关闭仍由连接 owner 承接，无额外 watcher。
 - TLS 建立前设置 16 KiB 发送缓冲限制；这只是 rustls writer 缓冲上限，不能称为 TLS 总内存。rustls 另有 64 KiB 握手消息上限及记录/解密缓冲边界；最终 RSS 与握手峰值仍需设备测量。系统 roots 信任内容属于启动资源，不随不可信流量增长。
 - 运行时依赖许可为 MIT/Apache-2.0/ISC，根证书数据为 CDLA-Permissive-2.0，兼容项目分发要求；测试用 `rcgen 0.14`（ring/pem，MIT/Apache-2.0）临时生成 CA/证书，不提交真实凭据或私钥。Go 互通只使用 loopback TLS bridge 与临时证书，不修改系统信任。
+
+## 经典 Shadowsocks AEAD 选型与边界（2026-11-07）
+
+- 新建 `mihomo-shadowsocks` 隔离生态适配与必要边界逻辑，复用 MIT 的 `shadowsocks =1.24.0`（只 aead-cipher/security-replay-attack-detect）及 `shadowsocks-crypto 0.6.2`，不逐行翻译 C++。选择该版以复用已有 ring 0.17.14；1.25 改用 aws-lc，而本批使用的 classic TCP/UDP codec 与其版本比较无变更。发布公告所列修复已按启用功能和当前依赖版本核对；这不等于完整依赖安全审计。实际 runtime tree 无 aws-lc、AEAD2022、QUIC 或第二 DNS resolver/runtime，版本升级需重新评估这些边界。
+- 仅开放精确小写的 aes-128-gcm/aes-256-gcm/chacha20-ietf-poly1305；缺失/空密码、未知 cipher 或插件/UOT/smux/TLS 等额外语义保留节点身份并固定原因拒绝。TCP 使用已连接 socket 的 from_stream，服务器地址通过项目共享 Hickory 解析；普通目标域名按现行 Go SS 保留，即使先前 IP 规则已解析。UDP 在逐报计划中解析并固定目标 IP，服务器 UDP socket 直接 connect，无控制 TCP。
+- 上游 first-write 会合并目标和用户数据并假定全部消费，因此适配先显式 poll_write([]) 完整发出目标（write_all([]) 不会 poll），然后才移交数据中继。它同时支持 server-first 协议，避免首个大块写入截断。SS 无正向密码 ACK，connect 成功仅表示目标头写出；帧读/写、部分 I/O、背压与半关闭仍由成熟 codec 承担，0x3fff 帧上限不按不可信长度扩容。
+- 高层 UDP 解码器的域名端口截短路径存在无检查 get_u16，适配不调用它。UDP 只复用 Cipher 原语，用项目 checked 地址解析，验证完整 MAC 后才登记盐；原地移除盐/地址/tag 并返回受限 payload range，回复只允许 IP/非零 port。发送在固定 65536B 堆缓冲中移动已有 payload，完整 wire 上限 65507B，超限完整丢弃，不逐包分配大块数据。
+- 每快照的 OnceLock 懒建一个 Local/Reject context，所有 SS 节点与 TCP/UDP 连接共享两片各 5000 项、误报率 1e-15 的 Bloom filter，合计约 90 KiB；不是无限时间的完整重放历史。不使用 Server context 的约 3.6 MiB 默认或 AEAD2022 无容量限制的时间缓存。Context 的系统 DNS 仅为未使用的枚举，本项目入口不调用生态 dial/resolve，不新增任务、线程或隐藏系统 DNS。
+- `ProxyStream` 移入独立 transport 模块承接 plain/TLS/SS，旧 TLS 路径仍 re-export，Box 只用于加密变体；core 持有 Arc<SsConfig>，避免每 UDP 通道复制密码和主密钥。SS/SOCKS5 共用 4 个 UDP LRU 槽和每槽 64 个已发送目标，外层 connected socket、内层 peer 表、EOF/idle/取消所有权延续既有边界；SS 无控制 TCP，标签错误和重放不续期。
+- Go classic 本身不检查盐重放，UDP-disabled 还可能跳过节点最终 DIRECT。本项目保留重放拒绝、未知/禁用 UDP 不回退以及逐报规则恢复策略，作为明确差异；不为复制 Go 缺陷关闭安全边界。未实现的 AEAD2022、插件、其他 cipher 和 SS 入站仍属后续工作。
 
 ## HTTP 生态选型与兼容边界（2026-11-07）
 
@@ -112,8 +122,9 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `app` | 进程入口、启动/关闭编排 | `mihomo`（bin + lib） | 🟡 TCP 监听及 TCP-owned SOCKS5 UDP、统一快照、认证、选路、出站和停机已接线 |
 | `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | 🟡 TCP 切片已实现+测试（双向中继 `copy_bidirectional` 半关闭传播+字节计数、目标感知拨号（IP 直连/域名 resolver、禁 port 0）、有界并发 accept 循环（满额即关、handler panic 隔离））；常规 TLS 已接入；SOCKS5 DIRECT/代理 UDP 在 app/core 组装；其他 UDP 代理出站/TUN/TPROXY 待接入 |
 | `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 + SOCKS4/4a + HTTP CONNECT 服务端握手、mixed 首字节协议分类已实现+测试（认证复用 `mihomo-auth`、wire 解析复用 `mihomo-protocol`、HTTP 解析用 `httparse`，值语义增量状态机；8 KiB/64 头上限、authority 先于认证校验、407/403/200 认证状态对齐 cpp）；运行时 HTTP forward/CONNECT 由 Hyper 接管，redir/TPROXY/TUN 待接入 |
-| `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表、普通 SOCKS5/HTTP CONNECT 异步握手与 TunnelStream 已受测；TCP 工厂、UDP 计划及 SOCKS5 BND 初始化在 core 统一装配，普通 HTTP/SOCKS5 TLS 已接入；其他代理 packet/加密代理待接入 |
-| `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（仅 200 成功）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，其余协议（SS/VMess/VLESS/Trojan）待接入 |
+| `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表、普通 SOCKS5/HTTP CONNECT 异步握手与 TunnelStream 已受测；TCP 工厂、UDP 计划及 SOCKS5 BND 初始化在 core 统一装配，普通 HTTP/SOCKS5 TLS 已接入；经典 SS AEAD TCP/UDP 已接入；其他代理 packet/加密代理待接入 |
+| `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（仅 200 成功）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，经典 SS 由独立适配 crate 承接；其余协议（SS2022/VMess/VLESS/Trojan）待接入 |
+| `outbound`（SS 适配） | 经典 AEAD TCP、UDP 密码边界与重放 | `mihomo-shadowsocks` | 🟡 复用成熟生态三种 cipher，TCP 首写与 UDP checked 解析边界独立测试；AEAD2022/插件待接入 |
 | `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` | 🟡 文本规则解析+首匹配 matcher 已实现+测试（GEOIP/GEOSITE/PROCESS/正则/sub-rules 待接入） |
 | `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | 🟡 有界组图、环/名称/边校验、手动 select 与能力过滤已受测并接入；自动策略待接入 |
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` | ⬜ 规划 |

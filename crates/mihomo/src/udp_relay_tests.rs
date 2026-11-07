@@ -615,3 +615,6 @@ async fn malformed_rejected_and_unknown_remote_packets_do_not_extend_idle() {
 
 #[path = "udp_proxy_tests.rs"]
 mod proxy_tests;
+
+#[path = "ss_relay_tests.rs"]
+mod ss_tests;

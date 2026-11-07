@@ -19,6 +19,7 @@ pub enum UdpRoute {
     Drop,
     Direct(SocketAddr),
     Socks5 { route: RouteId, target: SocketAddr },
+    Shadowsocks { route: RouteId, target: SocketAddr },
 }
 
 /// One initialized SOCKS5 UDP relay and its TCP lifetime owner. Dropping this
@@ -29,8 +30,14 @@ pub struct UdpProxy {
     pub socket: UdpSocket,
 }
 
+enum UdpProxyKind {
+    Direct,
+    Socks5,
+    Shadowsocks,
+}
+
 impl RuntimeSnapshot {
-    /// Resolve a datagram for a DIRECT-only caller. SOCKS5 plans return a fixed
+    /// Resolve a datagram for a DIRECT-only caller. Proxy plans return a fixed
     /// unsupported error rather than exposing the target through DIRECT.
     pub async fn udp_destination(&self, flow: &FlowMetadata) -> io::Result<Option<SocketAddr>> {
         match self.udp_route(flow).await? {
@@ -39,6 +46,10 @@ impl RuntimeSnapshot {
             UdpRoute::Socks5 { .. } => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "DIRECT UDP routing cannot handle a SOCKS5 proxy",
+            )),
+            UdpRoute::Shadowsocks { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DIRECT UDP routing cannot handle a Shadowsocks proxy",
             )),
         }
     }
@@ -93,13 +104,13 @@ impl RuntimeSnapshot {
             }
         }
 
-        let socks5 = match route {
+        let proxy = match route {
             REJECT_ROUTE | REJECT_DROP_ROUTE => return Ok(UdpRoute::Drop),
-            DIRECT_ROUTE => false,
+            DIRECT_ROUTE => UdpProxyKind::Direct,
             _ => {
                 let adapter = self.adapters.get(usize::from(route - FIRST_ADAPTER_ROUTE));
                 match adapter {
-                    Some(TcpAdapter::Direct) => false,
+                    Some(TcpAdapter::Direct) => UdpProxyKind::Direct,
                     Some(TcpAdapter::Reject) => return Ok(UdpRoute::Drop),
                     Some(TcpAdapter::Unsupported(reason)) => {
                         return Err(io::Error::new(io::ErrorKind::Unsupported, *reason));
@@ -107,9 +118,18 @@ impl RuntimeSnapshot {
                     Some(TcpAdapter::Socks5(_))
                         if self.registry.decide(route, Network::Udp).kind == Kind::Adapter =>
                     {
-                        true
+                        UdpProxyKind::Socks5
                     }
-                    Some(TcpAdapter::Socks5(_) | TcpAdapter::Http(_)) | None => {
+                    Some(TcpAdapter::Shadowsocks(settings))
+                        if settings.udp
+                            && self.registry.decide(route, Network::Udp).kind == Kind::Adapter =>
+                    {
+                        UdpProxyKind::Shadowsocks
+                    }
+                    Some(
+                        TcpAdapter::Socks5(_) | TcpAdapter::Http(_) | TcpAdapter::Shadowsocks(_),
+                    )
+                    | None => {
                         return Err(io::Error::new(
                             io::ErrorKind::Unsupported,
                             "proxy UDP transport is not yet supported",
@@ -127,10 +147,10 @@ impl RuntimeSnapshot {
             },
         };
         let target = SocketAddr::new(ip, flow.destination_port);
-        if socks5 {
-            Ok(UdpRoute::Socks5 { route, target })
-        } else {
-            Ok(UdpRoute::Direct(target))
+        match proxy {
+            UdpProxyKind::Shadowsocks => Ok(UdpRoute::Shadowsocks { route, target }),
+            UdpProxyKind::Socks5 => Ok(UdpRoute::Socks5 { route, target }),
+            UdpProxyKind::Direct => Ok(UdpRoute::Direct(target)),
         }
     }
 
@@ -188,7 +208,7 @@ impl RuntimeSnapshot {
     }
 }
 
-async fn lookup_first(
+pub(super) async fn lookup_first(
     resolver: &mihomo_transport::AddressResolver,
     host: &str,
 ) -> io::Result<IpAddr> {

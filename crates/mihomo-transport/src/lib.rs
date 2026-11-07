@@ -10,6 +10,7 @@
 
 pub mod address_resolver;
 mod dns_provider;
+pub mod proxy_stream;
 pub mod stream_relay;
 pub mod tcp_dial;
 pub mod tcp_server;

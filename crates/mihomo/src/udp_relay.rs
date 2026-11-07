@@ -4,11 +4,12 @@
 use std::future::pending;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mihomo_common::{Destination, FlowMetadata, Network};
-use mihomo_core::{RuntimeSnapshot, UdpProxy, UdpRoute};
+use mihomo_core::{RuntimeSnapshot, SsUdpProxy, UdpProxy, UdpRoute};
 use mihomo_protocol::{
     encode_socks5_reply, encode_socks5_udp_header, parse_socks5_udp_datagram,
     socks_address_to_destination,
@@ -144,10 +145,72 @@ async fn receive(upstream: &mut Option<Upstream>) -> io::Result<(usize, SocketAd
 
 struct ProxyChannel {
     route: u16,
-    proxy: UdpProxy,
+    proxy: PacketProxy,
     buffer: Vec<u8>,
     peers: PeerHistory,
     last_activity: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum ProxyKind {
+    Socks5,
+    Shadowsocks,
+}
+
+enum PacketProxy {
+    Socks5(UdpProxy),
+    Shadowsocks(SsUdpProxy),
+}
+
+impl PacketProxy {
+    fn socket(&self) -> &UdpSocket {
+        match self {
+            Self::Socks5(proxy) => &proxy.socket,
+            Self::Shadowsocks(proxy) => &proxy.socket,
+        }
+    }
+
+    fn encode(
+        &self,
+        target: SocketAddr,
+        buffer: &mut [u8],
+        payload: Range<usize>,
+    ) -> Option<usize> {
+        match self {
+            Self::Shadowsocks(proxy) => proxy
+                .context
+                .encode_udp(&proxy.config, target, buffer, payload.start, payload.end)
+                .ok(),
+            Self::Socks5(_) => {
+                let header =
+                    encode_socks5_udp_header(&Destination::Ip(target.ip()), target.port())?;
+                let header = header.as_bytes();
+                let total = header.len() + payload.len();
+                if total > u16::MAX as usize {
+                    return None;
+                }
+                buffer.copy_within(payload, header.len());
+                buffer[..header.len()].copy_from_slice(header);
+                Some(total)
+            }
+        }
+    }
+
+    fn decode(&self, buffer: &mut [u8]) -> Option<(SocketAddr, Range<usize>)> {
+        match self {
+            Self::Shadowsocks(proxy) => proxy.context.decode_udp(&proxy.config, buffer).ok(),
+            Self::Socks5(_) => {
+                let packet = parse_socks5_udp_datagram(buffer)?;
+                let Destination::Ip(ip) = socks_address_to_destination(&packet.address)? else {
+                    return None;
+                };
+                Some((
+                    SocketAddr::new(ip, packet.address.port),
+                    buffer.len() - packet.payload.len()..buffer.len(),
+                ))
+            }
+        }
+    }
 }
 
 enum ProxyRead {
@@ -159,12 +222,16 @@ async fn receive_proxy(channel: &mut Option<ProxyChannel>) -> ProxyRead {
     let Some(channel) = channel else {
         return pending().await;
     };
-    tokio::select! {
-        received = channel.proxy.socket.recv(&mut channel.buffer) => match received {
-            Ok(length) => ProxyRead::Datagram(length),
-            Err(_) => ProxyRead::Closed,
+    let received = match &mut channel.proxy {
+        PacketProxy::Socks5(proxy) => tokio::select! {
+            received = proxy.socket.recv(&mut channel.buffer) => received,
+            _ = discard_control(&mut proxy.control) => return ProxyRead::Closed,
         },
-        _ = discard_control(&mut channel.proxy.control) => ProxyRead::Closed,
+        PacketProxy::Shadowsocks(proxy) => proxy.socket.recv(&mut channel.buffer).await,
+    };
+    match received {
+        Ok(length) => ProxyRead::Datagram(length),
+        Err(_) => ProxyRead::Closed,
     }
 }
 
@@ -318,7 +385,14 @@ impl Relay {
             UdpRoute::Drop => return false,
             UdpRoute::Direct(target) => target,
             UdpRoute::Socks5 { route, target } => {
-                return self.send_proxy(route, target, payload_start, length).await;
+                return self
+                    .send_proxy(ProxyKind::Socks5, route, target, payload_start, length)
+                    .await;
+            }
+            UdpRoute::Shadowsocks { route, target } => {
+                return self
+                    .send_proxy(ProxyKind::Shadowsocks, route, target, payload_start, length)
+                    .await;
             }
         };
         let target = canonical_address(target);
@@ -344,6 +418,7 @@ impl Relay {
 
     async fn send_proxy(
         &mut self,
+        kind: ProxyKind,
         route: u16,
         target: SocketAddr,
         payload_start: usize,
@@ -374,10 +449,20 @@ impl Relay {
                 // Release the evicted channel before opening a new one, so
                 // setup cannot exceed the per-association socket budget.
                 self.proxies[index] = None;
-                let Ok(Ok(proxy)) = tokio::time::timeout(
-                    PROXY_SETUP_TIMEOUT,
-                    self.snapshot.connect_udp_proxy(route),
-                )
+                let Ok(Ok(proxy)) = tokio::time::timeout(PROXY_SETUP_TIMEOUT, async {
+                    match kind {
+                        ProxyKind::Socks5 => self
+                            .snapshot
+                            .connect_udp_proxy(route)
+                            .await
+                            .map(PacketProxy::Socks5),
+                        ProxyKind::Shadowsocks => self
+                            .snapshot
+                            .connect_ss_udp_proxy(route)
+                            .await
+                            .map(PacketProxy::Shadowsocks),
+                    }
+                })
                 .await
                 else {
                     return false;
@@ -392,23 +477,23 @@ impl Relay {
                 index
             }
         };
-        let Some(header) = encode_socks5_udp_header(&Destination::Ip(target.ip()), target.port())
-        else {
-            return false;
-        };
-        let header = header.as_bytes();
-        let total = header.len() + length - payload_start;
-        if total > u16::MAX as usize {
-            return false;
-        }
-        // Reuse the client's receive allocation even for domain requests or
-        // address-family changes; send exactly one complete UDP envelope.
-        self.buffer.copy_within(payload_start..length, header.len());
-        self.buffer[..header.len()].copy_from_slice(header);
         let channel = self.proxies[index]
             .as_mut()
             .expect("proxy channel was initialized");
-        if channel.proxy.socket.send(&self.buffer[..total]).await.ok() != Some(total) {
+        let Some(total) = channel
+            .proxy
+            .encode(target, &mut self.buffer, payload_start..length)
+        else {
+            return false;
+        };
+        if channel
+            .proxy
+            .socket()
+            .send(&self.buffer[..total])
+            .await
+            .ok()
+            != Some(total)
+        {
             return false;
         }
         channel.peers.record(target);
@@ -426,24 +511,30 @@ impl Relay {
         if length == DATAGRAM_CAPACITY {
             return false;
         }
-        let Some(packet) = parse_socks5_udp_datagram(&channel.buffer[..length]) else {
+        let Some((source, payload)) = channel.proxy.decode(&mut channel.buffer[..length]) else {
             return false;
         };
-        let Some(Destination::Ip(ip)) = socks_address_to_destination(&packet.address) else {
-            // Targets are pinned to IPs before sending. Domain-valued reply
-            // sources cannot authorize an unrelated address or trigger DNS.
-            return false;
-        };
-        let source = SocketAddr::new(ip, packet.address.port);
+        let source = canonical_address(source);
         if !channel.peers.contains(source) {
             return false;
         }
+        let Some(header) = encode_socks5_udp_header(&Destination::Ip(source.ip()), source.port())
+        else {
+            return false;
+        };
+        let header = header.as_bytes();
+        let total = header.len() + payload.len();
+        if total > u16::MAX as usize {
+            return false;
+        }
+        channel.buffer.copy_within(payload, header.len());
+        channel.buffer[..header.len()].copy_from_slice(header);
         if self
             .endpoint
-            .send_to(&channel.buffer[..length], client)
+            .send_to(&channel.buffer[..total], client)
             .await
             .ok()
-            != Some(length)
+            != Some(total)
         {
             return false;
         }
