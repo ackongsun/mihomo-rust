@@ -1,4 +1,4 @@
-# mohomo-rust
+# mihomo-rust
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
@@ -17,14 +17,14 @@
 ## 目录结构
 
 ```
-mohomo-rust/
+mihomo-rust/
 ├── Cargo.toml                 # workspace 根，统一依赖版本
 ├── rust-toolchain.toml        # 固定 stable 工具链 + rustfmt/clippy
 ├── build.sh                   # 构建/测试/lint 入口（对齐 cpp 批量验证）
 ├── crates/
-│   ├── mohomo-common/         # FlowMetadata、有界缓冲（首批，已测试）
-│   ├── mohomo-config/         # 配置模型 + YAML 解析 + 校验（子集，已测试）
-│   └── mohomo/                # 进程入口二进制（app-entry 垂直）
+│   ├── mihomo-common/         # FlowMetadata、有界缓冲（首批，已测试）
+│   ├── mihomo-config/         # 配置模型 + YAML 解析 + 校验（子集，已测试）
+│   └── mihomo/                # 进程入口二进制（app-entry 垂直）
 ├── AGENTS.md                  # 开发规则（参照 cpp）
 ├── ARCHITECTURE.md            # 模块→crate 映射、依赖选型、迁移顺序
 └── COMPATIBILITY.md           # 兼容矩阵与验收状态（如实记录）
@@ -47,10 +47,10 @@ mohomo-rust/
 
 ```bash
 # 配置校验（测试模式），对齐 cpp 的 `mihomo -d <dir> -t`
-./target/debug/mohomo -d <run-dir> -t        # 校验 <run-dir>/config.yaml，成功打印 configuration OK
+./target/debug/mihomo -d <run-dir> -t        # 校验 <run-dir>/config.yaml，成功打印 configuration OK
 
 # 正常模式：加载校验配置、初始化滚动日志、等待 SIGINT/SIGTERM 干净关闭
-./target/debug/mohomo -d <run-dir>
+./target/debug/mihomo -d <run-dir>
 ```
 
 > 正常模式当前只做 app-entry 垂直（配置加载/校验 + 日志 + 优雅关闭）；数据面尚未接线。

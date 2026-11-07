@@ -1,4 +1,4 @@
-# 架构与迁移约束（mohomo-rust）
+# 架构与迁移约束（mihomo-rust）
 
 本项目用 Rust 重构 mihomo，追求与 Go mihomo 及既有 mihomo-cpp 的**外部行为兼容**，不逐文件或逐类型翻译。参考实现位于相邻目录 `../mihomo-cpp`（C++ 版）与 `../mihomo-go-reference`（Go 上游）。验证流程参照 mihomo-cpp 标准。
 
@@ -14,7 +14,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
                          └──> tracker / metrics ──> controller (REST/WS)
 ```
 
-- `FlowMetadata`（`mohomo-common`）是 TCP、UDP、TUN、redir/TPROXY 等入口共享的规范化流描述，路由层不依赖具体 listener。
+- `FlowMetadata`（`mihomo-common`）是 TCP、UDP、TUN、redir/TPROXY 等入口共享的规范化流描述，路由层不依赖具体 listener。
 - `Outbound` 只暴露 connect/packet 能力和元数据；协议握手、TLS、复用与底层 dialer 分层实现，路由不按协议分支。
 - 规则编译后生成不可变结构；热路径不解析字符串、不持有 YAML 节点，更新通过原子替换快照完成。
 - provider 在后台生成新快照，校验成功后一次发布；失败不污染正在服务的配置。
@@ -31,7 +31,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## 第三方依赖映射（cpp → Rust）
 
-| mihomo-cpp third_party | 用途 | mohomo-rust crate | 状态 |
+| mihomo-cpp third_party | 用途 | mihomo-rust crate | 状态 |
 |---|---|---|---|
 | trpc_cpp | Fiber Reactor 运行时 / HTTP 控制面 / 日志 | `tokio` + `axum`/`hyper` + `tracing` | 运行时已接入（app 入口）；控制面待接入 |
 | openssl（+reality_hook.patch） | TLS、加密、Reality/uTLS | `rustls` + `aws-lc-rs`/`ring`；Reality 单独定制包 | 未接入 |
@@ -46,29 +46,29 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## 模块 → crate 映射与迁移顺序
 
-mihomo-cpp 的模块（`src/`）对应到 mohomo-rust 的 crate（`crates/`）。当前仅实现基础切片，其余为规划边界，随批次落地，不预建空壳。
+mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）。当前仅实现基础切片，其余为规划边界，随批次落地，不预建空壳。
 
-| mihomo-cpp 模块 | 职责 | mohomo-rust crate | 状态 |
+| mihomo-cpp 模块 | 职责 | mihomo-rust crate | 状态 |
 |---|---|---|---|
-| `common` | FlowMetadata、有界缓冲、通用类型 | `mohomo-common` | ✅ 首批已实现+测试 |
-| `config` | YAML schema、默认值、语义校验、快照构建 | `mohomo-config` | 🟡 子集已实现+测试 |
-| `app` | 进程入口、启动/关闭编排 | `mohomo`（bin） | 🟡 入口垂直已实现 |
-| `transport` | TCP/UDP relay、拨号、listener、TUN | `mohomo-transport` | ⬜ 规划 |
-| `outbound` | direct/reject 与代理协议 adapter、registry | `mohomo-outbound` | ⬜ 规划 |
-| `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mohomo-protocol` | ⬜ 规划 |
-| `rules` | metadata、规则编译/匹配、sub-rules | `mohomo-rules` | ⬜ 规划 |
-| `routing` | 选路、组解析、能力过滤 | `mohomo-routing` | ⬜ 规划 |
-| `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mohomo-dns` | ⬜ 规划 |
-| `provider` | proxy/rule provider、健康检查、缓存 | `mohomo-provider` | ⬜ 规划 |
-| `controller` | REST/WebSocket 兼容 API | `mohomo-controller` | ⬜ 规划 |
-| `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mohomo-core` | ⬜ 规划 |
-| `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mohomo-sniff` | ⬜ 规划 |
-| `geo` | GeoIP/GeoSite 加载与匹配 | `mohomo-geo` | ⬜ 规划 |
-| `storage`（bbolt） | Fake-IP/selected 持久化，Go cache.db 兼容 | `mohomo-storage` | ⬜ 规划 |
-| `auth` | inbound 认证 | `mohomo-auth` | ⬜ 规划 |
-| `health` | 健康探测策略/执行 | `mohomo-health` | ⬜ 规划 |
-| `profile` | 多配置 profile | `mohomo-profile` | ⬜ 规划 |
-| `runtime_telemetry` | 指标/遥测 | `mohomo-telemetry` | ⬜ 规划 |
+| `common` | FlowMetadata、有界缓冲、通用类型 | `mihomo-common` | ✅ 首批已实现+测试 |
+| `config` | YAML schema、默认值、语义校验、快照构建 | `mihomo-config` | 🟡 子集已实现+测试 |
+| `app` | 进程入口、启动/关闭编排 | `mihomo`（bin） | 🟡 入口垂直已实现 |
+| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | ⬜ 规划 |
+| `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | ⬜ 规划 |
+| `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | ⬜ 规划 |
+| `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` | ⬜ 规划 |
+| `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | ⬜ 规划 |
+| `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` | ⬜ 规划 |
+| `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-provider` | ⬜ 规划 |
+| `controller` | REST/WebSocket 兼容 API | `mihomo-controller` | ⬜ 规划 |
+| `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | ⬜ 规划 |
+| `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mihomo-sniff` | ⬜ 规划 |
+| `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geo` | ⬜ 规划 |
+| `storage`（bbolt） | Fake-IP/selected 持久化，Go cache.db 兼容 | `mihomo-storage` | ⬜ 规划 |
+| `auth` | inbound 认证 | `mihomo-auth` | ⬜ 规划 |
+| `health` | 健康探测策略/执行 | `mihomo-health` | ⬜ 规划 |
+| `profile` | 多配置 profile | `mihomo-profile` | ⬜ 规划 |
+| `runtime_telemetry` | 指标/遥测 | `mihomo-telemetry` | ⬜ 规划 |
 
 迁移顺序（对齐 cpp）：
 

@@ -1,6 +1,6 @@
-# 兼容矩阵（mohomo-rust）
+# 兼容矩阵（mihomo-rust）
 
-本文件如实记录 mohomo-rust 相对 Go mihomo / mihomo-cpp 的支持与验收状态。所有“对齐”结论必须同时通过：配置语料测试、协议 wire format 测试、Go/Rust 差分或互通测试以及 OpenWrt 目标机资源测试。仅能解析字段不计为功能已完成。
+本文件如实记录 mihomo-rust 相对 Go mihomo / mihomo-cpp 的支持与验收状态。所有“对齐”结论必须同时通过：配置语料测试、协议 wire format 测试、Go/Rust 差分或互通测试以及 OpenWrt 目标机资源测试。仅能解析字段不计为功能已完成。
 
 区分四个层级并如实标注：**用例已编写** / **定向验证通过** / **全量回归通过** / **真实 Go 互通通过**。当前处于 0.1 脚手架阶段，绝大多数能力尚未实现。
 
@@ -28,7 +28,7 @@
 
 ## 验证记录
 
-- **首批定向验证（2026-11-07，主机 `aarch64-apple-darwin`，Rust 1.92）**：`cargo build --workspace`、`cargo test --workspace`（24 项：common 11 + config 13）、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全部通过。`mohomo -t` 手测合法/redir-host/缺 server 三例，退出码与错误语义符合预期。
+- **首批定向验证（2026-11-07，主机 `aarch64-apple-darwin`，Rust 1.92）**：`cargo build --workspace`、`cargo test --workspace`（24 项：common 11 + config 13）、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全部通过。`mihomo -t` 手测合法/redir-host/缺 server 三例，退出码与错误语义符合预期。
 - 尚未执行：全量 Release 交叉构建、sanitizer（unsafe/FFI 目前无）、任何 Go/Rust 差分或互通、OpenWrt 设备验收。
 
 ## 已知约束与后续

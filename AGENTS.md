@@ -1,4 +1,4 @@
-# 基本开发规则（mohomo-rust）
+# 基本开发规则（mihomo-rust）
 
 适用于本项目及其子目录。目标是用 Rust 重构 mihomo，在功能上对齐 Go mihomo 与既有的 mihomo-cpp 实现，采用清晰、可维护、内存安全的 Rust 设计，不要求逐行翻译。验证流程参照 mihomo-cpp 标准。
 
