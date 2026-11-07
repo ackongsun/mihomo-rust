@@ -7,12 +7,18 @@
 //! encoders write into fixed storage and never allocate on the hot path.
 //!
 //! This first slice covers SOCKS5 (RFC 1928) address/request/UDP-datagram
-//! parsing and reply/UDP-header encoding. Method negotiation and username
-//! password authentication (RFC 1929) land with the inbound handshake batch.
+//! parsing and reply/UDP-header encoding, plus SOCKS4/4a CONNECT parsing and
+//! reply encoding. Method negotiation and username password authentication
+//! (RFC 1929) land with the inbound handshake batch.
 
+mod socks4;
 mod socks5;
 mod socks_address;
 
+pub use socks4::{
+    encode_socks4_reply, parse_socks4_connect, Socks4Request, SOCKS4_CONNECT, SOCKS4_GRANTED,
+    SOCKS4_REJECTED, SOCKS4_VERSION,
+};
 pub use socks5::{
     encode_socks5_reply, encode_socks5_udp_header, parse_socks5_request, parse_socks5_udp_datagram,
     Socks5Command, Socks5Header, Socks5Request, Socks5Udp, MAX_SOCKS5_HEADER,
