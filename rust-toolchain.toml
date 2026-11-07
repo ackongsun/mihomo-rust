@@ -1,0 +1,6 @@
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+# OpenWrt cross target is added when the device build batch lands:
+#   rustup target add aarch64-unknown-linux-musl
+# targets = ["aarch64-unknown-linux-musl"]

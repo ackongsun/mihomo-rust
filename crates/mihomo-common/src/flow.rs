@@ -1,0 +1,123 @@
+use std::fmt;
+use std::net::IpAddr;
+
+/// Transport facet of a flow. The routing layer filters candidates by this
+/// without branching on concrete proxy protocols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Network {
+    Tcp,
+    Udp,
+}
+
+impl Network {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Network::Tcp => "tcp",
+            Network::Udp => "udp",
+        }
+    }
+}
+
+impl fmt::Display for Network {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Destination host of a flow: either a domain name to be resolved by the
+/// routing/DNS layer, or an already-resolved IP literal.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Destination {
+    Domain(String),
+    Ip(IpAddr),
+}
+
+impl Destination {
+    pub fn as_domain(&self) -> Option<&str> {
+        match self {
+            Destination::Domain(domain) => Some(domain.as_str()),
+            Destination::Ip(_) => None,
+        }
+    }
+
+    pub fn as_ip(&self) -> Option<IpAddr> {
+        match self {
+            Destination::Ip(ip) => Some(*ip),
+            Destination::Domain(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for Destination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Destination::Domain(domain) => f.write_str(domain),
+            Destination::Ip(ip) => write!(f, "{ip}"),
+        }
+    }
+}
+
+/// Normalized flow description shared by TCP, UDP, TUN and redir/TPROXY inbounds.
+/// Constructed before routing so downstream layers consume a single decision
+/// instead of interpreting the listener-specific wire format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowMetadata {
+    pub network: Network,
+    pub destination: Destination,
+    pub destination_port: u16,
+    pub source_ip: Option<IpAddr>,
+}
+
+impl FlowMetadata {
+    pub fn new(network: Network, destination: Destination, destination_port: u16) -> Self {
+        Self {
+            network,
+            destination,
+            destination_port,
+            source_ip: None,
+        }
+    }
+
+    pub fn with_source_ip(mut self, source_ip: IpAddr) -> Self {
+        self.source_ip = Some(source_ip);
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn network_display_matches_wire_string() {
+        assert_eq!(Network::Tcp.as_str(), "tcp");
+        assert_eq!(Network::Udp.to_string(), "udp");
+    }
+
+    #[test]
+    fn destination_accessors_are_mutually_exclusive() {
+        let domain = Destination::Domain("example.com".into());
+        assert_eq!(domain.as_domain(), Some("example.com"));
+        assert_eq!(domain.as_ip(), None);
+        assert_eq!(domain.to_string(), "example.com");
+
+        let ip = Ipv4Addr::new(198, 18, 0, 2).into();
+        let ip_dest = Destination::Ip(ip);
+        assert_eq!(ip_dest.as_ip(), Some(ip));
+        assert_eq!(ip_dest.as_domain(), None);
+        assert_eq!(ip_dest.to_string(), "198.18.0.2");
+    }
+
+    #[test]
+    fn flow_metadata_defaults_and_builder() {
+        let flow = FlowMetadata::new(Network::Tcp, Destination::Domain("a.test".into()), 443);
+        assert_eq!(flow.source_ip, None);
+
+        let src = Ipv4Addr::new(10, 0, 0, 5).into();
+        let with_src = flow.clone().with_source_ip(src);
+        assert_eq!(with_src.source_ip, Some(src));
+        // Original is unchanged.
+        assert_eq!(flow.source_ip, None);
+    }
+}

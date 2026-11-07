@@ -1,0 +1,38 @@
+# 兼容矩阵（mohomo-rust）
+
+本文件如实记录 mohomo-rust 相对 Go mihomo / mihomo-cpp 的支持与验收状态。所有“对齐”结论必须同时通过：配置语料测试、协议 wire format 测试、Go/Rust 差分或互通测试以及 OpenWrt 目标机资源测试。仅能解析字段不计为功能已完成。
+
+区分四个层级并如实标注：**用例已编写** / **定向验证通过** / **全量回归通过** / **真实 Go 互通通过**。当前处于 0.1 脚手架阶段，绝大多数能力尚未实现。
+
+## 当前状态（2026-11-07）
+
+| 领域 | 能力 | 状态 | 说明 |
+|---|---|---|---|
+| 运行时/工具链 | Cargo workspace、tokio、tracing 滚动日志、fmt/clippy 门禁 | 🟡 脚手架 | `./build.sh check` 全绿；仅主机 `aarch64-apple-darwin` |
+| common | `FlowMetadata`、`Network`、`Destination` | ✅ 定向验证通过 | 11 项单测 |
+| common | `BoundedBuffer`（定长、容量检查、zero-copy tail、compact、drain 复位） | ✅ 定向验证通过 | 覆盖 append/commit/consume 越界与紧凑 |
+| config | YAML 解析 + 语义校验子集（general/dns/proxies/rules 结构） | ✅ 定向验证通过 | 13 项单测 |
+| config | `dns.enhanced-mode` 语义：fake-ip/normal 接受，redir-host 报 Unsupported，其他报 Validation | ✅ 定向验证通过 | 对齐 cpp 拒绝语义 |
+| config | 非内建代理节点结构校验（name/type/server/port） | ✅ 定向验证通过 | builtin direct/reject 免 server/port |
+| app 入口 | `-d/-t` 参数、配置加载校验、tracing 初始化、SIGINT/SIGTERM 干净关闭 | 🟡 定向验证通过 | `-t` 手测三例（合法/redir-host/缺 server）；数据面未接线 |
+| 控制面 | REST/WebSocket 兼容 API | ⬜ 未实现 | 规划 `axum`/`hyper` |
+| inbound | mixed/HTTP/SOCKS/redir/TPROXY/TUN | ⬜ 未实现 | |
+| outbound | DIRECT/REJECT 及全部代理协议 | ⬜ 未实现 | |
+| protocol | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | ⬜ 未实现 | |
+| rules / routing | 规则编译匹配、组解析、能力过滤 | ⬜ 未实现 | |
+| dns | resolver/cache/fake-ip/DoH/DoT/DoQ | ⬜ 未实现 | |
+| provider | proxy/rule provider、健康检查、持久化 | ⬜ 未实现 | |
+| storage | Fake-IP/selected 持久化、Go cache.db 兼容 | ⬜ 未实现 | |
+| geo / sniff | GeoIP/GeoSite、域名嗅探 | ⬜ 未实现 | |
+| OpenWrt | musl 交叉构建、设备 RSS/吞吐/长稳验收 | ⬜ 未实现 | |
+
+## 验证记录
+
+- **首批定向验证（2026-11-07，主机 `aarch64-apple-darwin`，Rust 1.92）**：`cargo build --workspace`、`cargo test --workspace`（24 项：common 11 + config 13）、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全部通过。`mohomo -t` 手测合法/redir-host/缺 server 三例，退出码与错误语义符合预期。
+- 尚未执行：全量 Release 交叉构建、sanitizer（unsafe/FFI 目前无）、任何 Go/Rust 差分或互通、OpenWrt 设备验收。
+
+## 已知约束与后续
+
+- `serde_yaml` 上游标记 deprecated，当前功能正常；若维护状态恶化，迁移到后继 crate（受测的兼容迁移）。
+- 配置模型仅覆盖子集，未建模的顶层 section（proxy-groups、tun、rule-providers 等）被容忍但不校验；随各 section 落地逐段严格化。
+- VLESS Reality/uTLS 无稳定现成 crate，将在项目内单独建包定制，排在非 Reality 协议之后。
