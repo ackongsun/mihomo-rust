@@ -1,0 +1,2 @@
+# Empty unified-diff context lines require their leading space.
+crates/mihomo-reality/patches/*.patch whitespace=-blank-at-eol

@@ -8,7 +8,7 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 635 项测试；Rust 1.99.1，aarch64-apple-darwin |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 700 项测试；Rust 1.99.1，aarch64-apple-darwin |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 11 项测试；容量检查、紧凑、复用 |
 | config | Go 顶层 port/socks-port/mixed-port、监听地址、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 26 项测试；4 MiB 文档上限及集合容量；旧 general 嵌套明确拒绝；未建模顶层字段仍有容忍范围 |
 | config | DNS enhanced-mode 子集 | ✅ 模型验证通过 | fake-ip/normal 仅可解析，不代表服务已实现；启用 dns.enable 会在运行时编译阶段拒绝 |
@@ -16,23 +16,25 @@
 | 日志 | tracing 异步滚动文件 | 🟡 已接线 | 队列 1024 行，最多 7 个日文件，日志级别支持 Go 常用值；隔离诊断仅输出索引和固定原因；无逐连接失败日志 |
 | inbound | mixed、HTTP CONNECT、SOCKS4/4a/5 TCP | 🟡 主机全量回归通过 | 77 项值握手测试，另有运行时端到端测试；纯 HTTP/SOCKS 端口拒绝异类协议；成功应答时机/BND/HTTP 版本已对齐下述固定 Go 契约 |
 | inbound | HTTP absolute-form forward、keep-alive、101 Upgrade | 🟡 本地真实 Go 互通通过 | Hyper 流式 body、chunked/trailers、Host 选路、认证缓存及取消；不支持 https 绝对 URL；资源策略差异单独记录 |
-| inbound | SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 已接入 mixed/SOCKS 认证、规则/select → DIRECT/REJECT/SOCKS5/经典 SS；双栈/域名/空报文；32 关联、60 秒空闲、客户端及上游源过滤 |
+| inbound | SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 已接入 mixed/SOCKS 认证、规则/select → DIRECT/REJECT/SOCKS5/经典 SS/VMess/XUDP；双栈/域名/空报文；32 关联、60 秒空闲、客户端及上游源过滤 |
 | auth | 用户名/口令、HTTP Basic | 🟡 已接入 TCP/UDP 会话 | 21 项测试及运行时认证用例；Debug 隐藏配置凭据，错误不回显认证项 |
 | outbound | 注册表、普通 SOCKS5/HTTP CONNECT、TunnelStream | 🟡 主机全量回归通过 | 60 项测试；凭据/自定义 HTTP headers、早到下行重放、错误码；mTLS/pin/未知协议/额外语义固定原因隔离，选中失败而不直连 |
 | outbound | 普通 SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 仅显式 udp:true；支持认证/异端口 BND/未指定地址/双栈，域名 BND 为 Rust 扩展；每关联 4 条 LRU 通道，取消/EOF/空闲回收 |
 | outbound | HTTP/SOCKS5 TLS、SOCKS5 UDP 的 TLS control | 🟡 本地真实 Go 互通通过 | ring + rustls/Tokio；TLS12/13、HTTP SNI、默认 roots、skip-verify 保留签名检查；mTLS/pin/uTLS 尚未实现 |
 | outbound | 经典 Shadowsocks AEAD TCP/UDP | 🟡 本地真实 Go 互通通过 | 三 cipher，9 组独立 codec 测试及 core/relay 验收；仅显式 udp:true；bounded replay 和 fail-closed 策略单列 |
+| outbound | VMess AEAD TCP/TLS 与 UDP | 🟡 本地真实 Go 互通通过 | 13 组独立 codec 测试，alterId0、五种 security/global-padding；UDP 固定目标，route+target 缓存，真实 Go 结果见阶段记录 |
+| outbound | VLESS TCP/TLS、Reality、Vision、XUDP | 🟡 本地真实 Go 互通通过 | VLESS 30 组、Reality 11 组独立测试；Chrome120/Firefox120；普通 TLS+Vision/WS/PQ 继续隔离，真实 Go 结果见阶段记录 |
 | outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
 | transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 49 项测试；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、no-resolve | 🟡 已接入 TCP/UDP | 31 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、静态 select、能力过滤 | 🟡 已接入 TCP/UDP | 23 项测试；环/边/名称校验，组初始选择第一个成员；切换仅库 API，控制 API 尚未接入；额外组选项明确拒绝 |
-| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 79 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
+| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 90 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机回归通过 | Hickory 0.26.3；16 查询/5 秒/64 结果/cache0；仅数据面地址解析，不等于 DNS 服务 |
 | DNS/provider/geo/storage | DNS 服务、fake-ip、provider、GeoIP/GeoSite、持久化 | ⬜ 未实现 | dns.enable 仍拒绝；未开放服务监听或 fake-ip |
 | 控制面/自动组 | REST/WebSocket、health、url-test/fallback/load-balance | ⬜ 未实现 | 本批仅静态手动 select；global 模式明确拒绝 |
-| 其他加密代理/透明入口 | SS2022/VMess/VLESS/Trojan、redir/TPROXY/TUN | ⬜ 未实现 | 启用已识别的未实现入口明确拒绝；不因类型标签或配置字段存在而计为支持 |
+| 其他加密代理/透明入口 | SS2022/Trojan、redir/TPROXY/TUN | ⬜ 未实现 | 启用已识别的未实现入口明确拒绝；不因类型标签或配置字段存在而计为支持 |
 | OpenWrt | musl 交叉构建、设备 RSS/吞吐/长稳验收 | ⬜ 未实现 | 主机 Release 构建不等于 OpenWrt 验收 |
 
 ## 固定 Go 基线与已知差异
@@ -62,7 +64,7 @@
 
 - `serde_yaml` 上游标记 deprecated，当前功能正常；若维护状态恶化，迁移到后继 crate（受测的兼容迁移）。
 - 配置模型仍仅覆盖子集。静态 select 组已校验；非空自定义 hosts、启用 tun、非空 listeners/external-controller 明确拒绝，其他未建模 section（如 rule-providers）仍可能被容忍，后续逐段严格化。
-- VLESS Reality/uTLS 无稳定现成 crate，将在项目内单独建包定制，排在非 Reality 协议之后。
+- VLESS Reality 使用独立 crate 与当前 rustls 的六文件补丁；支持边界及阶段验证见下文，不据固定指纹宣称完整 uTLS/当前 Chrome Auto。
 
 ## TCP 运行时阶段验证（2026-11-07）
 
@@ -145,3 +147,32 @@
 - 协议与资源差异：TCP 按标准 0x3fff 帧上限，Go 完整 16 位长度/零长块接收扩展未列入等同验收；UDP wire 上限 65507B，超限完整丢弃，尚未在本机系统限制下验收完整 64KiB 端到端。Go classic 不检查盐重放，本项目使用每快照约 90KiB 的共享有限窗口；UDP 必须认证成功后才登记盐，坏包不破坏后续合法包或续期会话。
 - 生态固定 shadowsocks 1.24.0 / shadowsocks-crypto 0.6.2，复用 ring；实际 runtime tree 无 aws-lc、QUIC、AEAD2022 或第二 DNS resolver。适配显式发送首地址以规避库大首写假设，并以 checked parser 规避其高层 UDP 域名端口截短路径，均有独立回归。主机 Release 从 4,993,424B（a1eea66）至 5,062,400B，增加 68,976B（约 67KiB），见 `target/ss-binary-metrics.json`；不据此推断 OpenWrt 体积/RSS。
 - 同一 Release 复跑 TCP 80、HTTP 30、UDP 39、TLS 25 项严格用例均通过，四工具退出 0；已知观察差异保留。日志：`target/ss-check.log`、`target/ss-release.log`、`target/ss-interop.log`、`target/ss-*-regression.log`。本批无自定义 unsafe/FFI；未执行 sanitizer、musl/OpenWrt 或设备资源验收。
+
+## VMess AEAD、VLESS/Reality/Vision 阶段验证（2026-11-07）
+
+- `./build.sh check`：格式、严格 clippy 与 **700 项** workspace 测试通过；主机 Release 构建通过。独立协议测试为 VMess 13、VLESS/Vision/XUDP 30、Reality 11；core 共 90 项。所有测试使用合成配置、临时密钥和本地端点。
+- VMess 开放 AEAD 请求头、alterId=0、auto/aes-128-gcm/chacha20-poly1305/none/zero、global-padding、TCP/常规 TLS，以及显式 udp:true 的 Command2 固定目标隧道。非空文本身份按 Go UUIDv5(nil,UTF8) 映射。WS/H2/gRPC、旧 alterId、authenticated-length、packetaddr/mux 仍未开放。
+- VLESS 开放 TCP、无 flow 的普通 TLS，以及 Reality 无 flow/xtls-rprx-vision；UDP 为 Command3 XUDP，可在同一通道内多目标收发。普通 TLS+Vision、WS/H2/gRPC、packetaddr、真实 ECH、PQ、其他指纹仍隔离。chrome/chrome120、firefox/firefox120 是固定 120 版 profile，不能当作当前 Auto 指纹。只验证客户端出站，不提供 VMess/VLESS 入站。
+- `tools/vmess_interop.py` 最终退出 0：**520 项共同严格用例**（Rust→原生 Go 260，Go→Go 基线 260）及 **32 项 Rust 独立策略**通过；38 项观察单列，2 项多目标 NAT 策略差异。覆盖五种 security×padding 开关×TCP/TLS、大于 64 KiB 的早到数据、server-first、半关闭、HTTP CL/chunked/trailers、UDP 域名/8192B/并发目标、文本身份和错误 UUID。独立策略覆盖同关联双目标无串包、逐报恢复、旧 alterId/未知字段隔离。
+- VMess AEAD 空包：Rust 送至 Go 后端目标恰好一次；固定 Go 出站的 ChunkWriter.Write(empty) 不发数据，因此 Go 自身上行空包和两端空回复均不送达。工具分别严格检查 Rust 目标收包次数和两端后续非空包恢复，空回复作为观察。none/zero 空 UDP 与 EOF 不可区分，明确拒绝；不将其计为支持。
+- `tools/reality_interop.py` 最终退出 0：**118 项共同严格用例**（Rust→原生 Go 59，Go→Go 59）通过。含普通 VLESS TCP/TLS、文本身份、Chrome120/Firefox120×无 flow/Vision、70 KiB 数据、server-first、半关闭、18B/8192B XUDP、同关联两目标、内层 TLS1.3/1.2 大流量，以及错误公钥/short ID/UUID/SNI/flow 无明文回退。4 项 XUDP 空包观察均未回显：固定 sing-vmess 0.2.5 mux 服务端丢弃零长度帧；Rust codec 对空帧与 EOF 的区别独立受测，不据此宣称 Go 空包互通。
+- 本批定位并修复 VMess AsyncWrite 取消后按旧输入长度确认、早到数据交接未 flush，以及 Reality 写背压阻塞读方向、截断 EOF 重读变成正常结束等问题。回归覆盖部分写入、取消后短缓冲、新旧 UDP 帧顺序、双方向独立推进、严格 raw 交接及错误持久化。
+- 固定 Go 首帧截尾根因：mihomo `ac017cdd` 的 tunnel 在无 sniff 时也 Peek(1)，默认 bufio 4096B；sing-vmess 0.2.5 TCP reader 外套 sing 0.5.7 ChunkReader。后者 `common/bufio/chunk.go` 的 ReadBuffer 大缓冲 fast path 在处理 cache 前直读下一帧，跳过首次 Read(p) 留下的尾部。独立 wire 解密与 Go→目标双侧捕获证明上传应用字节完整但首帧尾被跳过；仅重分首帧的诊断桥连续 9 次通过。Rust 将首个 TCP AEAD 明文帧限制为 4096B，后续仍 15000B，保持合法分片、完整字节和 nonce 顺序；UDP 不拆包，读端不降低长度接受范围。
+- 既有真实 Go 回归：TCP 80、HTTP 30、SOCKS UDP 39、常规 TLS 25、SS 84 共同严格用例及 6 项 SS 独立策略全部通过；既有差异继续保留。Go build info 再次核对为 Go1.27.3、提交 `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`、modified=false。
+- 排查期间曾有单项 Go→Go Reality 8192B 超时，未找到可证明的设施缺陷；随后 12 轮独立服务的 48 次定向收发及最终完整矩阵通过，工具没有自动重试。Go-only VMess 首轮另有一次原生 TLS 早期 EOF，定向与后续完整基线通过。失败日志保留在忽略目录，不将这些观察解释为长期稳定性证明。
+- rustls vendor 仍仅改六个声明文件，独立复核认证 HMAC→真实 Ed25519 CertificateVerify→Finished 链未发现提前成功路径。坏 HMAC/CV、普通 TLS 冒充 Reality、真实 Firefox P256、记录/raw 尾部均受测；坏 Finished 独立负例与完整 rustls 上游测试资产尚未补齐，不把未执行的上游测试算作通过。
+- 尚未执行 musl/OpenWrt 交叉构建、设备 RSS/线程/吞吐与长稳验收。新增协议与 SOCKS5/SS 共享每关联四槽，另有逐层帧/TLS 缓冲，详见架构记录；旧 448 KiB 数据缓冲估算不代表新增协议总内存。
+- 主机 sanitizer：nightly `1.101.0-nightly (c980177d8 2026-11-06)`，重建标准库，VMess/VLESS/Reality/transport 四包各以 AddressSanitizer、ThreadSanitizer 运行 **103 项测试**，两次命令均退出 0，无诊断报告。使用独立 target 目录及一致的 RUSTFLAGS/RUSTDOCFLAGS，没有跳过用例或增加豁免。首次 TSan 的 60 项运行测试已通过，但 rustdoc 未继承 flag 导致 ABI 检查失败；补齐 rustdoc 相同 flag 后完整重跑四包通过。该范围不等于全 workspace、第三方 C/汇编全量插桩或设备验收。
+
+Sanitizer 复现（先安装 nightly/rust-src；按顺序执行，避免多个 Cargo 争用）：
+
+```bash
+CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-asan \
+  RUSTFLAGS='-Zsanitizer=address' RUSTDOCFLAGS='-Zsanitizer=address' \
+  cargo +nightly test -Zbuild-std --target aarch64-apple-darwin \
+  -p mihomo-vmess -p mihomo-vless -p mihomo-reality -p mihomo-transport
+CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
+  RUSTFLAGS='-Zsanitizer=thread' RUSTDOCFLAGS='-Zsanitizer=thread' \
+  cargo +nightly test -Zbuild-std --target aarch64-apple-darwin \
+  -p mihomo-vmess -p mihomo-vless -p mihomo-reality -p mihomo-transport
+```

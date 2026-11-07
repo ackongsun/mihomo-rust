@@ -40,19 +40,19 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 单个连接 future 串行处理数据报，外层持续监视 TCP EOF；DNS/send 等待也受空闲截止限制。无逐包任务、额外线程或应用层队列。成功上行或合法下行刷新 60 秒空闲期限；坏包、拒绝、未知来源和控制字节均不刷新。退出/取消由所有权释放所有 socket、缓冲和额度。
 - 客户端与按需建立的 IPv4/IPv6 上游各有一个 65536 字节堆缓冲，DIRECT 部分最多 192 KiB/关联；大包原地前移加头，不逐包分配大缓冲。接收填满容量或封装后超出 65535 时丢弃，绝不转发截断内容。系统 UDP 大小限制仍适用，空载荷保留为有效报文。
 - 仅成功上行后的完整目标地址可回包；LRU 至多 64 项，60 秒过期；仅成功上行或成功转发合法下行续期，查询/坏包不续期。每数据报重新按规则/select 决策，命中不支持目标保持原身份并失败，不能经过能力过滤静默降为 DIRECT。单报内 DNS 结果/失败复用，下一报可重试；后续 REJECT 可覆盖负答并静默丢弃。
-- 开放 DIRECT/REJECT/REJECT-DROP 和显式 `udp: true` 的 SOCKS5/经典 SS AEAD UDP 数据路径（SOCKS5 控制连接支持 TLS）；HTTP UDP/其他额外协议语义保持隔离。独立认证关联、源过滤、完整报文和逐报路由是明确的安全/资源策略，不复刻固定 Go 基线的全局无关联 UDP/NAT 行为；详见兼容记录。
+- 开放 DIRECT/REJECT/REJECT-DROP 和显式 `udp: true` 的 SOCKS5/经典 SS AEAD/VMess/XUDP 数据路径（SOCKS5 控制连接支持 TLS）；HTTP UDP/其他额外协议语义保持隔离。独立认证关联、源过滤、完整报文和逐报路由是明确的安全/资源策略，不复刻固定 Go 基线的全局无关联 UDP/NAT 行为；详见兼容记录。
 
 ## SOCKS5 UDP 代理出站（2026-11-07）
 
 - 继续使用 Tokio 与现有协议编解码，无新增 crate。`socks5_connect` 与 `socks5_udp_associate` 共享方法协商、RFC1929 和 exact-read 应答校验；新增固定 CMD3/0.0.0.0:0 编码。UDP BND port0、错误 REP/RSV/版本/ATYP 均拒绝；配置凭据超出 255B 在写 wire 前失败。保留固定 Go 的 no-auth fallback 行为。
 - SOCKS5 UDP 目标在发送前经共享 resolver 固定为 IP，对齐 Go 的 ResolveUDP，复用本报 IP 规则决策，不能绕过规则重解析。BND 使用真实应答端口；unspecified IP 改成已连接 control 的 peer IP，避免重新解析代理主机的竞态。BND 域名经同一有界 resolver 解析（Rust 扩展，Go 不支持域名 BND）。UDP socket 按 BND family 绑定并 connect，内核先过滤其他来源，内层源仍必须在该通道已成功发送的完整目标表中。
-- 每入站关联固定 4 个代理通道槽（SOCKS5 与 SS 共用），按成功上/下行活跃时间 LRU 淘汰，先释放旧通道再建新通道，不因 setup 临时突破容量；每槽拥有控制 TCP、UDP、64 KiB 堆缓冲及 64 项来源表。通道独立闲置 60 秒回收，控制 TCP EOF/错误只淘汰该槽，后续报文可重连；其他代理和 DIRECT 可保留未完成回复。初始化共 10 秒且受关联空闲截止限制，入站 EOF/取消仍及时中断。
-- 四槽通过同一 `select!` 轮询 control 与 UDP，不为通道或报文创建任务/队列。连同客户端及 DIRECT 双栈缓冲，最坏 7×64 KiB=448 KiB/关联、32 关联约 14 MiB 数据缓冲；此为代码预算，尚非设备 RSS 测量。SOCKS5 代理封装复用客户端缓冲原地搬移，收到代理报文验证后原样传给客户端，容量不符则完整丢弃。
-- 当前不支持 UDP-over-TCP、HTTP CONNECT-UDP 或其他代理协议 UDP。四槽缓存与逐报策略的容量/行为边界单独记录，不能声称与 Go 的无此上限 NAT 生命周期完全相同。
+- 每入站关联固定 4 个代理通道槽（SOCKS5、SS、VMess 与 VLESS 共用），按成功上/下行活跃时间 LRU 淘汰，先释放旧通道再建新通道，不因 setup 临时突破容量；每槽有 64 KiB 堆缓冲及 64 项来源表；SOCKS5 拥有控制 TCP 和 UDP，其他协议 socket/帧缓冲见各节。通道独立闲置 60 秒回收，控制 TCP EOF/错误只淘汰该槽，后续报文可重连；其他代理和 DIRECT 可保留未完成回复。初始化共 10 秒且受关联空闲截止限制，入站 EOF/取消仍及时中断。
+- 四槽通过同一 `select!` 轮询 control 与 UDP，不为通道或报文创建任务/队列。仅计算旧 SOCKS5/SS 的客户端、DIRECT 双栈和四槽接收缓冲时，最坏 7×64 KiB=448 KiB/关联、32 关联约 14 MiB 数据缓冲；此为代码预算，尚非设备 RSS 测量。SOCKS5 代理封装复用客户端缓冲原地搬移，收到代理报文验证后原样传给客户端，容量不符则完整丢弃。
+- SOCKS5 本身不支持额外的 UDP-over-TCP 扩展或 HTTP CONNECT-UDP；本批 VMess/XUDP 的 TCP 承载方式见下文。四槽缓存与逐报策略的容量/行为边界单独记录，不能声称与 Go 的无此上限 NAT 生命周期完全相同。
 
 ## 常规 TLS 传输选型（2026-11-07）
 
-- 锁定版本为 rustls 0.23.46、tokio-rustls 0.26.6、native-certs 0.8.5、webpki-roots 1.0.11、ring 0.17.14（以 Cargo.lock 为准）。使用 `rustls 0.23`（仅 ring/std/tls12）与 `tokio-rustls 0.26`（仅 ring/tls12），不启用默认 aws-lc、PQ、压缩、日志或第二运行时；显式 crypto provider，TLS 1.2/1.3，ALPN 为空，禁用 early data 与客户端会话缓存，对齐这两个 Go adapter 的默认协议面。`ring` 含 C/汇编，musl/OpenWrt 仍需要相应交叉工具链，不能以主机构建代替目标验收。
+- 锁定版本为 rustls 0.23.46、tokio-rustls 0.26.6、native-certs 0.8.5、webpki-roots 1.0.11、ring 0.17.14（以 Cargo.lock 为准）。使用 `rustls 0.23`（仅 ring/std/tls12）与 `tokio-rustls 0.26`（仅 ring/tls12），不启用默认 aws-lc、PQ、日志或第二运行时；Reality 阶段统一启用 Brotli 解压，但常规 TLS 显式不发送 certificate compression offer；显式 crypto provider，TLS 1.2/1.3，ALPN 为空，禁用 early data 与客户端会话缓存，对齐这两个 Go adapter 的默认协议面。`ring` 含 C/汇编，musl/OpenWrt 仍需要相应交叉工具链，不能以主机构建代替目标验收。
 - 默认 roots 为 `rustls-native-certs 0.8` 导入的系统信任加 `webpki-roots 1` 内置根，近似 Go 的系统池加内嵌 CA，但根集合及平台策略不完全相同。正常启动只加载一次；纯 `-t` 不读系统资源，全部 TLS 节点都 skip-verify 时也不加载 native roots。native loader 或导入失败按固定原因向启动方传播，不静默丢弃系统自定义根；这比 Go 出错后回退内嵌 CA 更严格。
 - 两份共享 `Arc<ClientConfig>` 承接 verified/skip-verify，避免逐节点克隆 roots 或逐连接读取系统证书。skip-verify 仅放过链/名称/有效期检查，握手签名仍经 ring 支持算法验证。SNI 使用 HTTP sni 覆盖或 server 默认值；SOCKS5 固定 server，IP 不发送 SNI。mTLS certificate/private-key 与特殊证书链 fingerprint pin 尚不实现，启用时继续隔离。
 - `ProxyStream` 在 transport 层统一 plain/TLS 的异步读写和 socket 地址，TLS 变体装箱，plain 不额外堆分配。outbound 的三个现有握手接收该 stream，保留精确读写和 HTTP 预读回放；core 的 TCP 和 SOCKS5 UDP 控制通道共用连接建立路径，原有 10 秒总建立期限、取消和半关闭仍由连接 owner 承接，无额外 watcher。
@@ -68,6 +68,16 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 每快照的 OnceLock 懒建一个 Local/Reject context，所有 SS 节点与 TCP/UDP 连接共享两片各 5000 项、误报率 1e-15 的 Bloom filter，合计约 90 KiB；不是无限时间的完整重放历史。不使用 Server context 的约 3.6 MiB 默认或 AEAD2022 无容量限制的时间缓存。Context 的系统 DNS 仅为未使用的枚举，本项目入口不调用生态 dial/resolve，不新增任务、线程或隐藏系统 DNS。
 - `ProxyStream` 移入独立 transport 模块承接 plain/TLS/SS，旧 TLS 路径仍 re-export，Box 只用于加密变体；core 持有 Arc<SsConfig>，避免每 UDP 通道复制密码和主密钥。SS/SOCKS5 共用 4 个 UDP LRU 槽和每槽 64 个已发送目标，外层 connected socket、内层 peer 表、EOF/idle/取消所有权延续既有边界；SS 无控制 TCP，标签错误和重放不续期。
 - Go classic 本身不检查盐重放，UDP-disabled 还可能跳过节点最终 DIRECT。本项目保留重放拒绝、未知/禁用 UDP 不回退以及逐报规则恢复策略，作为明确差异；不为复制 Go 缺陷关闭安全边界。未实现的 AEAD2022、插件、其他 cipher 和 SS 入站仍属后续工作。
+
+## VMess AEAD 与 VLESS/Reality 选型（2026-11-07）
+
+- 新建 `mihomo-vmess`，抽取 shoes 0.3.2（提交 `11ec08cdca1b8eb21c526a92a39658426a0a2bdb`）的协议算法，并保留来源记录；不引入其完整应用依赖。完整 crate 的私有模块与强制 QUIC/TUN/AWS-LC 等不符合本项目的复用边界。密码原语复用 ring、RustCrypto AES/MD5/SHA3、UUID 与 CRC32，网络只接收 caller-owned Tokio stream，无隐藏 DNS、线程或运行时。
+- VMess 仅 AEAD 请求头，支持 alterId=0、auto/aes-128-gcm/chacha20-poly1305/none/zero、global-padding。TCP 首次数据前发送完整请求，支持 server-first；none/zero TCP 体为原始流，UDP 为两字节长度，空 UDP 与 EOF 无法区分而明确拒绝。加密模式空帧有独立认证标签；AES/ChaCha 每方向 65536 帧后返回错误，禁止 nonce 回绕。读取状态随连接保存，取消后保留半帧；编码后的发送帧由连接持有，取消后的后续发送先排空旧帧；取消不保证旧包尚未送达。TCP 首个 AEAD 明文帧最多消费 4096 字节，之后每帧最多 15000 字节，读帧上限 65535 字节。固定 Go 的 4096 字节 peeker 会将首帧尾部留在 sing ChunkReader.cache，后续 ReadBuffer fast path 却跳过 cache 直读下一帧；合法首帧分片避免丢失该尾部，UDP 保持完整报文。运行时交接早到数据前显式 flush，避免未刷新协议缓冲停等首个响应。
+- 新建 `mihomo-vless` 独立实现 VLESS v0、Vision 与 XUDP；不依赖具体 TLS 引擎。`VisionTransport` 显式表示各方向可交接原始流的能力，普通 tokio-rustls 流不能冒充这一能力。响应头先剥离再解析 Vision；结构化探测 TLS ServerHello，限定 16 KiB 检查、8 KiB 待发缓冲和 21 字节帧头。XUDP 使用 Command3，状态化增量读取保留控制帧、空数据和 EOF 的区别；不用 Vision 不允许的 Command2 代替。
+- Reality 不能通过标准 rustls API 修改实际 keyshare 对应的 ClientHello/session ID。新建 `mihomo-reality`，基于当前 rustls 0.23.46 隔离维护六文件补丁，提供默认关闭的 ClientHello/Reality 回调；工作区统一使用该版本，普通 TLS 不启用回调。补丁和固定上游来源见 `crates/mihomo-reality/patches/README.md`，不采用旧 TLS 引擎，也不移植 shoes 缺少 Finished 验证的手写实现。新增 x25519-dalek、x509-parser、zeroize，并复用 ring；Brotli 解压用于真实 Chrome120 的 certificate compression offer。没有第二运行时或额外每连接任务。
+- Reality 每连接生成真实临时密钥，通过 X25519/HKDF/AES-GCM 绑定最终 ClientHello；验证临时 Ed25519 证书 HMAC、真实 CertificateVerify 和 rustls Finished。不会将普通 PKI 成功作为 Reality 成功，不输出认证数据。支持固定 Chrome120 与 Firefox120；chrome/firefox 别名对应这两个版本，Firefox 的 P256 第二 keyshare 保留真实私钥。未实现 Chrome133/PQ、HRR、真实 ECH、会话恢复，不能宣称当前浏览器 Auto 指纹。
+- Reality 从握手起按完整 TLS 记录精确读取，记录上限 16 KiB+256、握手累计 64 KiB、输出 64 KiB、单次明文写入 16 KiB。Vision 独立交接两个方向：读取先排空解密尾部与已读原始字节，写入先刷新 TLS；原始关闭发送 TCP FIN，不追加 TLS close_notify。普通 TLS+Vision 未接入相应 transport 时隔离。
+- 通用 `ProxyStream::with_codec` 只擦除 AsyncRead/AsyncWrite 与地址元数据，不创建协议与 transport 的循环依赖。VMess UDP 的认证目标固定在请求头，缓存键必须含 route+target；VLESS XUDP 可在 route 内多目标。它们与既有 SOCKS5/SS 共用四槽 LRU、64 项授权来源表和 60 秒空闲限制，认证/流帧失败丢弃通道，绝不降为 DIRECT。每个 XUDP 槽另有 2×65811 字节固定 codec 缓冲；Vision 另有 8192 字节待发、16384 字节 inspector 和 21 字节读头；Reality 外层有 16645 字节记录及 65536 字节输出缓冲，另加 rustls 内部状态。VMess 另有各不超过 65535/65537 字节的读/写帧缓冲；这些都是代码容量，不能视为 RSS 实测。原有 448 KiB/关联估算仅适用于旧 SOCKS5/SS 数据路径，不是新增协议的总内存预算。
 
 ## HTTP 生态选型与兼容边界（2026-11-07）
 
@@ -93,7 +103,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 异步运行时：`tokio`（多线程调度器）替代 tRPC Fiber Reactor。
 - 控制面：`axum`/`hyper` 提供 REST/WebSocket 兼容 API（controller 批次接入）。
 - 日志：`tracing` + `tracing-subscriber` + `tracing-appender`，有界滚动文件，单一日志运行时。
-- TLS：常规 TLS 用纯 Rust 的 `rustls`（利于 musl 交叉编译与内存安全）；VLESS Reality/uTLS 指纹在 `crates/` 下单独建包定制（对齐 cpp 的 OpenSSL `reality_hook.patch` 思路），排在非 Reality 协议之后。
+- TLS：常规 TLS 用纯 Rust 的 `rustls`（利于 musl 交叉编译与内存安全）；VLESS Reality/uTLS 指纹在 `crates/` 下单独建包定制（对齐 cpp 的 OpenSSL `reality_hook.patch` 思路），本阶段实现的边界见上文。
 - 序列化：`serde` + `serde_yaml`（注意 `serde_yaml` 上游已标记 deprecated，仍广泛使用；若维护状态恶化，切换到 `serde_yml` 等后继 crate，属受测的兼容迁移）。
 
 ## 第三方依赖映射（cpp → Rust）
@@ -101,7 +111,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 | mihomo-cpp third_party | 用途 | mihomo-rust crate | 状态 |
 |---|---|---|---|
 | trpc_cpp | Fiber Reactor 运行时 / HTTP 控制面 / 日志 | `tokio` + `axum`/`hyper` + `tracing` | Tokio 与 Hyper HTTP/1 数据面已接入；控制面待接入 |
-| openssl（+reality_hook.patch） | TLS、加密、Reality/uTLS | `rustls` + `tokio-rustls` + `ring`；Reality 单独定制包 | 常规 HTTP/SOCKS5 TLS 已接入；Reality/uTLS 待实现 |
+| openssl（+reality_hook.patch） | TLS、加密、Reality/uTLS | `rustls` + `tokio-rustls` + `ring`；Reality 单独定制包 | 常规 TLS 已接入；Reality 为独立包与受限指纹，验收范围见兼容记录 |
 | blake3 | SS2022 密钥派生 | `blake3` | 未接入 |
 | cares | 异步 DNS 解析 | `hickory-resolver` | TCP/UDP 地址解析客户端已接入；DNS 服务/cache/fake-ip 待实现 |
 | maxminddb | GeoIP/GeoSite | `maxminddb` | 未接入 |

@@ -15,6 +15,9 @@ mihomo-protocol.workspace = true
 mihomo-routing.workspace = true
 mihomo-transport.workspace = true
 mihomo-shadowsocks.workspace = true
+mihomo-vmess.workspace = true
+mihomo-vless.workspace = true
+mihomo-reality.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

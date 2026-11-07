@@ -1,0 +1,127 @@
+--- a/src/client/builder.rs
++++ b/src/client/builder.rs
+@@ -181,6 +181,7 @@
+             cert_compression_cache: Arc::new(compress::CompressionCache::default()),
+             cert_decompressors: compress::default_cert_decompressors().to_vec(),
+             ech_mode: self.state.client_ech_mode,
++            reality_callback: None,
+         }
+     }
+ }
+--- a/src/client/client_conn.rs
++++ b/src/client/client_conn.rs
+@@ -13,6 +13,7 @@
+ use crate::client::{EchMode, EchStatus};
+ use crate::common_state::{CommonState, Protocol, Side};
+ use crate::conn::{ConnectionCore, UnbufferedConnectionCommon};
++use crate::crypto::ActiveKeyExchange;
+ use crate::crypto::{CryptoProvider, SupportedKxGroup};
+ use crate::enums::{CipherSuite, ProtocolVersion, SignatureScheme};
+ use crate::error::Error;
+@@ -30,6 +31,18 @@
+ #[cfg(doc)]
+ use crate::{DistinguishedName, crypto};
+ use crate::{KeyLog, WantsVersions, compress, sign, verify, versions};
++
++/// Callback for REALITY protocol injection
++pub trait RealityCallback: fmt::Debug + Send + Sync {
++    /// Applies the REALITY protocol logic, modifying the session ID if necessary.
++    fn apply_reality(
++        &self,
++        kx: &dyn ActiveKeyExchange,
++        random: &[u8; 32],
++        session_id: &mut [u8; 32], // Modifies in place
++        raw_hello: &[u8],
++    ) -> Result<(), Error>;
++}
+ 
+ /// A trait for the ability to store client session data, so that sessions
+ /// can be resumed in future connections.
+@@ -281,6 +294,9 @@
+ 
+     /// How to offer Encrypted Client Hello (ECH). The default is to not offer ECH.
+     pub(super) ech_mode: Option<EchMode>,
++
++    /// Configuration for REALITY protocol.
++    pub reality_callback: Option<Arc<dyn RealityCallback>>,
+ }
+ 
+ impl ClientConfig {
+--- a/src/client/hs.rs
++++ b/src/client/hs.rs
+@@ -27,6 +27,7 @@
+ use crate::hash_hs::HandshakeHashBuffer;
+ use crate::log::{debug, trace};
+ use crate::msgs::base::Payload;
++use crate::msgs::codec::Codec;
+ use crate::msgs::enums::{Compression, ExtensionType};
+ use crate::msgs::handshake::{
+     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
+@@ -424,6 +425,26 @@
+     input.hello.sent_extensions = chp_payload.collect_used();
+ 
+     let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
++
++    if let Some(rc) = &config.reality_callback {
++        if let Some(share) = &key_share {
++            if let HandshakePayload::ClientHello(ref mut chp_inner) = chp.0 {
++                // VERY IMPORTANT: Initialize to 32 zeros BEFORE computing raw_hello
++                chp_inner.session_id.len = 32;
++                chp_inner.session_id.data = [0u8; 32];
++            }
++            let raw_hello = chp.get_encoding();
++
++            if let HandshakePayload::ClientHello(ref mut chp_inner) = chp.0 {
++                rc.apply_reality(
++                    &**share,
++                    &input.random.0,
++                    &mut chp_inner.session_id.data,
++                    &raw_hello,
++                )?;
++            }
++        }
++    }
+ 
+     let tls13_early_data_key_schedule = match (ech_state.as_mut(), tls13_session) {
+         // If we're performing ECH and resuming, then the PSK binder will have been dealt with
+--- a/src/crypto/mod.rs
++++ b/src/crypto/mod.rs
+@@ -447,6 +447,12 @@
+     /// This consumes and so terminates the [`ActiveKeyExchange`].
+     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error>;
+ 
++    /// Extract REALITY AuthKey by doing ECDH with the provided server static public key.
++    /// This should not consume the ActiveKeyExchange.
++    fn extract_reality_key(&self, _server_pub_key: &[u8]) -> Option<Vec<u8>> {
++        None
++    }
++
+     /// Completes the key exchange for the given TLS version, given the peer's public key.
+     ///
+     /// Note that finite-field Diffie–Hellman key exchange has different requirements for the derived
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -593,8 +593,8 @@
+ 
+     pub use builder::WantsClientCert;
+     pub use client_conn::{
+-        ClientConfig, ClientConnectionData, ClientSessionStore, EarlyDataError, ResolvesClientCert,
+-        Resumption, Tls12Resumption, UnbufferedClientConnection,
++        ClientConfig, ClientConnectionData, ClientSessionStore, EarlyDataError, RealityCallback,
++        ResolvesClientCert, Resumption, Tls12Resumption, UnbufferedClientConnection,
+     };
+     #[cfg(feature = "std")]
+     pub use client_conn::{ClientConnection, WriteEarlyData};
+--- a/src/msgs/handshake.rs
++++ b/src/msgs/handshake.rs
+@@ -118,8 +118,8 @@
+ 
+ #[derive(Copy, Clone)]
+ pub(crate) struct SessionId {
+-    len: usize,
+-    data: [u8; 32],
++    pub(crate) len: usize,
++    pub(crate) data: [u8; 32],
+ }
+ 
+ impl fmt::Debug for SessionId {

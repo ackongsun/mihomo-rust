@@ -2,7 +2,7 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
-> 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础规则和 select 组已接入 DIRECT、SOCKS5/HTTP 与经典 Shadowsocks AEAD 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT/SOCKS5/经典 Shadowsocks AEAD UDP 出站。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
+> 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础规则和 select 组已接入 DIRECT、SOCKS5/HTTP、经典 Shadowsocks AEAD、VMess AEAD 与 VLESS/Reality 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT/SOCKS5/经典 Shadowsocks AEAD/VMess/XUDP 出站。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
 ## 技术栈
 
@@ -10,7 +10,7 @@
 - **HTTP 数据面**：`hyper` + `hyper-util` + `http-body-util`（HTTP/1）
 - **控制面**：`axum`（REST/WebSocket，待接入）
 - **日志**：`tracing` + `tracing-appender`（有界滚动文件）
-- **TLS**：`rustls` + `tokio-rustls`（HTTP/SOCKS5 代理传输）；VLESS Reality/uTLS 将在项目内单独建包定制
+- **TLS**：`rustls` + `tokio-rustls`（HTTP/SOCKS5 代理传输）；VLESS Reality 在独立 crate 中定制 ClientHello 与认证，并保留 rustls 验证引擎
 - **地址解析**：`hickory-resolver`（共享有界客户端，DNS 服务仍未接入）
 - **序列化/配置**：`serde` + `serde_yaml`
 
@@ -34,6 +34,9 @@ mihomo-rust/
 │   ├── mihomo-routing/        # 代理组图、手动成员选择
 │   ├── mihomo-outbound/       # 注册表、SOCKS5/HTTP 客户端握手
 │   ├── mihomo-shadowsocks/    # 经典 AEAD 生态适配、UDP 和有界重放过滤
+│   ├── mihomo-vmess/          # VMess AEAD、固定目标 UDP 隧道
+│   ├── mihomo-vless/          # VLESS、Vision、有界多目标 XUDP
+│   ├── mihomo-reality/        # Reality 认证、固定浏览器指纹、TLS/raw 交接
 │   ├── mihomo-transport/      # Tokio 拨号、有界监听、泛型双向中继
 │   ├── mihomo-core/           # 规则/组/出站的统一运行时快照
 │   └── mihomo/                # 进程入口和 TCP/UDP 服务编排
@@ -64,6 +67,8 @@ python3 tools/http_interop.py --rust-binary target/release/mihomo --go-binary <g
 python3 tools/udp_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 python3 tools/tls_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 python3 tools/ss_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
+python3 tools/vmess_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
+python3 tools/reality_interop.py --rust-binary target/release/mihomo --go-binary <go-mihomo-binary>
 ```
 
 脚本将严格功能用例与已知应答差异分别报告，差异不计为通过；进程关闭超时或需要强杀会使验收失败。Go 基线提交和验证范围见 `COMPATIBILITY.md`。
@@ -90,13 +95,36 @@ rules:
 
 可配置 `port`（HTTP 转发与 CONNECT）、`socks-port`、`authentication: ["user:password"]`，以及普通 `http`/`socks5` 代理节点和静态 `select` 组。普通 SOCKS5 节点显式设置 `udp: true` 后支持 UDP 代理出站。默认规则未匹配时 DIRECT；手动切换组成员目前仅有库 API，控制面尚未接入。
 
-连接总数上限 256。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析最多 16 项在途工作，单查询 5 秒、最多 64 个结果；调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。日志异步队列上限 1024 行，按日滚动保留最多 7 个文件。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。启用 DNS 服务、TUN/透明入口或未实现代理组策略会明确拒绝。其他 UDP 代理出站、https 绝对 URL 转发、其他加密代理协议、provider、控制 API 和 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
+连接总数上限 256。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析最多 16 项在途工作，单查询 5 秒、最多 64 个结果；调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。日志异步队列上限 1024 行，按日滚动保留最多 7 个文件。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。启用 DNS 服务、TUN/透明入口或未实现代理组策略会明确拒绝。其他 UDP 代理出站、https 绝对 URL 转发、尚未列出的加密代理协议、provider、控制 API 和 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
 
-SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，全局最多 32 个关联，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联的 DIRECT 路径最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片、UDP-over-TCP 或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。每关联另可缓存最多 4 条 SOCKS5/SS UDP 通道，各持有 connected UDP socket、64 KiB 堆缓冲及最多 64 个目标；SOCKS5 另持有 TCP 控制连接，SS 不需要控制连接；按活跃时间淘汰、空闲 60 秒回收。代理握手上限 10 秒，失败静默丢弃而不直连。合法下行也更新来源有效期，连续回包不再被最后一次上行后的 60 秒期限切断。
+SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，全局最多 32 个关联，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联的 DIRECT 路径最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。SOCKS5、SS、VMess、VLESS 每关联共用最多 4 条 UDP 通道，每槽有 64 KiB 接收缓冲及最多 64 个授权目标；SOCKS5/SS 使用 connected UDP socket；SOCKS5 另持有 TCP 控制连接，SS 不需要控制连接；按活跃时间淘汰、空闲 60 秒回收。代理握手上限 10 秒，失败静默丢弃而不直连。合法下行也更新来源有效期，连续回包不再被最后一次上行后的 60 秒期限切断。
 
-HTTP/SOCKS5 节点可设置 `tls: true`，支持 TLS 1.2/1.3 和 SOCKS5 UDP 的 TLS 控制连接；UDP 数据仍使用标准 SOCKS5 UDP 报文。默认使用系统证书加内置根进行校验；可显式设置 `skip-cert-verify: true`，握手签名仍验证。HTTP 可用 `sni` 覆盖服务器名，SOCKS5 按 Go 固定使用 `server`。系统信任加载失败会在监听前终止启动，`-t` 不读取信任资源；客户端 TLS 配置共享、禁用会话缓存，16 KiB 发送缓冲限制不代表 TLS 总内存。mTLS、特殊证书指纹、Reality/uTLS 尚未接入。
+HTTP/SOCKS5 节点可设置 `tls: true`，支持 TLS 1.2/1.3 和 SOCKS5 UDP 的 TLS 控制连接；UDP 数据仍使用标准 SOCKS5 UDP 报文。默认使用系统证书加内置根进行校验；可显式设置 `skip-cert-verify: true`，握手签名仍验证。HTTP 可用 `sni` 覆盖服务器名，SOCKS5 按 Go 固定使用 `server`。系统信任加载失败会在监听前终止启动，`-t` 不读取信任资源；客户端 TLS 配置共享、禁用会话缓存，16 KiB 发送缓冲限制不代表 TLS 总内存。mTLS 和特殊证书指纹尚未接入；VLESS Reality 使用下述独立传输。
 
 Shadowsocks 节点使用 `type: ss`、`cipher`、非空 `password` 与服务器地址/端口，支持 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 的 TCP 和显式 `udp: true`。TCP 保留远端域名，UDP 目标由共享 DNS 解析；无密码确认应答，错误密码在读响应时失败。UDP 与 SOCKS5 共用每关联 4 条通道预算，无额外 TCP 控制连接，坏包静默丢弃。每快照懒建并共享约 90 KiB 的有限盐重放过滤器。AEAD2022、其他 cipher、插件、UOT、smux 及额外协议选项仍隔离；本批未开放 SS 入站。
+
+VMess 节点使用 `type: vmess`、`uuid`，支持 TCP 和 `tls: true`，TLS 可配 `servername`、`skip-cert-verify`。仅支持 AEAD 请求头和 `alterId: 0`，`cipher` 可选 `auto`（默认）、`aes-128-gcm`、`chacha20-poly1305`、`none`、`zero`，可配 `global-padding`；显式 `udp: true` 开放固定目标 UDP 隧道。每个目标占用一个共享 UDP 缓存槽，不复用到其他目标；`none`/`zero` 空 UDP 明确拒绝；AEAD 空包可送达目标，但固定 Go 回程不返回空包，相关送达/恢复行为单独验收。WebSocket/H2/gRPC、旧 alterId 与 authenticated-length 尚未接入，相关节点隔离。
+
+VLESS 支持普通 TCP、无 flow 的常规 TLS，以及 Reality 的无 flow/`xtls-rprx-vision` 两种模式。Reality 必须 `tls: true`，通过 `reality-opts.public-key`、`short-id` 和 `servername` 认证；`client-fingerprint` 支持 `chrome`/`chrome120`（固定 Chrome120）及 `firefox`/`firefox120`。不代表当前 Chrome Auto/PQ 指纹。显式 `udp: true` 开放 Command3 XUDP，可在一个通道内访问多个目标。XUDP 空帧在 codec 中保留，固定 Go mux 服务端会丢弃空包，空包回显不计为互通通过。普通 TLS＋Vision、WebSocket/H2/gRPC、packetaddr、PQ 和其他指纹仍隔离；本批不提供 VMess/VLESS 入站。
+
+```yaml
+proxies:
+  - name: reality-example
+    type: vless
+    server: proxy.example
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811 # 替换为服务端身份
+    tls: true
+    servername: camouflage.example
+    client-fingerprint: chrome120
+    flow: xtls-rprx-vision
+    udp: true
+    reality-opts:
+      public-key: "<服务端的 base64url X25519 公钥>"
+      short-id: "<服务端十六进制 short ID，可为空>"
+```
+
+上述配置是字段示例，须替换服务器、身份和认证字段。VMess/VLESS 与既有 SOCKS5/SS 共用每关联 4 条 UDP 通道限制及来源授权表；新增协议另有有限帧缓冲，不能将旧 UDP 缓冲估算视为总内存。认证、帧错误或超时丢弃通道，选中失败节点不会直连。
 
 ## OpenWrt 交叉编译（规划）
 

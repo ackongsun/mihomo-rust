@@ -1,0 +1,13 @@
+[package]
+name = "mihomo-vless"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mihomo-common.workspace = true
+mihomo-protocol.workspace = true
+tokio.workspace = true
+uuid = { version = "1", default-features = false, features = ["v5"] }
+getrandom = "0.3"

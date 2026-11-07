@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["crates/mihomo-reality/vendor/rustls"]
 members = [
     "crates/mihomo-common",
     "crates/mihomo-config",
@@ -13,6 +14,9 @@ members = [
     "crates/mihomo-routing",
     "crates/mihomo-transport",
     "crates/mihomo-shadowsocks",
+    "crates/mihomo-vmess",
+    "crates/mihomo-vless",
+    "crates/mihomo-reality",
     "crates/mihomo",
 ]
 
@@ -58,6 +62,12 @@ mihomo-outbound = { path = "crates/mihomo-outbound", version = "0.1.0" }
 mihomo-routing = { path = "crates/mihomo-routing", version = "0.1.0" }
 mihomo-transport = { path = "crates/mihomo-transport", version = "0.1.0" }
 mihomo-shadowsocks = { path = "crates/mihomo-shadowsocks", version = "0.1.0" }
+mihomo-vmess = { path = "crates/mihomo-vmess", version = "0.1.0" }
+mihomo-vless = { path = "crates/mihomo-vless", version = "0.1.0" }
+mihomo-reality = { path = "crates/mihomo-reality", version = "0.1.0" }
+
+[patch.crates-io]
+rustls = { path = "crates/mihomo-reality/vendor/rustls" }
 
 [profile.release]
 lto = "thin"

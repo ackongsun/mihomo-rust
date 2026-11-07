@@ -20,6 +20,8 @@ pub enum UdpRoute {
     Direct(SocketAddr),
     Socks5 { route: RouteId, target: SocketAddr },
     Shadowsocks { route: RouteId, target: SocketAddr },
+    Vmess { route: RouteId, target: SocketAddr },
+    Vless { route: RouteId, target: SocketAddr },
 }
 
 /// One initialized SOCKS5 UDP relay and its TCP lifetime owner. Dropping this
@@ -34,6 +36,8 @@ enum UdpProxyKind {
     Direct,
     Socks5,
     Shadowsocks,
+    Vmess,
+    Vless,
 }
 
 impl RuntimeSnapshot {
@@ -50,6 +54,14 @@ impl RuntimeSnapshot {
             UdpRoute::Shadowsocks { .. } => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "DIRECT UDP routing cannot handle a Shadowsocks proxy",
+            )),
+            UdpRoute::Vless { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DIRECT UDP routing cannot handle a VLESS proxy",
+            )),
+            UdpRoute::Vmess { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DIRECT UDP routing cannot handle a VMess proxy",
             )),
         }
     }
@@ -126,8 +138,24 @@ impl RuntimeSnapshot {
                     {
                         UdpProxyKind::Shadowsocks
                     }
+                    Some(TcpAdapter::Vmess(settings))
+                        if settings.udp
+                            && self.registry.decide(route, Network::Udp).kind == Kind::Adapter =>
+                    {
+                        UdpProxyKind::Vmess
+                    }
+                    Some(TcpAdapter::Vless(settings))
+                        if settings.udp
+                            && self.registry.decide(route, Network::Udp).kind == Kind::Adapter =>
+                    {
+                        UdpProxyKind::Vless
+                    }
                     Some(
-                        TcpAdapter::Socks5(_) | TcpAdapter::Http(_) | TcpAdapter::Shadowsocks(_),
+                        TcpAdapter::Socks5(_)
+                        | TcpAdapter::Http(_)
+                        | TcpAdapter::Shadowsocks(_)
+                        | TcpAdapter::Vmess(_)
+                        | TcpAdapter::Vless(_),
                     )
                     | None => {
                         return Err(io::Error::new(
@@ -149,6 +177,8 @@ impl RuntimeSnapshot {
         let target = SocketAddr::new(ip, flow.destination_port);
         match proxy {
             UdpProxyKind::Shadowsocks => Ok(UdpRoute::Shadowsocks { route, target }),
+            UdpProxyKind::Vmess => Ok(UdpRoute::Vmess { route, target }),
+            UdpProxyKind::Vless => Ok(UdpRoute::Vless { route, target }),
             UdpProxyKind::Socks5 => Ok(UdpRoute::Socks5 { route, target }),
             UdpProxyKind::Direct => Ok(UdpRoute::Direct(target)),
         }

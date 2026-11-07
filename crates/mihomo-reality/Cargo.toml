@@ -1,0 +1,19 @@
+[package]
+name = "mihomo-reality"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+tokio.workspace = true
+rustls = { workspace = true, features = ["brotli"] }
+ring = "0.17"
+x25519-dalek = { version = "2", features = ["static_secrets", "getrandom", "zeroize"] }
+x509-parser = { version = "0.18", default-features = false }
+zeroize = "1"
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio-rustls.workspace = true

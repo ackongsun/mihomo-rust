@@ -25,9 +25,15 @@ use mihomo_transport::{
 
 mod ss;
 mod udp;
+mod vless;
+mod vmess;
 use ss::SsSettings;
 pub use ss::SsUdpProxy;
 pub use udp::{UdpProxy, UdpRoute};
+use vless::VlessSettings;
+pub use vless::VlessUdpProxy;
+use vmess::VmessSettings;
+pub use vmess::VmessUdpProxy;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -73,6 +79,8 @@ enum TcpAdapter {
     Socks5(ProxySettings),
     Http(ProxySettings),
     Shadowsocks(SsSettings),
+    Vmess(VmessSettings),
+    Vless(VlessSettings),
     Unsupported(&'static str),
 }
 
@@ -137,6 +145,8 @@ impl RuntimeSnapshot {
                         "http" => AdapterType::Http,
                         "socks5" => AdapterType::Socks5,
                         "ss" => AdapterType::Shadowsocks,
+                        "vmess" => AdapterType::Vmess,
+                        "vless" => AdapterType::Vless,
                         _ => AdapterType::Unknown,
                     },
                     // Even isolated entries have a rejecting TCP factory; admitting
@@ -144,6 +154,8 @@ impl RuntimeSnapshot {
                     tcp: true,
                     udp: matches!(adapter, TcpAdapter::Direct | TcpAdapter::Reject)
                         || matches!(adapter, TcpAdapter::Shadowsocks(settings) if settings.udp)
+                        || matches!(adapter, TcpAdapter::Vmess(settings) if settings.udp)
+                        || matches!(adapter, TcpAdapter::Vless(settings) if settings.udp)
                         || (matches!(adapter, TcpAdapter::Socks5(_))
                             && node.extra.get("udp").and_then(|value| value.as_bool())
                                 == Some(true)),
@@ -214,6 +226,8 @@ impl RuntimeSnapshot {
     fn tls_requirement(&self) -> Option<bool> {
         let mut settings = self.adapters.iter().filter_map(|adapter| match adapter {
             TcpAdapter::Http(settings) | TcpAdapter::Socks5(settings) => settings.tls.as_ref(),
+            TcpAdapter::Vmess(settings) => settings.endpoint.tls.as_ref(),
+            TcpAdapter::Vless(settings) => settings.endpoint.tls.as_ref(),
             _ => None,
         });
         let first = settings.next()?;
@@ -384,6 +398,8 @@ impl RuntimeSnapshot {
                 Err(io::Error::new(io::ErrorKind::Unsupported, *reason))
             }
             TcpAdapter::Shadowsocks(settings) => self.connect_ss_tcp(settings, flow).await,
+            TcpAdapter::Vmess(settings) => self.connect_vmess_tcp(settings, flow).await,
+            TcpAdapter::Vless(settings) => self.connect_vless_tcp(settings, flow).await,
             TcpAdapter::Socks5(settings) => {
                 let socket = self.connect_proxy(settings).await?;
                 let credentials = settings
@@ -481,6 +497,12 @@ fn rejected(drop: bool) -> io::Error {
 fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
     if node.kind == "ss" {
         return ss::compile_ss(node);
+    }
+    if node.kind == "vmess" {
+        return vmess::compile_vmess(node);
+    }
+    if node.kind == "vless" {
+        return vless::compile_vless(node);
     }
     let unsupported = TcpAdapter::Unsupported;
     if node.tls && !matches!(node.kind.as_str(), "http" | "socks5") {
@@ -652,6 +674,11 @@ mod tcp_tests;
 
 #[cfg(test)]
 mod ss_tests;
+
+#[cfg(test)]
+mod vless_tests;
+#[cfg(test)]
+mod vmess_tests;
 
 #[cfg(test)]
 mod tls_tests;

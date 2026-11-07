@@ -64,6 +64,10 @@ impl TlsClient {
             config.resumption = rustls::client::Resumption::disabled();
             config.enable_early_data = false;
             config.alpn_protocols.clear();
+            // Reality enables Brotli at workspace level; ordinary proxy TLS
+            // keeps its existing ClientHello and certificate memory budget.
+            config.cert_decompressors.clear();
+            config.cert_compressors.clear();
         }
         Ok(Self {
             verified: Arc::new(verified),

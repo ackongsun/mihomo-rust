@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mihomo_common::{Destination, FlowMetadata, Network};
-use mihomo_core::{RuntimeSnapshot, SsUdpProxy, UdpProxy, UdpRoute};
+use mihomo_core::{RuntimeSnapshot, SsUdpProxy, UdpProxy, UdpRoute, VlessUdpProxy, VmessUdpProxy};
 use mihomo_protocol::{
     encode_socks5_reply, encode_socks5_udp_header, parse_socks5_udp_datagram,
     socks_address_to_destination,
@@ -145,6 +145,7 @@ async fn receive(upstream: &mut Option<Upstream>) -> io::Result<(usize, SocketAd
 
 struct ProxyChannel {
     route: u16,
+    target: Option<SocketAddr>,
     proxy: PacketProxy,
     buffer: Vec<u8>,
     peers: PeerHistory,
@@ -155,18 +156,27 @@ struct ProxyChannel {
 enum ProxyKind {
     Socks5,
     Shadowsocks,
+    Vmess,
+    Vless,
 }
 
 enum PacketProxy {
     Socks5(UdpProxy),
     Shadowsocks(SsUdpProxy),
+    Vmess(Box<VmessUdpProxy>),
+    Vless {
+        proxy: VlessUdpProxy,
+        source: Option<SocketAddr>,
+    },
 }
 
 impl PacketProxy {
-    fn socket(&self) -> &UdpSocket {
+    async fn send(&mut self, target: SocketAddr, payload: &[u8]) -> io::Result<()> {
         match self {
-            Self::Socks5(proxy) => &proxy.socket,
-            Self::Shadowsocks(proxy) => &proxy.socket,
+            Self::Vmess(proxy) => proxy.transport.send_packet(payload).await,
+            Self::Vless { proxy, .. } => proxy.send(target, payload).await,
+            Self::Socks5(proxy) => send_packet(&proxy.socket, payload).await,
+            Self::Shadowsocks(proxy) => send_packet(&proxy.socket, payload).await,
         }
     }
 
@@ -177,6 +187,10 @@ impl PacketProxy {
         payload: Range<usize>,
     ) -> Option<usize> {
         match self {
+            Self::Vmess(_) | Self::Vless { .. } => {
+                buffer.copy_within(payload.clone(), 0);
+                Some(payload.len())
+            }
             Self::Shadowsocks(proxy) => proxy
                 .context
                 .encode_udp(&proxy.config, target, buffer, payload.start, payload.end)
@@ -198,6 +212,8 @@ impl PacketProxy {
 
     fn decode(&self, buffer: &mut [u8]) -> Option<(SocketAddr, Range<usize>)> {
         match self {
+            Self::Vmess(proxy) => Some((proxy.target, 0..buffer.len())),
+            Self::Vless { source, .. } => source.map(|source| (source, 0..buffer.len())),
             Self::Shadowsocks(proxy) => proxy.context.decode_udp(&proxy.config, buffer).ok(),
             Self::Socks5(_) => {
                 let packet = parse_socks5_udp_datagram(buffer)?;
@@ -211,6 +227,13 @@ impl PacketProxy {
             }
         }
     }
+}
+
+async fn send_packet(socket: &UdpSocket, payload: &[u8]) -> io::Result<()> {
+    if socket.send(payload).await? != payload.len() {
+        return Err(io::Error::new(io::ErrorKind::WriteZero, "partial UDP send"));
+    }
+    Ok(())
 }
 
 enum ProxyRead {
@@ -228,6 +251,21 @@ async fn receive_proxy(channel: &mut Option<ProxyChannel>) -> ProxyRead {
             _ = discard_control(&mut proxy.control) => return ProxyRead::Closed,
         },
         PacketProxy::Shadowsocks(proxy) => proxy.socket.recv(&mut channel.buffer).await,
+        PacketProxy::Vmess(proxy) => {
+            return match proxy.transport.recv_packet(&mut channel.buffer).await {
+                Ok(Some(length)) => ProxyRead::Datagram(length),
+                Ok(None) | Err(_) => ProxyRead::Closed,
+            };
+        }
+        PacketProxy::Vless { proxy, source } => {
+            return match proxy.recv(&mut channel.buffer).await {
+                Ok(Some((length, address))) => {
+                    *source = Some(address);
+                    ProxyRead::Datagram(length)
+                }
+                Ok(None) | Err(_) => ProxyRead::Closed,
+            };
+        }
     };
     match received {
         Ok(length) => ProxyRead::Datagram(length),
@@ -394,6 +432,16 @@ impl Relay {
                     .send_proxy(ProxyKind::Shadowsocks, route, target, payload_start, length)
                     .await;
             }
+            UdpRoute::Vmess { route, target } => {
+                return self
+                    .send_proxy(ProxyKind::Vmess, route, target, payload_start, length)
+                    .await;
+            }
+            UdpRoute::Vless { route, target } => {
+                return self
+                    .send_proxy(ProxyKind::Vless, route, target, payload_start, length)
+                    .await;
+            }
         };
         let target = canonical_address(target);
         let (upstream, bind_ip) = if target.is_ipv4() {
@@ -425,11 +473,15 @@ impl Relay {
         length: usize,
     ) -> bool {
         let target = canonical_address(target);
-        let index = match self.proxies.iter().position(|channel| {
+        // CommandUDP VMess tunnels authenticate one destination in their
+        // header. A different target must never reuse that byte stream.
+        let cache_target = matches!(kind, ProxyKind::Vmess).then_some(target);
+        let cached = self.proxies.iter().position(|channel| {
             channel
                 .as_ref()
-                .is_some_and(|channel| channel.route == route)
-        }) {
+                .is_some_and(|channel| channel.route == route && channel.target == cache_target)
+        });
+        let index = match cached {
             Some(index) => index,
             None => {
                 let index = self
@@ -461,6 +513,20 @@ impl Relay {
                             .connect_ss_udp_proxy(route)
                             .await
                             .map(PacketProxy::Shadowsocks),
+                        ProxyKind::Vmess => self
+                            .snapshot
+                            .connect_vmess_udp_proxy(route, target)
+                            .await
+                            .map(|proxy| PacketProxy::Vmess(Box::new(proxy))),
+                        ProxyKind::Vless => {
+                            self.snapshot
+                                .connect_vless_udp_proxy(route)
+                                .await
+                                .map(|proxy| PacketProxy::Vless {
+                                    proxy,
+                                    source: None,
+                                })
+                        }
                     }
                 })
                 .await
@@ -469,6 +535,7 @@ impl Relay {
                 };
                 self.proxies[index] = Some(ProxyChannel {
                     route,
+                    target: cache_target,
                     proxy,
                     buffer: vec![0; DATAGRAM_CAPACITY],
                     peers: PeerHistory::new(),
@@ -488,12 +555,13 @@ impl Relay {
         };
         if channel
             .proxy
-            .socket()
-            .send(&self.buffer[..total])
+            .send(target, &self.buffer[..total])
             .await
-            .ok()
-            != Some(total)
+            .is_err()
         {
+            // Stream authentication/framing failures poison the whole
+            // channel; retain no partially written frame for later packets.
+            self.proxies[index] = None;
             return false;
         }
         channel.peers.record(target);

@@ -397,7 +397,12 @@ fn system_roots_are_not_loaded_when_only_skip_verify_is_needed() {
     let client = TlsClient::from_system(false).unwrap();
     for config in [&client.verified, &client.insecure] {
         assert!(!config.enable_early_data);
+
         assert!(config.alpn_protocols.is_empty());
+        assert!(config.cert_decompressors.is_empty());
+        assert!(config.cert_compressors.is_empty());
+        assert!(config.reality_callback.is_none());
+        assert!(config.client_hello_callback.is_none());
     }
 }
 

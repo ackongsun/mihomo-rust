@@ -370,7 +370,13 @@ async fn handle_connection(
         // failure instead of injecting a second protocol reply into the tunnel.
         Err(_) => return Ok(()),
     };
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, upstream.write_all(buffer.readable())).await??;
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        upstream.write_all(buffer.readable()).await?;
+        // Protocol codecs can accept an owned frame before the socket is
+        // writable. The relay does not know about these preceding writes.
+        upstream.flush().await
+    })
+    .await??;
     // Release the handshake allocation before entering the long-lived relay.
     drop(buffer);
     mihomo_transport::relay_bidirectional(socket, upstream).await?;
