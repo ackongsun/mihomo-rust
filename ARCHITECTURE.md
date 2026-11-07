@@ -61,7 +61,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` | ⬜ 规划 |
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-provider` | ⬜ 规划 |
 | `controller` | REST/WebSocket 兼容 API | `mihomo-controller` | ⬜ 规划 |
-| `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | ⬜ 规划 |
+| `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 RuntimeSnapshot 切片已实现+测试（规则编译、内建+代理名称空间去重、折入 sniff 域名的路由决策）；连接跟踪/原子重载待接入 |
 | `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mihomo-sniff` | 🟡 TLS SNI + HTTP Host 已实现+测试（QUIC 待接入） |
 | `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geo` | ⬜ 规划 |
 | `storage`（bbolt） | Fake-IP/selected 持久化，Go cache.db 兼容 | `mihomo-storage` | ⬜ 规划 |

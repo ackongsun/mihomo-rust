@@ -165,6 +165,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mihomo-core"
+version = "0.1.0"
+dependencies = [
+ "mihomo-common",
+ "mihomo-config",
+ "mihomo-rules",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "mihomo-rules"
 version = "0.1.0"
 dependencies = [

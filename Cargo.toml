@@ -6,6 +6,7 @@ members = [
     "crates/mihomo-rules",
     "crates/mihomo-sniff",
     "crates/mihomo-auth",
+    "crates/mihomo-core",
     "crates/mihomo",
 ]
 
@@ -33,6 +34,7 @@ mihomo-config = { path = "crates/mihomo-config", version = "0.1.0" }
 mihomo-rules = { path = "crates/mihomo-rules", version = "0.1.0" }
 mihomo-sniff = { path = "crates/mihomo-sniff", version = "0.1.0" }
 mihomo-auth = { path = "crates/mihomo-auth", version = "0.1.0" }
+mihomo-core = { path = "crates/mihomo-core", version = "0.1.0" }
 
 [profile.release]
 lto = "thin"

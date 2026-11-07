@@ -22,6 +22,7 @@
 | protocol | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | ⬜ 未实现 | |
 | rules | 文本规则解析（MATCH/DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/IP-CIDR/IP-CIDR6/SRC-IP-CIDR，含 `no-resolve`）+ 首匹配 matcher | ✅ 定向验证通过 | 29 项单测；GEOIP/GEOSITE/PROCESS/正则/sub-rules 待接入 |
 | routing | 组解析、能力过滤、选路 | ⬜ 未实现 | |
+| core | `RuntimeSnapshot`：规则编译、内建+代理名称空间去重、折入 sniff 域名的首匹配路由决策 | ✅ 定向验证通过 | 13 项单测；连接跟踪/原子重载/出站注册表待接入 |
 | dns | resolver/cache/fake-ip/DoH/DoT/DoQ | ⬜ 未实现 | |
 | provider | proxy/rule provider、健康检查、持久化 | ⬜ 未实现 | |
 | storage | Fake-IP/selected 持久化、Go cache.db 兼容 | ⬜ 未实现 | |
@@ -33,6 +34,7 @@
 
 - **首批定向验证（2026-11-07，主机 `aarch64-apple-darwin`，Rust 1.92）**：`cargo build --workspace`、`cargo test --workspace`（24 项：common 11 + config 13）、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全部通过。`mihomo -t` 手测合法/redir-host/缺 server 三例，退出码与错误语义符合预期。
 - **第二批并行迁移定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：新增 `mihomo-rules`（29）、`mihomo-sniff`（32）、`mihomo-auth`（21）三个 crate，一次集中门禁 `./build.sh check`（`cargo fmt --all --check` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace`）全绿，workspace 合计 106 项单测通过。新增依赖 `ipnet`、`base64`、`subtle`（均为稳定生态）；sniff 的 TLS/HTTP 解析为手写、零外部依赖、全边界检查。
+- **第三批运行时快照定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：新增 `mihomo-core`（13 项单测），把 `config`→`rules` 编译为不可变 `RuntimeSnapshot`，冻结内建（DIRECT/REJECT）+ 代理出站名称空间并去重，路由决策折入可选 sniff 域名（对齐 Go：sniff 成功时覆盖用于匹配的 host）。一次集中门禁 `./build.sh check` 全绿，workspace 合计 119 项单测通过；本批无新增外部依赖。
 - 尚未执行：全量 Release 交叉构建、sanitizer（unsafe/FFI 目前无）、任何 Go/Rust 差分或互通、OpenWrt 设备验收。
 
 ## 已知约束与后续
