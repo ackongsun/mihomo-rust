@@ -8,16 +8,24 @@
 //!
 //! This first slice covers SOCKS5 (RFC 1928) address/request/UDP-datagram
 //! parsing and reply/UDP-header encoding, SOCKS4/4a CONNECT parsing and reply
-//! encoding, and the SOCKS5 client-side (outbound) handshake codecs: greeting
-//! and RFC 1929 auth-request encoding plus method/auth/CONNECT reply parsing.
-//! Method negotiation and username password authentication land with the
-//! inbound handshake batch.
+//! encoding, the SOCKS5 client-side (outbound) handshake codecs (greeting and
+//! RFC 1929 auth-request encoding plus method/auth/CONNECT reply parsing), and
+//! the HTTP CONNECT client-side codecs (endpoint host validation, authority
+//! building, request head construction, Basic authorization, response head
+//! parsing). Method negotiation and username password authentication land with
+//! the inbound handshake batch.
 
+mod http_client;
 mod socks4;
 mod socks5;
 mod socks5_client;
 mod socks_address;
 
+pub use http_client::{
+    basic_authorization, connect_authority, encode_connect_request, parse_connect_response,
+    valid_endpoint_host, ConnectResponse, MAX_HEADER_BYTES, MAX_HEADER_NAME_BYTES,
+    MAX_HEADER_VALUE_BYTES,
+};
 pub use socks4::{
     encode_socks4_reply, parse_socks4_connect, Socks4Request, SOCKS4_CONNECT, SOCKS4_GRANTED,
     SOCKS4_REJECTED, SOCKS4_VERSION,
