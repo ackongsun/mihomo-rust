@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ enum ListenerKind {
     Mixed,
     Http,
     Socks,
+    Tproxy(SocketAddr),
 }
 
 /// A fully initialized set of TCP listeners and their immutable runtime plan.
@@ -43,6 +44,8 @@ pub struct ProxyServer {
     snapshot: Arc<RuntimeSnapshot>,
     authenticator: Arc<Authenticator>,
     dns: Option<mihomo_dns::DnsServer>,
+    tproxy_udp: Vec<crate::transparent_udp::TransparentUdpServer>,
+    tproxy_local_ips: Arc<[IpAddr]>,
 }
 
 impl ProxyServer {
@@ -106,6 +109,49 @@ impl ProxyServer {
                 listeners.push((listener, kind));
             }
         }
+        let tproxy_port = config.general.tproxy_port.filter(|port| *port != 0);
+        let mut tproxy_udp = Vec::new();
+        let tproxy_local_ips: Arc<[IpAddr]> = if let Some(port) = tproxy_port {
+            let local_ips = mihomo_transport::transparent::local_ip_addresses()
+                .context("loading transparent listener local addresses")?;
+            let wildcard = config.general.allow_lan && config.general.bind_address == "*";
+            let addresses = if wildcard {
+                vec![
+                    SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
+                    SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port),
+                ]
+            } else {
+                vec![SocketAddr::new(ip, port)]
+            };
+            let mut unavailable = None;
+            for address in addresses {
+                match bind_tproxy_pair(address).await {
+                    Ok((tcp, udp)) => {
+                        listeners.push((tcp, ListenerKind::Tproxy(address)));
+                        tproxy_udp.push(udp);
+                    }
+                    Err(error)
+                        if wildcard
+                            && mihomo_transport::transparent::is_address_family_unavailable(
+                                &error,
+                            ) =>
+                    {
+                        unavailable = Some(error)
+                    }
+                    Err(error) => {
+                        return Err(error).context("binding required TPROXY TCP/UDP listeners")
+                    }
+                }
+            }
+            if tproxy_udp.is_empty() {
+                return Err(unavailable
+                    .unwrap_or_else(|| io::Error::other("no TPROXY address family is available")))
+                .context("binding required TPROXY TCP/UDP listeners");
+            }
+            local_ips.into()
+        } else {
+            Arc::from([])
+        };
         let dns = if let Some(runtime) = snapshot.dns_runtime()? {
             match config.dns.listen_address()? {
                 Some(address) => Some(
@@ -123,14 +169,23 @@ impl ProxyServer {
             snapshot,
             authenticator,
             dns,
+            tproxy_udp,
+            tproxy_local_ips,
         })
     }
 
-    /// Bound socket addresses, in mixed/HTTP/SOCKS order with disabled ports omitted.
+    /// Bound TCP addresses in mixed/HTTP/SOCKS/TPROXY order. Disabled ports are omitted.
     pub fn local_addrs(&self) -> io::Result<Vec<SocketAddr>> {
         self.listeners
             .iter()
             .map(|(listener, _)| listener.local_addr())
+            .collect()
+    }
+
+    pub fn tproxy_udp_addrs(&self) -> io::Result<Vec<SocketAddr>> {
+        self.tproxy_udp
+            .iter()
+            .map(|listener| listener.local_addr())
             .collect()
     }
 
@@ -166,10 +221,19 @@ impl ProxyServer {
         {
             listeners.spawn(runtime.clone().serve_persistence(stopped.clone()));
         }
+        for listener in self.tproxy_udp {
+            let snapshot = self.snapshot.clone();
+            let budget = udp_budget.clone();
+            let mut stopped = stopped.clone();
+            listeners.spawn(listener.serve(snapshot, budget, async move {
+                let _ = stopped.changed().await;
+            }));
+        }
         for (listener, kind) in self.listeners {
             let snapshot = self.snapshot.clone();
             let authenticator = self.authenticator.clone();
             let udp_budget = udp_budget.clone();
+            let local_ips = self.tproxy_local_ips.clone();
             let mut stopped = stopped.clone();
             let shutdown = async move {
                 let _ = stopped.changed().await;
@@ -182,10 +246,17 @@ impl ProxyServer {
                     let snapshot = snapshot.clone();
                     let authenticator = authenticator.clone();
                     let udp_budget = udp_budget.clone();
+                    let local_ips = local_ips.clone();
                     async move {
-                        let _ =
-                            handle_connection(socket, kind, snapshot, authenticator, udp_budget)
-                                .await;
+                        let _ = handle_connection(
+                            socket,
+                            kind,
+                            snapshot,
+                            authenticator,
+                            udp_budget,
+                            local_ips,
+                        )
+                        .await;
                     }
                 },
             ));
@@ -217,6 +288,14 @@ impl ProxyServer {
         self.snapshot.shutdown_resolver().await;
         result
     }
+}
+
+async fn bind_tproxy_pair(
+    address: SocketAddr,
+) -> io::Result<(TcpListener, crate::transparent_udp::TransparentUdpServer)> {
+    let tcp = mihomo_transport::transparent::bind_tproxy_tcp(address)?;
+    let udp = crate::transparent_udp::TransparentUdpServer::bind(tcp.local_addr()?)?;
+    Ok((tcp, udp))
 }
 
 enum Reply {
@@ -361,8 +440,16 @@ async fn handle_connection(
     snapshot: Arc<RuntimeSnapshot>,
     auth: Arc<Authenticator>,
     udp_budget: Arc<Semaphore>,
+    local_ips: Arc<[IpAddr]>,
 ) -> io::Result<()> {
-    let source = socket.peer_addr()?.ip();
+    if let ListenerKind::Tproxy(listen) = kind {
+        let target = socket.local_addr()?;
+        if crate::transparent_tcp::self_target(target, listen, &local_ips) {
+            return Ok(());
+        }
+        return crate::transparent_tcp::serve_tcp(socket, target, snapshot).await;
+    }
+    let source = socket.peer_addr()?;
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     // Peek only the discriminator. Hyper can then read the original HTTP bytes
     // directly, without copying a prefix or parsing the same headers twice.
@@ -402,7 +489,7 @@ async fn handle_connection(
         }
     };
     let flow =
-        FlowMetadata::new(Network::Tcp, request.destination, request.port).with_source_ip(source);
+        FlowMetadata::new(Network::Tcp, request.destination, request.port).with_source_addr(source);
     // Bound DNS, TCP establishment and proxy negotiation as one operation.
     let upstream = tokio::time::timeout(CONNECT_TIMEOUT, snapshot.connect_tcp(&flow))
         .await

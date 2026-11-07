@@ -778,3 +778,55 @@ async fn dns_final_cache_failure_is_returned_and_runtime_still_shuts_down() {
         io::ErrorKind::NotConnected
     );
 }
+
+#[tokio::test]
+async fn transparent_dispatch_rejects_before_any_client_prefix_or_proxy_auth() {
+    let (address, stop, task) = start(
+        "authentication: ['synthetic:credential']\nrules: ['MATCH,REJECT']",
+        ListenerKind::Tproxy("127.0.0.1:1".parse().unwrap()),
+    )
+    .await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), client.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    finish(stop, task).await;
+}
+
+#[test]
+fn transparent_self_guard_distinguishes_bound_addresses_from_foreign_targets() {
+    let local = ["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+    for listen in ["0.0.0.0:7895", "[::]:7895"] {
+        for target in ["127.0.0.1:7895", "192.0.2.1:7895", "[2001:db8::1]:7895"] {
+            assert!(crate::transparent_tcp::self_target(
+                target.parse().unwrap(),
+                listen.parse().unwrap(),
+                &local
+            ));
+        }
+        for target in ["203.0.113.2:7895", "192.0.2.1:443", "[2001:db8::2]:7895"] {
+            assert!(!crate::transparent_tcp::self_target(
+                target.parse().unwrap(),
+                listen.parse().unwrap(),
+                &local
+            ));
+        }
+    }
+    assert!(crate::transparent_tcp::self_target(
+        "192.0.2.1:7895".parse().unwrap(),
+        "192.0.2.1:7895".parse().unwrap(),
+        &local
+    ));
+    assert!(!crate::transparent_tcp::self_target(
+        "2001:db8::1"
+            .parse::<std::net::IpAddr>()
+            .map(|ip| SocketAddr::new(ip, 7895))
+            .unwrap(),
+        "192.0.2.1:7895".parse().unwrap(),
+        &local
+    ));
+}

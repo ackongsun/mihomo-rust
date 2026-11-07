@@ -254,15 +254,15 @@ impl Config {
                 ))
             }
         }
-        for (key, port) in [
-            ("redir-port", self.general.redir_port),
-            ("tproxy-port", self.general.tproxy_port),
-        ] {
-            if port.is_some_and(|port| port != 0) {
-                return Err(ConfigError::Unsupported(format!(
-                    "{key} is not yet supported"
-                )));
-            }
+        if self.general.redir_port.is_some_and(|port| port != 0) {
+            return Err(ConfigError::Unsupported(
+                "redir-port is not yet supported".into(),
+            ));
+        }
+        if self.general.tproxy_port.is_some_and(|port| port != 0) && !cfg!(target_os = "linux") {
+            return Err(ConfigError::Unsupported(
+                "tproxy-port requires Linux".into(),
+            ));
         }
         if self.general.bind_address != "*" && self.general.bind_address.parse::<IpAddr>().is_err()
         {
@@ -549,7 +549,7 @@ mod tests {
 
     #[test]
     fn unsupported_runtime_modes_and_transparent_ports_are_explicit() {
-        for yaml in ["mode: global", "redir-port: 7890", "tproxy-port: 7890"] {
+        for yaml in ["mode: global", "redir-port: 7890"] {
             assert!(matches!(
                 config_from(yaml).validate(),
                 Err(ConfigError::Unsupported(_))
@@ -677,5 +677,27 @@ mod tests {
         cfg.proxies.clear();
         cfg.authentication = vec!["u:p".into(); 1025];
         assert!(cfg.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod transparent_config_tests {
+    use super::*;
+    #[test]
+    fn tproxy_is_linux_only_and_zero_is_disabled_on_all_platforms() {
+        for port in [1, 7895, 65535] {
+            let config: Config = serde_yaml::from_str(&format!("tproxy-port: {port}")).unwrap();
+            assert_eq!(config.validate().is_ok(), cfg!(target_os = "linux"));
+            if !cfg!(target_os = "linux") {
+                assert_eq!(
+                    config.validate().unwrap_err().to_string(),
+                    "tproxy-port requires Linux"
+                );
+            }
+        }
+        assert!(crate::parse_config_str("tproxy-port: 0").is_ok());
+        for value in ["-1", "65536", "[private]", "private"] {
+            assert!(crate::parse_config_str(&format!("tproxy-port: {value}")).is_err());
+        }
     }
 }

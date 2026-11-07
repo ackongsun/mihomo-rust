@@ -33,6 +33,22 @@ impl Drop for RunDirectory {
     }
 }
 
+// A timeout must retain evidence: killing and then discarding the child's
+// output hides both startup failures and sanitizer reports. The original
+// three-second deadlines remain at the call sites.
+fn fail_with_child_diagnostics(mut child: std::process::Child, reason: &str) -> ! {
+    use std::io::Read;
+    let killed = child.kill();
+    let status = child.wait();
+    let mut bytes = Vec::new();
+    let captured = match child.stderr.take() {
+        Some(stderr) => stderr.take(4096).read_to_end(&mut bytes).map(|_| ()),
+        None => Ok(()),
+    };
+    let stderr = String::from_utf8_lossy(&bytes).escape_debug().to_string();
+    panic!("{reason}; kill={killed:?}; status={status:?}; captured={captured:?}; stderr(first 4096 bytes)={stderr}");
+}
+
 #[test]
 fn test_mode_compiles_rules_without_binding_ports() {
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -111,9 +127,7 @@ fn required_tls_trust_failure_propagates_before_listening_or_logging() {
             break;
         }
         if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("TLS trust initialization must fail before serving");
+            fail_with_child_diagnostics(child, "TLS trust initialization must fail before serving");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -177,9 +191,7 @@ fn geoip_database_paths_follow_run_directory_and_bad_metadata_is_rejected() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("bad GEOIP database must fail before serving");
+            fail_with_child_diagnostics(child, "bad GEOIP database must fail before serving");
         }
         std::thread::sleep(Duration::from_millis(10));
     }

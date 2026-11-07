@@ -56,6 +56,8 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 maxminddb = { version = "=0.29.0", default-features = false }
 lru = { version = "0.18.2", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+socket2 = { version = "0.6.5", features = ["all"] }
+nix = { version = "0.30.1", default-features = false, features = ["net", "socket", "uio"] }
 
 mihomo-common = { path = "crates/mihomo-common", version = "0.1.0" }
 mihomo-config = { path = "crates/mihomo-config", version = "0.1.0" }

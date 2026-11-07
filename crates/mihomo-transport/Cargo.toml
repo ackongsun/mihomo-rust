@@ -23,6 +23,14 @@ base64.workspace = true
 getrandom = "0.3"
 form_urlencoded = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2.workspace = true
+nix.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
+
+[[example]]
+name = "tproxy_probe"
+test = true

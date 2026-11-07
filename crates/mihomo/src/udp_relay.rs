@@ -4,24 +4,23 @@
 use std::future::pending;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::udp_channel::{discard_control, UdpChannel, DATAGRAM_CAPACITY};
 use mihomo_common::{Destination, FlowMetadata, Network};
-use mihomo_core::{RuntimeSnapshot, SsUdpProxy, UdpProxy, UdpRoute, VlessUdpProxy, VmessUdpProxy};
+use mihomo_core::{RuntimeSnapshot, UdpRoute};
 use mihomo_protocol::{
     encode_socks5_reply, encode_socks5_udp_header, parse_socks5_udp_datagram,
     socks_address_to_destination,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAXIMUM_PEERS: usize = 64;
-const DATAGRAM_CAPACITY: usize = 65536;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const PROXY_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PROXY_SESSIONS: usize = 4;
@@ -67,12 +66,6 @@ async fn reply(control: &mut TcpStream, status: u8, bound: SocketAddr) -> io::Re
     let bytes = encode_socks5_reply(status, &Destination::Ip(bound.ip()), bound.port())
         .ok_or_else(|| io::Error::other("invalid UDP bound address"))?;
     tokio::time::timeout(SETUP_TIMEOUT, control.write_all(bytes.as_bytes())).await?
-}
-
-async fn discard_control(control: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<()> {
-    let mut bytes = [0; 1024];
-    while control.read(&mut bytes).await? != 0 {}
-    Ok(())
 }
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -161,7 +154,7 @@ struct ProxyChannel {
     route: u16,
     target: Option<SocketAddr>,
     response_alias: Option<SocketAddr>,
-    proxy: PacketProxy,
+    proxy: UdpChannel,
     buffer: Vec<u8>,
     peers: PeerHistory,
     last_activity: Instant,
@@ -176,88 +169,6 @@ enum ProxyKind {
     Vless,
 }
 
-enum PacketProxy {
-    Direct {
-        socket: UdpSocket,
-        target: SocketAddr,
-    },
-    Socks5(UdpProxy),
-    Shadowsocks(SsUdpProxy),
-    Vmess(Box<VmessUdpProxy>),
-    Vless {
-        proxy: VlessUdpProxy,
-        source: Option<SocketAddr>,
-    },
-}
-
-impl PacketProxy {
-    async fn send(&mut self, target: SocketAddr, payload: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Direct { socket, .. } => send_packet(socket, payload).await,
-            Self::Vmess(proxy) => proxy.transport.send_packet(payload).await,
-            Self::Vless { proxy, .. } => proxy.send(target, payload).await,
-            Self::Socks5(proxy) => send_packet(&proxy.socket, payload).await,
-            Self::Shadowsocks(proxy) => send_packet(&proxy.socket, payload).await,
-        }
-    }
-
-    fn encode(
-        &self,
-        target: SocketAddr,
-        buffer: &mut [u8],
-        payload: Range<usize>,
-    ) -> Option<usize> {
-        match self {
-            Self::Direct { .. } | Self::Vmess(_) | Self::Vless { .. } => {
-                buffer.copy_within(payload.clone(), 0);
-                Some(payload.len())
-            }
-            Self::Shadowsocks(proxy) => proxy
-                .context
-                .encode_udp(&proxy.config, target, buffer, payload.start, payload.end)
-                .ok(),
-            Self::Socks5(_) => {
-                let header =
-                    encode_socks5_udp_header(&Destination::Ip(target.ip()), target.port())?;
-                let header = header.as_bytes();
-                let total = header.len() + payload.len();
-                if total > u16::MAX as usize {
-                    return None;
-                }
-                buffer.copy_within(payload, header.len());
-                buffer[..header.len()].copy_from_slice(header);
-                Some(total)
-            }
-        }
-    }
-
-    fn decode(&self, buffer: &mut [u8]) -> Option<(SocketAddr, Range<usize>)> {
-        match self {
-            Self::Direct { target, .. } => Some((*target, 0..buffer.len())),
-            Self::Vmess(proxy) => Some((proxy.target, 0..buffer.len())),
-            Self::Vless { source, .. } => source.map(|source| (source, 0..buffer.len())),
-            Self::Shadowsocks(proxy) => proxy.context.decode_udp(&proxy.config, buffer).ok(),
-            Self::Socks5(_) => {
-                let packet = parse_socks5_udp_datagram(buffer)?;
-                let Destination::Ip(ip) = socks_address_to_destination(&packet.address)? else {
-                    return None;
-                };
-                Some((
-                    SocketAddr::new(ip, packet.address.port),
-                    buffer.len() - packet.payload.len()..buffer.len(),
-                ))
-            }
-        }
-    }
-}
-
-async fn send_packet(socket: &UdpSocket, payload: &[u8]) -> io::Result<()> {
-    if socket.send(payload).await? != payload.len() {
-        return Err(io::Error::new(io::ErrorKind::WriteZero, "partial UDP send"));
-    }
-    Ok(())
-}
-
 enum ProxyRead {
     Datagram(usize),
     Closed,
@@ -267,29 +178,7 @@ async fn receive_proxy(channel: &mut Option<ProxyChannel>) -> ProxyRead {
     let Some(channel) = channel else {
         return pending().await;
     };
-    let received = match &mut channel.proxy {
-        PacketProxy::Direct { socket, .. } => socket.recv(&mut channel.buffer).await,
-        PacketProxy::Socks5(proxy) => tokio::select! {
-            received = proxy.socket.recv(&mut channel.buffer) => received,
-            _ = discard_control(&mut proxy.control) => return ProxyRead::Closed,
-        },
-        PacketProxy::Shadowsocks(proxy) => proxy.socket.recv(&mut channel.buffer).await,
-        PacketProxy::Vmess(proxy) => {
-            return match proxy.transport.recv_packet(&mut channel.buffer).await {
-                Ok(Some(length)) => ProxyRead::Datagram(length),
-                Ok(None) | Err(_) => ProxyRead::Closed,
-            };
-        }
-        PacketProxy::Vless { proxy, source } => {
-            return match proxy.recv(&mut channel.buffer).await {
-                Ok(Some((length, address))) => {
-                    *source = Some(address);
-                    ProxyRead::Datagram(length)
-                }
-                Ok(None) | Err(_) => ProxyRead::Closed,
-            };
-        }
-    };
+    let received = channel.proxy.recv(&mut channel.buffer).await;
     match received {
         Ok(length) => ProxyRead::Datagram(length),
         Err(_) => ProxyRead::Closed,
@@ -576,42 +465,14 @@ impl Relay {
                 // setup cannot exceed the per-association socket budget.
                 self.proxies[index] = None;
                 let Ok(Ok(proxy)) = tokio::time::timeout(PROXY_SETUP_TIMEOUT, async {
-                    match kind {
-                        ProxyKind::Direct => {
-                            let bind_ip = if target.is_ipv4() {
-                                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-                            } else {
-                                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-                            };
-                            let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
-                            socket.connect(target).await?;
-                            Ok(PacketProxy::Direct { socket, target })
-                        }
-                        ProxyKind::Socks5 => self
-                            .snapshot
-                            .connect_udp_proxy(route)
-                            .await
-                            .map(PacketProxy::Socks5),
-                        ProxyKind::Shadowsocks => self
-                            .snapshot
-                            .connect_ss_udp_proxy(route)
-                            .await
-                            .map(PacketProxy::Shadowsocks),
-                        ProxyKind::Vmess => self
-                            .snapshot
-                            .connect_vmess_udp_proxy(route, target)
-                            .await
-                            .map(|proxy| PacketProxy::Vmess(Box::new(proxy))),
-                        ProxyKind::Vless => {
-                            self.snapshot
-                                .connect_vless_udp_proxy(route)
-                                .await
-                                .map(|proxy| PacketProxy::Vless {
-                                    proxy,
-                                    source: None,
-                                })
-                        }
-                    }
+                    let route = match kind {
+                        ProxyKind::Direct => UdpRoute::Direct(target),
+                        ProxyKind::Socks5 => UdpRoute::Socks5 { route, target },
+                        ProxyKind::Shadowsocks => UdpRoute::Shadowsocks { route, target },
+                        ProxyKind::Vmess => UdpRoute::Vmess { route, target },
+                        ProxyKind::Vless => UdpRoute::Vless { route, target },
+                    };
+                    UdpChannel::open(&self.snapshot, route).await
                 })
                 .await
                 else {
@@ -632,22 +493,19 @@ impl Relay {
         let channel = self.proxies[index]
             .as_mut()
             .expect("proxy channel was initialized");
-        let Some(total) = channel
+        match channel
             .proxy
-            .encode(target, &mut self.buffer, payload_start..length)
-        else {
-            return false;
-        };
-        if channel
-            .proxy
-            .send(target, &self.buffer[..total])
+            .send(target, &mut self.buffer, payload_start..length)
             .await
-            .is_err()
         {
-            // Stream authentication/framing failures poison the whole
-            // channel; retain no partially written frame for later packets.
-            self.proxies[index] = None;
-            return false;
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(_) => {
+                // Failed framed writes poison the whole channel. Encoding
+                // rejection above leaves a healthy channel available.
+                self.proxies[index] = None;
+                return false;
+            }
         }
         channel
             .peers

@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// Transport facet of a flow. The routing layer filters candidates by this
 /// without branching on concrete proxy protocols.
@@ -66,6 +66,7 @@ pub struct FlowMetadata {
     pub destination: Destination,
     pub destination_port: u16,
     pub source_ip: Option<IpAddr>,
+    pub source_port: Option<u16>,
 }
 
 impl FlowMetadata {
@@ -75,11 +76,18 @@ impl FlowMetadata {
             destination,
             destination_port,
             source_ip: None,
+            source_port: None,
         }
     }
 
     pub fn with_source_ip(mut self, source_ip: IpAddr) -> Self {
         self.source_ip = Some(source_ip);
+        self
+    }
+
+    pub fn with_source_addr(mut self, source: SocketAddr) -> Self {
+        self.source_ip = Some(source.ip().to_canonical());
+        self.source_port = Some(source.port());
         self
     }
 }
@@ -113,11 +121,20 @@ mod tests {
     fn flow_metadata_defaults_and_builder() {
         let flow = FlowMetadata::new(Network::Tcp, Destination::Domain("a.test".into()), 443);
         assert_eq!(flow.source_ip, None);
+        assert_eq!(flow.source_port, None);
 
         let src = Ipv4Addr::new(10, 0, 0, 5).into();
         let with_src = flow.clone().with_source_ip(src);
         assert_eq!(with_src.source_ip, Some(src));
         // Original is unchanged.
         assert_eq!(flow.source_ip, None);
+    }
+
+    #[test]
+    fn complete_source_address_preserves_port_and_canonicalizes_mapped_ipv4() {
+        let flow = FlowMetadata::new(Network::Udp, Destination::Domain("target.test".into()), 53)
+            .with_source_addr("[::ffff:192.0.2.7]:54321".parse().unwrap());
+        assert_eq!(flow.source_ip, Some("192.0.2.7".parse().unwrap()));
+        assert_eq!(flow.source_port, Some(54321));
     }
 }

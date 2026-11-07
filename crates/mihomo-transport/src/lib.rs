@@ -16,6 +16,7 @@ pub mod stream_relay;
 pub mod tcp_dial;
 pub mod tcp_server;
 pub mod tls;
+pub mod transparent;
 pub mod websocket;
 
 pub use address_resolver::AddressResolver;

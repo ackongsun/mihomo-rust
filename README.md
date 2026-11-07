@@ -4,7 +4,9 @@
 
 > 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础/GEOIP 规则和 select 组已接入 DIRECT、SOCKS5/HTTP、经典 Shadowsocks AEAD、VMess AEAD 与 VLESS/Reality 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT/SOCKS5/经典 Shadowsocks AEAD/VMess/XUDP 出站。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
-DNS/Fake-IP 本批已接入普通 UDP/TCP DNS 服务、显式上游角色、共享 IPv4 映射和有界持久化；850 项 Rust 门禁、34 项 Python 设施、修后 Release/musl 构建及 190/190 项 Go DNS 用例通过，ASan/TSan 各352项通过。miwifi 隔离实例完成 TCP DNS、Fake-IP→域名选路/70001B 传输及重启持久化短测；设备 UDP DNS、透明接管、IPv6和负载长稳未验收。普通10个工具992项严格/15项策略通过；VMess另在增加日志/采样的诊断条件下520项严格/32项策略通过，原始失败根因未解，不能合并宣称普通整轮全通过。详细进展见 [COMPATIBILITY.md](COMPATIBILITY.md)，实际订阅缺口与优先级见 [MIWIFI_COMPATIBILITY.md](MIWIFI_COMPATIBILITY.md)。
+本批新增 Linux `tproxy-port` TCP/UDP入口，共享规则、Fake-IP和出站。主机fmt/clippy与 **875项Rust测试**、Linux cross/clippy、设备11项平台测试＋6项启动专项、57项Python设施及普通Go回归1512严格/47策略通过；设备私有namespace **loopback-uid矩阵80项通过**（76共同严格、2项Rust别名策略、2项Go观察），已清理且未改生产服务。范围不含LAN/veth、Nikki接管或设备加密透明协议。主机/musl Release已重建；最终六包ASan/TSan各 **388项通过**；中途两项进程3秒断言偶发失败的历史及未明根因保留，未调整阈值或以重跑解释为已修复。redir、TUN、控制API等仍缺，尚不能直接替换Nikki。
+
+上一 DNS/Fake-IP 批次已通过 850 项 Rust 门禁、34 项 Python 设施、Release/musl、Go DNS190/190、ASan/TSan 各352项，以及 miwifi 隔离 TCP DNS、Fake-IP→域名选路/70001B 传输和重启持久化短测；这些证据不覆盖新增透明入口。该DNS批普通10工具992项严格/15项策略通过，VMess仅诊断条件通过；本批普通VMess520/32通过，但不解释或关闭历史失败。详细进展见 [COMPATIBILITY.md](COMPATIBILITY.md)，实际订阅缺口与优先级见 [MIWIFI_COMPATIBILITY.md](MIWIFI_COMPATIBILITY.md)。
 
 ## 技术栈
 
@@ -14,6 +16,7 @@ DNS/Fake-IP 本批已接入普通 UDP/TCP DNS 服务、显式上游角色、共�
 - **日志**：`tracing` + `tracing-appender`（有界滚动文件）
 - **TLS**：`rustls` + `tokio-rustls`（常规代理传输）；`mihomo-tls` 保留精确 TLS 记录供 VLESS Vision 交接原始流，Reality 独立定制 ClientHello 与认证，均保留 rustls 验证引擎
 - **DNS**：`hickory-resolver`/Hickory wire 类型（共享有界地址解析、普通 UDP/TCP DNS 服务）；`lru`（Fake-IP 双向映射）
+- **Linux 透明 socket**：`socket2` + `nix`（有界原始目标接收与 Tokio 接线）
 - **GeoIP**：`maxminddb`（本地只读数据库，独立 vendor 解码预算补丁；GeoSite/MRS 尚未接入）
 - **序列化/配置**：`serde` + `serde_yaml`
 
@@ -43,7 +46,7 @@ mihomo-rust/
 │   ├── mihomo-vless/          # VLESS、Vision、有界多目标 XUDP
 │   ├── mihomo-tls/            # 共享有界 TLS 记录与双向独立 raw 交接
 │   ├── mihomo-reality/        # Reality 认证、固定浏览器指纹、认证连接入口
-│   ├── mihomo-transport/      # Tokio 拨号、有界监听、中继与 WS 字节流
+│   ├── mihomo-transport/      # Tokio 拨号、有界监听、Linux TPROXY 与 WS 字节流
 │   ├── mihomo-core/           # 规则/组/出站的统一运行时快照
 │   └── mihomo/                # 进程入口和 TCP/UDP 服务编排
 ├── tools/                     # 合成配置、本地 Go/Rust 互通验收
@@ -113,6 +116,10 @@ rules:
 
 可配置 `port`（HTTP 转发与 CONNECT）、`socks-port`、`authentication: ["user:password"]`，以及普通 `http`/`socks5` 代理节点和静态 `select` 组。普通 SOCKS5 节点显式设置 `udp: true` 后支持 UDP 代理出站。默认规则未匹配时 DIRECT；手动切换组成员目前仅有库 API，控制面尚未接入。
 
+Linux 可配置顶层 `tproxy-port`（0 为关闭），启动时同端口同时绑定 TCP 和 UDP；任一必需监听失败使整个启动失败并释放已绑定端口。`allow-lan: false` 固定绑定 `127.0.0.1`；`allow-lan: true` 配合 `bind-address: "*"` 显式建立 IPv4/IPv6 监听，IPv6 使用 v6only；只有地址族不可用才允许省去该族，权限、地址冲突等错误不会被忽略。显式 IP 只绑定该地址。非 Linux 启用时固定返回不支持。
+
+TPROXY 使用内核原始目标，不读取 HTTP/SOCKS 协议或认证前缀，`authentication` 仍用于显式代理入口。TCP 从已接受 socket 的本地地址取得目标；UDP 必须带有效 original-destination 控制消息，截断或缺失元数据直接丢弃。原始来源 IP/端口进入 `FlowMetadata`，先执行既有 Fake-IP 还原和规则，再发送；UDP 合法回复使用原始目标 IP/端口作为源地址，包含 Fake-IP。应用不安装防火墙、策略路由或切换现用服务；实际接管由独立设备验收确认。redir 与 TUN 仍明确拒绝。
+
 GEOIP 规则使用 `GEOIP,CN,DIRECT`，可追加 `,no-resolve` 禁止该规则触发域名解析；已有目标 IP 仍参与匹配。`LAN` 本地识别私有、未指定、回环、组播和链路本地地址，不需要数据库；`PRIVATE` 是普通数据库标签。国家/标签规则转小写；支持 GeoIP2 的 `country.iso_code`、sing-geoip 字符串与 Meta-geoip0 单值/多值标签，Meta/sing 保留库内大小写。
 
 非 LAN GEOIP 规则需在 `-d` 运行目录放置最多 64 MiB 的本地 `Country.mmdb`、`geoip.db` 或 `geoip.metadb`：文件名大小写不敏感，多个文件按实际名称词典序选择。正常启动在绑定监听前加载一次，缺失或无效元数据使启动失败；`-t` 仍只校验配置，不读取数据库。加载不代表逐条记录校验，遇到坏记录时匹配报错、连接/数据报失败，不转成未命中或直连；不自动下载。`geodata-mode: true`、GeoIP.dat、GeoSite 和 MRS/规则提供器仍未接入。
@@ -123,11 +130,13 @@ Fake-IP 本批仅合成 IPv4 A，默认范围 `198.18.0.1/16`，从 `.4` 顺序�
 
 `profile.store-fake-ip: true` 将同一有界池保存到运行目录的 `fake-ip-cache`，文件限 512 KiB；启动严格加载并验证写入，缺失文件可新建，坏缓存或 IO 失败阻止启动。唯一 writer 每 5 秒合并变化，使用同目录临时文件、同步和原子替换，正常停止服务后最终保存；不逐请求写盘。`-t` 不读取 hosts/缓存或验证写权限。持久化格式为 Rust 本项目版本化快照，不读取 Go 的 bbolt 缓存文件；IPv6 Fake-IP、选择持久化及完整 DNS 缓存仍待实现。
 
-连接总数上限 256。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析每角色最多 16 项在途工作，单查询 5 秒、最多 64 个结果；DNS 服务最多 32 个请求和 16 个 TCP 客户端，显式上游各角色共用最多 16 个网络尝试、每角色最多 8 个端点。调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。日志异步队列上限 1024 行，按日滚动保留最多 7 个文件。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。TUN/透明入口或未实现代理组策略会明确拒绝。其他 UDP 代理出站、https 绝对 URL 转发、尚未列出的加密代理协议、provider、控制 API 和完整 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
+mixed/HTTP/SOCKS 与透明 TCP 共用 256 个连接额度。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析每角色最多 16 项在途工作，单查询 5 秒、最多 64 个结果；DNS 服务最多 32 个请求和 16 个 TCP 客户端，显式上游各角色共用最多 16 个网络尝试、每角色最多 8 个端点。调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。日志异步队列上限 1024 行，按日滚动保留最多 7 个文件。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。redir、TUN 或未实现代理组策略会明确拒绝；TPROXY 的验收边界见上文。其他 UDP 代理出站、https 绝对 URL 转发、尚未列出的加密代理协议、provider、控制 API 和完整 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
 
-SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，全局最多 32 个关联，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联的 DIRECT 路径最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。SOCKS5、SS、VMess、VLESS 每关联共用最多 4 条 UDP 通道，每槽有 64 KiB 接收缓冲及最多 64 个授权目标；SOCKS5/SS 使用 connected UDP socket；SOCKS5 另持有 TCP 控制连接，SS 不需要控制连接；按活跃时间淘汰、空闲 60 秒回收。代理握手上限 10 秒，失败静默丢弃而不直连。合法下行也更新来源有效期，连续回包不再被最后一次上行后的 60 秒期限切断。
+SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，与 TPROXY UDP 共用全局 32 个关联/流额度，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联的 DIRECT 路径最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。SOCKS5、SS、VMess、VLESS 每关联共用最多 4 条 UDP 通道，每槽有 64 KiB 接收缓冲及最多 64 个授权目标；SOCKS5/SS 使用 connected UDP socket；SOCKS5 另持有 TCP 控制连接，SS 不需要控制连接；按活跃时间淘汰、空闲 60 秒回收。代理握手上限 10 秒，失败静默丢弃而不直连。合法下行也更新来源有效期，连续回包不再被最后一次上行后的 60 秒期限切断。
 
 Fake-IP UDP 的回复别名也纳入上述四槽：DIRECT 按真实目标与 Fake-IP 别名隔离 connected socket，代理通道缓存键包含别名，避免两个域名落到同一真实端点时互相覆盖。先按真实来源授权，再恢复客户端看到的 Fake-IP；四槽满时按活跃时间淘汰，不能视为无上限 NAT。
+
+透明 UDP 按来源与原始目标的完整地址对隔离流，每流一个串行任务和容量 1 的入站队列；满额/满队列立即丢弃，不逐包建任务。成功上行或经授权下行刷新 60 秒空闲期限；未知 Fake-IP、拒绝和失败不会回退 DIRECT 或改用其他回复源。每 listener 最多复用 64 个 64 KiB 入站载荷缓冲；IPv4/IPv6 两个 listener 及共享 32 流的接收缓冲合计上界 **162×65536B≈10.125MiB**，不含协议/TLS 内部缓冲、内核 socket 内存或其他服务，不能视为 RSS。回复 socket 当前采用未 connect 的 `send_to`，与 Go 的 connected socket＋接收入包循环不同；同流连续包、双客户端及延迟回复已在设备loopback-uid/NAT隔离拓扑验证；Rust保持两个Fake-IP别名，Go基线返回首别名的差异单列。LAN/veth和其他部署路径仍需验收。
 
 HTTP/SOCKS5 节点可设置 `tls: true`，支持 TLS 1.2/1.3 和 SOCKS5 UDP 的 TLS 控制连接；UDP 数据仍使用标准 SOCKS5 UDP 报文。默认使用系统证书加内置根进行校验；可显式设置 `skip-cert-verify: true`，握手签名仍验证。HTTP 可用 `sni` 覆盖服务器名，SOCKS5 按 Go 固定使用 `server`。系统信任加载失败会在监听前终止启动，`-t` 不读取信任资源；客户端 TLS 配置共享、禁用会话缓存，16 KiB 发送缓冲限制不代表 TLS 总内存。mTLS 和特殊证书指纹尚未接入；VLESS Reality 使用下述独立传输。
 
@@ -190,9 +199,9 @@ rustup target add aarch64-unknown-linux-musl
 ./build.sh cross
 ```
 
-工具链发现、显式 linker/CC/AR、产物检查及独立设备验收步骤见 [tools/openwrt-build.md](tools/openwrt-build.md)。入口不安装 SDK、不上传或替换现用服务。已完成 aarch64 musl 静态构建及 miwifi 隔离实例的合成 GEOIP、认证、HTTP/SOCKS/CONNECT 基础运行。详细范围见 [COMPATIBILITY.md](COMPATIBILITY.md)；透明接管、真实数据库、设备 UDP/TLS 与负载/长稳仍待验收。
+工具链发现、显式 linker/CC/AR、产物检查及独立设备验收步骤见 [tools/openwrt-build.md](tools/openwrt-build.md)。入口不安装 SDK、不上传或替换现用服务。已完成 aarch64 musl 静态构建及 miwifi 隔离实例的合成 GEOIP、认证、HTTP/SOCKS/CONNECT 基础运行。详细范围见 [COMPATIBILITY.md](COMPATIBILITY.md)；已补透明入口的设备隔离loopback-uid验收，LAN/veth、Nikki、真实数据库、设备加密透明路径与负载/长稳仍待验收。
 
-新增 DNS/Fake-IP 版本也已完成 aarch64 musl 静态构建，以及 miwifi 隔离 TCP DNS、域名选路、70001B 传输和重启映射恢复。设备 UDP DNS、透明接管、IPv6 和负载长稳仍未验收；单次小型合成配置的资源采样不代表峰值。
+上一 DNS/Fake-IP 版本已完成 aarch64 musl 静态构建及 miwifi 隔离 TCP DNS、域名选路、70001B 传输和重启映射恢复。本批 TPROXY 已通过Linux cross和设备私有namespace内11项平台测试：主机Release **7,199,840B**、aarch64 musl **7,206,880B**。设备另有6项启动/回滚/自身守卫/DROP专项通过；最终80项loopback-uid/NAT矩阵通过并清理，veth不可用且不计LAN验收。Rust启动单样本DIRECT 4020KiB、SOCKS lane 4028KiB，各4threads，不是负载峰值。设备UDP DNS、完整IPv6/Nikki接管及负载长稳仍未验收。
 
 ## 许可
 
