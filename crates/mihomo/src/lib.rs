@@ -3,6 +3,7 @@
 mod http_compat_io;
 mod http_forward;
 mod runtime;
+mod selected_persistence;
 mod transparent_tcp;
 mod transparent_udp;
 mod udp_channel;

@@ -23,7 +23,7 @@ fn dns_defaults_are_local_explicit_and_do_not_bind_port_53_implicitly() {
     );
     assert_eq!(dns.fake_ip_filter.len(), 3);
     assert!(!config.profile.store_fake_ip);
-    assert!(!config.profile.store_selected);
+    assert!(config.profile.store_selected);
     assert!(parse_config_str("dns: {enable: true, nameserver: []}").is_err());
     assert!(parse_config_str("dns: {enable: true}").is_err());
 }
@@ -197,7 +197,6 @@ fn unsupported_effective_dns_options_are_fixed_errors_and_defaults_are_harmless(
         ", fake-ip-range6: 'fd00::/64'",
         ", cache-algorithm: arc",
         ", private-unknown-key: secret",
-        ", fallback-filter: {domain: ['secret.test']}",
     ] {
         let error = enabled(options).unwrap_err();
         let message = format!("{error:?}");
@@ -236,7 +235,12 @@ fn dns_and_profile_bad_types_and_debug_never_echo_sensitive_values() {
     let config = parse_config_str("dns: {nameserver: ['https://secret.test'], fake-ip-filter: [secret.test], private: secret}\nprofile: {store-fake-ip: true}").unwrap();
     assert!(config.profile.store_fake_ip);
     assert!(!format!("{config:?}").contains("secret"));
-    assert!(parse_config_str("profile: {store-selected: true}").is_err());
+    assert!(
+        parse_config_str("profile: {store-selected: true}")
+            .unwrap()
+            .profile
+            .store_selected
+    );
     let error = parse_config_str("profile: {private: secret}").unwrap_err();
     assert!(!format!("{error:?}").contains("secret"));
 }

@@ -97,10 +97,7 @@ mod tests {
                 "listeners: [{name: private-listener, type: http, port: 7890}]",
                 "listeners",
             ),
-            (
-                "external-controller: private-host:9090",
-                "external-controller",
-            ),
+            ("external-ui: private-ui", "external-ui"),
         ] {
             let err = parse_config_str(yaml).unwrap_err();
             assert!(matches!(err, ConfigError::Yaml(_)));

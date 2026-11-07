@@ -142,6 +142,27 @@ impl TlsClient {
         Self::connect_with_config(stream, server_name, config.clone()).await
     }
 
+    /// Authenticate a destination inside an established proxy tunnel. The
+    /// underlying stream remains generic so handshake over-read bytes and
+    /// protocol framing are preserved. No additional task is spawned.
+    pub async fn connect_http1_stream<S>(
+        &self,
+        stream: S,
+        server_name: &str,
+    ) -> io::Result<tokio_rustls::client::TlsStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let name = ServerName::try_from(server_name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?
+            .to_owned();
+        TlsConnector::from(self.http1_verified.clone())
+            .connect_with(name, stream, |connection| {
+                connection.set_buffer_limit(Some(WRITE_BUFFER_LIMIT));
+            })
+            .await
+    }
+
     /// Authenticate TLS 1.3 while preserving record boundaries for Vision's
     /// later raw handoff. No VLESS/application bytes are sent by this method.
     pub async fn connect_vision(

@@ -1,10 +1,41 @@
 # miwifi 已下载订阅与 Rust 迁移缺口
 
-核对时间：2026-11-08。原始逐文件审计基线：`ab54ebf`；下面的逐文件表保留当时结果，“剩余优先级”和末节按当前工作区更新。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
+核对时间：2026-11-08。最新只读复核基线：`cc4c5ee`；原始逐文件审计基线：`ab54ebf`。新增“当前订阅复核”记录最新结果，原始表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
 
-本批Linux `tproxy-port` TCP＋UDP已接线；Mac **875项Rust门禁**及fmt/clippy、Linuxcross/clippy、设备平台11项＋启动专项6项、Python57项、普通Go1512严格/47策略通过。设备私有namespace loopback-uid/NAT矩阵 **80项通过**（76共同严格/2Rust策略/2Go观察）并清理，非LAN/veth/Nikki或设备加密透明验收。Release已重建；最终六包ASan/TSan各 **388项通过**，无新增豁免/环境调整；中间两项process原3秒偶发失败根因仍未明，仅增强测试失败诊断，不称产品已修复。UDP TUN、设备UDP DNS/完整IPv6接管、控制接口、DNS策略和部分Reality等缺口仍在，5份配置不能原样替换。
+前一TPROXY批Linux `tproxy-port` TCP＋UDP已接线；Mac **875项Rust门禁**及fmt/clippy、Linuxcross/clippy、设备平台11项＋启动专项6项、Python57项、普通Go1512严格/47策略通过。设备私有namespace loopback-uid/NAT矩阵 **80项通过**（76共同严格/2Rust策略/2Go观察）并清理，非LAN/veth/Nikki或设备加密透明验收。Release已重建；最终六包ASan/TSan各 **388项通过**，无新增豁免/环境调整；中间两项process原3秒偶发失败根因仍未明，仅增强测试失败诊断，不称产品已修复。UDP TUN、设备UDP DNS/完整IPv6接管、控制接口、DNS策略和部分Reality等缺口仍在，5份配置不能原样替换。
 
 前一DNS/Fake-IP批次的850项Rust、34项Python、Go DNS190/190、Release/musl、ASan/TSan各352项和miwifi TCP DNS/70001B/重启等6项隔离验收仍保留，均不覆盖本批透明路径。该DNS批普通10工具992严格/15策略通过，VMess仅诊断条件通过；本批普通VMess520/32通过，但不解释或关闭历史失败。
+
+## 控制接口实现前的订阅复核（`cc4c5ee`）
+
+重新读取设备现有文件，仅在本地进程内存中解析；静态审计工具重新链接当前 Release 的 config/core 库，不初始化资源、不监听、不拨号。5 份订阅仍为 **37 条记录：1 SS、21 VMess WSS、15 Reality Vision**，跨文件未去重。5 份原文及生成运行配置均未通过完整配置编译。节点独立检查中，SS 1 条与 VMess 21 条可接受；Reality 15 条仍被隔离。这里的“可接受”仅指配置编译，不代表真实节点互通或可达。
+
+| 文件 | 当前节点情况 | 当前完整配置缺口 |
+|---|---|---|
+| `cfg070caa.yaml` | SS AES-256-GCM 1 条，显式 UDP=true，可独立编译；仍是现用节点来源 | external-controller；DNS 有 2 个 fallback 上游，DNS 子配置单独编译仍失败。GEOIP 已有本地 MMDB 接线，不能再称为规则未实现 |
+| `cfg1d0caa.yaml` | VMess WSS 21 条可独立编译；Reality Vision 13 条被顶层 ALPN 隔离 | external-controller、`mode: Rule` 大小写、7 个 url-test、1 个 load-balance、92 条 PROCESS-NAME；共 18129 条规则 |
+| `cfg060caa.yaml` | Reality Vision 1 条被 ML-KEM=true 选项隔离 | external-controller、2 个 DNS fallback 上游、1 条 RULE-SET、1 个 domain/MRS HTTP rule-provider |
+| `cfg1a0caa.yaml` | 原文重复 YAML 键，严格拒绝；仅内存规范化后的 Reality 仍被 ML-KEM=true 隔离 | external-controller、4 个 HTTPS DNS 上游、2 个 bootstrap/default-nameserver、1 项 nameserver-policy、2 条 RULE-SET、domain/ipcidr 两类 MRS provider |
+| `subscription.yaml` | 无节点，11 个 select；22 处成员引用未定义，无 proxy-provider | 文件自身缺少节点定义；另外有 external-controller、2 个 fallback、2 个 bootstrap/default-nameserver、respect-rules=true |
+
+现用 `/etc/nikki/run/config.yaml` 的明确阻塞需与订阅原文分开：
+
+- SS 节点、手动 select、普通 DNS/Fake-IP 和本地 MMDB 的基础功能已有实现；现用配置仍因 controller、TUN、redir、`profile.store-selected: true` 无法原样使用。UI、认证控制接口和重载尚未接线；`store-fake-ip: true` 已支持。
+- Nikki 当前仍为 **TCP TPROXY、UDP TUN**，TUN stack 为 mixed；IPv4/IPv6 DNS 劫持与 IPv6 代理开启。Rust TPROXY TCP/UDP 已实现并有隔离内核验收，不能替代当前选用的 UDP TUN；LAN/Nikki 接管、设备 UDP DNS、实际 DNS 劫持与加密透明路径仍未验收。
+- 运行 DNS 的 5 个上游均为普通传输；没有 fallback、default-nameserver 或 nameserver-policy，`direct-nameserver-follow-policy` 为 false。不能把订阅原文的 DoH/fallback 要求误套到现运行配置。
+- **运行 DNS 子配置单独编译仍失败，且存在 Rust 校验过严**：保留的 fallback-filter 中有 1 条 ipcidr，当前 Rust 仅接受该列表为空，因此拒绝。固定 Go 仅在 fallback 非空时构造和使用该过滤器；无 fallback 时它不生效。应兼容这一惰性元数据，不必为此实现 fallback；非空 fallback 仍是独立的真实功能缺口。依据为 Go `config/config.go:1555`、`dns/resolver.go:627` 的非空门控及 `dns/resolver.go:314` 的主上游直接返回路径；不能通过删除配置字段掩盖差异。
+
+按实际使用排序，下一步仍应优先控制 API/选择持久化与 Nikki 集成、UDP TUN 和设备 DNS/IPv6 接管验收；然后补齐 Reality 两类选项、实际 DNS 高级配置、自动组及 MRS/RULE-SET/PROCESS-NAME。`mode: Rule` 和未启用 fallback 时的过滤器校验过严，是可单独修复的兼容问题。gRPC/H2、Trojan、SS2022、Hysteria2、TUIC 均未出现在这些节点中，继续后排。
+
+本轮未修改产品源码或路由器状态。重新生成的脱敏材料为 `target/miwifi-subscription-features.json`、`target/miwifi-subscription-details.json`、`target/miwifi-subscription-current-flags.json`；原始配置和凭据未写入本地文件。独立 DNS/profile 编译仅用于定位阻塞，不表示运行时资源已加载；重复键文件的规范化视图也不表示原文有效。
+
+## 控制接口批次进展（2026-11-08）
+
+上述 `cc4c5ee` 逐文件表是本批实现前的审计快照。当前已补基础controller、认证/CORS、公共节点/组/规则/config/provider查询、手动切换、rule/direct/global、选择持久化与指定节点/组的真实HEAD探测；也已修 `mode: Rule` 和无fallback时的惰性过滤器兼容。**5份订阅与现用生成配置仍不能原样替换**：UDP TUN、外部UI/WS/遥测/重载、有效DNS高级策略、Reality两类选项、自动组、MRS/RULE-SET与PROCESS-NAME等仍缺。
+
+最终940项Rust、68项Python设施、Release/musl/Linux严格clippy、八包ASan/TSan各476项通过。固定产物Go验证为1688共同严格、59Rust策略和4Go观察；miwifi私有实例8组通过，精确3次HEAD与正常TERM/同端口重启恢复选择，已清理，无功能重试或Nikki切换。API实例单样本6336KiB/5threads/12fds，backend4900KiB/4threads/11fds，非负载峰值。设备是合成HTTP代理路径，不覆盖LAN接管、加密透明协议、设备HTTPS握手或长期运行。
+
+选择缓存仅controller启用时初始化，使用Rust独立格式；非Go bbolt兼容。空provider查询来自严格拒绝非空provider配置，不能称动态provider已支持。主动手动组测速不代表url-test/load-balance自动组实现。初轮uhttpd测试文件权限与Go分组无序集合的设施问题、修后验证及完整产物SHA均见COMPATIBILITY.md末节；历史失败不删除。
 
 ## 实际使用与订阅范围
 
@@ -24,7 +55,7 @@
 | `cfg1a0caa.yaml` | 1 Reality Vision；1 select；61 条规则 | 原文有重复 YAML 映射键，当前 Rust 严格拒绝；经 Ruby 内存规范化得到的字段分析视图中，节点仍被 ML-KEM 选项隔离。还有 Fake-IP、DoH、DNS 策略、2 条 RULE-SET 和 domain/ipcidr 两类 MRS 提供器 |
 | `subscription.yaml` | 0 节点；11 select；1353 条规则 | 组中有 22 处成员引用在本文件内无定义，且没有 proxy-provider；单靠本文件不能构造完整节点图。另缺 DNS、控制接口和 GEOIP |
 
-34 节点文件没有显式 `udp: true`；当前 Rust 不会为其中节点开放 UDP。这是配置默认行为需要单独评估的边界，不能把 TCP 编译通过称为其 UDP 也已可用。
+34 节点文件没有显式 `udp: true`；当前 Rust 不会为其中节点开放 UDP。已复核固定 Go 的 VMess/VLESS 零值配置与 SupportUDP，默认行为一致，不列为迁移缺陷；不能把 TCP 编译通过称为这些记录已开启 UDP。
 
 逐节点结论来自当前 Release 依赖构建的只读配置编译工具：直接调用现有 `RuntimeSnapshot::from_config`，不初始化 DNS、TLS 信任或监听器，不建立连接。将 13 个 Reality 节点**仅在内存中去掉 `alpn` 后**再次编译，13 个均可接受；这证明当前隔离原因，不证明改配置后真实节点一定可连。原始订阅未改动。
 
@@ -35,19 +66,19 @@
 | P0 | 设备UDP DNS与DNS劫持验收 | 主机850项Rust/34项设施、Go DNS190/190、Release/musl及ASan/TSan各352项通过；miwifi已验TCP DNS/Fake-IP/重启恢复。设备UDP DNS和实际IPv4/IPv6劫持仍未验，不能以主机或TCP短测代替 |
 | P0 | TPROXY实际验收与UDP TUN | Linux TCP＋UDP TPROXY已接线并过最新Mac875项门禁；Linux cross/clippy与设备平台11项通过；loopback-uid/NAT的IPv4/IPv6连续包、双客户端/延迟回复80项已通过；veth setup失败且无对应模块文件，LAN/Nikki仍待验。Nikki当前UDP用TUN，TPROXY UDP不能代替尚未实现的TUN；不能只放开字段或据单次成功宣称可切换 |
 | P0 | 生产服务集成与 IPv6/DNS 劫持 | cross入口和前批隔离短测已完成；还没有安装/切换现用服务。需Nikki服务生命周期、IPv4/IPv6透明入口/劫持与资源验收，随后才评估生产替换 |
-| P0/P1 | 控制 API 与 Nikki 对接 | 所有订阅设置 external-controller；现运行配置还有 secret、external-ui、profile。当前控制监听明确拒绝。需认证、节点/组查询切换、配置/连接/流量及重载所需接口；本批store-fake-ip不等于选择持久化/UI服务 |
+| P0/P1 | 剩余控制 API 与 Nikki 对接 | 基础认证/CORS、查询切换、三mode、选择持久化和主动HEAD已过本地Go与设备短测；现用配置仍有未支持external-ui，连接/流量/日志、重载、SIGHUP与Nikki生命周期仍缺，不能整体替换 |
 | P1 | 剩余 DNS 策略与普通缓存 | 原审计中现运行配置5个普通上游；cfg070caa/cfg060caa各4个普通上游，cfg1a0caa有4个HTTPS+2个普通上游，subscription有8个普通上游（均为字段统计，非可达性测试）。当前仅普通literal-IP UDP/TCP，非空fallback、DoH、bootstrap、nameserver-policy、respect-rules等仍阻塞对应原配置；cache固定0、IPv6 Fake-IP未实现 |
 | P1 | 真实 GeoIP/GeoSite 数据与提供器 | MMDB GEOIP/LAN的TCP/UDP及合成数据验收已完成，不再列为“无规则接线”。现用真实数据库、GeoIP.dat/GeoSite/MRS、下载/更新与设备内存仍需分别验收；不得删除真实规则绕过 |
 | P1 | Reality 配置兼容 | 顶层 `alpn` 拦住 13 个节点；ML-KEM 允许标记拦住另外两条记录。先按固定 Go 行为和合成服务端补测试，区分配置选项兼容、固定 Chrome120 指纹与真正新增 PQ 密钥交换能力 |
 | P1 | 自动组与规则提供器 | 实际有 url-test/load-balance 和 domain/ipcidr MRS、RULE-SET。需有界下载、更新、缓存、解析与路由接线；不能只开放字段或改成静态 select |
-| P1 | `mode` 大小写、进程规则 | 大订阅使用 `Rule`；PROCESS-NAME 有 92 条。需核对 Go 的大小写及 OpenWrt 进程元数据行为，不能静默丢弃规则 |
+| P1 | 进程规则 | `mode: Rule` 大小写已修，三mode已接线验收；大订阅92条PROCESS-NAME及OpenWrt进程元数据仍缺，不能静默丢规则 |
 | P2 | gRPC/H2 与其他新协议 | 本次文件中没有这些节点；降低优先级。嗅探也未在现运行配置启用，本次不以它替代上述真实阻塞 |
 
 ## 容易误判的边界
 
 - 当前 Go Reality 路径调用 `GetRealityConn` 时不传普通 TLS 的 ALPN 覆盖。13 条记录的 ALPN 实际是**单个字符串 `h2,http/1.1`**，不是两个独立协议名；不能未经验证就在 Rust 中拆分或照普通 TLS 发送。
 - Go 的 `support-x25519mlkem768: true` 表示不移除指纹中的该组，并不单独证明服务端只接受 PQ。Rust 目前只允许 false，且 chrome 对应固定 Chrome120；应分别验证允许标记与新浏览器指纹/PQ 需求。
-- 原审计中部分 provider、DNS/profile/IPv6 字段曾被接受后丢弃。本批已显式建模 DNS 上游/角色/IPv6解析与store-fake-ip，并拒绝非空未实现DNS策略、store-selected等；其他未建模顶层字段仍有容忍范围。不能用“YAML能解析”证明功能生效，更不能把IPv6真实DNS解析误当作TUN/劫持已实现。
+- 原审计中部分 provider、DNS/profile/IPv6 字段曾被接受后丢弃。本批已显式建模 DNS 上游/角色/IPv6解析与store-fake-ip，并拒绝非空未实现DNS策略；本批controller启用时已接store-selected，外部UI/WS/重载仍缺；其他未建模顶层字段仍有容忍范围。不能用“YAML能解析”证明功能生效，更不能把IPv6真实DNS解析误当作TUN/劫持已实现。
 - 重复键和缺失节点引用属于文件本身也需要处理的问题。不能通过放宽解析、凭空补节点或静默直连来换取加载成功。
 - 运行配置同时生成 redir/tproxy/TUN 字段，不代表三种入口都经过真实流量验收；本次按 UCI 的 TCP TPROXY、UDP TUN 排序。顶层tproxy-port现绑定TCP/UDP，不关闭Go配置语义的一半；redir/TUN仍拒绝，Nikki当前UDP TUN路径仍缺。
 

@@ -27,15 +27,18 @@ async fn main() -> ExitCode {
 struct Args {
     dir: PathBuf,
     test: bool,
+    version: bool,
 }
 
 fn parse_args() -> Result<Args> {
     let mut argv = std::env::args().skip(1);
     let mut dir = PathBuf::from(".");
     let mut test = false;
+    let mut version = false;
     while let Some(arg) = argv.next() {
         match arg.as_str() {
             "-t" | "--test" => test = true,
+            "-v" | "--version" => version = true,
             "-d" | "--dir" => {
                 let value = argv.next().context("-d requires a directory argument")?;
                 dir = PathBuf::from(value);
@@ -43,11 +46,20 @@ fn parse_args() -> Result<Args> {
             other => anyhow::bail!("unknown argument: {other}"),
         }
     }
-    Ok(Args { dir, test })
+    Ok(Args { dir, test, version })
 }
 
 async fn run() -> Result<ExitCode> {
     let args = parse_args()?;
+    if args.version {
+        println!(
+            "Mihomo Rust v{}-rust {} {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     let config_path = args.dir.join("config.yaml");
 
     let config = load_config_file(&config_path)

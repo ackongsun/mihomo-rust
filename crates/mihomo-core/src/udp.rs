@@ -9,7 +9,7 @@ use mihomo_outbound::{
 use mihomo_transport::ProxyStream;
 use tokio::net::UdpSocket;
 
-use crate::{builtin_host_ip, RuntimeSnapshot, TcpAdapter};
+use crate::{builtin_host_ip, RoutingMode, RuntimeSnapshot, TcpAdapter};
 
 /// A datagram's selected leaf and resolved destination. Proxy sessions remain
 /// owned by the caller, so selecting a different leaf does not reuse stale
@@ -96,7 +96,10 @@ impl RuntimeSnapshot {
             .or_else(|| builtin_host_ip(&flow.destination))
             .map(Ok);
         let mut route = DIRECT_ROUTE;
-        if !self.direct_mode {
+        let mode = self.mode();
+        if mode == RoutingMode::Global {
+            route = self.global_route()?;
+        } else if mode == RoutingMode::Rule {
             for (rule, target) in self.rules.rules().iter().zip(&self.rule_routes) {
                 if rule.needs_resolution() && resolution.is_none() {
                     if let Destination::Domain(host) = &flow.destination {

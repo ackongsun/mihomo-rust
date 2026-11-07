@@ -20,6 +20,7 @@ members = [
     "crates/mihomo-tls",
     "crates/mihomo-geodata",
     "crates/mihomo-dns",
+    "crates/mihomo-api",
     "crates/mihomo",
 ]
 
@@ -37,6 +38,13 @@ anyhow = "1"
 ipnet = "2"
 base64 = "0.22"
 subtle = "2"
+serde_json = "1"
+url = "2"
+form_urlencoded = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "matched-path"] }
+tower-http = { version = "0.6", default-features = false, features = ["cors"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "io-util", "time", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -77,6 +85,7 @@ mihomo-reality = { path = "crates/mihomo-reality", version = "0.1.0" }
 mihomo-tls = { path = "crates/mihomo-tls", version = "0.1.0" }
 mihomo-geodata = { path = "crates/mihomo-geodata", version = "0.1.0" }
 mihomo-dns = { path = "crates/mihomo-dns", version = "0.1.0" }
+mihomo-api = { path = "crates/mihomo-api", version = "0.1.0" }
 
 [patch.crates-io]
 rustls = { path = "crates/mihomo-reality/vendor/rustls" }

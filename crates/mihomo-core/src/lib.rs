@@ -7,7 +7,8 @@
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::OnceLock;
+use std::sync::atomic::AtomicU8;
+use std::sync::{Mutex, OnceLock};
 
 use mihomo_common::{Destination, FlowMetadata, Network};
 use mihomo_config::{Config, ConfigError, ProxyNode};
@@ -24,12 +25,15 @@ use mihomo_transport::{
     connect_destination, valid_tls_server_name, AddressResolver, ProxyStream, TlsClient,
 };
 
+mod control;
 mod dns;
 mod geoip;
+mod selected;
 mod ss;
 mod udp;
 mod vless;
 mod vmess;
+pub use control::{ProxyInfo, RoutingMode, SelectionError};
 use ss::SsSettings;
 pub use ss::SsUdpProxy;
 pub use udp::{UdpProxy, UdpRoute};
@@ -87,7 +91,7 @@ enum TcpAdapter {
     Unsupported(&'static str),
 }
 
-/// Immutable compiled state, except for atomic selections in manual groups.
+/// Immutable compiled state, except for atomic mode and manual selections.
 /// Secrets held by adapters are deliberately omitted from Debug output.
 pub struct RuntimeSnapshot {
     rules: RuleSet,
@@ -96,7 +100,10 @@ pub struct RuntimeSnapshot {
     routes: RouteTable,
     adapters: Vec<TcpAdapter>,
     unsupported: Vec<UnsupportedProxy>,
-    direct_mode: bool,
+    mode: AtomicU8,
+    store_selected: bool,
+    selected: Mutex<selected::SelectedState>,
+    selected_io: Mutex<()>,
     resolver: OnceLock<io::Result<AddressResolver>>,
     tls: OnceLock<io::Result<TlsClient>>,
     ss: OnceLock<SsContext>,
@@ -185,7 +192,7 @@ impl RuntimeSnapshot {
                 route_members: Vec::new(),
             })
             .collect();
-        let routes = RouteTable::new(
+        let routes = RouteTable::new_with_global(
             groups,
             registry.names().to_vec(),
             RouteNameLayout::CompleteNamespace,
@@ -205,7 +212,14 @@ impl RuntimeSnapshot {
             routes,
             adapters,
             unsupported,
-            direct_mode: config.general.mode == "direct",
+            mode: AtomicU8::new(match config.general.mode.to_ascii_lowercase().as_str() {
+                "direct" => RoutingMode::Direct as u8,
+                "global" => RoutingMode::Global as u8,
+                _ => RoutingMode::Rule as u8,
+            }),
+            store_selected: config.profile.store_selected,
+            selected: Mutex::new(selected::SelectedState::default()),
+            selected_io: Mutex::new(()),
             resolver: OnceLock::new(),
             tls: OnceLock::new(),
             ss: OnceLock::new(),
@@ -323,7 +337,7 @@ impl RuntimeSnapshot {
     }
 
     pub fn select_group(&self, group: &str, member: &str) -> bool {
-        self.routes.select(group, member)
+        self.try_select_group(group, member).is_ok()
     }
 
     /// Pure matching for callers that already have any sniffed host and DNS
@@ -341,8 +355,10 @@ impl RuntimeSnapshot {
             resolved_ip
         };
         let flow = restored.as_ref();
-        if self.direct_mode {
-            return Ok(Some("DIRECT"));
+        match self.mode() {
+            RoutingMode::Direct => return Ok(Some("DIRECT")),
+            RoutingMode::Global => return Ok(Some("GLOBAL")),
+            RoutingMode::Rule => {}
         }
         let mut sniffed_flow;
         let flow = if let Some(host) = sniffed_host.filter(|host| !host.is_empty()) {
@@ -400,8 +416,10 @@ impl RuntimeSnapshot {
         // matching. Keep the domain for DOMAIN rules, and make its IP visible
         // even to no-resolve rules without consulting the system resolver.
         let mut resolved_ip = builtin_host_ip(&flow.destination);
-        if self.direct_mode {
-            return Ok((DIRECT_ROUTE, resolved_ip));
+        match self.mode() {
+            RoutingMode::Direct => return Ok((DIRECT_ROUTE, resolved_ip)),
+            RoutingMode::Global => return self.global_route().map(|route| (route, resolved_ip)),
+            RoutingMode::Rule => {}
         }
         let mut attempted_resolution = resolved_ip.is_some();
         for (rule, route) in self.rules.rules().iter().zip(&self.rule_routes) {
@@ -441,6 +459,15 @@ impl RuntimeSnapshot {
             ));
         }
         let (route, resolved_ip) = self.tcp_decision(flow).await?;
+        self.connect_tcp_leaf(flow, route, resolved_ip).await
+    }
+
+    async fn connect_tcp_leaf(
+        &self,
+        flow: &FlowMetadata,
+        route: RouteId,
+        resolved_ip: Option<IpAddr>,
+    ) -> io::Result<TunnelStream> {
         match route {
             DIRECT_ROUTE => return self.connect_direct(flow, resolved_ip).await,
             REJECT_ROUTE => return Err(rejected(false)),

@@ -7,11 +7,13 @@ use serde::{Deserialize, Deserializer};
 pub use crate::dns::Dns;
 use crate::dns::Profile;
 use crate::error::ConfigError;
+use crate::{Controller, ControllerCors, Secret};
 
 /// Modeled mihomo configuration. General options use the upstream top-level
 /// YAML layout; unrelated, unmodeled sections remain tolerated.
 #[derive(Clone, PartialEq, Default)]
 pub struct Config {
+    pub controller: Controller,
     pub general: General,
     pub dns: Dns,
     pub profile: Profile,
@@ -57,9 +59,41 @@ impl<'de> Deserialize<'de> for Config {
             #[serde(default)]
             external_controller: Option<String>,
             #[serde(default)]
+            secret: Secret,
+            #[serde(default)]
+            external_controller_cors: ControllerCors,
+            #[serde(default)]
+            external_controller_tls: String,
+            #[serde(default)]
+            external_controller_unix: String,
+            #[serde(default)]
+            external_controller_pipe: String,
+            #[serde(default)]
+            external_ui: String,
+            #[serde(default)]
+            external_ui_name: String,
+            #[serde(default)]
+            external_ui_url: String,
+            #[serde(default)]
+            proxy_providers: BTreeMap<String, serde_yaml::Value>,
+            #[serde(default)]
+            rule_providers: BTreeMap<String, serde_yaml::Value>,
+            #[serde(default)]
             hosts: BTreeMap<String, serde_yaml::Value>,
         }
-        let input = Input::deserialize(deserializer)?;
+        let mut input = Input::deserialize(deserializer)
+            .map_err(|_| serde::de::Error::custom("invalid configuration option types"))?;
+        input.general_options.mode.make_ascii_lowercase();
+        let controller = Controller {
+            address: Controller::parse_address(input.external_controller.as_deref())
+                .map_err(serde::de::Error::custom)?,
+            secret: input.secret,
+            cors: input.external_controller_cors,
+        };
+        controller
+            .cors
+            .validate()
+            .map_err(serde::de::Error::custom)?;
         if input.geodata_mode {
             return Err(serde::de::Error::custom(
                 "geodata-mode GeoIP.dat is not yet supported; use a local MMDB",
@@ -75,11 +109,22 @@ impl<'de> Deserialize<'de> for Config {
             (!input.listeners.is_empty(), "listeners"),
             (!input.hosts.is_empty(), "hosts"),
             (
-                input
-                    .external_controller
-                    .is_some_and(|value| !value.is_empty()),
-                "external-controller",
+                !input.external_controller_tls.is_empty(),
+                "external-controller-tls",
             ),
+            (
+                !input.external_controller_unix.is_empty(),
+                "external-controller-unix",
+            ),
+            (
+                !input.external_controller_pipe.is_empty(),
+                "external-controller-pipe",
+            ),
+            (!input.external_ui.is_empty(), "external-ui"),
+            (!input.external_ui_name.is_empty(), "external-ui-name"),
+            (!input.external_ui_url.is_empty(), "external-ui-url"),
+            (!input.proxy_providers.is_empty(), "proxy-providers"),
+            (!input.rule_providers.is_empty(), "rule-providers"),
         ] {
             if enabled {
                 return Err(serde::de::Error::custom(format!(
@@ -88,6 +133,7 @@ impl<'de> Deserialize<'de> for Config {
             }
         }
         Ok(Self {
+            controller,
             general: input.general_options,
             dns: input.dns,
             profile: input.profile,
@@ -102,6 +148,7 @@ impl<'de> Deserialize<'de> for Config {
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
+            .field("controller", &self.controller)
             .field("general", &self.general)
             .field("dns", &self.dns)
             .field("profile", &self.profile)
@@ -240,13 +287,9 @@ impl ProxyNode {
 impl Config {
     /// Validate the modeled subset before runtime compilation.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.controller.cors.validate()?;
         match self.general.mode.as_str() {
-            "rule" | "direct" => {}
-            "global" => {
-                return Err(ConfigError::Unsupported(
-                    "global mode is not yet supported".into(),
-                ))
-            }
+            "rule" | "direct" | "global" => {}
             _ => {
                 return Err(ConfigError::validation(
                     "mode",
@@ -549,12 +592,10 @@ mod tests {
 
     #[test]
     fn unsupported_runtime_modes_and_transparent_ports_are_explicit() {
-        for yaml in ["mode: global", "redir-port: 7890"] {
-            assert!(matches!(
-                config_from(yaml).validate(),
-                Err(ConfigError::Unsupported(_))
-            ));
-        }
+        assert!(matches!(
+            config_from("redir-port: 7890").validate(),
+            Err(ConfigError::Unsupported(_))
+        ));
         assert!(matches!(
             config_from("mode: nonsense").validate(),
             Err(ConfigError::Validation { .. })

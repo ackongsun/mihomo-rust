@@ -23,9 +23,9 @@ use mihomo_outbound::{RouteId, BUILTIN_NAMES, MAXIMUM_ENTRIES, MAXIMUM_NAME_BYTE
 pub const MAXIMUM_GROUPS: usize = 256;
 /// Maximum number of group member edges across all groups, matching cpp.
 pub const MAXIMUM_EDGES: usize = 16384;
-/// Maximum depth of a [`RouteTable::resolve_data_path`] walk, matching cpp's
-/// 257-frame bounded stack.
-pub const MAXIMUM_TRAVERSAL_DEPTH: usize = 257;
+/// Maximum depth of a [`RouteTable::resolve_data_path`] walk: 256 user groups,
+/// one implicit GLOBAL and the leaf check.
+pub const MAXIMUM_TRAVERSAL_DEPTH: usize = MAXIMUM_GROUPS + 2;
 
 /// Group policy tag, matching cpp's `ProxyGroupKind`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -120,6 +120,51 @@ impl RouteTable {
         outbounds: Vec<String>,
         layout: RouteNameLayout,
     ) -> Result<Self, RouteTableError> {
+        Self::build(groups, outbounds, layout, false)
+    }
+
+    /// Add the Go-compatible implicit GLOBAL selector unless a configured
+    /// group already owns that name. Its ordered edges have their own bounded
+    /// allowance, preserving all 256 user groups and 16384 configured edges.
+    pub fn new_with_global(
+        mut groups: Vec<GroupSpec>,
+        outbounds: Vec<String>,
+        layout: RouteNameLayout,
+    ) -> Result<Self, RouteTableError> {
+        if groups.len() > MAXIMUM_GROUPS {
+            return Err(RouteTableError::TooManyGroups);
+        }
+        let prefix = if layout == RouteNameLayout::CompleteNamespace {
+            BUILTIN_NAMES.len()
+        } else {
+            0
+        };
+        if outbounds.len().saturating_sub(prefix) > MAXIMUM_ENTRIES {
+            return Err(RouteTableError::TooManyAdapters);
+        }
+        if groups.iter().any(|group| group.name == "GLOBAL") {
+            return Self::new(groups, outbounds, layout);
+        }
+        let members = ["DIRECT".to_string(), "REJECT".to_string()]
+            .into_iter()
+            .chain(outbounds.iter().skip(prefix).cloned())
+            .chain(groups.iter().map(|group| group.name.clone()))
+            .collect();
+        groups.push(GroupSpec {
+            name: "GLOBAL".into(),
+            kind: GroupKind::Select,
+            members,
+            route_members: Vec::new(),
+        });
+        Self::build(groups, outbounds, layout, true)
+    }
+
+    fn build(
+        groups: Vec<GroupSpec>,
+        outbounds: Vec<String>,
+        layout: RouteNameLayout,
+        implicit_global: bool,
+    ) -> Result<Self, RouteTableError> {
         let complete = layout == RouteNameLayout::CompleteNamespace;
         if complete
             && (outbounds.len() < BUILTIN_NAMES.len()
@@ -134,7 +179,7 @@ impl RouteTable {
         } else {
             outbounds.len()
         };
-        if groups.len() > MAXIMUM_GROUPS {
+        if groups.len() > MAXIMUM_GROUPS + usize::from(implicit_global) {
             return Err(RouteTableError::TooManyGroups);
         }
         if adapter_count > MAXIMUM_ENTRIES {
@@ -176,10 +221,16 @@ impl RouteTable {
             if group_members.is_empty() {
                 return Err(RouteTableError::GroupWithoutMembers(group.name.clone()));
             }
-            if group_members.len() > MAXIMUM_EDGES - edge_count {
-                return Err(RouteTableError::TooManyEdges);
+            if implicit_global && offset + 1 == groups.len() {
+                if group_members.len() > 2 + MAXIMUM_ENTRIES + MAXIMUM_GROUPS {
+                    return Err(RouteTableError::TooManyEdges);
+                }
+            } else {
+                if group_members.len() > MAXIMUM_EDGES - edge_count {
+                    return Err(RouteTableError::TooManyEdges);
+                }
+                edge_count += group_members.len();
             }
-            edge_count += group_members.len();
             kinds[route] = Some(group.kind);
             let edges = &mut members[route];
             edges.reserve(group_members.len());
@@ -264,6 +315,11 @@ impl RouteTable {
             route = choices[self.selected[index].load(Ordering::Relaxed) as usize];
         }
         REJECT_ROUTE
+    }
+
+    /// Policy of a group, or `None` for a leaf/out-of-range identity.
+    pub fn group_kind(&self, group: RouteId) -> Option<GroupKind> {
+        self.kinds.get(group as usize).copied().flatten()
     }
 
     /// Number of direct member edges of a group, `None` for leaves.
@@ -526,6 +582,68 @@ mod tests {
     }
 
     #[test]
+    fn implicit_global_preserves_full_user_capacity_and_go_member_order() {
+        let groups: Vec<_> = (0..MAXIMUM_GROUPS)
+            .map(|index| select(&format!("g{index}"), &["p1"]))
+            .collect();
+        let routes =
+            RouteTable::new_with_global(groups, vec!["p1".into()], RouteNameLayout::AdapterNames)
+                .unwrap();
+        let global = routes.lookup("GLOBAL").unwrap();
+        assert_eq!(routes.group_kind(global), Some(GroupKind::Select));
+        assert_eq!(
+            routes.group_member_count(global),
+            Some(2 + 1 + MAXIMUM_GROUPS)
+        );
+        assert_eq!(routes.group_member_at(global, 0), routes.lookup("DIRECT"));
+        assert_eq!(routes.group_member_at(global, 1), routes.lookup("REJECT"));
+        assert_eq!(routes.group_member_at(global, 2), routes.lookup("p1"));
+        assert_eq!(routes.group_member_at(global, 3), routes.lookup("g0"));
+        let full = select("full", &vec!["p1"; MAXIMUM_EDGES]);
+        assert!(RouteTable::new_with_global(
+            vec![full],
+            vec!["p1".into()],
+            RouteNameLayout::AdapterNames
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn custom_global_is_preserved_and_implicit_global_does_not_truncate_deep_chains() {
+        let custom = RouteTable::new_with_global(
+            vec![select("GLOBAL", &["REJECT-DROP"])],
+            vec![],
+            RouteNameLayout::AdapterNames,
+        )
+        .unwrap();
+        assert_eq!(custom.selected("GLOBAL"), Some("REJECT-DROP"));
+        let mut groups = Vec::new();
+        for index in 0..MAXIMUM_GROUPS {
+            groups.push(select(
+                &format!("g{index}"),
+                &[if index + 1 == MAXIMUM_GROUPS {
+                    "p1".into()
+                } else {
+                    format!("g{}", index + 1)
+                }]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ));
+        }
+        let routes =
+            RouteTable::new_with_global(groups, vec!["p1".into()], RouteNameLayout::AdapterNames)
+                .unwrap();
+        assert!(routes.select("GLOBAL", "g0"));
+        assert_eq!(
+            routes.resolve_data_path(routes.lookup("GLOBAL").unwrap(), None),
+            routes.lookup("p1")
+        );
+        assert_eq!(routes.group_kind(routes.lookup("p1").unwrap()), None);
+        assert_eq!(routes.group_kind(u16::MAX), None);
+    }
+
+    #[test]
     fn capacity_limits_are_enforced() {
         let too_many_groups: Vec<GroupSpec> = (0..=MAXIMUM_GROUPS)
             .map(|index| select(&format!("g{index}"), &["p1"]))
@@ -725,8 +843,8 @@ mod tests {
 
     #[test]
     fn resolve_data_path_walks_the_deepest_legal_chain() {
-        // 256 select groups chain into one adapter: 256 descents plus the
-        // leaf check fit the 257-frame bound.
+        // A full configured group chain plus its leaf fits the bounded walk;
+        // the extra slot also permits an implicit GLOBAL before that chain.
         let mut groups: Vec<GroupSpec> = Vec::new();
         for index in 0..MAXIMUM_GROUPS {
             let member = if index + 1 == MAXIMUM_GROUPS {

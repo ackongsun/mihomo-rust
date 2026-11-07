@@ -11,11 +11,13 @@
 //! DNS models the bounded normal/fake-IP service subset; advanced transports,
 //! policies and providers remain outside this subset.
 
+mod controller;
 mod dns;
 pub mod error;
 pub mod model;
 pub mod parse;
 
+pub use controller::{Controller, ControllerCors, Secret};
 pub use dns::{DnsTransport, DnsUpstream, FakeIpFilterMode, Profile};
 pub use error::ConfigError;
 pub use model::{Config, Dns, EnhancedMode, General, ProxyGroup, ProxyNode};
@@ -23,3 +25,6 @@ pub use parse::{load_config_file, parse_config_str};
 
 #[cfg(test)]
 mod dns_tests;
+
+#[cfg(test)]
+mod controller_tests;

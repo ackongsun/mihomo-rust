@@ -307,21 +307,25 @@ fn harmless_option(key: &str, value: &Value) -> bool {
         }
         "listen-routing-mark" => value.as_i64() == Some(0),
         "fake-ip-range6" => value.as_str() == Some(""),
+        // Nonempty fallback is rejected above; Go never constructs filters
+        // when fallback is absent. Retain mapping metadata without using it.
         "fallback-filter" => value.as_mapping().is_some_and(|options| {
             options.iter().all(|(key, value)| match key.as_str() {
-                Some("geoip") => value.as_bool() == Some(true),
-                Some("geoip-code") => value.as_str() == Some("CN"),
-                Some("ipcidr" | "domain" | "geosite") => {
-                    value.as_sequence().is_some_and(Vec::is_empty)
-                }
-                _ => false,
+                Some("geoip") => value.is_bool(),
+                Some("geoip-code") => value.is_string(),
+                Some("ipcidr" | "domain" | "geosite") => value
+                    .as_sequence()
+                    .is_some_and(|values| values.iter().all(Value::is_string)),
+                // Go's struct decoder ignores unrecognized mapping fields.
+                Some(_) => true,
+                None => false,
             })
         }),
         _ => false,
     }
 }
 
-#[derive(Clone, PartialEq, Default, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Profile {
     pub store_fake_ip: bool,
@@ -332,12 +336,22 @@ pub struct Profile {
 
 impl Profile {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.store_selected || !self.extra.is_empty() {
+        if !self.extra.is_empty() {
             return Err(ConfigError::Unsupported(
                 "profile options are unsupported in this batch".into(),
             ));
         }
         Ok(())
+    }
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            store_fake_ip: false,
+            store_selected: true,
+            extra: BTreeMap::new(),
+        }
     }
 }
 

@@ -1,0 +1,34 @@
+[package]
+name = "mihomo-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mihomo-core.workspace = true
+mihomo-config.workspace = true
+mihomo-common.workspace = true
+mihomo-rules.workspace = true
+mihomo-transport.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+tower.workspace = true
+time.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+form_urlencoded.workspace = true
+url.workspace = true
+futures-util.workspace = true
+httparse.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true

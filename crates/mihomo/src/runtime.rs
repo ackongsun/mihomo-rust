@@ -46,6 +46,8 @@ pub struct ProxyServer {
     dns: Option<mihomo_dns::DnsServer>,
     tproxy_udp: Vec<crate::transparent_udp::TransparentUdpServer>,
     tproxy_local_ips: Arc<[IpAddr]>,
+    controller: Option<mihomo_api::ApiServer>,
+    selected_persistence: bool,
 }
 
 impl ProxyServer {
@@ -85,6 +87,8 @@ impl ProxyServer {
         snapshot
             .initialize_resolver()
             .context("initializing the system address resolver")?;
+        let selected_persistence =
+            config.controller.address.is_some() && config.profile.store_selected;
         let ip: IpAddr = if !config.general.allow_lan {
             Ipv4Addr::LOCALHOST.into()
         } else if config.general.bind_address == "*" {
@@ -164,6 +168,20 @@ impl ProxyServer {
         } else {
             None
         };
+        let controller = match config.controller.address {
+            Some(address) => Some(
+                mihomo_api::ApiServer::bind(address, snapshot.clone(), config)
+                    .context("binding the required controller listener")?,
+            ),
+            None => None,
+        };
+        // No task is serving yet. Publish restored choices only after every
+        // listener has bound, so a busy controller cannot overwrite a cache.
+        if selected_persistence {
+            snapshot
+                .initialize_selected(directory)
+                .context("initializing selected-group persistence")?;
+        }
         Ok(Self {
             listeners,
             snapshot,
@@ -171,6 +189,8 @@ impl ProxyServer {
             dns,
             tproxy_udp,
             tproxy_local_ips,
+            controller,
+            selected_persistence,
         })
     }
 
@@ -196,6 +216,13 @@ impl ProxyServer {
             .transpose()
     }
 
+    pub fn controller_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.controller
+            .as_ref()
+            .map(mihomo_api::ApiServer::local_addr)
+            .transpose()
+    }
+
     /// Number of configured proxy nodes isolated from the usable data path.
     pub fn unsupported_proxies(&self) -> &[mihomo_core::UnsupportedProxy] {
         self.snapshot.unsupported_proxies()
@@ -208,6 +235,18 @@ impl ProxyServer {
         let budget = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let udp_budget = Arc::new(Semaphore::new(MAX_UDP_ASSOCIATIONS));
         let (stop, stopped) = watch::channel(false);
+        if let Some(controller) = self.controller {
+            let mut stopped = stopped.clone();
+            listeners.spawn(controller.serve(async move {
+                let _ = stopped.changed().await;
+            }));
+        }
+        if self.selected_persistence {
+            listeners.spawn(crate::selected_persistence::serve(
+                self.snapshot.clone(),
+                stopped.clone(),
+            ));
+        }
         if let Some(dns) = self.dns {
             let mut stopped = stopped.clone();
             listeners.spawn(dns.serve(async move {
@@ -281,6 +320,12 @@ impl ProxyServer {
         }
         if let Some(runtime) = self.snapshot.dns_runtime()? {
             let saved = runtime.flush_final().await;
+            if result.is_ok() {
+                result = saved;
+            }
+        }
+        if self.selected_persistence {
+            let saved = crate::selected_persistence::flush(self.snapshot.clone()).await;
             if result.is_ok() {
                 result = saved;
             }
