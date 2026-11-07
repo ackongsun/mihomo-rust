@@ -16,10 +16,11 @@
 | config | 非内建代理节点结构校验（name/type/server/port） | ✅ 定向验证通过 | builtin direct/reject 免 server/port |
 | app 入口 | `-d/-t` 参数、配置加载校验、tracing 初始化、SIGINT/SIGTERM 干净关闭 | 🟡 定向验证通过 | `-t` 手测三例（合法/redir-host/缺 server）；数据面未接线 |
 | 控制面 | REST/WebSocket 兼容 API | ⬜ 未实现 | 规划 `axum`/`hyper` |
-| inbound | mixed/HTTP/SOCKS/redir/TPROXY/TUN | ⬜ 未实现 | |
+| inbound | SOCKS5 服务端握手状态机：方法协商（no-auth / username-password，服务端有凭据或客户端仅提供 user-pass 时选认证）、RFC1929 认证（复用 `mihomo-auth`）、CONNECT/UDP ASSOCIATE 请求解析（复用 `mihomo-protocol`）；值语义增量、截断返回 `NeedMore`、终态返回 `Reject`、域名去尾点归一化 | ✅ 定向验证通过 | 28 项单测；非 UTF-8 凭据相对 cpp 收紧为拒绝（已在代码注明）；尚未接入 listener/dialer |
+| inbound | mixed 协议检测、HTTP CONNECT/forward、SOCKS4、redir/TPROXY/TUN 入口 | ⬜ 未实现 | |
 | auth | inbound 用户名/口令 + HTTP Basic 认证（`subtle` 常数时间比较、匿名放行、未知用户假比较、非 UTF-8 拒绝） | ✅ 定向验证通过 | 21 项单测；尚未接入 listener |
 | outbound | DIRECT/REJECT 及全部代理协议 | ⬜ 未实现 | |
-| protocol | SOCKS5 wire 编解码：地址/请求/UDP 数据报解析（三态 `Parse`）、应答/UDP 头固定 262B 无分配编码；对齐 cpp 的 VER/RSV/CMD/ATYP、CONNECT 禁 port 0、UDP 非零 RSV/FRAG 拒绝、域名 `:[]%`/NUL 拒绝 | ✅ 定向验证通过 | 37 项单测；方法协商 + RFC1929 认证随 inbound 批次；SS/VMess/VLESS/Trojan 待接入 |
+| protocol | SOCKS5 wire 编解码：地址/请求/UDP 数据报解析（三态 `Parse`）、应答/UDP 头固定 262B 无分配编码；对齐 cpp 的 VER/RSV/CMD/ATYP、CONNECT 禁 port 0、UDP 非零 RSV/FRAG 拒绝、域名 `:[]%`/NUL 拒绝 | ✅ 定向验证通过 | 37 项单测；方法协商 + RFC1929 认证已在 `mihomo-inbound` 批次落地；SS/VMess/VLESS/Trojan 待接入 |
 | rules | 文本规则解析（MATCH/DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/IP-CIDR/IP-CIDR6/SRC-IP-CIDR，含 `no-resolve`）+ 首匹配 matcher | ✅ 定向验证通过 | 29 项单测；GEOIP/GEOSITE/PROCESS/正则/sub-rules 待接入 |
 | routing | 组解析、能力过滤、选路 | ⬜ 未实现 | |
 | core | `RuntimeSnapshot`：规则编译、内建+代理名称空间去重、折入 sniff 域名的首匹配路由决策 | ✅ 定向验证通过 | 13 项单测；连接跟踪/原子重载/出站注册表待接入 |
@@ -36,6 +37,7 @@
 - **第二批并行迁移定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：新增 `mihomo-rules`（29）、`mihomo-sniff`（32）、`mihomo-auth`（21）三个 crate，一次集中门禁 `./build.sh check`（`cargo fmt --all --check` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace`）全绿，workspace 合计 106 项单测通过。新增依赖 `ipnet`、`base64`、`subtle`（均为稳定生态）；sniff 的 TLS/HTTP 解析为手写、零外部依赖、全边界检查。
 - **第三批运行时快照定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：新增 `mihomo-core`（13 项单测），把 `config`→`rules` 编译为不可变 `RuntimeSnapshot`，冻结内建（DIRECT/REJECT）+ 代理出站名称空间并去重，路由决策折入可选 sniff 域名（对齐 Go：sniff 成功时覆盖用于匹配的 host）。一次集中门禁 `./build.sh check` 全绿，workspace 合计 119 项单测通过；本批无新增外部依赖。
 - **第四批协议编解码定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：新增 `mihomo-protocol`（37 项单测），实现 SOCKS5 wire 编解码（地址/请求/UDP 数据报解析 + 应答/UDP 头编码），三态 `Parse`、固定 262 字节无分配编码，语义对齐 cpp `//src/protocol/socks5`（CONNECT 禁 port 0、UDP 非零 RSV/FRAG 拒绝、域名 `:[]%`/NUL 拒绝；非 UTF-8 域名相对 cpp 收紧为错误，已在代码注明）。一次集中门禁 `./build.sh check` 全绿，workspace 合计 156 项单测通过；本批无新增外部依赖。
+- **第五批 inbound 握手定向验证（2026-11-07，主机 `aarch64-apple-darwin`）**：新增 `mihomo-inbound`（28 项单测），实现 SOCKS5 服务端握手状态机（方法协商 + RFC1929 认证 + CONNECT/UDP ASSOCIATE 请求解析），语义对齐 cpp `//src/transport/inbound_handshake` 的 SOCKS5 分支：方法选择规则（服务端有凭据或客户端仅提供 user-pass 时选 0x02，否则 0x00）、greeting 失败回 `[05 ff]` 关闭、认证失败回 `[01 01]` 关闭、请求非法走 `Reject`（由调用方用 `mihomo-protocol` 编 general failure 应答）、域名去尾点归一化、UDP ASSOCIATE 在地址转换前返回。认证与请求解析复用已落地的 `mihomo-auth`/`mihomo-protocol`，非 UTF-8 凭据相对 cpp 收紧为拒绝（已在代码注明）。一次集中门禁 `./build.sh check` 全绿，workspace 合计 184 项单测通过；本批无新增外部依赖。
 - 尚未执行：全量 Release 交叉构建、sanitizer（unsafe/FFI 目前无）、任何 Go/Rust 差分或互通、OpenWrt 设备验收。
 
 ## 已知约束与后续

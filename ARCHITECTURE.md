@@ -54,8 +54,9 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `config` | YAML schema、默认值、语义校验、快照构建 | `mihomo-config` | 🟡 子集已实现+测试 |
 | `app` | 进程入口、启动/关闭编排 | `mihomo`（bin） | 🟡 入口垂直已实现 |
 | `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | ⬜ 规划 |
+| `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 服务端握手已实现+测试（方法协商 no-auth/username-password、RFC1929 认证复用 `mihomo-auth`、CONNECT/UDP ASSOCIATE 请求解析复用 `mihomo-protocol`，值语义增量状态机）；mixed 检测、HTTP、SOCKS4 待接入 |
 | `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | ⬜ 规划 |
-| `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码）；方法协商+RFC1929 认证随 inbound 批次，其余协议待接入 |
+| `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码）；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，其余协议（SS/VMess/VLESS/Trojan）待接入 |
 | `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` | 🟡 文本规则解析+首匹配 matcher 已实现+测试（GEOIP/GEOSITE/PROCESS/正则/sub-rules 待接入） |
 | `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | ⬜ 规划 |
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` | ⬜ 规划 |
@@ -72,7 +73,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 
 迁移顺序（对齐 cpp）：
 
-1. 配置模型、`FlowMetadata`、运行时快照与差分测试框架。**（进行中：common + config 子集已落地；rules 文本解析/matcher、sniff TLS+HTTP、auth 认证切片已并行落地）**
+1. 配置模型、`FlowMetadata`、运行时快照与差分测试框架。**（进行中：common + config 子集、rules 文本解析/matcher、sniff TLS+HTTP、auth 认证、core 运行时快照、protocol SOCKS5 编解码、inbound SOCKS5 服务端握手切片已落地）**
 2. OpenWrt 必需入口：mixed、redir、TPROXY、TUN，补齐 TCP/UDP 和认证。
 3. 常用出站：SOCKS5、HTTP、Shadowsocks、VMess、VLESS、Trojan，并建立协议互操作测试。
 4. provider 动态成员、自动组选择持久化、DNS/fake-ip、完整规则与 rule/provider。

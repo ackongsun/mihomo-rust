@@ -175,6 +175,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mihomo-inbound"
+version = "0.1.0"
+dependencies = [
+ "mihomo-auth",
+ "mihomo-common",
+ "mihomo-protocol",
+]
+
+[[package]]
 name = "mihomo-protocol"
 version = "0.1.0"
 dependencies = [
