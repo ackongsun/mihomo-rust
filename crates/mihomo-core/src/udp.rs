@@ -1,22 +1,57 @@
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use mihomo_common::{Destination, FlowMetadata, Network};
-use mihomo_outbound::{DIRECT_ROUTE, FIRST_ADAPTER_ROUTE, REJECT_DROP_ROUTE, REJECT_ROUTE};
+use mihomo_outbound::{
+    socks5_udp_associate, Kind, RouteId, DIRECT_ROUTE, FIRST_ADAPTER_ROUTE, REJECT_DROP_ROUTE,
+    REJECT_ROUTE,
+};
+use mihomo_transport::connect_destination;
+use tokio::net::{TcpStream, UdpSocket};
 
 use crate::{builtin_host_ip, RuntimeSnapshot, TcpAdapter};
 
+/// A datagram's selected leaf and resolved destination. Proxy sessions remain
+/// owned by the caller, so selecting a different leaf does not reuse stale
+/// credentials or relay addresses from an earlier group selection.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum UdpRoute {
+    Drop,
+    Direct(SocketAddr),
+    Socks5 { route: RouteId, target: SocketAddr },
+}
+
+/// One initialized SOCKS5 UDP relay and its TCP lifetime owner. Dropping this
+/// value closes both sockets; no background task is created by initialization.
+#[derive(Debug)]
+pub struct UdpProxy {
+    pub control: TcpStream,
+    pub socket: UdpSocket,
+}
+
 impl RuntimeSnapshot {
-    /// Resolve one UDP datagram through the current rules and select groups.
-    /// `Some` permits DIRECT delivery; `None` silently discards REJECT and
-    /// REJECT-DROP. Unsupported proxy targets return an error and never fall
-    /// through to DIRECT. The caller owns sockets, payloads and cancellation.
+    /// Resolve a datagram for a DIRECT-only caller. SOCKS5 plans return a fixed
+    /// unsupported error rather than exposing the target through DIRECT.
+    pub async fn udp_destination(&self, flow: &FlowMetadata) -> io::Result<Option<SocketAddr>> {
+        match self.udp_route(flow).await? {
+            UdpRoute::Drop => Ok(None),
+            UdpRoute::Direct(target) => Ok(Some(target)),
+            UdpRoute::Socks5 { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DIRECT UDP routing cannot handle a SOCKS5 proxy",
+            )),
+        }
+    }
+
+    /// Plan one UDP datagram through the current rules and select groups.
+    /// Unsupported targets return an error and never fall through to DIRECT.
+    /// The caller owns sockets, payloads and cancellation.
     ///
     /// Destination-IP rules resolve only when reached. Their first result or
     /// failure is retained for this datagram, including final DIRECT delivery;
     /// the next datagram may try DNS again. An earlier DNS failure does not
     /// prevent a later domain/source/MATCH rule from rejecting the datagram.
-    pub async fn udp_destination(&self, flow: &FlowMetadata) -> io::Result<Option<SocketAddr>> {
+    pub async fn udp_route(&self, flow: &FlowMetadata) -> io::Result<UdpRoute> {
         if flow.network != Network::Udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -58,16 +93,21 @@ impl RuntimeSnapshot {
             }
         }
 
-        match route {
-            REJECT_ROUTE | REJECT_DROP_ROUTE => return Ok(None),
-            DIRECT_ROUTE => {}
+        let socks5 = match route {
+            REJECT_ROUTE | REJECT_DROP_ROUTE => return Ok(UdpRoute::Drop),
+            DIRECT_ROUTE => false,
             _ => {
                 let adapter = self.adapters.get(usize::from(route - FIRST_ADAPTER_ROUTE));
                 match adapter {
-                    Some(TcpAdapter::Direct) => {}
-                    Some(TcpAdapter::Reject) => return Ok(None),
+                    Some(TcpAdapter::Direct) => false,
+                    Some(TcpAdapter::Reject) => return Ok(UdpRoute::Drop),
                     Some(TcpAdapter::Unsupported(reason)) => {
                         return Err(io::Error::new(io::ErrorKind::Unsupported, *reason));
+                    }
+                    Some(TcpAdapter::Socks5(_))
+                        if self.registry.decide(route, Network::Udp).kind == Kind::Adapter =>
+                    {
+                        true
                     }
                     Some(TcpAdapter::Socks5(_) | TcpAdapter::Http(_)) | None => {
                         return Err(io::Error::new(
@@ -77,7 +117,7 @@ impl RuntimeSnapshot {
                     }
                 }
             }
-        }
+        };
 
         let ip = match resolution {
             Some(result) => result?,
@@ -86,7 +126,65 @@ impl RuntimeSnapshot {
                 Destination::Ip(ip) => *ip,
             },
         };
-        Ok(Some(SocketAddr::new(ip, flow.destination_port)))
+        let target = SocketAddr::new(ip, flow.destination_port);
+        if socks5 {
+            Ok(UdpRoute::Socks5 { route, target })
+        } else {
+            Ok(UdpRoute::Direct(target))
+        }
+    }
+
+    /// Initialize an explicitly UDP-enabled plain SOCKS5 leaf. The caller owns
+    /// the setup deadline and cancellation. The returned UDP socket is bound
+    /// to the relay's address family and connected to BND, filtering replies
+    /// from other endpoints. BND domains use the shared bounded resolver.
+    pub async fn connect_udp_proxy(&self, route: RouteId) -> io::Result<UdpProxy> {
+        let settings = route
+            .checked_sub(FIRST_ADAPTER_ROUTE)
+            .and_then(|index| self.adapters.get(usize::from(index)))
+            .and_then(|adapter| match adapter {
+                TcpAdapter::Socks5(settings)
+                    if self.registry.decide(route, Network::Udp).kind == Kind::Adapter =>
+                {
+                    Some(settings)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "route does not provide a SOCKS5 UDP transport",
+                )
+            })?;
+        let stream = connect_destination(self.resolver()?, &settings.server, settings.port).await?;
+        let credentials = settings
+            .username
+            .as_deref()
+            .zip(settings.password.as_deref())
+            .map(|(username, password)| (username.as_bytes(), password.as_bytes()));
+        let handshake = socks5_udp_associate(stream, credentials).await?;
+        if handshake.port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SOCKS5 UDP bound port is zero",
+            ));
+        }
+        let ip = match handshake.bound {
+            Destination::Ip(ip) if ip.is_unspecified() => handshake.control.peer_addr()?.ip(),
+            Destination::Ip(ip) => ip,
+            Destination::Domain(host) => lookup_first(self.resolver()?, &host).await?,
+        };
+        let bind_ip = if ip.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        };
+        let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+        socket.connect(SocketAddr::new(ip, handshake.port)).await?;
+        Ok(UdpProxy {
+            control: handshake.control,
+            socket,
+        })
     }
 }
 

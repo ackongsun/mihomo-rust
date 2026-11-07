@@ -155,7 +155,9 @@ async fn udp_proxy_or_isolated_target_never_falls_through_to_direct() {
         "{name: proxy, type: socks5, server: proxy.invalid, port: 1080}",
         "{name: proxy, type: ss, server: proxy.invalid, port: 8388}",
         "{name: proxy, type: http, server: proxy.invalid, port: 8080, tls: true}",
-        "{name: proxy, type: socks5, server: proxy.invalid, port: 1080, udp: true}",
+        "{name: proxy, type: http, server: proxy.invalid, port: 8080, udp: true}",
+        "{name: proxy, type: socks5, server: proxy.invalid, port: 1080, udp: true, tls: true}",
+        "{name: proxy, type: socks5, server: proxy.invalid, port: 1080, udp: true, dialer-proxy: secret}",
         "{name: proxy, type: direct, password: secret}",
         "{name: proxy, type: reject, udp: true}",
     ] {
@@ -175,6 +177,65 @@ async fn udp_proxy_or_isolated_target_never_falls_through_to_direct() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn udp_enabled_socks5_has_tcp_and_udp_capabilities_and_a_direct_only_facade() {
+    let state = snapshot("proxies: [{name: proxy, type: socks5, server: proxy.invalid, port: 1080, udp: true}]\nrules: ['MATCH,proxy', 'MATCH,DIRECT']");
+    let route = state.registry.resolve_name("proxy").unwrap();
+    assert!(state.unsupported_proxies().is_empty());
+    let descriptor = state.registry.describe(route);
+    assert!(descriptor.tcp && descriptor.udp);
+    assert_eq!(
+        state.registry.decide(route, Network::Udp).kind,
+        Kind::Adapter
+    );
+    let flow = literal(Ipv4Addr::LOCALHOST.into());
+    assert_eq!(
+        state.udp_route(&flow).await.unwrap(),
+        UdpRoute::Socks5 {
+            route,
+            target: SocketAddr::from((Ipv4Addr::LOCALHOST, 5353))
+        }
+    );
+    assert_eq!(
+        state.udp_destination(&flow).await.unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    let mut tcp = flow.clone();
+    tcp.network = Network::Tcp;
+    assert_eq!(state.tcp_route(&tcp).await.unwrap(), route);
+    assert!(state.resolver.get().is_none());
+}
+
+#[tokio::test]
+async fn udp_socks5_select_plan_is_rebuilt_for_each_datagram() {
+    let state = snapshot("proxies: [{name: proxy, type: socks5, server: proxy.invalid, port: 1080, udp: true}, {name: disabled, type: socks5, server: proxy.invalid, port: 1080, udp: false}]\nproxy-groups: [{name: choice, type: select, proxies: [proxy, DIRECT, REJECT, disabled]}]\nrules: ['MATCH,choice', 'MATCH,DIRECT']");
+    let route = state.registry.resolve_name("proxy").unwrap();
+    let flow = literal(Ipv6Addr::LOCALHOST.into());
+    let target = SocketAddr::from((Ipv6Addr::LOCALHOST, 5353));
+    assert_eq!(
+        state.udp_route(&flow).await.unwrap(),
+        UdpRoute::Socks5 { route, target }
+    );
+    assert!(state.select_group("choice", "DIRECT"));
+    assert_eq!(
+        state.udp_route(&flow).await.unwrap(),
+        UdpRoute::Direct(target)
+    );
+    assert!(state.select_group("choice", "REJECT"));
+    assert_eq!(state.udp_route(&flow).await.unwrap(), UdpRoute::Drop);
+    assert!(state.select_group("choice", "disabled"));
+    assert_eq!(
+        state.udp_route(&flow).await.unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert!(state.select_group("choice", "proxy"));
+    assert_eq!(
+        state.udp_route(&flow).await.unwrap(),
+        UdpRoute::Socks5 { route, target }
+    );
+    assert!(state.resolver.get().is_none());
 }
 
 #[tokio::test]
@@ -324,6 +385,22 @@ async fn udp_final_direct_resolves_only_after_matching() {
         state.shutdown_resolver().await;
     }).await.expect("DIRECT must resolve its domain once");
 }
+
+#[tokio::test]
+async fn udp_socks5_plan_reuses_ip_rule_lookup_and_keeps_a_stable_leaf() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let dns = LocalDns::start(DnsReply::Address(Ipv4Addr::LOCALHOST)).await;
+        let state = snapshot("proxies: [{name: proxy, type: socks5, server: proxy.integration.test, port: 1080, udp: true}]\nrules: ['IP-CIDR,127.0.0.0/8,proxy', 'MATCH,DIRECT']");
+        dns.install(&state);
+        let route = state.registry.resolve_name("proxy").unwrap();
+        assert_eq!(state.udp_route(&domain("origin.integration.test.")).await.unwrap(), UdpRoute::Socks5 {route, target: SocketAddr::from((Ipv4Addr::LOCALHOST, 5353))});
+        assert_eq!(*dns.queries.lock().unwrap(), ["origin.integration.test."]);
+        state.shutdown_resolver().await;
+    }).await.expect("UDP planning must not resolve the proxy endpoint or repeat destination DNS");
+}
+
+#[path = "udp_proxy_tests.rs"]
+mod proxy_tests;
 
 #[tokio::test]
 async fn udp_dns_failure_is_memoized_within_datagram_and_retryable_next_time() {

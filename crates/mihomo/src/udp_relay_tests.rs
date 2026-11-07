@@ -612,3 +612,6 @@ async fn malformed_rejected_and_unknown_remote_packets_do_not_extend_idle() {
         association.snapshot.shutdown_resolver().await;
     }
 }
+
+#[path = "udp_proxy_tests.rs"]
+mod proxy_tests;

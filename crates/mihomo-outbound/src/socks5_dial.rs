@@ -2,8 +2,8 @@
 //!
 //! Functional port of mihomo-cpp `//src/outbound/socks5_outbound.cc`'s opening
 //! phase: offer no-auth or RFC 1929 username/password (never both), negotiate,
-//! authenticate when the server demands it, send CONNECT, and verify the
-//! reply. Instead of cpp's nonblocking pump state machine this uses plain
+//! authenticate when the server demands it, send CONNECT or UDP ASSOCIATE,
+//! and verify the reply. Instead of cpp's nonblocking pump state machine this uses plain
 //! sequential async I/O with exact-sized reads, so tunnel payload is never
 //! pre-read and the established stream needs no replay prefix.
 //!
@@ -19,8 +19,9 @@ use std::io;
 
 use mihomo_common::Destination;
 use mihomo_protocol::{
-    encode_auth_request, encode_greeting, encode_socks5_connect_request, parse_connect_reply,
-    ConnectReply, Parse, ReplyCode, MAX_SOCKS5_HEADER, SOCKS5_NO_AUTH, SOCKS5_PASSWORD,
+    encode_auth_request, encode_greeting, encode_socks5_connect_request,
+    encode_socks5_udp_associate_request, parse_connect_reply, ConnectReply, Parse, ReplyCode,
+    Socks5Header, MAX_SOCKS5_HEADER, SOCKS5_NO_AUTH, SOCKS5_PASSWORD,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -52,7 +53,7 @@ fn denial_error(code: ReplyCode) -> io::Error {
         ReplyCode::CommandNotSupported => io::ErrorKind::Unsupported,
         ReplyCode::AddressTypeNotSupported => io::ErrorKind::AddrNotAvailable,
     };
-    io::Error::new(kind, format!("SOCKS5 CONNECT denied: {code:?}"))
+    io::Error::new(kind, format!("SOCKS5 request denied: {code:?}"))
 }
 
 /// Run the SOCKS5 handshake on `stream` and return the established tunnel.
@@ -67,7 +68,63 @@ pub async fn socks5_connect(
     port: u16,
     credentials: Option<(&[u8], &[u8])>,
 ) -> io::Result<TunnelStream> {
+    negotiate(&mut stream, credentials).await?;
+    let request = encode_socks5_connect_request(destination, port).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SOCKS5 destination cannot be encoded",
+        )
+    })?;
+    request_reply(&mut stream, &request).await?;
+    Ok(TunnelStream::new(stream, Vec::new()))
+}
+
+/// An authenticated UDP association's control socket and advertised relay.
+/// The owning layer resolves domain BND addresses, interprets unspecified IPs,
+/// and closes its UDP channel when `control` reaches EOF or is dropped.
+#[derive(Debug)]
+pub struct Socks5UdpHandshake {
+    pub control: TcpStream,
+    pub bound: Destination,
+    pub port: u16,
+}
+
+/// Negotiate UDP ASSOCIATE without performing DNS or allocating a UDP socket.
+/// BND port zero is rejected; domain and unspecified BND addresses are returned
+/// unchanged for the owning layer. Reads consume exactly the reply, preserving
+/// subsequent control bytes. A caller owns setup deadlines and cancellation.
+/// Credential limits and method fallback match [`socks5_connect`].
+pub async fn socks5_udp_associate(
+    mut stream: TcpStream,
+    credentials: Option<(&[u8], &[u8])>,
+) -> io::Result<Socks5UdpHandshake> {
+    negotiate(&mut stream, credentials).await?;
+    let (bound, port) = request_reply(&mut stream, &encode_socks5_udp_associate_request()).await?;
+    if port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SOCKS5 UDP relay port is zero",
+        ));
+    }
+    Ok(Socks5UdpHandshake {
+        control: stream,
+        bound,
+        port,
+    })
+}
+
+async fn negotiate(stream: &mut TcpStream, credentials: Option<(&[u8], &[u8])>) -> io::Result<()> {
     let credentials = credentials.filter(|(username, _)| !username.is_empty());
+    let auth_request = credentials
+        .map(|(username, password)| {
+            encode_auth_request(username, password).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SOCKS5 credential field exceeds 255 bytes",
+                )
+            })
+        })
+        .transpose()?;
 
     stream
         .write_all(&encode_greeting(credentials.is_some()))
@@ -84,16 +141,10 @@ pub async fn socks5_connect(
     match reply[1] {
         SOCKS5_NO_AUTH => {}
         SOCKS5_PASSWORD => {
-            let Some((username, password)) = credentials else {
+            let Some(request) = auth_request else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "SOCKS5 server demanded credentials but none were configured",
-                ));
-            };
-            let Some(request) = encode_auth_request(username, password) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SOCKS5 credential field exceeds 255 bytes",
                 ));
             };
             stream.write_all(&request).await?;
@@ -124,14 +175,14 @@ pub async fn socks5_connect(
             ));
         }
     }
+    Ok(())
+}
 
-    let Some(connect_request) = encode_socks5_connect_request(destination, port) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "SOCKS5 destination cannot be encoded",
-        ));
-    };
-    stream.write_all(connect_request.as_bytes()).await?;
+async fn request_reply(
+    stream: &mut TcpStream,
+    request: &Socks5Header,
+) -> io::Result<(Destination, u16)> {
+    stream.write_all(request.as_bytes()).await?;
 
     // cpp judges the reply only once four bytes (VER REP RSV ATYP) are in.
     let mut head = [0u8; 4];
@@ -139,7 +190,7 @@ pub async fn socks5_connect(
     if head[0] != 0x05 || head[2] != 0x00 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "SOCKS5 CONNECT reply has a wrong version or reserved field",
+            "SOCKS5 reply has a wrong version or reserved field",
         ));
     }
     if head[1] != 0x00 {
@@ -147,7 +198,7 @@ pub async fn socks5_connect(
             Some(code) => denial_error(code),
             None => io::Error::new(
                 io::ErrorKind::InvalidData,
-                "SOCKS5 CONNECT reply has an unknown REP code",
+                "SOCKS5 reply has an unknown REP code",
             ),
         });
     }
@@ -172,7 +223,7 @@ pub async fn socks5_connect(
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "SOCKS5 CONNECT reply has an unknown address type",
+                "SOCKS5 reply has an unknown address type",
             ));
         }
     };
@@ -182,16 +233,14 @@ pub async fn socks5_connect(
         .await
         .map_err(eof_as_reset)?;
     match parse_connect_reply(&reply[..total]) {
-        Parse::Ready((ConnectReply::Granted { .. }, consumed)) if consumed == total => {}
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "SOCKS5 CONNECT reply has a malformed bound address",
-            ));
+        Parse::Ready((ConnectReply::Granted { bound, port }, consumed)) if consumed == total => {
+            Ok((bound, port))
         }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SOCKS5 reply has a malformed bound address",
+        )),
     }
-
-    Ok(TunnelStream::new(stream, Vec::new()))
 }
 
 #[cfg(test)]
@@ -542,19 +591,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_credentials_fail_before_the_auth_request() {
+    async fn oversized_credentials_fail_before_any_handshake_bytes() {
         let long_username = vec![b'u'; 256];
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server_addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut greeting = [0u8; 3];
-            socket.read_exact(&mut greeting).await.unwrap();
-            assert_eq!(greeting, [0x05, 0x01, 0x02]);
-            socket.write_all(&[0x05, 0x02]).await.unwrap();
-            // The client must fail locally and close without an auth request.
-            let mut head = [0u8; 2];
-            assert!(socket.read_exact(&mut head).await.is_err());
+            // The documented credential bound is checked before greeting I/O.
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
         });
         let stream = TcpStream::connect(server_addr).await.unwrap();
         let error = socks5_connect(
@@ -641,3 +685,7 @@ mod tests {
         assert!(error.to_string().contains("ConnectionRefused"));
     }
 }
+
+#[cfg(test)]
+#[path = "socks5_udp_tests.rs"]
+mod udp_tests;

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mihomo_common::{Destination, FlowMetadata, Network};
-use mihomo_core::RuntimeSnapshot;
+use mihomo_core::{RuntimeSnapshot, UdpProxy, UdpRoute};
 use mihomo_protocol::{
     encode_socks5_reply, encode_socks5_udp_header, parse_socks5_udp_datagram,
     socks_address_to_destination,
@@ -22,6 +22,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAXIMUM_PEERS: usize = 64;
 const DATAGRAM_CAPACITY: usize = 65536;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+const PROXY_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PROXY_SESSIONS: usize = 4;
 
 pub(crate) async fn associate(
     mut control: TcpStream,
@@ -52,6 +54,7 @@ pub(crate) async fn associate(
         ipv4: None,
         ipv6: None,
         peers: PeerHistory::new(),
+        proxies: std::array::from_fn(|_| None),
     };
     tokio::select! {
         result = relay.run() => result,
@@ -139,6 +142,39 @@ async fn receive(upstream: &mut Option<Upstream>) -> io::Result<(usize, SocketAd
     }
 }
 
+struct ProxyChannel {
+    route: u16,
+    proxy: UdpProxy,
+    buffer: Vec<u8>,
+    peers: PeerHistory,
+    last_activity: Instant,
+}
+
+enum ProxyRead {
+    Datagram(usize),
+    Closed,
+}
+
+async fn receive_proxy(channel: &mut Option<ProxyChannel>) -> ProxyRead {
+    let Some(channel) = channel else {
+        return pending().await;
+    };
+    tokio::select! {
+        received = channel.proxy.socket.recv(&mut channel.buffer) => match received {
+            Ok(length) => ProxyRead::Datagram(length),
+            Err(_) => ProxyRead::Closed,
+        },
+        _ = discard_control(&mut channel.proxy.control) => ProxyRead::Closed,
+    }
+}
+
+async fn expire_proxy(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => pending().await,
+    }
+}
+
 struct Relay {
     endpoint: UdpSocket,
     buffer: Vec<u8>,
@@ -148,6 +184,7 @@ struct Relay {
     ipv4: Option<Upstream>,
     ipv6: Option<Upstream>,
     peers: PeerHistory,
+    proxies: [Option<ProxyChannel>; MAX_PROXY_SESSIONS],
 }
 
 impl Relay {
@@ -168,14 +205,48 @@ impl Relay {
         enum Packet {
             Client(io::Result<(usize, SocketAddr)>),
             Upstream(io::Result<(usize, SocketAddr)>, bool),
+            Proxy(usize, ProxyRead),
+            Expire,
         }
+        let proxy_deadline = self
+            .proxies
+            .iter()
+            .flatten()
+            .map(|channel| channel.last_activity + IDLE_TIMEOUT)
+            .min();
+        // Four fixed slots keep all control/UDP sockets polled without
+        // per-channel watcher tasks or an unbounded collection of futures.
+        let [first, second, third, fourth] = &mut self.proxies;
         let packet = tokio::select! {
             packet = self.endpoint.recv_from(&mut self.buffer) => Packet::Client(packet),
             packet = receive(&mut self.ipv4) => Packet::Upstream(packet, false),
             packet = receive(&mut self.ipv6) => Packet::Upstream(packet, true),
+            packet = receive_proxy(first) => Packet::Proxy(0, packet),
+            packet = receive_proxy(second) => Packet::Proxy(1, packet),
+            packet = receive_proxy(third) => Packet::Proxy(2, packet),
+            packet = receive_proxy(fourth) => Packet::Proxy(3, packet),
+            _ = expire_proxy(proxy_deadline) => Packet::Expire,
         };
         match packet {
             Packet::Client(Ok((length, source))) => self.send_upstream(length, source).await,
+            Packet::Proxy(index, ProxyRead::Closed) => {
+                self.proxies[index] = None;
+                false
+            }
+            Packet::Proxy(index, ProxyRead::Datagram(length)) => {
+                self.forward_proxy(index, length).await
+            }
+            Packet::Expire => {
+                let now = Instant::now();
+                for channel in &mut self.proxies {
+                    if channel.as_ref().is_some_and(|channel| {
+                        now.duration_since(channel.last_activity) >= IDLE_TIMEOUT
+                    }) {
+                        *channel = None;
+                    }
+                }
+                false
+            }
             Packet::Upstream(Ok((length, source)), ipv6) => {
                 let upstream = if ipv6 { &mut self.ipv6 } else { &mut self.ipv4 };
                 let Some(client) = self.client else {
@@ -200,11 +271,16 @@ impl Relay {
                 }
                 upstream.buffer.copy_within(..length, header.len());
                 upstream.buffer[..header.len()].copy_from_slice(header);
-                self.endpoint
+                let forwarded = self
+                    .endpoint
                     .send_to(&upstream.buffer[..total], client)
                     .await
                     .ok()
-                    == Some(total)
+                    == Some(total);
+                if forwarded {
+                    self.peers.record(source);
+                }
+                forwarded
             }
             // Invalid packets and ordinary UDP failures do not end an
             // association or refresh its idle deadline.
@@ -234,8 +310,16 @@ impl Relay {
         self.client = Some(source);
         let flow = FlowMetadata::new(Network::Udp, destination, packet.address.port)
             .with_source_ip(self.source_ip);
-        let Ok(Some(target)) = self.snapshot.udp_destination(&flow).await else {
+        let payload_start = length - packet.payload.len();
+        let Ok(route) = self.snapshot.udp_route(&flow).await else {
             return false;
+        };
+        let target = match route {
+            UdpRoute::Drop => return false,
+            UdpRoute::Direct(target) => target,
+            UdpRoute::Socks5 { route, target } => {
+                return self.send_proxy(route, target, payload_start, length).await;
+            }
         };
         let target = canonical_address(target);
         let (upstream, bind_ip) = if target.is_ipv4() {
@@ -250,10 +334,121 @@ impl Relay {
             *upstream = Some(socket);
         }
         let socket = &upstream.as_ref().expect("upstream was initialized").socket;
-        if socket.send_to(packet.payload, target).await.ok() != Some(packet.payload.len()) {
+        let payload = &self.buffer[payload_start..length];
+        if socket.send_to(payload, target).await.ok() != Some(payload.len()) {
             return false;
         }
         self.peers.record(target);
+        true
+    }
+
+    async fn send_proxy(
+        &mut self,
+        route: u16,
+        target: SocketAddr,
+        payload_start: usize,
+        length: usize,
+    ) -> bool {
+        let target = canonical_address(target);
+        let index = match self.proxies.iter().position(|channel| {
+            channel
+                .as_ref()
+                .is_some_and(|channel| channel.route == route)
+        }) {
+            Some(index) => index,
+            None => {
+                let index = self
+                    .proxies
+                    .iter()
+                    .position(Option::is_none)
+                    .unwrap_or_else(|| {
+                        self.proxies
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, channel)| {
+                                channel.as_ref().map(|channel| channel.last_activity)
+                            })
+                            .map(|(index, _)| index)
+                            .expect("proxy cache has four slots")
+                    });
+                // Release the evicted channel before opening a new one, so
+                // setup cannot exceed the per-association socket budget.
+                self.proxies[index] = None;
+                let Ok(Ok(proxy)) = tokio::time::timeout(
+                    PROXY_SETUP_TIMEOUT,
+                    self.snapshot.connect_udp_proxy(route),
+                )
+                .await
+                else {
+                    return false;
+                };
+                self.proxies[index] = Some(ProxyChannel {
+                    route,
+                    proxy,
+                    buffer: vec![0; DATAGRAM_CAPACITY],
+                    peers: PeerHistory::new(),
+                    last_activity: Instant::now(),
+                });
+                index
+            }
+        };
+        let Some(header) = encode_socks5_udp_header(&Destination::Ip(target.ip()), target.port())
+        else {
+            return false;
+        };
+        let header = header.as_bytes();
+        let total = header.len() + length - payload_start;
+        if total > u16::MAX as usize {
+            return false;
+        }
+        // Reuse the client's receive allocation even for domain requests or
+        // address-family changes; send exactly one complete UDP envelope.
+        self.buffer.copy_within(payload_start..length, header.len());
+        self.buffer[..header.len()].copy_from_slice(header);
+        let channel = self.proxies[index]
+            .as_mut()
+            .expect("proxy channel was initialized");
+        if channel.proxy.socket.send(&self.buffer[..total]).await.ok() != Some(total) {
+            return false;
+        }
+        channel.peers.record(target);
+        channel.last_activity = Instant::now();
+        true
+    }
+
+    async fn forward_proxy(&mut self, index: usize, length: usize) -> bool {
+        let Some(client) = self.client else {
+            return false;
+        };
+        let Some(channel) = &mut self.proxies[index] else {
+            return false;
+        };
+        if length == DATAGRAM_CAPACITY {
+            return false;
+        }
+        let Some(packet) = parse_socks5_udp_datagram(&channel.buffer[..length]) else {
+            return false;
+        };
+        let Some(Destination::Ip(ip)) = socks_address_to_destination(&packet.address) else {
+            // Targets are pinned to IPs before sending. Domain-valued reply
+            // sources cannot authorize an unrelated address or trigger DNS.
+            return false;
+        };
+        let source = SocketAddr::new(ip, packet.address.port);
+        if !channel.peers.contains(source) {
+            return false;
+        }
+        if self
+            .endpoint
+            .send_to(&channel.buffer[..length], client)
+            .await
+            .ok()
+            != Some(length)
+        {
+            return false;
+        }
+        channel.last_activity = Instant::now();
+        channel.peers.record(source);
         true
     }
 }

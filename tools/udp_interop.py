@@ -3,7 +3,8 @@
 
 All configurations are synthetic. No build, download, real subscription or
 external endpoint is used. A single bounded echo thread serves all cases.
-Strict checks cover common wire behavior and Go UDP outbound -> Rust inbound.
+Strict checks cover common wire behavior and authenticated proxy chains in
+both Go UDP outbound -> Rust inbound and Rust outbound -> Go inbound directions.
 Association ownership, endpoint filtering, datagram bounds and per-datagram
 policy differences are reported separately as observations, never as strict
 Go equivalence. The 60-second idle TTL is exercised by Rust virtual-clock tests,
@@ -277,20 +278,60 @@ def strict_suite(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) 
 
 
 def chain_check(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) -> None:
-    backend_name = "rust" if "rust" in binaries else "go"
-    backend_port, frontend_port = free_port(), free_port()
-    while frontend_port == backend_port:
-        frontend_port = free_port()
-    config = configuration(frontend_port, rules=("MATCH,choice",))
-    config += "proxies: " + json.dumps([{
-        "name": "upstream", "type": "socks5", "server": "127.0.0.1", "port": backend_port,
-        "username": AUTH_USER, "password": AUTH_PASS, "udp": True,
-    }]) + "\n"
-    config += "proxy-groups: " + json.dumps([{"name": "choice", "type": "select", "proxies": ["upstream"]}]) + "\n"
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(Candidate(backend_name, binaries[backend_name], backend_port, configuration(backend_port, authenticated=True)))
-        stack.enter_context(Candidate("go", binaries["go"], frontend_port, config))
-        checks.case(f"udp/chain/go-outbound-to-{backend_name}-inbound/auth-bnd-domain", lambda: ordinary_exchange(frontend_port, echo, False, "localhost", b"go-udp-chain"))
+    pairs = [("go", "go")] if "rust" not in binaries else [("go", "rust"), ("rust", "go"), ("rust", "rust")]
+    for frontend_name, backend_name in pairs:
+        backend_port, frontend_port = free_port(), free_port()
+        while frontend_port == backend_port:
+            frontend_port = free_port()
+        config = configuration(frontend_port, rules=("MATCH,choice",))
+        config += "proxies: " + json.dumps([{
+            "name": "upstream", "type": "socks5", "server": "127.0.0.1", "port": backend_port,
+            "username": AUTH_USER, "password": AUTH_PASS, "udp": True,
+        }]) + "\n"
+        config += "proxy-groups: " + json.dumps([{"name": "choice", "type": "select", "proxies": ["upstream"]}]) + "\n"
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(Candidate(backend_name, binaries[backend_name], backend_port, configuration(backend_port, authenticated=True)))
+            stack.enter_context(Candidate(frontend_name, binaries[frontend_name], frontend_port, config))
+            for case, host, payload in [
+                ("domain", "localhost", b"udp-authenticated-chain"),
+                ("ipv4", "127.0.0.1", b"udp-proxy-ipv4\x00\xff"),
+                ("empty", "127.0.0.1", b""),
+                ("8192-bytes", "127.0.0.1", bytes(index % 251 for index in range(8192))),
+            ]:
+                checks.case(f"udp/chain/{frontend_name}-outbound-to-{backend_name}-inbound/auth-{case}", lambda h=host, p=payload: ordinary_exchange(frontend_port, echo, False, h, p))
+
+
+def failed_proxy_then_direct(port: int, echo: EchoEndpoint) -> None:
+    with Association(port) as association:
+        before = echo.count()
+        association.send(datagram("127.0.0.1", echo.port, b"proxy-failure-must-not-fall-through"))
+        require(association.receive(silence=True) is None, "failed or disabled UDP proxy produced a response")
+        require(echo.count() == before, "failed or disabled UDP proxy leaked directly to origin")
+        association.exchange(echo, b"direct-after-proxy-failure", host="localhost")
+
+
+def proxy_failure_checks(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) -> None:
+    if "rust" not in binaries:
+        return
+    backend_port = free_port()
+    with Candidate("go", binaries["go"], backend_port, configuration(backend_port, authenticated=True)):
+        for case, overrides in [
+            ("udp-disabled", {"udp": False}),
+            ("unreachable", {"port": free_port()}),
+            ("wrong-proxy-auth", {"password": "incorrect"}),
+        ]:
+            frontend_port = free_port()
+            while frontend_port in (backend_port, overrides.get("port")):
+                frontend_port = free_port()
+            node = {
+                "name": "upstream", "type": "socks5", "server": "127.0.0.1", "port": backend_port,
+                "username": AUTH_USER, "password": AUTH_PASS, "udp": True,
+            }
+            node.update(overrides)
+            config = configuration(frontend_port, rules=("DOMAIN,localhost,DIRECT", "MATCH,upstream"))
+            config += "proxies: " + json.dumps([node]) + "\n"
+            with Candidate("rust", binaries["rust"], frontend_port, config):
+                checks.case(f"udp/rust/proxy-failure/{case}/no-direct-fallback-and-recovery", lambda: failed_proxy_then_direct(frontend_port, echo))
 
 
 def no_association(port: int, echo: EchoEndpoint) -> dict[str, object]:
@@ -439,6 +480,7 @@ def main() -> int:
         with EchoEndpoint() as echo:
             strict_suite(checks, binaries, echo)
             chain_check(checks, binaries, echo)
+            proxy_failure_checks(checks, binaries, echo)
             policy_suite(checks, binaries, echo)
     except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as error:
         checks.failed += 1

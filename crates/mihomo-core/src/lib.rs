@@ -21,6 +21,7 @@ use mihomo_rules::{RuleError, RuleSet};
 use mihomo_transport::{connect_destination, AddressResolver};
 
 mod udp;
+pub use udp::{UdpProxy, UdpRoute};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -125,7 +126,10 @@ impl RuntimeSnapshot {
                     // Even isolated entries have a rejecting TCP factory; admitting
                     // their identity here must never turn them into DIRECT fallback.
                     tcp: true,
-                    udp: matches!(adapter, TcpAdapter::Direct | TcpAdapter::Reject),
+                    udp: matches!(adapter, TcpAdapter::Direct | TcpAdapter::Reject)
+                        || (matches!(adapter, TcpAdapter::Socks5(_))
+                            && node.extra.get("udp").and_then(|value| value.as_bool())
+                                == Some(true)),
                 })
                 .collect(),
         )?;
@@ -416,11 +420,14 @@ fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
     if node.tls {
         return unsupported("TLS proxy transport is not yet supported");
     }
-    if node
-        .extra
-        .iter()
-        .any(|(key, value)| key != "udp" || value.as_bool() != Some(false))
-    {
+    if node.extra.iter().any(|(key, value)| {
+        key != "udp"
+            || match value.as_bool() {
+                Some(false) => false,
+                Some(true) => node.kind != "socks5",
+                None => true,
+            }
+    }) {
         return unsupported("proxy has unsupported options");
     }
     if matches!(node.kind.as_str(), "direct" | "reject")

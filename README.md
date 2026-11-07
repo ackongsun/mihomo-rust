@@ -2,7 +2,7 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
-> 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础规则和 select 组已接入 DIRECT、普通 SOCKS5/HTTP 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
+> 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础规则和 select 组已接入 DIRECT、普通 SOCKS5/HTTP 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT/普通 SOCKS5 UDP 出站。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
 ## 技术栈
 
@@ -85,11 +85,11 @@ rules:
   - MATCH,DIRECT
 ```
 
-可配置 `port`（HTTP 转发与 CONNECT）、`socks-port`、`authentication: ["user:password"]`，以及普通 `http`/`socks5` 代理节点和静态 `select` 组。默认规则未匹配时 DIRECT；手动切换组成员目前仅有库 API，控制面尚未接入。
+可配置 `port`（HTTP 转发与 CONNECT）、`socks-port`、`authentication: ["user:password"]`，以及普通 `http`/`socks5` 代理节点和静态 `select` 组。普通 SOCKS5 节点显式设置 `udp: true` 后支持 UDP 代理出站。默认规则未匹配时 DIRECT；手动切换组成员目前仅有库 API，控制面尚未接入。
 
-连接总数上限 256。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析最多 16 项在途工作，单查询 5 秒、最多 64 个结果；调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。日志异步队列上限 1024 行，按日滚动保留最多 7 个文件。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。启用 DNS 服务、TUN/透明入口或未实现代理组策略会明确拒绝。UDP 代理出站、TLS 代理、https 绝对 URL 转发、加密代理协议、provider、控制 API 和 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
+连接总数上限 256。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析最多 16 项在途工作，单查询 5 秒、最多 64 个结果；调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。日志异步队列上限 1024 行，按日滚动保留最多 7 个文件。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。启用 DNS 服务、TUN/透明入口或未实现代理组策略会明确拒绝。其他 UDP 代理出站、TLS 代理、https 绝对 URL 转发、加密代理协议、provider、控制 API 和 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
 
-SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，全局最多 32 个关联，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片、UDP 代理出站或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。
+SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，全局最多 32 个关联，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联的 DIRECT 路径最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片、SOCKS5 TLS/UDP-over-TCP 或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。每关联另可缓存最多 4 条 SOCKS5 UDP 通道，各持有 TCP 控制连接、连接到 BND 的 UDP socket、64 KiB 堆缓冲及最多 64 个目标；按活跃时间淘汰、空闲 60 秒回收。代理握手上限 10 秒，失败静默丢弃而不直连。合法下行也更新来源有效期，连续回包不再被最后一次上行后的 60 秒期限切断。
 
 ## OpenWrt 交叉编译（规划）
 

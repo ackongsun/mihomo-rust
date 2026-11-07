@@ -202,6 +202,17 @@ pub fn encode_socks5_connect_request(dest: &Destination, port: u16) -> Option<So
     encode_header(0x05, 0x01, dest, port)
 }
 
+/// Encode UDP ASSOCIATE with an unspecified client endpoint, as used by Go
+/// mihomo. The server returns the actual relay endpoint in its BND reply.
+pub fn encode_socks5_udp_associate_request() -> Socks5Header {
+    let mut header = Socks5Header {
+        bytes: [0; MAX_SOCKS5_HEADER],
+        size: 10,
+    };
+    header.bytes[..4].copy_from_slice(&[0x05, 0x03, 0x00, ATYP_IPV4]);
+    header
+}
+
 /// Encode a SOCKS5 UDP datagram header (`RSV FRAG ATYP DST.ADDR DST.PORT`).
 ///
 /// RSV and FRAG are both zero (fragmentation is unsupported). Returns `None` if
@@ -214,6 +225,27 @@ pub fn encode_socks5_udp_header(dest: &Destination, port: u16) -> Option<Socks5H
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn udp_associate_request_encodes_unspecified_client_endpoint() {
+        let request = encode_socks5_udp_associate_request();
+        assert_eq!(request.as_bytes(), &[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let Parse::Ready((parsed, consumed)) = parse_socks5_request(request.as_bytes()) else {
+            panic!("UDP ASSOCIATE request must parse");
+        };
+        assert_eq!(parsed.command, Socks5Command::UdpAssociate);
+        assert_eq!(parsed.address.port, 0);
+        assert_eq!(parsed.address.address, &[0, 0, 0, 0]);
+        assert_eq!(consumed, request.len());
+    }
+
+    #[test]
+    fn udp_associate_zero_port_does_not_relax_connect_port_validation() {
+        let target = Destination::Ip(Ipv4Addr::UNSPECIFIED.into());
+        assert!(encode_socks5_connect_request(&target, 0).is_none());
+        assert!(encode_socks5_connect_request(&target, 1).is_some());
+        assert_eq!(encode_socks5_udp_associate_request().as_bytes()[1], 3);
+    }
 
     fn connect_ipv4(port: u16) -> Vec<u8> {
         // VER=5 CMD=1 RSV=0 ATYP=1 1.2.3.4 PORT

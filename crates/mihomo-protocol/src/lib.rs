@@ -9,7 +9,8 @@
 //! This first slice covers SOCKS5 (RFC 1928) address/request/UDP-datagram
 //! parsing and reply/UDP-header encoding, SOCKS4/4a CONNECT parsing and reply
 //! encoding, the SOCKS5 client-side (outbound) handshake codecs (greeting and
-//! RFC 1929 auth-request encoding plus method/auth/CONNECT reply parsing), the
+//! RFC 1929 auth-request and UDP ASSOCIATE request encoding plus
+//! method/auth/CONNECT reply parsing), the
 //! HTTP CONNECT client-side codecs (endpoint host validation, authority
 //! building, request head construction, Basic authorization, response head
 //! parsing), and the HTTP proxy head/bod framing layer (bounded request and
@@ -43,9 +44,9 @@ pub use socks4::{
     SOCKS4_REJECTED, SOCKS4_VERSION,
 };
 pub use socks5::{
-    encode_socks5_connect_request, encode_socks5_reply, encode_socks5_udp_header,
-    parse_socks5_request, parse_socks5_udp_datagram, Socks5Command, Socks5Header, Socks5Request,
-    Socks5Udp, MAX_SOCKS5_HEADER,
+    encode_socks5_connect_request, encode_socks5_reply, encode_socks5_udp_associate_request,
+    encode_socks5_udp_header, parse_socks5_request, parse_socks5_udp_datagram, Socks5Command,
+    Socks5Header, Socks5Request, Socks5Udp, MAX_SOCKS5_HEADER,
 };
 pub use socks5_client::{
     encode_auth_request, encode_greeting, parse_auth_reply, parse_connect_reply,

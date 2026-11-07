@@ -34,13 +34,21 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## SOCKS5 UDP 运行时与资源边界（2026-11-07）
 
-- UDP 复用现有 `tokio::net::UdpSocket`、SOCKS wire 编解码、Hickory 地址解析和快照路由，不新增依赖或运行时。中继只在 `mihomo` 组装层持有 socket；core 的 `udp_destination` 只返回 DIRECT 地址、静默拒绝或明确不支持错误。
+- UDP 复用现有 `tokio::net::UdpSocket`、SOCKS wire 编解码、Hickory 地址解析和快照路由，不新增依赖或运行时。中继只在 `mihomo` 组装层持有 socket；core 的 `udp_route` 返回 DIRECT 地址、SOCKS5 leaf/目标或静默拒绝；`connect_udp_proxy` 复用已有 SOCKS5 握手，返回同时持有控制 TCP 和连接到 BND 的 UDP socket，无后台 watcher。原 `udp_destination` 保留 direct-only 调用语义。
 - mixed/SOCKS 端口完成认证与 ASSOCIATE 解析后，获取跨监听共享的 32 关联配额，绑定 TCP 本地 IP 的临时 UDP 端口并返回真实 BND。额满/绑定失败先回复失败，不能虚假成功。每个关联仍占现有 256 TCP 连接中的一个名额。
 - 真实 TCP 对端 IP 是身份边界；ASSOCIATE 中的客户端提示不触发 DNS。首个合法且目标端口非零的 UDP 报文锁定客户端端口，坏包不锁定；之后拒绝其他 IP/端口。IPv4-mapped 地址规范化后比较，普通 IPv6 保留 scope。
 - 单个连接 future 串行处理数据报，外层持续监视 TCP EOF；DNS/send 等待也受空闲截止限制。无逐包任务、额外线程或应用层队列。成功上行或合法下行刷新 60 秒空闲期限；坏包、拒绝、未知来源和控制字节均不刷新。退出/取消由所有权释放所有 socket、缓冲和额度。
-- 客户端与按需建立的 IPv4/IPv6 上游各有一个 65536 字节堆缓冲，最多 192 KiB/关联；大包原地前移加头，不逐包分配大缓冲。接收填满容量或封装后超出 65535 时丢弃，绝不转发截断内容。系统 UDP 大小限制仍适用，空载荷保留为有效报文。
-- 仅成功上行后的完整目标地址可回包；LRU 至多 64 项，60 秒过期，查询不续期。每数据报重新按规则/select 决策，命中不支持目标保持原身份并失败，不能经过能力过滤静默降为 DIRECT。单报内 DNS 结果/失败复用，下一报可重试；后续 REJECT 可覆盖负答并静默丢弃。
-- 当前只开放 DIRECT/REJECT/REJECT-DROP UDP 数据路径；代理节点的 `udp: true` 仍按未支持语义隔离。独立认证关联、源过滤、完整报文和逐报路由是明确的安全/资源策略，不复刻固定 Go 基线的全局无关联 UDP/NAT 行为；详见兼容记录。
+- 客户端与按需建立的 IPv4/IPv6 上游各有一个 65536 字节堆缓冲，DIRECT 部分最多 192 KiB/关联；大包原地前移加头，不逐包分配大缓冲。接收填满容量或封装后超出 65535 时丢弃，绝不转发截断内容。系统 UDP 大小限制仍适用，空载荷保留为有效报文。
+- 仅成功上行后的完整目标地址可回包；LRU 至多 64 项，60 秒过期；仅成功上行或成功转发合法下行续期，查询/坏包不续期。每数据报重新按规则/select 决策，命中不支持目标保持原身份并失败，不能经过能力过滤静默降为 DIRECT。单报内 DNS 结果/失败复用，下一报可重试；后续 REJECT 可覆盖负答并静默丢弃。
+- 开放 DIRECT/REJECT/REJECT-DROP 和显式 `udp: true` 的 plain SOCKS5 UDP 数据路径；HTTP/TLS/其他额外协议语义保持隔离。独立认证关联、源过滤、完整报文和逐报路由是明确的安全/资源策略，不复刻固定 Go 基线的全局无关联 UDP/NAT 行为；详见兼容记录。
+
+## SOCKS5 UDP 代理出站（2026-11-07）
+
+- 继续使用 Tokio 与现有协议编解码，无新增 crate。`socks5_connect` 与 `socks5_udp_associate` 共享方法协商、RFC1929 和 exact-read 应答校验；新增固定 CMD3/0.0.0.0:0 编码。UDP BND port0、错误 REP/RSV/版本/ATYP 均拒绝；配置凭据超出 255B 在写 wire 前失败。保留固定 Go 的 no-auth fallback 行为。
+- SOCKS5 UDP 目标在发送前经共享 resolver 固定为 IP，对齐 Go 的 ResolveUDP，复用本报 IP 规则决策，不能绕过规则重解析。BND 使用真实应答端口；unspecified IP 改成已连接 control 的 peer IP，避免重新解析代理主机的竞态。BND 域名经同一有界 resolver 解析（Rust 扩展，Go 不支持域名 BND）。UDP socket 按 BND family 绑定并 connect，内核先过滤其他来源，内层源仍必须在该通道已成功发送的完整目标表中。
+- 每入站关联固定 4 个代理通道槽，按成功上/下行活跃时间 LRU 淘汰，先释放旧通道再建新通道，不因 setup 临时突破容量；每槽拥有控制 TCP、UDP、64 KiB 堆缓冲及 64 项来源表。通道独立闲置 60 秒回收，控制 TCP EOF/错误只淘汰该槽，后续报文可重连；其他代理和 DIRECT 可保留未完成回复。初始化共 10 秒且受关联空闲截止限制，入站 EOF/取消仍及时中断。
+- 四槽通过同一 `select!` 轮询 control 与 UDP，不为通道或报文创建任务/队列。连同客户端及 DIRECT 双栈缓冲，最坏 7×64 KiB=448 KiB/关联、32 关联约 14 MiB 数据缓冲；此为代码预算，尚非设备 RSS 测量。SOCKS5 代理封装复用客户端缓冲原地搬移，收到代理报文验证后原样传给客户端，容量不符则完整丢弃。
+- 当前不支持 SOCKS5 TLS/UDP-over-TCP、HTTP CONNECT-UDP 或其他代理协议 UDP。四槽缓存与逐报策略的容量/行为边界单独记录，不能声称与 Go 的无此上限 NAT 生命周期完全相同。
 
 ## HTTP 生态选型与兼容边界（2026-11-07）
 
@@ -91,16 +99,16 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `common` | FlowMetadata、有界缓冲、通用类型 | `mihomo-common` | ✅ 首批已实现+测试 |
 | `config` | YAML schema、默认值、语义校验、快照构建 | `mihomo-config` | 🟡 子集已实现+测试 |
 | `app` | 进程入口、启动/关闭编排 | `mihomo`（bin + lib） | 🟡 TCP 监听及 TCP-owned SOCKS5 UDP、统一快照、认证、选路、出站和停机已接线 |
-| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | 🟡 TCP 切片已实现+测试（双向中继 `copy_bidirectional` 半关闭传播+字节计数、目标感知拨号（IP 直连/域名 resolver、禁 port 0）、有界并发 accept 循环（满额即关、handler panic 隔离））；SOCKS5 DIRECT UDP 在 app 组装；TLS/UDP 代理出站/TUN/TPROXY 待接入 |
+| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | 🟡 TCP 切片已实现+测试（双向中继 `copy_bidirectional` 半关闭传播+字节计数、目标感知拨号（IP 直连/域名 resolver、禁 port 0）、有界并发 accept 循环（满额即关、handler panic 隔离））；SOCKS5 DIRECT/代理 UDP 在 app/core 组装；TLS/其他 UDP 代理出站/TUN/TPROXY 待接入 |
 | `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 + SOCKS4/4a + HTTP CONNECT 服务端握手、mixed 首字节协议分类已实现+测试（认证复用 `mihomo-auth`、wire 解析复用 `mihomo-protocol`、HTTP 解析用 `httparse`，值语义增量状态机；8 KiB/64 头上限、authority 先于认证校验、407/403/200 认证状态对齐 cpp）；运行时 HTTP forward/CONNECT 由 Hyper 接管，redir/TPROXY/TUN 待接入 |
-| `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表、普通 SOCKS5/HTTP CONNECT 异步握手与 TunnelStream 已受测；TCP 工厂及 DIRECT UDP 决策在 core 统一装配，代理 packet/TLS/加密代理待接入 |
+| `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表、普通 SOCKS5/HTTP CONNECT 异步握手与 TunnelStream 已受测；TCP 工厂、UDP 计划及 SOCKS5 BND 初始化在 core 统一装配，其他代理 packet/TLS/加密代理待接入 |
 | `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（仅 200 成功）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，其余协议（SS/VMess/VLESS/Trojan）待接入 |
 | `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` | 🟡 文本规则解析+首匹配 matcher 已实现+测试（GEOIP/GEOSITE/PROCESS/正则/sub-rules 待接入） |
 | `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | 🟡 有界组图、环/名称/边校验、手动 select 与能力过滤已受测并接入；自动策略待接入 |
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` | ⬜ 规划 |
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-provider` | ⬜ 规划 |
 | `controller` | REST/WebSocket 兼容 API | `mihomo-controller` | ⬜ 规划 |
-| `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT UDP 决策与节点隔离已接线；连接跟踪/原子重载待接入 |
+| `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT/SOCKS5 UDP 决策与节点隔离已接线；连接跟踪/原子重载待接入 |
 | `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mihomo-sniff` | 🟡 TLS SNI + HTTP Host 已实现+测试（QUIC 待接入） |
 | `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geo` | ⬜ 规划 |
 | `storage`（bbolt） | Fake-IP/selected 持久化，Go cache.db 兼容 | `mihomo-storage` | ⬜ 规划 |

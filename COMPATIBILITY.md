@@ -8,23 +8,24 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 542 项测试；Rust 1.99.1，aarch64-apple-darwin |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 573 项测试；Rust 1.99.1，aarch64-apple-darwin |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 11 项测试；容量检查、紧凑、复用 |
 | config | Go 顶层 port/socks-port/mixed-port、监听地址、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 26 项测试；4 MiB 文档上限及集合容量；旧 general 嵌套明确拒绝；未建模顶层字段仍有容忍范围 |
 | config | DNS enhanced-mode 子集 | ✅ 模型验证通过 | fake-ip/normal 仅可解析，不代表服务已实现；启用 dns.enable 会在运行时编译阶段拒绝 |
-| app | 启动全部必需 listener、编译完整快照、-t、信号关闭 | 🟡 主机全量回归通过 | 55 项 app 库测试（18 runtime + 15 HTTP + 6 适配 + 16 UDP）+ 2 项进程测试；-t 编译规则/组/出站但不绑定端口；必需资源失败向启动方传播 |
+| app | 启动全部必需 listener、编译完整快照、-t、信号关闭 | 🟡 主机全量回归通过 | 65 项 app 库测试（18 runtime + 15 HTTP + 6 适配 + 26 UDP）+ 2 项进程测试；-t 编译规则/组/出站但不绑定端口；必需资源失败向启动方传播 |
 | 日志 | tracing 异步滚动文件 | 🟡 已接线 | 队列 1024 行，最多 7 个日文件，日志级别支持 Go 常用值；隔离诊断仅输出索引和固定原因；无逐连接失败日志 |
 | inbound | mixed、HTTP CONNECT、SOCKS4/4a/5 TCP | 🟡 主机全量回归通过 | 77 项值握手测试，另有运行时端到端测试；纯 HTTP/SOCKS 端口拒绝异类协议；成功应答时机/BND/HTTP 版本已对齐下述固定 Go 契约 |
 | inbound | HTTP absolute-form forward、keep-alive、101 Upgrade | 🟡 本地真实 Go 互通通过 | Hyper 流式 body、chunked/trailers、Host 选路、认证缓存及取消；不支持 https 绝对 URL；资源策略差异单独记录 |
-| inbound | SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 已接入 mixed/SOCKS 认证、规则/select → DIRECT/REJECT；双栈/域名/空报文；32 关联、60 秒空闲、客户端及上游源过滤 |
+| inbound | SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 已接入 mixed/SOCKS 认证、规则/select → DIRECT/REJECT/plain SOCKS5；双栈/域名/空报文；32 关联、60 秒空闲、客户端及上游源过滤 |
 | auth | 用户名/口令、HTTP Basic | 🟡 已接入 TCP/UDP 会话 | 21 项测试及运行时认证用例；Debug 隐藏配置凭据，错误不回显认证项 |
-| outbound | 注册表、普通 SOCKS5/HTTP CONNECT、TunnelStream | 🟡 主机全量回归通过 | 45 项测试；凭据/自定义 HTTP headers、早到下行重放、错误码；TLS/未知协议/额外语义固定原因隔离，选中失败而不直连 |
+| outbound | 注册表、普通 SOCKS5/HTTP CONNECT、TunnelStream | 🟡 主机全量回归通过 | 54 项测试；凭据/自定义 HTTP headers、早到下行重放、错误码；TLS/未知协议/额外语义固定原因隔离，选中失败而不直连 |
+| outbound | 普通 SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 仅显式 udp:true；支持认证/异端口 BND/未指定地址/双栈，域名 BND 为 Rust 扩展；每关联 4 条 LRU 通道，取消/EOF/空闲回收 |
 | outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
 | transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 29 项测试；Tokio copy_bidirectional 处理部分写入/背压/半关闭；最多 256 连接，显式关闭等待 handler 清理 |
-| protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 137 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
+| protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、no-resolve | 🟡 已接入 TCP/UDP | 31 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、静态 select、能力过滤 | 🟡 已接入 TCP/UDP | 23 项测试；环/边/名称校验，组初始选择第一个成员；切换仅库 API，控制 API 尚未接入；额外组选项明确拒绝 |
-| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 52 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
+| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 62 项测试；未知规则目标启动拒绝，隔离节点不能静默直连；原子重载/连接跟踪待接入 |
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机回归通过 | Hickory；16 查询/5 秒/64 结果/cache0；仅数据面地址解析，不等于 DNS 服务 |
 | DNS/provider/geo/storage | DNS 服务、fake-ip、provider、GeoIP/GeoSite、持久化 | ⬜ 未实现 | dns.enable 仍拒绝；未开放服务监听或 fake-ip |
@@ -101,3 +102,12 @@
 - 大包观察：两端 8192B 完整性基线通过；24000B 探针在本机发送时即被系统 `EMSGSIZE` 拒绝，`oversize_exercised=false`。未修改系统限制，也未声称实测到 Go 的 16KiB 截断路径或完整 64KiB 端到端能力；Rust 另有 9000B 本地回归及固定容量/封装长度检查。
 - 同一新 Release 二进制复跑 `tools/tcp_interop.py`（80 项）和 `tools/http_interop.py`（30 项），严格用例均通过、退出码均为 0；HTTP 的 3 项已知策略/能力差异仍单列。日志见 `target/udp-check.log`、`target/udp-release.log`、`target/udp-interop.log`、`target/udp-tcp-regression.log`、`target/udp-http-regression.log`。
 - SOCKS UDP 分片、UDP 代理出站、独立 UDP 入口/透明入口、完整 DNS 服务和 OpenWrt 设备仍待后续批次。本批无新增 unsafe/FFI，未执行 sanitizer。
+
+## SOCKS5 UDP 代理出站阶段验证（2026-11-07）
+
+- `./build.sh check`：fmt、clippy `-D warnings`、573 项 workspace 测试通过；`./build.sh release` 主机 Release 通过。本批新增协议 2、outbound 9、core 10、app 10 项测试；覆盖共享握手精确读写、应答分片/合并、认证、REP/RSV/ATYP/BND 错误、取消、目标解析固定、IPv4/IPv6/未指定/域名 BND、异端口 BND、来源过滤、4 槽 LRU、独立通道空闲和多目标并行回包。
+- 修复 DIRECT 与代理两条路径的来源 TTL：合法下行成功转发后续期，防止持续回包在最后一次上行 60 秒后被切断。两项虚拟时钟回归均只发送一次上行，在 t=50、t=100 秒继续交付；查询与非法流量仍不刷新来源记录。
+- `tools/udp_interop.py` 在同一固定 Go 基线上退出 0：39 项严格通过，包含 **Go → Rust、Rust → Go、Rust → Rust** 的 plain SOCKS5 UDP 认证代理链；各链覆盖 IPv4/localhost/空载荷/8192B。另验证 Rust 节点 udp:false、不可达、认证错误均不回退 DIRECT，关联可继续处理合法 DIRECT 报文。
+- 同一新 Release 二进制复跑 TCP 80 项、HTTP 30 项严格用例全部通过，两工具均退出 0；HTTP 3 项已知差异仍单列。记录：`target/udp-proxy-check.log`、`target/udp-proxy-release.log`、`target/udp-proxy-interop.log`、`target/udp-proxy-tcp-regression.log`、`target/udp-proxy-http-regression.log`。
+- 本批只放开 plain SOCKS5 的显式 `udp: true`；BND 域名解析是 Rust 扩展，Go 不支持该 BND 类型，故只做本地合成 fixture 验证，不计为 Go 同行为。与 Go 仍有已记录的 6 项安全/资源/逐报策略差异；4 通道缓存上限及其 LRU 生命周期也不宣称与 Go 完全一致。
+- 24KB 报文仍受本机发送 `EMSGSIZE` 限制；未将容量检查、9KB 本地测试或 8KB 代理链验证宣称为完整 64KB/截断路径验收。本批无新增依赖、unsafe 或 FFI，未执行 sanitizer；musl/OpenWrt、TLS/UDP-over-TCP、其他 UDP 代理协议和完整 DNS 服务仍待后续批次。

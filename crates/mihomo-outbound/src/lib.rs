@@ -9,13 +9,15 @@
 //! connected TCP stream into an established [`TunnelStream`], mirroring the
 //! opening phases of cpp's `socks5_outbound`/`http_outbound` channels with
 //! sequential async I/O instead of a pump state machine.
+//! [`socks5_udp_associate`] shares this negotiation and returns the owned TCP
+//! control socket with its advertised UDP relay for the caller to connect.
 
 mod http_connect_dial;
 mod socks5_dial;
 mod tunnel_stream;
 
 pub use http_connect_dial::http_connect;
-pub use socks5_dial::socks5_connect;
+pub use socks5_dial::{socks5_connect, socks5_udp_associate, Socks5UdpHandshake};
 pub use tunnel_stream::TunnelStream;
 
 use mihomo_common::Network;
