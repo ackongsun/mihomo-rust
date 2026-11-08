@@ -34,9 +34,9 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 保持单一 Tokio 运行时；HTTP 数据面复用 Hyper，而非翻译 C++ Reactor/pump。`rust-toolchain.toml` 跟随 stable。协议库的 HTTP 编解码接口仍可独立测试，运行时主要由 Hyper 处理 framing，仅边界观察适配复用已有 Http1BodyFramer。
 - TCP 成功握手先于上游拨号，SOCKS5 BND 使用入站 socket 地址；HTTP 成功与认证失败均保留请求版本。REJECT 在成功握手后 EOF，REJECT-DROP 延迟 60 秒，普通 HTTP 转发则延迟后 502；等待均可被服务/客户端取消。已通过固定 Go 基线的相应用例；仍不等于全部差分或设备验收。
 
-## Linux TUN 选型与实现合同（2026-11-08，开发中）
+## Linux TUN 选型与实现合同（2026-11-08，私有设备基本路径已验）
 
-本节描述当前开发批次；整批门禁、Linux 内核互通及 miwifi 隔离验收未完成前，不计入已验收能力。后文历史表中的“TUN 待实现”属于前批状态。
+本节功能基线为 `dd7f932`，已过主机门禁、Release/musl、sanitizer，以及 miwifi 私有 namespace 的完整 MTU9000 和 MTU1280 矩阵；具体计数及历史失败见 COMPATIBILITY.md。范围为 loopback UID 路由下的 DIRECT/SOCKS、双栈 TCP/UDP、DNS 劫持与本地 ICMP echo，不能外推 LAN/veth、Nikki 生产接管、加密透明路径或负载长稳。Rust 的 MTU1280 过 MTU 回复覆盖通过；Go 的 IPv6 raw 分片存在内核 routing-bypass，不计 Go 用户态分片回复覆盖。设备分片重叠及 IPv6 扩展头仍未验，单元覆盖单独记录。主目录后续 redir 开发改动不计入这份已验基线。
 
 - 新建 `mihomo-tun`，复用 `smoltcp =0.12.0` 的 TCP 状态机、拥塞控制、校验和和异步唤醒，IP 头及有界分片重组复用 `etherparse =0.20.2`；不自行实现 TCP。`ipstack`、`netstack-smoltcp` 的现有高层通道/分配/UDP 边界不满足本项目容量合同，因此只复用底层库。0.14 的 IPv6 AnyIP 接收路径不满足透明目标要求，当前锁定经本批双栈数据包测试的 0.12。只开 IP medium、IPv4/IPv6、TCP/Cubic、UDP 和 async，不开 DHCP、以太网或内置分片重组。
 - TUN 文件描述符复用 `tun-rs =2.8.18` 的 Tokio 接口，关闭默认特性、offload、PI 和 multiqueue，不增加运行时或每连接 OS 线程。发布源码保留于 `crates/mihomo-tun/vendor/tun-rs`，唯一功能补丁在 `TUNSETIFF` 原子加入 `IFF_TUN_EXCL`，避免名称检查与创建之间附着他人设备；来源、归档 SHA 和补丁范围见相邻 README。应用先确认 `/dev/net/tun` 已存在且为字符设备，禁止触发依赖的 mknod 回退。
@@ -240,10 +240,11 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 |---|---|---|---|
 | `common` | FlowMetadata、有界缓冲、通用类型 | `mihomo-common` | ✅ 首批已实现+测试 |
 | `config` | YAML schema、默认值、语义校验、快照构建 | `mihomo-config` | 🟡 子集已实现+测试 |
-| `app` | 进程入口、启动/关闭编排 | `mihomo`（bin + lib） | 🟡 TCP 监听、TCP-owned SOCKS5 UDP、Linux TPROXY TCP/UDP及统一快照/认证/选路/停机已接线，TPROXY设备loopback-uid已验，LAN/Nikki待验 |
-| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | 🟡 TCP 切片已实现+测试（双向中继 `copy_bidirectional` 半关闭传播+字节计数、目标感知拨号（IP 直连/域名 resolver、禁 port 0）、有界并发 accept 循环（满额即关、handler panic 隔离））；常规 TLS 已接入；SOCKS5 DIRECT/代理 UDP 在 app/core 组装；Linux TPROXY socket边界已接线；TUN与redir待接入 |
+| `app` | 进程入口、启动/关闭编排 | `mihomo`（bin + lib） | 🟡 TCP 监听、TCP-owned SOCKS5 UDP、Linux TPROXY TCP/UDP、TUN及统一快照/认证/选路/停机已接线，私有loopback-uid路径已验，LAN/Nikki待验 |
+| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | 🟡 TCP 切片已实现+测试（双向中继 `copy_bidirectional` 半关闭传播+字节计数、目标感知拨号（IP 直连/域名 resolver、禁 port 0）、有界并发 accept 循环（满额即关、handler panic 隔离））；常规 TLS 已接入；SOCKS5 DIRECT/代理 UDP 在 app/core 组装；Linux TPROXY socket边界已接线；TUN由独立crate承接，redir开发中未计支持 |
+| `transport`（TUN） | IP 包、TCP 状态机、有界收发与分片 | `mihomo-tun` | 🟡 复用 smoltcp/etherparse，app复用TCP中继、UDP FlowTable与DNS wire；私有设备MTU9000/1280基本路径通过，生产接管未验 |
 | `transport`（记录 TLS） | 精确 TLS 记录、认证握手、Vision 双向 raw 交接 | `mihomo-tls` | 🟡 普通 PKI Vision 与 Reality 共用有界引擎；认证策略由 transport/Reality 配置，TLS 验证保留 rustls；未新增运行时 |
-| `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 + SOCKS4/4a + HTTP CONNECT 服务端握手、mixed 首字节协议分类已实现+测试（认证复用 `mihomo-auth`、wire 解析复用 `mihomo-protocol`、HTTP 解析用 `httparse`，值语义增量状态机；8 KiB/64 头上限、authority 先于认证校验、407/403/200 认证状态对齐 cpp）；运行时 HTTP forward/CONNECT 由 Hyper 接管，Linux TPROXY在app/transport直接接入原始流，无代理握手；redir/TUN待接入 |
+| `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 + SOCKS4/4a + HTTP CONNECT 服务端握手、mixed 首字节协议分类已实现+测试（认证复用 `mihomo-auth`、wire 解析复用 `mihomo-protocol`、HTTP 解析用 `httparse`，值语义增量状态机；8 KiB/64 头上限、authority 先于认证校验、407/403/200 认证状态对齐 cpp）；运行时 HTTP forward/CONNECT 由 Hyper 接管，Linux TPROXY在app/transport直接接入原始流，无代理握手；TUN在app/mihomo-tun从包层进入，redir开发中未计支持 |
 | `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表、普通 SOCKS5/HTTP CONNECT 异步握手与 TunnelStream 已受测；TCP 工厂、UDP 计划及 SOCKS5 BND 初始化在 core 统一装配，普通 HTTP/SOCKS5 TLS 已接入；经典 SS AEAD TCP/UDP 已接入；其他代理 packet/加密代理待接入 |
 | `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（仅 200 成功）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，经典 SS 由独立适配 crate 承接；其余协议（SS2022/VMess/VLESS/Trojan）待接入 |
 | `outbound`（SS 适配） | 经典 AEAD TCP、UDP 密码边界与重放 | `mihomo-shadowsocks` | 🟡 复用成熟生态三种 cipher，TCP 首写与 UDP checked 解析边界独立测试；AEAD2022/插件待接入 |

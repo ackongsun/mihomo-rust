@@ -1,8 +1,8 @@
 # miwifi 已下载订阅与 Rust 迁移缺口
 
-核对时间：2026-11-08。最新功能基线：`6332e18` 加本批 Reality 工作区；原始逐文件审计基线：`ab54ebf`。以下首节记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
+核对时间：2026-11-08。最新已验功能基线：`dd7f932`；主目录后续 redir 开发改动尚未计入支持范围；原始逐文件审计基线：`ab54ebf`。以下首节记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
 
-## 最新 Reality 选项复核（2026-11-08 09:28，当前工作区）
+## 最新 Reality 选项复核与 TUN 验收（2026-11-08，`dd7f932`）
 
 使用合并后 Release 的 config/core 库重新链接脱敏审计辅助程序，再只读读取已有订阅。37 条节点记录仍为 1 SS、21 VMess WSS、15 Reality Vision；现在这 15 条 Reality 的两类选项均可独立通过配置编译。`cfg1a0caa.yaml` 中那一条仅来自重复键文件的内存规范化分析视图，原文仍严格拒绝。没有刷新、修改订阅或连接真实节点。
 
@@ -16,9 +16,11 @@
 
 Reality 顶层 ALPN 仅接受字符串列表并按 Go Reality 路径忽略，不拆分实际的单项 `h2,http/1.1`，不覆盖指纹自带的 ALPN。ML-KEM false/true 都只保留已有固定 Chrome120/Firefox120 的 classical 能力，不新增 PQ；Rust 的 chrome 别名仍是 Chrome120，固定 Go 的 Chrome_Auto 为 Chrome133，不能宣称其 wire 等价或真实节点已互通。普通 VLESS TLS 的 ALPN 覆盖仍拒绝。新增成组测试覆盖配置类型、真实 ClientHello、双 profile 认证反例及有效 AEAD 中的错误 Finished。
 
-**5 份订阅和现运行配置仍不能原样加载。** 当前现用 SS、普通 DNS/Fake-IP、controller/手选持久化已有实现；剩余主要是完整 TUN/DNS/IPv6 设备验收、external-ui、redir、重载与 Nikki 生命周期。当前运行 DNS 的 5 个普通上游没有使用上述高级策略，auto-route/auto-redirect/auto-detect-interface 仍关闭；gRPC/H2 等未出现在这些订阅中。
+**5 份订阅和现运行配置仍不能原样加载。** 当前现用 SS、普通 DNS/Fake-IP、controller/手选持久化已有实现；剩余主要是 LAN/Nikki 的实际 DNS/IPv6 接管、external-ui、redir、重载与 Nikki 生命周期；redir 虽在主目录开发，尚未完成验收。当前运行 DNS 的 5 个普通上游没有使用上述高级策略，auto-route/auto-redirect/auto-detect-interface 仍关闭；gRPC/H2 等未出现在这些订阅中。
 
-下一步顺序：完成 TUN 设备矩阵及 MTU1280 → redir、UI/重载与 Nikki 集成 → 高级 DNS → 自动组与 RULE-SET/MRS → 进程规则。主机、合成 Go 互通和设备验收结果分别记录在 COMPATIBILITY.md；不以静态节点编译代替真实节点互通。本次材料为 `target/subscription-audit-reality-tun/{details,meta}.json`。
+TUN 基本路径现已完成 miwifi 私有 namespace 验收：MTU9000 共224次功能尝试、168项共同严格检查；MTU1280边界共48次尝试、16项共同严格检查，另分别记录Rust策略与Go观察。Rust过MTU回复真实覆盖通过，Go的IPv6 raw分片routing-bypass不算用户态覆盖。两轮均核身份清理且宿主网络指纹不变；这不是现网Nikki/LAN或真实加密节点验证。原auto-route等未实现能力仍拒绝，设备分片重叠/IPv6扩展头及负载长稳仍未验。记录见 `target/reality-tun-device-{full,mtu1280}.log`，已验产物独立保留在 `target/accepted-dd7f932/`。
+
+下一步顺序：redir、UI/重载与 Nikki 集成及实际 DNS/IPv6 接管 → 高级 DNS → 自动组与 RULE-SET/MRS → 进程规则。主机、合成 Go 互通和设备验收结果分别记录在 COMPATIBILITY.md；不以静态节点编译代替真实节点互通。本次材料为 `target/subscription-audit-reality-tun/{details,meta}.json`。
 
 ## Reality 选项实现前的订阅复核（`30fa922`，含当时工作区状态）
 
