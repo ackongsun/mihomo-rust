@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer};
 pub use crate::dns::Dns;
 use crate::dns::Profile;
 use crate::error::ConfigError;
-use crate::{Controller, ControllerCors, Secret};
+use crate::{Controller, ControllerCors, Secret, Tun};
 
 /// Modeled mihomo configuration. General options use the upstream top-level
 /// YAML layout; unrelated, unmodeled sections remain tolerated.
@@ -16,6 +16,7 @@ pub struct Config {
     pub controller: Controller,
     pub general: General,
     pub dns: Dns,
+    pub tun: Tun,
     pub profile: Profile,
     pub proxies: Vec<ProxyNode>,
     pub rules: Vec<String>,
@@ -25,12 +26,6 @@ pub struct Config {
 
 impl<'de> Deserialize<'de> for Config {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Default, Deserialize)]
-        struct TunInput {
-            #[serde(default)]
-            enable: bool,
-        }
-
         #[derive(Deserialize)]
         #[serde(rename_all = "kebab-case")]
         struct Input {
@@ -53,7 +48,7 @@ impl<'de> Deserialize<'de> for Config {
             #[serde(default)]
             geodata_mode: bool,
             #[serde(default)]
-            tun: TunInput,
+            tun: Tun,
             #[serde(default)]
             listeners: Vec<serde_yaml::Value>,
             #[serde(default)]
@@ -105,7 +100,6 @@ impl<'de> Deserialize<'de> for Config {
             ));
         }
         for (enabled, feature) in [
-            (input.tun.enable, "tun"),
             (!input.listeners.is_empty(), "listeners"),
             (!input.hosts.is_empty(), "hosts"),
             (
@@ -136,6 +130,7 @@ impl<'de> Deserialize<'de> for Config {
             controller,
             general: input.general_options,
             dns: input.dns,
+            tun: input.tun,
             profile: input.profile,
             proxies: input.proxies,
             rules: input.rules,
@@ -151,6 +146,7 @@ impl fmt::Debug for Config {
             .field("controller", &self.controller)
             .field("general", &self.general)
             .field("dns", &self.dns)
+            .field("tun", &self.tun)
             .field("profile", &self.profile)
             .field("proxies", &self.proxies)
             .field("rules", &self.rules)
@@ -174,6 +170,8 @@ pub struct General {
     pub allow_lan: bool,
     pub bind_address: String,
     pub mode: String,
+    /// Controls TUN IPv6 interface setup. Existing DNS IPv6 policy is separate.
+    pub ipv6: bool,
 }
 
 impl Default for General {
@@ -188,6 +186,7 @@ impl Default for General {
             allow_lan: false,
             bind_address: "*".into(),
             mode: "rule".into(),
+            ipv6: false,
         }
     }
 }
@@ -323,6 +322,10 @@ impl Config {
             ));
         }
         self.dns.validate()?;
+        self.tun.validate()?;
+        if self.tun.enable {
+            self.tun.resolved_addresses(&self.dns, self.general.ipv6)?;
+        }
         self.profile.validate()?;
         for (path, len, limit) in [
             ("proxies", self.proxies.len(), 1024),

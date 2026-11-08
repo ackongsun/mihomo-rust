@@ -6,7 +6,10 @@ mod runtime;
 mod selected_persistence;
 mod transparent_tcp;
 mod transparent_udp;
+mod tun_device;
+mod tun_runtime;
 mod udp_channel;
+mod udp_flow;
 mod udp_relay;
 
 pub use runtime::ProxyServer;

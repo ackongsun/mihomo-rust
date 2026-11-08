@@ -48,6 +48,9 @@ pub struct ProxyServer {
     tproxy_local_ips: Arc<[IpAddr]>,
     controller: Option<mihomo_api::ApiServer>,
     selected_persistence: bool,
+    tun: Option<crate::tun_runtime::TunRuntime>,
+    tcp_budget: Arc<Semaphore>,
+    udp_budget: Arc<Semaphore>,
 }
 
 impl ProxyServer {
@@ -89,6 +92,25 @@ impl ProxyServer {
             .context("initializing the system address resolver")?;
         let selected_persistence =
             config.controller.address.is_some() && config.profile.store_selected;
+        let tcp_budget = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let udp_budget = Arc::new(Semaphore::new(MAX_UDP_ASSOCIATIONS));
+        let dns_work = Arc::new(Semaphore::new(32));
+        let dns_clients = Arc::new(Semaphore::new(16));
+        let tun = if config.tun.enable {
+            Some(
+                crate::tun_runtime::TunRuntime::bind(
+                    config,
+                    snapshot.clone(),
+                    tcp_budget.clone(),
+                    udp_budget.clone(),
+                    dns_work.clone(),
+                    dns_clients.clone(),
+                )
+                .context("initializing the required TUN device and stack")?,
+            )
+        } else {
+            None
+        };
         let ip: IpAddr = if !config.general.allow_lan {
             Ipv4Addr::LOCALHOST.into()
         } else if config.general.bind_address == "*" {
@@ -159,9 +181,14 @@ impl ProxyServer {
         let dns = if let Some(runtime) = snapshot.dns_runtime()? {
             match config.dns.listen_address()? {
                 Some(address) => Some(
-                    mihomo_dns::DnsServer::bind(address, runtime.clone())
-                        .await
-                        .context("binding required DNS listeners")?,
+                    mihomo_dns::DnsServer::bind_with_limits(
+                        address,
+                        runtime.clone(),
+                        dns_work,
+                        dns_clients,
+                    )
+                    .await
+                    .context("binding required DNS listeners")?,
                 ),
                 None => None,
             }
@@ -175,6 +202,10 @@ impl ProxyServer {
             ),
             None => None,
         };
+        if let Some(tun) = &tun {
+            tun.activate()
+                .context("activating the required TUN interface")?;
+        }
         // No task is serving yet. Publish restored choices only after every
         // listener has bound, so a busy controller cannot overwrite a cache.
         if selected_persistence {
@@ -191,6 +222,9 @@ impl ProxyServer {
             tproxy_local_ips,
             controller,
             selected_persistence,
+            tun,
+            tcp_budget,
+            udp_budget,
         })
     }
 
@@ -223,6 +257,12 @@ impl ProxyServer {
             .transpose()
     }
 
+    pub fn tun_device_name(&self) -> Option<&str> {
+        self.tun
+            .as_ref()
+            .map(crate::tun_runtime::TunRuntime::device_name)
+    }
+
     /// Number of configured proxy nodes isolated from the usable data path.
     pub fn unsupported_proxies(&self) -> &[mihomo_core::UnsupportedProxy] {
         self.snapshot.unsupported_proxies()
@@ -232,9 +272,15 @@ impl ProxyServer {
     /// terminate that connection without traffic-triggered log amplification.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let mut listeners = JoinSet::new();
-        let budget = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        let udp_budget = Arc::new(Semaphore::new(MAX_UDP_ASSOCIATIONS));
+        let budget = self.tcp_budget.clone();
+        let udp_budget = self.udp_budget.clone();
         let (stop, stopped) = watch::channel(false);
+        if let Some(tun) = self.tun {
+            let mut stopped = stopped.clone();
+            listeners.spawn(tun.serve(async move {
+                let _ = stopped.changed().await;
+            }));
+        }
         if let Some(controller) = self.controller {
             let mut stopped = stopped.clone();
             listeners.spawn(controller.serve(async move {

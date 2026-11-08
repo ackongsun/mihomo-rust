@@ -149,7 +149,7 @@ fn log_filter(level: Option<&str>) -> tracing_subscriber::EnvFilter {
     // Errors return through bounded application owners; wire traffic must not
     // amplify logs or bypass these boundaries, even at debug level.
     tracing_subscriber::EnvFilter::new(format!(
-        "{level},hickory_proto=off,hickory_net=off,hickory_resolver=off,shadowsocks=off,shadowsocks_crypto=off,tungstenite=off,maxminddb=off"
+        "{level},hickory_proto=off,hickory_net=off,hickory_resolver=off,shadowsocks=off,shadowsocks_crypto=off,tungstenite=off,maxminddb=off,smoltcp=off,tun_rs=off,etherparse=off"
     ))
 }
 

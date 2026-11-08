@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+mihomo-tun.workspace = true
+ipnet.workspace = true
 mihomo-api.workspace = true
 mihomo-dns.workspace = true
 mihomo-config.workspace = true
@@ -25,7 +27,11 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 httparse.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tun-rs.workspace = true
+
 [dev-dependencies]
+etherparse.workspace = true
 hickory-resolver.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 mihomo-shadowsocks.workspace = true

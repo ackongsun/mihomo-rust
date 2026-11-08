@@ -9,7 +9,9 @@ facility checks and are not evidence of kernel TPROXY operation.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -17,6 +19,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -80,7 +83,10 @@ def namespace_script(name, parent_inode, child_inode, arguments):
 
 
 def spawn_script(name, parent_inode, child_inode, arguments, log):
-    head, command = namespace_script(name, parent_inode, child_inode, arguments).rsplit("\n", 1)
+    # Only split the fixed one-line command: an argument may itself contain
+    # newlines, including a complete shell script passed with -c.
+    head = namespace_script(name, parent_inode, child_inode, ["true"]).rsplit("\n", 1)[0]
+    command = shlex.join(["ip", "netns", "exec", name, *map(str, arguments)])
     return head + "\numask 077\ntrap '' HUP\n" + command + f" >{shlex.quote(log)} 2>&1 </dev/null &\nprintf '%s\\n' $!\n"
 
 
@@ -343,36 +349,63 @@ class Device:
         self.cleanup_ok = True
         self.ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, "sh -s"]
 
-    def run(self, script, *, check=True, timeout=30):
+    def run(self, script, *, check=True, timeout=30, binary=False):
         remaining = self.deadline - time.monotonic()
         require(remaining > 0, "acceptance deadline exceeded")
         try:
-            result = subprocess.run(self.ssh, input=script, text=True, capture_output=True,
+            result = subprocess.run(self.ssh, input=script.encode() if binary else script,
+                                    text=not binary, capture_output=True,
                                     timeout=min(timeout, remaining), check=False)
         except subprocess.TimeoutExpired as error:
             raise InteropError("device command deadline exceeded") from error
-        require(len(result.stdout.encode()) <= MAX_LOG_BYTES + 4096,
+        require(len(result.stdout if binary else result.stdout.encode()) <= MAX_LOG_BYTES + 4096,
                 "device output exceeds its bound")
         if check and result.returncode:
-            raise InteropError("device command failed: " + result.stderr[-2048:])
+            errors = result.stderr.decode(errors="replace") if binary else result.stderr
+            raise InteropError("device command failed: " + errors[-2048:])
         return result
 
     def upload(self, local, remote):
         local = Path(local).resolve()
         require(local.is_file() and 0 < local.stat().st_size <= MAX_BINARY_BYTES,
                 "binary is missing or exceeds 64 MiB")
+        probe = self.run("command -v gzip >/dev/null 2>&1", check=False)
+        require(probe.returncode in {0, 1, 127}, "remote gzip capability probe failed")
         digest = hashlib.sha256()
-        with local.open("rb") as source:
-            for chunk in iter(lambda: source.read(65536), b""):
-                digest.update(chunk)
-        command = f"umask 077; cat > {shlex.quote(remote)} && chmod 700 {shlex.quote(remote)}"
-        with local.open("rb") as source:
-            result = subprocess.run(self.ssh[:-1] + [command], stdin=source,
+        with ExitStack() as files:
+            source = files.enter_context(local.open("rb"))
+            encoding, wire, original_bytes = "identity", source, 0
+            if probe.returncode == 0:
+                spool = files.enter_context(tempfile.TemporaryFile())
+                with gzip.GzipFile(fileobj=spool, mode="wb", compresslevel=1,
+                                  mtime=0, filename="") as compressed:
+                    for chunk in iter(lambda: source.read(65536), b""):
+                        original_bytes += len(chunk)
+                        require(original_bytes <= MAX_BINARY_BYTES, "binary exceeds 64 MiB while reading")
+                        digest.update(chunk)
+                        compressed.write(chunk)
+                wire_bytes = spool.tell()
+                # Incompressible artifacts retain the original transfer path
+                # and never send more than the validated original byte budget.
+                if wire_bytes < original_bytes:
+                    encoding, wire = "gzip", spool
+            else:
+                for chunk in iter(lambda: source.read(65536), b""):
+                    original_bytes += len(chunk)
+                    require(original_bytes <= MAX_BINARY_BYTES, "binary exceeds 64 MiB while reading")
+                    digest.update(chunk)
+            require(original_bytes > 0, "binary became empty while reading")
+            wire_bytes = wire.tell() if encoding == "gzip" else original_bytes
+            wire.seek(0)
+            receiver = "gzip -dc" if encoding == "gzip" else "cat"
+            command = f"umask 077; {receiver} > {shlex.quote(remote)} && chmod 700 {shlex.quote(remote)}"
+            result = subprocess.run(self.ssh[:-1] + [command], stdin=wire,
                                     capture_output=True, timeout=60, check=False)
-        require(result.returncode == 0, "binary upload failed")
-        actual = self.run("sha256sum " + shlex.quote(remote)).stdout.split()[0]
+            require(result.returncode == 0, "binary upload failed")
+        fields = self.run("sha256sum " + shlex.quote(remote)).stdout.split()
+        actual = fields[0] if fields else ""
         require(actual == digest.hexdigest(), "uploaded binary digest mismatch")
-        emit(status="verified", artifact=local.name, sha256=actual)
+        emit(status="verified", artifact=local.name, sha256=actual, encoding=encoding, wire_bytes=wire_bytes)
 
     def write(self, path, text):
         require(len(text.encode()) <= 16384, "fixture file exceeds 16 KiB")

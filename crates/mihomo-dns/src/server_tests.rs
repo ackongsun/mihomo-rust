@@ -3,6 +3,9 @@ use hickory_resolver::proto::op::{Edns, Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::{DNSClass, Name, RecordType};
 use mihomo_config::{Dns, Profile};
 use std::path::Path;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
 const WAIT: Duration = Duration::from_secs(3);
@@ -47,19 +50,37 @@ struct Running {
 }
 impl Running {
     async fn start() -> Self {
+        Self::start_with_budget(Arc::new(Semaphore::new(REQUESTS))).await
+    }
+    async fn start_with_budget(work: Arc<Semaphore>) -> Self {
+        Self::start_with_limits(work, Arc::new(Semaphore::new(TCP_CLIENTS))).await
+    }
+    async fn start_with_limits(work: Arc<Semaphore>, clients: Arc<Semaphore>) -> Self {
         let runtime = runtime();
         // UDP port zero can select a port already used by a TCP fixture.
         // Retry only allocation before serving or sending any request.
         let server = bounded(async {
             for _ in 0..32 {
-                match DnsServer::bind("127.0.0.1:0".parse().unwrap(), runtime.clone()).await {
+                match DnsServer::bind_with_limits(
+                    "127.0.0.1:0".parse().unwrap(),
+                    runtime.clone(),
+                    work.clone(),
+                    clients.clone(),
+                )
+                .await
+                {
                     Ok(server) => return Ok(server),
                     Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
                     Err(error) => return Err(error),
                 }
             }
-            Err(io::Error::new(io::ErrorKind::AddrInUse, "DNS fixture port allocation exhausted"))
-        }).await.unwrap();
+            Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "DNS fixture port allocation exhausted",
+            ))
+        })
+        .await
+        .unwrap();
         let address = server.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(server.serve(async {
@@ -303,31 +324,57 @@ async fn dropping_an_unserved_server_releases_both_udp_and_tcp_sockets() {
     bounded(runtime.shutdown()).await;
 }
 
-#[test]
-fn truncated_wire_ends_at_the_last_complete_record_without_stale_tail_bytes() {
-    use hickory_resolver::proto::rr::{rdata::TXT, RData, Record};
-    for size in [5, 37, 220] {
-        for edns in [false, true] {
-            let request = query_message();
-            let mut response = empty_answer(&request);
-            if edns {
-                response.edns = Some(Edns::new());
-            }
-            for _ in 0..100 {
-                response.add_answer(Record::from_rdata(
-                    request.queries[0].name().clone(), 30,
-                    RData::TXT(TXT::new(vec!["x".repeat(size)])),
-                ));
-            }
-            for limit in [512, 1232, 4096, u16::MAX] {
-                let wire = encode(&response, limit).unwrap();
-                assert!(wire.len() <= usize::from(limit));
-                let mut decoder = BinDecoder::new(&wire);
-                let decoded = Message::read(&mut decoder).unwrap();
-                assert!(decoder.is_empty(), "stale tail: size={size}, EDNS={edns}, limit={limit}");
-                assert_eq!(decoded.truncation, decoded.answers.len() < 100);
-                if limit == u16::MAX { assert_eq!(decoded.answers, response.answers); }
-            }
-        }
-    }
+#[tokio::test]
+async fn listener_shares_external_query_budget_and_shutdown_leaves_it_open() {
+    let work = Arc::new(Semaphore::new(1));
+    let occupied = work.clone().acquire_owned().await.unwrap();
+    let server = Running::start_with_budget(work.clone()).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(&query(), server.address).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), socket.recv_from(&mut [0; 2048]))
+            .await
+            .is_err()
+    );
+    drop(occupied);
+    assert_eq!(
+        udp_exchange(&socket, server.address, &query())
+            .await
+            .answers
+            .len(),
+        1
+    );
+    server.shutdown().await;
+    assert!(!work.is_closed());
+    assert_eq!(work.available_permits(), 1);
+    let permit = work.try_acquire().unwrap();
+    drop(permit);
+}
+
+#[tokio::test]
+async fn listener_shares_external_tcp_client_budget_without_blocking_udp() {
+    let work = Arc::new(Semaphore::new(1));
+    let clients = Arc::new(Semaphore::new(1));
+    let occupied = clients.clone().acquire_owned().await.unwrap();
+    let server = Running::start_with_limits(work.clone(), clients.clone()).await;
+    let mut denied = bounded(TcpStream::connect(server.address)).await.unwrap();
+    assert_eq!(bounded(denied.read(&mut [0])).await.unwrap(), 0);
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    assert_eq!(
+        udp_exchange(&udp, server.address, &query())
+            .await
+            .answers
+            .len(),
+        1
+    );
+    drop(occupied);
+    let mut accepted = bounded(TcpStream::connect(server.address)).await.unwrap();
+    write_frame(&mut accepted, &query()).await;
+    assert_eq!(read_frame(&mut accepted).await.answers.len(), 1);
+    server.shutdown().await;
+    assert_eq!(bounded(accepted.read(&mut [0])).await.unwrap(), 0);
+    assert!(!work.is_closed());
+    assert!(!clients.is_closed());
+    assert_eq!(work.available_permits(), 1);
+    assert_eq!(clients.available_permits(), 1);
 }

@@ -34,6 +34,20 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 保持单一 Tokio 运行时；HTTP 数据面复用 Hyper，而非翻译 C++ Reactor/pump。`rust-toolchain.toml` 跟随 stable。协议库的 HTTP 编解码接口仍可独立测试，运行时主要由 Hyper 处理 framing，仅边界观察适配复用已有 Http1BodyFramer。
 - TCP 成功握手先于上游拨号，SOCKS5 BND 使用入站 socket 地址；HTTP 成功与认证失败均保留请求版本。REJECT 在成功握手后 EOF，REJECT-DROP 延迟 60 秒，普通 HTTP 转发则延迟后 502；等待均可被服务/客户端取消。已通过固定 Go 基线的相应用例；仍不等于全部差分或设备验收。
 
+## Linux TUN 选型与实现合同（2026-11-08，开发中）
+
+本节描述当前开发批次；整批门禁、Linux 内核互通及 miwifi 隔离验收未完成前，不计入已验收能力。后文历史表中的“TUN 待实现”属于前批状态。
+
+- 新建 `mihomo-tun`，复用 `smoltcp =0.12.0` 的 TCP 状态机、拥塞控制、校验和和异步唤醒，IP 头及有界分片重组复用 `etherparse =0.20.2`；不自行实现 TCP。`ipstack`、`netstack-smoltcp` 的现有高层通道/分配/UDP 边界不满足本项目容量合同，因此只复用底层库。0.14 的 IPv6 AnyIP 接收路径不满足透明目标要求，当前锁定经本批双栈数据包测试的 0.12。只开 IP medium、IPv4/IPv6、TCP/Cubic、UDP 和 async，不开 DHCP、以太网或内置分片重组。
+- TUN 文件描述符复用 `tun-rs =2.8.18` 的 Tokio 接口，关闭默认特性、offload、PI 和 multiqueue，不增加运行时或每连接 OS 线程。发布源码保留于 `crates/mihomo-tun/vendor/tun-rs`，唯一功能补丁在 `TUNSETIFF` 原子加入 `IFF_TUN_EXCL`，避免名称检查与创建之间附着他人设备；来源、归档 SHA 和补丁范围见相邻 README。应用先确认 `/dev/net/tun` 已存在且为字符设备，禁止触发依赖的 mknod 回退。
+- 配置使用 `stack: mixed` 名称，内部为 Rust 用户态 TCP/UDP 栈，不是 Go 的内核 TCP/gVisor 混合栈。当前默认 mixed、默认本地 ICMP echo，与 Go 默认 gVisor/真实 ICMP 转发有显式差异。auto-route、auto-redirect、auto-detect-interface、strict-route、GSO 和真实 ICMP 转发不支持；仅接受已知的惰性空选项，其他有效未实现选项报错。
+- 应用只创建并配置自己的非持久设备；先保持 DOWN，必需监听器绑定成功后才 UP。异常启动和所有权释放会删除自有设备。地址赋值自然产生内核 local/connected 路由；应用不安装默认/策略路由、生产防火墙，不调用 resolvectl。地址默认取 Fake-IP 的主机部分 `/30`，IPv6 开启时加 `fdfe:dcba:9876::1/126`，遵循 Go 的接口 DNS peer 自动劫持语义；显式 `dns-hijack: []` 仍含接口 peer:53。
+- TCP 在实际 Established/CloseWait 后才发布到应用；入队容量 1，TCB 与显式/TPROXY TCP 共用全局 256 额度，分配缓冲前准入。每 TCB 收发各 16 KiB，SYN 10 秒超时；已建立且仍被应用拥有的连接不新增空闲/FIN 总期限。应用释放后残留 TCB 最多再留 30 秒。RST、驱动错误与取消能及时唤醒拥有者，正常 FIN 保持半关闭。另有限制应用 handler 数为 256，避免 TCB 先退休后旧 handler 堆积。
+- 帧输出 4 槽，UDP 接收载荷 2 槽、发送 1 槽，所有大块 buffer 在堆上循环复用。外层重组最多 4 个 64 KiB 数据报，每条最多 64 个片段、绝对 30 秒到期；冲突重叠或终片长度矛盾丢弃整条，重复片不续期。既有片范围与新终片先校验，再调用生态重组器，避免底层截短后历史范围越界。出站按实际 MTU 分片；不按外部长度无界分配。
+- 透明 TCP 复用泛型 relay；TUN 与 TPROXY UDP 复用 `udp_flow::FlowTable`、规则/Fake-IP 恢复、来源授权及同一全局 32 流额度。DNS TCP/UDP 复用 `mihomo-dns::wire`，与独立监听共享 32 个请求和 16 个 TCP 客户端额度；同步解析成拥有数据的 UDP query 后先回收接收槽，再异步解析，避免两个有限接收槽被上游等待占住。DNS 正常 TCP EOF 在 5 秒预算内 shutdown 写侧，保证真实 TunStream 完成 FIN，不因 Drop 变成 RST。
+- 验收工具只使用合成端点、私有 network namespace 和 loopback UID 路由。Go 参考构建开启 `with_gvisor`。由于 netns 不隔离系统 D-Bus，目标 PATH 可发现 resolvectl 时工具在任何初始化前拒绝执行，防止 Go 参考调用影响宿主 DNS；这不是产品的生产启动限制。共同语义、Rust 策略和 Go 观察分开计数，不能用 Go 丢弃分片/空包来放宽 Rust 断言。
+- miwifi 实测没有 `timeout` 命令及 BusyBox 对应 applet。验收辅助 `fixture_timeout` 复用既有 Tokio signal/time 和安全的进程接口，仅运行同一私有目录内的指定夹具程序；持有并回收自己的子进程，控制端断开也受目标端期限约束。外层 shell 监督器以 PID、完整 argv、启动时间和 namespace 验证身份，状态文件先写完再同目录原子发布；整数 sleep 的等待子进程也纳入 TERM 清理。它不进入产品运行时，不替换系统工具。
+
 ## HTTP Controller 与手动选择持久化（2026-11-08）
 
 以下实现合同已过940项Rust门禁、68项Python设施、Release/musl/Linux严格clippy及八包ASan/TSan各476项验证；最终Go1688共同严格、59Rust策略/4Go观察，以及设备私有HTTP实例8组短测通过。范围与保留失败见COMPATIBILITY.md末节；下文历史TPROXY/DNS数字仍属于各自时点，不外推完整Nikki或负载验收。

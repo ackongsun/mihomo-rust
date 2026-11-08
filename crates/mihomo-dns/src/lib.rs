@@ -5,6 +5,7 @@ mod fakeip;
 mod filter;
 mod runtime;
 mod server;
+pub mod wire;
 
 pub use fakeip::FakeIpPool;
 pub use runtime::DnsRuntime;

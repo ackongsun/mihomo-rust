@@ -16,15 +16,20 @@ mod dns;
 pub mod error;
 pub mod model;
 pub mod parse;
+mod tun;
 
 pub use controller::{Controller, ControllerCors, Secret};
 pub use dns::{DnsTransport, DnsUpstream, FakeIpFilterMode, Profile};
 pub use error::ConfigError;
 pub use model::{Config, Dns, EnhancedMode, General, ProxyGroup, ProxyNode};
 pub use parse::{load_config_file, parse_config_str};
+pub use tun::{Tun, TunDnsHijack};
 
 #[cfg(test)]
 mod dns_tests;
 
 #[cfg(test)]
 mod controller_tests;
+
+#[cfg(test)]
+mod tun_tests;

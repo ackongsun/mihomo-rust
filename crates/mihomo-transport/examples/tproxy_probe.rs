@@ -484,42 +484,101 @@ fn skip_name(bytes: &[u8], mut at: usize) -> Result<usize> {
     Err("DNS response name exceeds its bound")
 }
 
-fn fake_address(server: SocketAddr, name: &str, timeout: Duration) -> Result<Ipv4Addr> {
+fn dns_query(name: &str) -> Vec<u8> {
     let mut request = vec![0x70, 0x21, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in name.split('.') {
         request.push(label.len() as u8);
         request.extend_from_slice(label.as_bytes());
     }
     request.extend_from_slice(&[0, 0, 1, 0, 1]);
-    let socket = udp_client(server.ip(), timeout)?;
-    send(&socket, server, &request)?;
-    let mut bytes = [0; 4096];
-    let (size, source) = socket
-        .recv_from(&mut bytes)
-        .map_err(|_| "fake DNS answer missing")?;
-    let bytes = &bytes[..size];
-    if source != server
-        || size < 12
+    request
+}
+
+fn parse_fake_answer(request: &[u8], bytes: &[u8]) -> Result<Ipv4Addr> {
+    if bytes.len() < request.len()
         || bytes[..2] != request[..2]
+        || bytes[2] & 0xfa != 0x80
+        || bytes[2] & 1 != request[2] & 1
         || bytes[3] & 15 != 0
-        || bytes[6..8] != [0, 1]
+        || bytes[4..12] != [0, 1, 0, 1, 0, 0, 0, 0]
+        || bytes[12..request.len()] != request[12..]
     {
-        return Err("fake DNS header mismatch");
+        return Err("fake DNS header or question mismatch");
     }
-    let at = skip_name(bytes, 12)? + 4;
-    let at = skip_name(bytes, at)?;
+    let at = skip_name(bytes, request.len())?;
     if at + 14 != bytes.len()
         || bytes[at..at + 4] != [0, 1, 0, 1]
         || bytes[at + 8..at + 10] != [0, 4]
     {
         return Err("fake DNS answer mismatch");
     }
-    Ok(Ipv4Addr::new(
+    let address = Ipv4Addr::new(
         bytes[at + 10],
         bytes[at + 11],
         bytes[at + 12],
         bytes[at + 13],
-    ))
+    );
+    if address.octets()[..2] != [198, 18] || u32::from(address) & 0xffff < 4 {
+        return Err("DNS response is outside the synthetic fake pool");
+    }
+    Ok(address)
+}
+
+fn fake_address(server: SocketAddr, name: &str, timeout: Duration) -> Result<Ipv4Addr> {
+    fake_address_udp(server, name, timeout).map(|(address, _)| address)
+}
+
+fn fake_address_udp(
+    server: SocketAddr,
+    name: &str,
+    timeout: Duration,
+) -> Result<(Ipv4Addr, usize)> {
+    let request = dns_query(name);
+    let socket = udp_client(server.ip(), timeout)?;
+    send(&socket, server, &request)?;
+    let mut bytes = [0; 4096];
+    let (size, source) = socket
+        .recv_from(&mut bytes)
+        .map_err(|_| "fake DNS answer missing")?;
+    if source != server {
+        return Err("fake DNS source mismatch");
+    }
+    parse_fake_answer(&request, &bytes[..size]).map(|address| (address, size))
+}
+
+fn fake_address_tcp(
+    server: SocketAddr,
+    name: &str,
+    timeout: Duration,
+) -> Result<(Ipv4Addr, usize)> {
+    let request = dns_query(name);
+    let mut socket =
+        TcpStream::connect_timeout(&server, timeout).map_err(|_| "DNS TCP connect failed")?;
+    socket
+        .set_read_timeout(Some(timeout))
+        .map_err(|_| "DNS TCP timeout failed")?;
+    socket
+        .set_write_timeout(Some(timeout))
+        .map_err(|_| "DNS TCP timeout failed")?;
+    socket
+        .write_all(&(request.len() as u16).to_be_bytes())
+        .map_err(|_| "DNS TCP prefix send failed")?;
+    socket
+        .write_all(&request)
+        .map_err(|_| "DNS TCP query send failed")?;
+    let mut prefix = [0; 2];
+    socket
+        .read_exact(&mut prefix)
+        .map_err(|_| "DNS TCP prefix missing")?;
+    let length = usize::from(u16::from_be_bytes(prefix));
+    if !(12..=4096).contains(&length) {
+        return Err("DNS TCP frame exceeds its fixture bound");
+    }
+    let mut bytes = vec![0; length];
+    socket
+        .read_exact(&mut bytes)
+        .map_err(|_| "DNS TCP frame incomplete")?;
+    parse_fake_answer(&request, &bytes).map(|address| (address, length))
 }
 
 fn client(options: &Options) -> Result<()> {
@@ -544,6 +603,14 @@ fn client(options: &Options) -> Result<()> {
         .parse()
         .map_err(|_| "invalid client DNS server")?;
     let (size, packets) = match case {
+        "dns-udp" => {
+            let (_, size) = fake_address_udp(dns, "one.tproxy.test", timeout)?;
+            (size, 1)
+        }
+        "dns-tcp" => {
+            let (_, size) = fake_address_tcp(dns, "one.tproxy.test", timeout)?;
+            (size, 1)
+        }
         "ready" => {
             TcpStream::connect_timeout(&dns, Duration::from_millis(200))
                 .map_err(|_| "listener is not ready")?;
@@ -890,5 +957,44 @@ mod tests {
                 .unwrap();
             assert!(pair.push(other, peer, started).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod tun_dns_fixture_tests {
+    use super::*;
+
+    fn response() -> (Vec<u8>, Vec<u8>) {
+        let request = dns_query("one.tproxy.test");
+        let mut response = request.clone();
+        response[2] = 0x81;
+        response[3] = 0x80;
+        response[7] = 1;
+        response.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 198, 18, 0, 4]);
+        (request, response)
+    }
+
+    #[test]
+    fn synthetic_dns_response_requires_matching_transaction_question_and_pool() {
+        let (request, response) = response();
+        assert_eq!(
+            parse_fake_answer(&request, &response).unwrap(),
+            Ipv4Addr::new(198, 18, 0, 4)
+        );
+        for position in [0, 2, 5, 13, response.len() - 4] {
+            let mut changed = response.clone();
+            changed[position] ^= 1;
+            assert!(parse_fake_answer(&request, &changed).is_err());
+        }
+    }
+
+    #[test]
+    fn truncated_or_extra_dns_bytes_do_not_count_as_success() {
+        let (request, mut response) = response();
+        for length in 0..response.len() {
+            assert!(parse_fake_answer(&request, &response[..length]).is_err());
+        }
+        response.push(0);
+        assert!(parse_fake_answer(&request, &response).is_err());
     }
 }

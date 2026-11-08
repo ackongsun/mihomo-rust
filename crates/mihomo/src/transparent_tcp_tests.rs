@@ -4,7 +4,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(3), future).await.expect("synthetic transparent TCP fixture deadline")
+    tokio::time::timeout(Duration::from_secs(3), future)
+        .await
+        .expect("synthetic transparent TCP fixture deadline")
 }
 
 fn snapshot(config: &str) -> Arc<RuntimeSnapshot> {
@@ -16,7 +18,9 @@ fn snapshot(config: &str) -> Arc<RuntimeSnapshot> {
 
 async fn incoming() -> (TcpStream, TcpStream) {
     let listener = bounded(TcpListener::bind("127.0.0.1:0")).await.unwrap();
-    let client = bounded(TcpStream::connect(listener.local_addr().unwrap())).await.unwrap();
+    let client = bounded(TcpStream::connect(listener.local_addr().unwrap()))
+        .await
+        .unwrap();
     let (accepted, _) = bounded(listener.accept()).await.unwrap();
     (client, accepted)
 }
@@ -57,19 +61,31 @@ async fn raw_tcp_preserves_protocol_looking_prefix_large_data_and_half_close_tai
 
 #[tokio::test]
 async fn source_rules_apply_without_auth_or_waiting_for_a_client_prefix() {
-    let state = snapshot("authentication: ['synthetic:credential']\nrules: ['SRC-IP-CIDR,127.0.0.0/8,REJECT','MATCH,DIRECT']");
+    let state = snapshot(
+        "authentication: ['synthetic:credential']\nrules: ['SRC-IP-CIDR,127.0.0.0/8,REJECT','MATCH,DIRECT']",
+    );
     let origin = bounded(TcpListener::bind("127.0.0.1:0")).await.unwrap();
     let (mut client, accepted) = incoming().await;
-    let owner = tokio::spawn(serve_tcp(accepted, origin.local_addr().unwrap(), state.clone()));
+    let owner = tokio::spawn(serve_tcp(
+        accepted,
+        origin.local_addr().unwrap(),
+        state.clone(),
+    ));
     assert_eq!(bounded(client.read(&mut [0])).await.unwrap(), 0);
     bounded(owner).await.unwrap().unwrap();
-    assert!(tokio::time::timeout(Duration::from_millis(30), origin.accept()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), origin.accept())
+            .await
+            .is_err()
+    );
     state.shutdown_resolver().await;
 }
 
 #[tokio::test]
 async fn unknown_fake_target_and_connection_failure_do_not_emit_protocol_replies() {
-    let state = snapshot("dns: {enable: true, enhanced-mode: fake-ip, nameserver: ['127.0.0.1:9'], use-hosts: false}\nrules: ['MATCH,DIRECT']");
+    let state = snapshot(
+        "dns: {enable: true, enhanced-mode: fake-ip, nameserver: ['127.0.0.1:9'], use-hosts: false}\nrules: ['MATCH,DIRECT']",
+    );
     let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let unused = reservation.local_addr().unwrap();
     drop(reservation);
@@ -87,7 +103,11 @@ async fn cancellation_closes_both_directions_during_a_server_first_connection() 
     let state = snapshot("rules: ['MATCH,DIRECT']");
     let origin = bounded(TcpListener::bind("127.0.0.1:0")).await.unwrap();
     let (mut client, accepted) = incoming().await;
-    let owner = tokio::spawn(serve_tcp(accepted, origin.local_addr().unwrap(), state.clone()));
+    let owner = tokio::spawn(serve_tcp(
+        accepted,
+        origin.local_addr().unwrap(),
+        state.clone(),
+    ));
     let (mut upstream, _) = bounded(origin.accept()).await.unwrap();
     owner.abort();
     assert!(owner.await.unwrap_err().is_cancelled());
@@ -98,12 +118,108 @@ async fn cancellation_closes_both_directions_during_a_server_first_connection() 
 
 #[test]
 fn transparent_metadata_preserves_full_source_and_rejects_unrepresentable_endpoints() {
-    let flow = transparent_flow("192.0.2.7:32123".parse().unwrap(), "203.0.113.9:443".parse().unwrap()).unwrap();
+    let flow = transparent_flow(
+        "192.0.2.7:32123".parse().unwrap(),
+        "203.0.113.9:443".parse().unwrap(),
+    )
+    .unwrap();
     assert_eq!(flow.source_ip, Some("192.0.2.7".parse().unwrap()));
     assert_eq!(flow.source_port, Some(32123));
-    assert_eq!(flow.destination, Destination::Ip("203.0.113.9".parse().unwrap()));
-    for target in ["0.0.0.0:443", "224.0.0.1:443", "255.255.255.255:443", "127.0.0.1:0", "[::]:443", "[ff02::1]:443", "[fe80::1%2]:443"] {
-        assert_eq!(transparent_flow("127.0.0.1:1234".parse().unwrap(), target.parse().unwrap()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        flow.destination,
+        Destination::Ip("203.0.113.9".parse().unwrap())
+    );
+    for target in [
+        "0.0.0.0:443",
+        "224.0.0.1:443",
+        "255.255.255.255:443",
+        "127.0.0.1:0",
+        "[::]:443",
+        "[ff02::1]:443",
+        "[fe80::1%2]:443",
+    ] {
+        assert_eq!(
+            transparent_flow("127.0.0.1:1234".parse().unwrap(), target.parse().unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
-    assert!(transparent_flow("[fe80::1%2]:1234".parse().unwrap(), "[::1]:443".parse().unwrap()).is_err());
+    assert!(
+        transparent_flow(
+            "[fe80::1%2]:1234".parse().unwrap(),
+            "[::1]:443".parse().unwrap()
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn caller_owned_stream_preserves_explicit_source_and_half_close() {
+    let state = snapshot("rules: ['SRC-IP-CIDR,192.0.2.0/24,DIRECT','MATCH,REJECT']");
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = origin.local_addr().unwrap();
+    let (mut client, stream) = tokio::io::duplex(3);
+    let owner = tokio::spawn(serve_stream(
+        stream,
+        "192.0.2.7:32123".parse().unwrap(),
+        target,
+        state.clone(),
+    ));
+    let (mut upstream, _) = bounded(origin.accept()).await.unwrap();
+    upstream.write_all(b"hi").await.unwrap();
+    let mut banner = [0; 2];
+    bounded(client.read_exact(&mut banner)).await.unwrap();
+    assert_eq!(&banner, b"hi");
+    client.write_all(b"abc").await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut upload = Vec::new();
+    bounded(upstream.read_to_end(&mut upload)).await.unwrap();
+    assert_eq!(upload, b"abc");
+    upstream.write_all(b"tail").await.unwrap();
+    upstream.shutdown().await.unwrap();
+    let mut download = Vec::new();
+    bounded(client.read_to_end(&mut download)).await.unwrap();
+    assert_eq!(download, b"tail");
+    bounded(owner).await.unwrap().unwrap();
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn caller_owned_stream_cancel_closes_both_directions() {
+    let state = snapshot("rules: ['MATCH,DIRECT']");
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, stream) = tokio::io::duplex(1);
+    let owner = tokio::spawn(serve_stream(
+        stream,
+        "192.0.2.7:32123".parse().unwrap(),
+        origin.local_addr().unwrap(),
+        state.clone(),
+    ));
+    let (mut upstream, _) = bounded(origin.accept()).await.unwrap();
+    owner.abort();
+    assert!(owner.await.unwrap_err().is_cancelled());
+    assert_eq!(bounded(client.read(&mut [0])).await.unwrap(), 0);
+    assert_eq!(bounded(upstream.read(&mut [0])).await.unwrap(), 0);
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn caller_owned_stream_drop_wait_is_cancelled_with_its_owner() {
+    let state = snapshot("rules: ['MATCH,REJECT-DROP']");
+    let (mut client, stream) = tokio::io::duplex(1);
+    tokio::time::pause();
+    let owner = tokio::spawn(serve_stream(
+        stream,
+        "192.0.2.7:32123".parse().unwrap(),
+        "203.0.113.8:443".parse().unwrap(),
+        state.clone(),
+    ));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert!(!owner.is_finished());
+    owner.abort();
+    assert!(owner.await.unwrap_err().is_cancelled());
+    assert_eq!(bounded(client.read(&mut [0])).await.unwrap(), 0);
+    state.shutdown_resolver().await;
 }

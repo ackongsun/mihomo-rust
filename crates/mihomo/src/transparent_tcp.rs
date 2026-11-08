@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use mihomo_common::{Destination, FlowMetadata, Network};
 use mihomo_core::RuntimeSnapshot;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,7 +49,21 @@ pub(crate) async fn serve_tcp(
     target: SocketAddr,
     snapshot: Arc<RuntimeSnapshot>,
 ) -> io::Result<()> {
-    let flow = transparent_flow(socket.peer_addr()?, target)?;
+    let source = socket.peer_addr()?;
+    serve_stream(socket, source, target, snapshot).await
+}
+
+/// Relay an accepted caller-owned stream using its original network endpoints.
+pub(crate) async fn serve_stream<S>(
+    socket: S,
+    source: SocketAddr,
+    target: SocketAddr,
+    snapshot: Arc<RuntimeSnapshot>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let flow = transparent_flow(source, target)?;
     let upstream = match tokio::time::timeout(CONNECT_TIMEOUT, snapshot.connect_tcp(&flow)).await {
         Ok(Ok(upstream)) => upstream,
         Ok(Err(error)) if mihomo_core::is_reject_drop(&error) => {

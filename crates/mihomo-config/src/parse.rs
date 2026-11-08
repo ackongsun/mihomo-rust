@@ -92,7 +92,6 @@ mod tests {
     #[test]
     fn unwired_entrypoints_are_rejected_with_fixed_yaml_errors() {
         for (yaml, feature) in [
-            ("tun: {enable: true}", "tun"),
             (
                 "listeners: [{name: private-listener, type: http, port: 7890}]",
                 "listeners",

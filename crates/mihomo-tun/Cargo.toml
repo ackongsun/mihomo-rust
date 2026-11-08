@@ -1,0 +1,29 @@
+[package]
+name = "mihomo-tun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+ipnet.workspace = true
+smoltcp.workspace = true
+etherparse.workspace = true
+getrandom.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2.workspace = true
+nix.workspace = true
+
+[dev-dependencies]
+nix = { workspace = true, features = ["process", "signal"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[[example]]
+name = "tun_packet_probe"
+test = true
+
+[[example]]
+name = "fixture_timeout"
+test = true

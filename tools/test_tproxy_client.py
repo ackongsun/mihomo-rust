@@ -1,9 +1,13 @@
 """Unprivileged checks for the isolated TPROXY acceptance harness."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shlex
+import signal
+import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -15,7 +19,94 @@ sys.modules[SPEC.name] = subject
 SPEC.loader.exec_module(subject)
 
 
+def run_owned_shell(script, environment):
+    # The tested spawn stays unchanged; this owner waits for its background
+    # child so both successful and failed tests finish without orphaning it.
+    owned = '''fixture_child=
+stop_fixture() {
+ if test -n "$fixture_child"; then
+  kill -TERM "$fixture_child" 2>/dev/null || :
+  wait "$fixture_child" 2>/dev/null || :
+ else
+  wait 2>/dev/null || :
+ fi
+ exit 143
+}
+trap stop_fixture TERM INT
+''' + script + '''
+fixture_child=$!
+wait "$fixture_child"
+'''
+    process = subprocess.Popen(["/bin/sh", "-s"], text=True, stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               env=environment, start_new_session=True)
+    try:
+        output, errors = process.communicate(owned, timeout=3)
+        return subprocess.CompletedProcess(process.args, process.returncode, output, errors)
+    finally:
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+
+
 class IsolationContractTests(unittest.TestCase):
+    def test_spawn_preserves_actual_multiline_child_cmdline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mocks = f'''readlink() {{
+ test "$#" = 1 && test "$1" = /proc/self/ns/net || return 1
+ printf '%s\\n' 'net:[41]'
+}}
+ip() {{
+test "$#" -ge 4 || exit 1
+test "$1" = netns && test "$2" = exec && test "$3" = mh-tpx-12345678-r || exit 1
+shift 3
+if test "$#" = 3 && test "$1" = sh && test "$2" = -c; then
+ test "$3" = {shlex.quote(subject.READ_NAMESPACE)} || exit 1
+ printf '%s\\n' 'net:[42]'
+else
+ test "$1" = {shlex.quote(sys.executable)} || exit 1
+ exec "$@"
+fi
+}}
+'''
+            recorded = root / "actual-argv.json"
+            code = ("import json, pathlib, sys\n"
+                    f"recorded = pathlib.Path({str(recorded)!r})\n"
+                    "temporary = recorded.with_suffix('.tmp')\n"
+                    "temporary.write_text(json.dumps(sys.orig_argv))\n"
+                    "temporary.replace(recorded)\n")
+            arguments = [sys.executable, "-c", code, "literal $(id); 'quoted value'"]
+            script = subject.spawn_script("mh-tpx-12345678-r", 41, 42, arguments, str(root / "child.log"))
+            result = run_owned_shell(mocks + script, dict(os.environ))
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue(result.stdout.strip().isdecimal())
+            self.assertTrue(recorded.exists(), (root / "child.log").read_text())
+            self.assertEqual(json.loads(recorded.read_text()), arguments)
+
+    def test_failed_shell_deadline_terminates_and_reaps_its_background_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pidfile = Path(directory) / "child.pid"
+            code = ("import os, pathlib, signal\n"
+                    f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))\n"
+                    "signal.pause()\n")
+            script = shlex.join([sys.executable, "-c", code]) + " </dev/null >/dev/null 2>&1 &\n"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_owned_shell(script, dict(os.environ))
+            pid = int(pidfile.read_text())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
     def test_spawn_ignores_hup_before_backgrounding_and_quotes_arguments(self):
         payload = "$(id);`whoami`"
         script = subject.spawn_script("mh-tpx-12345678-r", 41, 42,
