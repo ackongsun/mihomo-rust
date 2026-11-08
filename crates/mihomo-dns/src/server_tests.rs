@@ -16,6 +16,30 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("local DNS fixture must finish within three seconds")
 }
 
+async fn reserve_both_protocols() -> (TcpListener, UdpSocket) {
+    bounded(async {
+        let mut last_collision = None;
+        for _ in 0..32 {
+            let udp = UdpSocket::bind("127.0.0.1:0").await?;
+            let address = udp.local_addr()?;
+            match TcpListener::bind(address).await {
+                Ok(tcp) => return Ok((tcp, udp)),
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                    last_collision = Some((address, error));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let (address, error) = last_collision.expect("all 32 candidates collided");
+        Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("DNS fixture allocation exhausted; last candidate {address}: {error}"),
+        ))
+    })
+    .await
+    .unwrap()
+}
+
 fn query_message() -> Message {
     let mut message = Message::query();
     message.metadata.id = 0x5678;
@@ -253,20 +277,29 @@ async fn malformed_counts_and_compression_are_formerr_and_both_listeners_remain_
 #[tokio::test]
 async fn tcp_bind_failure_rolls_back_udp() {
     let runtime = runtime();
-    let reserved = bounded(TcpListener::bind("127.0.0.1:0")).await.unwrap();
+    let (reserved, udp_reservation) = reserve_both_protocols().await;
     let address = reserved.local_addr().unwrap();
+    // Allocation proved that UDP was available, rather than assuming that
+    // TCP's independently selected port was free for both protocols.
+    drop(udp_reservation);
     let error = bounded(DnsServer::bind(address, runtime.clone()))
         .await
         .err()
-        .unwrap();
-    assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        .unwrap_or_else(|| panic!("TCP reservation at {address} did not reject DNS bind"));
+    assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "{address}: {error}");
     // TCP remains deliberately occupied; only a rolled-back UDP socket can bind.
-    let udp = bounded(UdpSocket::bind(address)).await.unwrap();
+    let udp = bounded(UdpSocket::bind(address))
+        .await
+        .unwrap_or_else(|rebind| {
+            panic!("UDP rollback at {address}: initial bind error {error}; rebind error {rebind}")
+        });
     drop(udp);
     drop(reserved);
     let server = bounded(DnsServer::bind(address, runtime.clone()))
         .await
-        .unwrap();
+        .unwrap_or_else(|rebind| {
+            panic!("DNS rebind at {address}: initial bind error {error}; rebind error {rebind}")
+        });
     drop(server);
     bounded(runtime.shutdown()).await;
 }
@@ -274,20 +307,62 @@ async fn tcp_bind_failure_rolls_back_udp() {
 #[tokio::test]
 async fn udp_bind_failure_does_not_leave_a_tcp_listener() {
     let runtime = runtime();
-    let reserved = bounded(UdpSocket::bind("127.0.0.1:0")).await.unwrap();
+    let (tcp_reservation, reserved) = reserve_both_protocols().await;
     let address = reserved.local_addr().unwrap();
+    drop(tcp_reservation);
     let error = bounded(DnsServer::bind(address, runtime.clone()))
         .await
         .err()
-        .unwrap();
-    assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
-    let tcp = bounded(TcpListener::bind(address)).await.unwrap();
+        .unwrap_or_else(|| panic!("UDP reservation at {address} did not reject DNS bind"));
+    assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "{address}: {error}");
+    let tcp = bounded(TcpListener::bind(address))
+        .await
+        .unwrap_or_else(|rebind| {
+            panic!("TCP rollback at {address}: initial bind error {error}; rebind error {rebind}")
+        });
     drop(tcp);
     drop(reserved);
     let server = bounded(DnsServer::bind(address, runtime.clone()))
         .await
-        .unwrap();
+        .unwrap_or_else(|rebind| {
+            panic!("DNS rebind at {address}: initial bind error {error}; rebind error {rebind}")
+        });
     drop(server);
+    bounded(runtime.shutdown()).await;
+}
+
+#[tokio::test]
+async fn preexisting_udp_conflict_is_not_evidence_of_tcp_bind_rollback() {
+    let runtime = runtime();
+    // UDP is reserved first, then TCP at the same numeric port. The first
+    // operation in DnsServer::bind must fail, before TCP rollback is exercised.
+    let (tcp, udp) = reserve_both_protocols().await;
+    let address = udp.local_addr().unwrap();
+    assert_eq!(tcp.local_addr().unwrap(), address);
+    let error = bounded(DnsServer::bind(address, runtime.clone()))
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("UDP reservation at {address} did not reject DNS bind"));
+    assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "{address}: {error}");
+    let occupied = bounded(UdpSocket::bind(address))
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("UDP reservation at {address} was lost after {error}"));
+    assert_eq!(
+        occupied.kind(),
+        io::ErrorKind::AddrInUse,
+        "{address}: initial bind error {error}; occupied probe error {occupied}"
+    );
+    drop(udp);
+    let rebound = bounded(UdpSocket::bind(address))
+        .await
+        .unwrap_or_else(|rebind| {
+            panic!(
+                "UDP guard release at {address}: initial bind error {error}; rebind error {rebind}"
+            )
+        });
+    drop(rebound);
+    drop(tcp);
     bounded(runtime.shutdown()).await;
 }
 

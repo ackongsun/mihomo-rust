@@ -325,3 +325,17 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - **待完成**：MTU9000 完整 Go/Rust 内核流量矩阵需在修正后的私有拓扑和明确的 Go 负向观测下完成，MTU1280 边界矩阵尚未通过。设备独占冲突、TCP/UDP 双栈真实收发、DNS 劫持和分片回包须分别按真实结果记录。尚不能称本批 TUN 已完成设备验收；LAN/veth、Nikki 生命周期/服务切换、完整 IPv6/DNS 接管、加密透明协议及负载长稳仍未覆盖。
 
 - origin 已改为每 lane 独立创建/停止，保持同地址端口、原 600 秒寿命、原功能时限与单个跨 lane Go backend；每 lane 使用唯一 ledger。新增 7 项设施覆盖模拟总时长超过 600 秒、Go/Rust 四 lane、同端口/固定 UDP peer 重绑、失败零重试及两层清理原异常保留；最终 Python165 项通过。真实 Go SOCKS association 与同 namespace 重绑仍须由后续完整设备矩阵证明。第三方 tun-rs 的原始 CRLF 与上游空白原样保留；项目代码及归档比对的两个补丁文件新增行检查通过，发布归档差异仍恰为两文件。
+
+## Reality 惰性兼容选项阶段（2026-11-08，合并 TUN 开发批次）
+
+本阶段只调整 Reality 选项的静态接纳边界，继续使用固定 Chrome120/Firefox120 profile；不将配置可编译、合成 Go 互通或旧设备证据等同于实际节点及完整 Nikki 替换验收。
+
+- Reality 的顶层 `alpn` 接受字符串列表并保持 profile 原有 `h2`/`http/1.1`，不把用户列表写入 ClientHello；`reality-opts.support-x25519mlkem768` 接受布尔 false/true，但固定 profile 仍使用原有经典密钥组，不添加 ML-KEM。错误字段类型、未知选项及不支持的指纹仍隔离；普通 TLS 的 ALPN 接纳边界未放开。chrome/chrome120、firefox/firefox120 仍是固定120版，不代表 Auto、Chrome133 或 PQ 能力。
+- 成组测试覆盖合法/畸形元数据、无 resolver/TLS 提前初始化、错误节点在 DNS 前隔离、实际 ClientHello ALPN与经典 shares。新增双浏览器坏 Finished 负例使用正常 Reality HMAC、真实 Ed25519 CertificateVerify及有效重封 AEAD 标签，仅翻转 Finished verify_data；正常对照要求解密/重封后的整份 flight 与原始字节相等，客户端必须拒绝坏 Finished。历史阶段“未补坏 Finished”的记录保留，现阶段补齐该独立负例，不据此声称完整 rustls 上游测试资产已执行。
+- 合并后 `./build.sh check` **1036 项全部通过**，见 `target/reality-tun-recheck-check.log`；比1035项初轮增加1项 DNS 端口冲突设施负例。Python `-W error` **172 项通过**，见 `target/reality-tun-python-diagnostics-final.log`；failure-only诊断补强前的169项结果保留于 `target/reality-tun-python-final.log`。主机/musl Release与Linux严格clippy通过，见 `target/reality-tun-stages.json`；该文件保留初轮TSan失败，集中复验成功另见 `target/reality-tun-recheck-stages.json`。
+- ASan、TSan集中复验各 **583 项通过**，日志 `target/reality-tun-recheck-asan.log`、`target/reality-tun-recheck-tsan.log`，范围为 common/config/dns/routing/transport/core/api/tun/reality/mihomo十包，沿用 nightly 重建std、相同 RUSTFLAGS/RUSTDOCFLAGS，无新增豁免；不是设备sanitizer或第三方C/汇编全量插桩证据。
+- 初轮TSan在 DNS `tcp_bind_failure_rolls_back_udp` 的UDP重绑断言出现 AddrInUse，见 `target/reality-tun-tsan.log`，没有TSan数据竞争报告。旧测试只占TCP，不能区分原UDP已被占用与TCP失败后的回滚；原端口占用者未确证。原断言定向通过日志 `target/reality-tun-tsan-dns-targeted.log` 保留，不将重跑通过当作根因证明。测试设施随后在正式验证前同时持有TCP/UDP guard，仅在最多32次端口分配中跳过冲突；产品调用及回滚断言各单次，保留失败地址和初始错误，并新增“UDP先占、TCP同端口不构成TCP回滚证据”的负例。没有修改产品绑定或回滚逻辑、扩大时限或放宽断言。
+- 新主机 Release **8,691,344B**、SHA256 `ef3cbcc188e87effc9dd2f0c6fcab351ff6b21c4c88969bd4f7e0a04046d911c`；aarch64 musl **8,691,256B**、SHA256 `2af694f4ad5e7f2cc39654d9b0714d636384d78eea8bc9961c460a97d88c09e5`，见 `target/reality-tun-artifacts.json`。上节54项平台单测与3项启动回滚/清理证据属于旧 `9d1fcf…` 阶段，不能挂到新 `2af694…` 产物。
+- 全新静态订阅审计 `target/subscription-audit-reality-tun/details.json` 中 **15 个 Reality 节点隔离编译可接受**，其中1个来自重复 YAML 键原文的规范化观察视图；该视图不改变原文严格拒绝。**5份订阅原文仍全部编译失败**，仍有DNS/provider/完整配置等缺口。审计只读取静态材料，不连接真实代理节点，不能据此称订阅原样可替换。
+- 独立 debug 产物的合成 Go Reality 专项 **182项共同严格、4项观察通过**。新 Release 普通12工具回归在 Reality 停止：**181项共同严格通过、1项失败**，Go一项UDP在原2秒时限内超时、Rust对应项通过；前6工具退出0，记录 `target/reality-tun-native-interop-matrix.json`。原失败保留，尚未确定根因。工具随后只在失败时采集现有origin计数/来源、association端点和经过时间，原样重抛原异常；不加请求、重收或时限，也不把元数据当作内容/echo/Go guard证据。补充独立Reality完整182严格/4观察通过，随后Vision/WS/GeoIP/DNS/controller退出0。与首轮前6工具的同SHA结果合并，最终12工具分项汇总为1752共同严格、59 Rust策略、4 Go控制面观察，见 `target/reality-tun-native-interop-final-matrix.json`；初轮矩阵仍独立保留，不把这次补充通过称为已解释或修复原Go超时，也不称单次整轮12工具无失败。
+- 新 `2af694…` musl产物的私有设备矩阵使用每lane独立origin，正在执行完整流量及MTU1280边界；尚未整体完成。上节各次完整矩阵失败及未明原因继续保留。固定指纹范围以外的Auto/133/PQ、实际节点互通、LAN/veth、Nikki服务切换、加密透明路径和负载长稳仍未验收。

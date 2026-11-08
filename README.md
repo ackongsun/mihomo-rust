@@ -6,7 +6,9 @@
 
 controller 批次支持认证/CORS、HTTP REST 查询、手动选择、rule/direct/global、选择持久化及真实 HTTP/HTTPS HEAD 延迟探测。该批940项Rust门禁、68项Python设施、八包ASan/TSan各476项通过；miwifi私有实例8组短测/精确3次HEAD/重启恢复通过并清理。外部UI、遥测/WebSocket、配置重载、redir和完整Nikki对接仍缺，未切换现用服务。
 
-当前 Linux TUN 批次仍在验收：已接入 Rust 用户态 TCP/UDP、DNS 劫持和本地 ICMP echo；**1031项Rust门禁、165项Python设施、九包ASan/TSan各567项**通过，主机/musl Release与Linux严格clippy通过。固定新产物的原有12工具Go回归1688共同严格/59Rust策略/4Go观察通过；miwifi平台54项与3项必需监听失败回滚及清理通过。最新完整内核矩阵在Rust代理出站IPv6大UDP用例失败，原因仍在诊断，完整矩阵和MTU1280边界尚未通过，不能据此称可替换Nikki；历史失败、修复与范围见[兼容记录](COMPATIBILITY.md)。
+Linux TUN 批次仍在验收：已接入 Rust 用户态 TCP/UDP、DNS 劫持和本地 ICMP echo。前一阶段**1031项Rust门禁、165项Python设施、九包ASan/TSan各567项**通过；该阶段产物的原有12工具Go回归1688共同严格/59Rust策略/4Go观察、miwifi平台54项与3项必需监听失败回滚及清理通过。这些设备平台与启动证据属于旧产物；历史完整矩阵失败保留，完整矩阵和MTU1280边界尚未整体通过，不能据此称可替换Nikki，见[兼容记录](COMPATIBILITY.md)。
+
+随后 Reality 惰性选项阶段接纳固定Chrome120/Firefox120的ALPN列表与PQ布尔兼容字段，仍使用profile原有ALPN与经典密钥组，不增加Auto/133/PQ能力。合并后**1036项Rust门禁、172项Python设施、ASan/TSan各583项**通过，主机/musl Release与Linux严格clippy通过；15个Reality节点静态编译可接受，但5份订阅原文仍全部失败，未连接实际节点。固定新Release的12工具分项回归1752共同严格/59Rust策略/4Go控制面观察通过；初轮Go Reality一项UDP超时仍未归因，原失败与补充验证分别保留；新产物的TUN完整/MTU1280设备矩阵仍在运行。
 
 前一 TPROXY 批次新增 Linux `tproxy-port` TCP/UDP入口，共享规则、Fake-IP和出站。该批主机fmt/clippy与 **875项Rust测试**、Linux cross/clippy、设备11项平台测试＋6项启动专项、57项Python设施及普通Go回归1512严格/47策略通过；设备私有namespace **loopback-uid矩阵80项通过**（76共同严格、2项Rust别名策略、2项Go观察），已清理且未改生产服务。范围不含LAN/veth、Nikki接管或设备加密透明协议。该批主机/musl Release已重建；最终六包ASan/TSan各 **388项通过**；中途两项进程3秒断言偶发失败的历史及未明根因保留，未调整阈值或以重跑解释为已修复。这些结果不覆盖当前 controller 改动。
 

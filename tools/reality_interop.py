@@ -117,9 +117,37 @@ def frontend(ready, listener_port, public, disabled, *, flow="", fingerprint="ch
 
 
 def udp_case(port, endpoint, payload):
+    before = endpoint.count()
     with udp.Association(port) as association:
+        started = time.monotonic()
         association.send(udp.datagram("127.0.0.1", endpoint.port, payload))
-        require(association.receive() == ("127.0.0.1", endpoint.port, payload), "XUDP echo differs")
+        try:
+            reply = association.receive()
+        except Exception:
+            try:
+                received = endpoint.count() - before
+                emit("DIAGNOSTIC", case="reality-xudp-receive-failure", metadata_only=True,
+                     frontend_port=port, target=("127.0.0.1", endpoint.port),
+                     origin_received_delta=received,
+                     origin_last_peer=endpoint.peer() if received > 0 else None,
+                     client_udp=association.socket.getsockname() if association.socket is not None else None,
+                     relay_bnd=association.endpoint,
+                     control_local=association.control.getsockname() if association.control is not None else None,
+                     control_peer=association.control.getpeername() if association.control is not None else None,
+                     elapsed_since_send_seconds=round(time.monotonic() - started, 6))
+            except Exception:
+                pass  # Diagnostic metadata/output cannot replace the receive failure.
+            raise
+        require(reply == ("127.0.0.1", endpoint.port, payload), "XUDP echo differs")
+    require(endpoint.count() == before + 1, "XUDP origin request count differs")
+    host, source_port = endpoint.peer()
+    require(host == "127.0.0.1" and 1 <= source_port <= 65535, "XUDP origin source differs")
+
+
+def tcp_option_case(port, origin):
+    before = origin.count()
+    ss.tcp_exchange(port, origin)
+    require(origin.count() == before + 1, "Reality option TCP origin connection count differs")
 
 
 def negative(port, origin, site):
@@ -245,6 +273,40 @@ def ordinary_vless(checks, binaries, go, disabled):
                         with udp.EchoEndpoint() as endpoint_udp:
                             checks.case(label + "/text-id-mapped-xudp", lambda: udp_case(port, endpoint_udp, b"mapped-xudp"))
 
+def reality_option_matrix(checks, binaries, bridge, public, disabled):
+    """Authenticate inert metadata through product configs and fixed classical profiles.
+
+    ML-KEM true preserves the selected profile; these fixed120 profiles remain
+    classical. This is no claim of equivalence to Go's Chrome Auto133/PQ wire.
+    """
+    for fingerprint in ["chrome120", "firefox120"]:
+        for allow_mlkem in [False, True]:
+            for tag, alpn in [
+                ("comma-entry", ["h2,http/1.1"]),
+                ("empty-list", []),
+                ("empty-entry", [""]),
+                ("long-entry", ["x" * 4096]),
+            ]:
+                changes = {
+                    "alpn": alpn,
+                    "reality-opts": {
+                        "public-key": public, "short-id": SHORT_ID,
+                        "support-x25519mlkem768": allow_mlkem,
+                    },
+                }
+                for name, binary in binaries.items():
+                    port = free_port()
+                    label = f"reality-options/{fingerprint}/mlkem-{str(allow_mlkem).lower()}/{tag}/{name}"
+                    config = frontend(port, bridge.port, public, disabled,
+                                      flow="xtls-rprx-vision", fingerprint=fingerprint, **changes)
+                    with Candidate(name, binary, port, config):
+                        with ss.PayloadOrigin() as origin:
+                            checks.case(label + "/tcp", lambda: tcp_option_case(port, origin))
+                        with udp.EchoEndpoint() as endpoint:
+                            payload = bytes(index % 251 for index in range(8192))
+                            checks.case(label + "/xudp-8192", lambda: udp_case(port, endpoint, payload))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--go-binary", required=True, type=binary_path)
@@ -299,6 +361,7 @@ def main():
                             checks.observations += 1
                             emit("OBSERVE", case=f"{flow or 'no-flow'}/{fingerprint}/empty-xudp", candidates=observed,
                                  reason="Go sing-vmess 0.2.5 mux server drops empty frames; codec empty handling tested separately")
+                    reality_option_matrix(checks, binaries, bridge, public, disabled)
                     for label, changes in [
                         ("wrong-public", {"reality-opts": {"public-key": wrong_public, "short-id": SHORT_ID}}),
                         ("wrong-short-id", {"reality-opts": {"public-key": public, "short-id": "fedcba9876543210"}}),

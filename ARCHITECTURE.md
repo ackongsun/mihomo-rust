@@ -132,6 +132,12 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - Reality 从握手起按完整 TLS 记录精确读取，并与普通 PKI Vision 共用下述 `mihomo-tls` 引擎；Reality 的 ClientHello 和认证策略保留在独立包中。
 - 通用 `ProxyStream::with_codec` 只擦除 AsyncRead/AsyncWrite 与地址元数据，不创建协议与 transport 的循环依赖。VMess UDP 的认证目标固定在请求头，缓存键必须含 route+target；VLESS XUDP 可在 route 内多目标。它们与既有 SOCKS5/SS 共用四槽 LRU、64 项授权来源表和 60 秒空闲限制，认证/流帧失败丢弃通道，绝不降为 DIRECT。每个 XUDP 槽另有 2×65811 字节固定 codec 缓冲；Vision 另有 8192 字节待发、16384 字节 inspector 和 21 字节读头；普通 PKI Vision/Reality 的外层各有 16645 字节记录及 65536 字节输出缓冲，另加 rustls 内部状态。VMess 另有各不超过 65535/65537 字节的读/写帧缓冲；这些都是代码容量，不能视为 RSS 实测。原有 448 KiB/关联估算仅适用于旧 SOCKS5/SS 数据路径，不是新增协议的总内存预算。
 
+### Reality 惰性选项兼容（2026-11-08）
+
+- 仅 Reality 节点接受顶层 `alpn` 的字符串列表并忽略覆盖，沿用固定 profile 的 `h2`/`http/1.1`；不把单条逗号字符串拆分，也不对从未发出的值增加 TLS 协议名长度拒绝，仍受整个配置 4MiB 输入预算约束。普通 VLESS TLS 的 ALPN 覆盖继续隔离。
+- `support-x25519mlkem768` 接受布尔 false/true。当前固定 Chrome120/Firefox120 都没有该组，true 表示保留 profile 能力，不等于新增 PQ；不改 RealityConfig、加密引擎或 vendor，不引新依赖。Chrome_Auto133/PQ 及真实节点可达性仍需单独实现/验收。
+- 合成测试从编译配置入口捕获实际 ClientHello，检查 profile ALPN、组和真实 key share；额外正确重封 TLS1.3 AEAD，仅篡改 Finished verify_data，确保有效 Reality HMAC/CertificateVerify 不能绕过 Finished。所有临时密钥仅在内存中保留并清零。
+
 ## 普通 TLS Vision 与共享记录引擎（2026-11-08）
 
 - 新建 `mihomo-tls`，从 Reality 抽取 `TlsRecordStream<S>`，接收 caller-owned IO 和已配置的 rustls `ClientConnection`。它只承接有界记录 IO、完整握手与两个方向的 raw 交接；证书链、名称、CertificateVerify、Finished 仍由 rustls 验证。`mihomo-reality::connect` 保留独立认证入口，在共享握手成功后另确认 Reality 临时证书认证状态和 TLS 1.3。`mihomo-vless` 继续只依赖 `VisionTransport` 能力，不依赖具体 TLS 引擎；core 统一接入普通 PKI 和 Reality，未形成协议与传输循环依赖。

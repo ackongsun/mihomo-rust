@@ -1,8 +1,26 @@
 # miwifi 已下载订阅与 Rust 迁移缺口
 
-核对时间：2026-11-08。最新只读复核基线：`30fa922`；原始逐文件审计基线：`ab54ebf`。以下“最新订阅复核”记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
+核对时间：2026-11-08。最新功能基线：`6332e18` 加本批 Reality 工作区；原始逐文件审计基线：`ab54ebf`。以下首节记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
 
-## 最新订阅复核（`30fa922`，含工作区开发状态说明）
+## 最新 Reality 选项复核（2026-11-08 09:28，当前工作区）
+
+使用合并后 Release 的 config/core 库重新链接脱敏审计辅助程序，再只读读取已有订阅。37 条节点记录仍为 1 SS、21 VMess WSS、15 Reality Vision；现在这 15 条 Reality 的两类选项均可独立通过配置编译。`cfg1a0caa.yaml` 中那一条仅来自重复键文件的内存规范化分析视图，原文仍严格拒绝。没有刷新、修改订阅或连接真实节点。
+
+| 文件 | 当前剩余阻塞 |
+|---|---|
+| `cfg070caa.yaml` | 2 个 DNS fallback 上游；现用 SS 节点本身没有新增协议缺口 |
+| `cfg1d0caa.yaml` | 7 个 url-test、1 个 load-balance、92 条 PROCESS-NAME；13 条 Reality 的顶层 ALPN 不再造成节点隔离 |
+| `cfg060caa.yaml` | DNS fallback、1 条 RULE-SET、domain/MRS HTTP rule-provider；ML-KEM 布尔标记不再隔离节点 |
+| `cfg1a0caa.yaml` | 原文重复 YAML 键；另缺 4 个 HTTPS DNS 上游、2 个 bootstrap、1 项 nameserver-policy、2 条 RULE-SET 与 domain/ipcidr MRS provider |
+| `subscription.yaml` | 没有节点且有 22 处未定义成员引用；另缺 fallback、bootstrap 和 respect-rules |
+
+Reality 顶层 ALPN 仅接受字符串列表并按 Go Reality 路径忽略，不拆分实际的单项 `h2,http/1.1`，不覆盖指纹自带的 ALPN。ML-KEM false/true 都只保留已有固定 Chrome120/Firefox120 的 classical 能力，不新增 PQ；Rust 的 chrome 别名仍是 Chrome120，固定 Go 的 Chrome_Auto 为 Chrome133，不能宣称其 wire 等价或真实节点已互通。普通 VLESS TLS 的 ALPN 覆盖仍拒绝。新增成组测试覆盖配置类型、真实 ClientHello、双 profile 认证反例及有效 AEAD 中的错误 Finished。
+
+**5 份订阅和现运行配置仍不能原样加载。** 当前现用 SS、普通 DNS/Fake-IP、controller/手选持久化已有实现；剩余主要是完整 TUN/DNS/IPv6 设备验收、external-ui、redir、重载与 Nikki 生命周期。当前运行 DNS 的 5 个普通上游没有使用上述高级策略，auto-route/auto-redirect/auto-detect-interface 仍关闭；gRPC/H2 等未出现在这些订阅中。
+
+下一步顺序：完成 TUN 设备矩阵及 MTU1280 → redir、UI/重载与 Nikki 集成 → 高级 DNS → 自动组与 RULE-SET/MRS → 进程规则。主机、合成 Go 互通和设备验收结果分别记录在 COMPATIBILITY.md；不以静态节点编译代替真实节点互通。本次材料为 `target/subscription-audit-reality-tun/{details,meta}.json`。
+
+## Reality 选项实现前的订阅复核（`30fa922`，含当时工作区状态）
 
 2026-11-08 08:58（北京时间）再次只读读取设备上的 5 份订阅、生成运行配置及 mixin，在内存中解析，仅保存脱敏统计；文件大小、节点数量、阻塞分类与前次审计一致。静态配置检查复用已验收 controller Release 的审计辅助程序，并独立核对当前工作区的相关配置门禁；没有把该旧辅助程序的 TUN 拒绝结果当作当前工作区状态。工作区 TUN 已接线，完整设备验收仍未完成。
 

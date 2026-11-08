@@ -272,6 +272,14 @@ pub(super) fn compile_vless(node: &ProxyNode) -> TcpAdapter {
             | "packet-encoding" => value.as_str().is_none(),
             "udp" | "skip-cert-verify" | "packet-addr" | "xudp" => value.as_bool().is_none(),
             "reality-opts" => !value.is_mapping(),
+            // Go's Reality path ignores the top-level ALPN override. Keep
+            // the profile's ALPN, but still require the declared list type.
+            "alpn" => {
+                !node.extra.contains_key("reality-opts")
+                    || value
+                        .as_sequence()
+                        .is_none_or(|values| values.iter().any(|value| value.as_str().is_none()))
+            }
             "ws-opts" => !value.is_mapping(),
             "certificate" | "private-key" | "fingerprint" => {
                 value.as_str().is_none_or(|value| !value.is_empty())
@@ -338,7 +346,9 @@ pub(super) fn compile_vless(node: &ProxyNode) -> TcpAdapter {
         }
         if options.iter().any(|(key, value)| match key.as_str() {
             Some("public-key" | "short-id") => value.as_str().is_none(),
-            Some("support-x25519mlkem768") => value.as_bool() != Some(false),
+            // Both supported fixed profiles are classical. True preserves
+            // their existing groups; it does not request a new PQ group.
+            Some("support-x25519mlkem768") => value.as_bool().is_none(),
             _ => true,
         }) {
             return unsupported("Reality options are unsupported");

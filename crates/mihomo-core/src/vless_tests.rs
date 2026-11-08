@@ -118,7 +118,6 @@ async fn unsupported_vless_options_remain_isolated_and_fail_before_dns() {
         format!(", reality-opts: {{public-key: {KEY}}}"),
         ", tls: true, reality-opts: {public-key: synthetic-secret}".into(),
         format!(", tls: true, reality-opts: {{public-key: {KEY}, short-id: zz}}"),
-        format!(", tls: true, reality-opts: {{public-key: {KEY}, support-x25519mlkem768: true}}"),
         format!(", tls: true, reality-opts: {{public-key: {KEY}}}, client-fingerprint: chrome133"),
     ] {
         let state = state(&options);
@@ -661,5 +660,195 @@ async fn ordinary_tls_vision_rejects_untrusted_wrong_name_and_tls12_before_vless
         })
         .await
         .unwrap();
+    }
+}
+
+#[test]
+fn reality_compatibility_metadata_preserves_type_checks_and_fixed_profiles() {
+    let long = "a".repeat(4096);
+    for fingerprint in ["chrome", "chrome120", "firefox", "firefox120"] {
+        for flag in [
+            "",
+            ", support-x25519mlkem768: false",
+            ", support-x25519mlkem768: true",
+        ] {
+            for alpn in [
+                String::new(),
+                ", alpn: []".into(),
+                ", alpn: [h2, http/1.1]".into(),
+                ", alpn: ['h2,http/1.1']".into(),
+                ", alpn: ['']".into(),
+                format!(", alpn: ['{}']", "a".repeat(255)),
+                format!(", alpn: ['{}']", "a".repeat(256)),
+                format!(", alpn: ['{long}']"),
+            ] {
+                let options = format!(
+                    ", tls: true, servername: example.test, client-fingerprint: {fingerprint}, \
+                     flow: xtls-rprx-vision, reality-opts: {{public-key: {KEY}, short-id: ab12{flag}}}{alpn}"
+                );
+                let snapshot = state(&options);
+                assert!(
+                    snapshot.unsupported_proxies().is_empty(),
+                    "{fingerprint}/{flag}/{alpn}"
+                );
+                assert!(snapshot.resolver.get().is_none());
+                assert!(snapshot.tls.get().is_none());
+                assert!(snapshot.tls_requirement().is_none());
+                assert!(!format!("{snapshot:?}").contains(KEY));
+                assert!(!format!("{snapshot:?}").contains(USER));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_reality_metadata_and_ordinary_alpn_remain_isolated() {
+    let mut cases = Vec::new();
+    for alpn in ["h2", "null", "{}", "[h2, 7]", "[false]", "[[h2]]"] {
+        cases.push(format!(
+            ", tls: true, servername: example.test, reality-opts: {{public-key: {KEY}}}, alpn: {alpn}"
+        ));
+    }
+    for flag in ["'true'", "1", "null", "[]", "{}"] {
+        cases.push(format!(
+            ", tls: true, servername: example.test, reality-opts: {{public-key: {KEY}, support-x25519mlkem768: {flag}}}"
+        ));
+    }
+    for alpn in ["[]", "[h2]", "['h2,http/1.1']"] {
+        cases.push(format!(
+            ", tls: true, servername: example.test, alpn: {alpn}"
+        ));
+    }
+    for options in cases {
+        let snapshot = state(&options);
+        assert_eq!(snapshot.unsupported_proxies().len(), 1, "{options}");
+        let flow = FlowMetadata::new(
+            Network::Tcp,
+            Destination::Domain("private.invalid".into()),
+            443,
+        );
+        let error = snapshot.connect_tcp(&flow).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{options}");
+        assert!(!error.to_string().contains(KEY));
+        assert!(snapshot.resolver.get().is_none());
+        assert!(snapshot.tls.get().is_none());
+    }
+}
+
+fn reality_hello_extension(hello: &[u8], wanted: u16) -> &[u8] {
+    assert_eq!(hello[0], 1);
+    let mut cursor = 38;
+    cursor += 1 + usize::from(hello[cursor]);
+    let ciphers = usize::from(u16::from_be_bytes([hello[cursor], hello[cursor + 1]]));
+    cursor += 2 + ciphers;
+    cursor += 1 + usize::from(hello[cursor]);
+    let extensions = usize::from(u16::from_be_bytes([hello[cursor], hello[cursor + 1]]));
+    cursor += 2;
+    assert_eq!(cursor + extensions, hello.len());
+    let mut found = None;
+    while cursor < hello.len() {
+        let kind = u16::from_be_bytes([hello[cursor], hello[cursor + 1]]);
+        let length = usize::from(u16::from_be_bytes([hello[cursor + 2], hello[cursor + 3]]));
+        cursor += 4;
+        let payload = &hello[cursor..cursor + length];
+        if kind == wanted {
+            assert!(found.replace(payload).is_none(), "duplicate extension");
+        }
+        cursor += length;
+    }
+    found.expect("required ClientHello extension")
+}
+
+#[tokio::test]
+async fn compiled_reality_options_never_override_profile_alpn_or_add_pq() {
+    for fingerprint in ["chrome", "chrome120", "firefox", "firefox120"] {
+        for flag in [false, true] {
+            for alpn in [
+                "[]".into(),
+                "['']".into(),
+                "['h2,http/1.1']".into(),
+                format!("['{}']", "x".repeat(4096)),
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let yaml = format!(
+                    "proxies: [{{name: proxy, type: vless, server: 127.0.0.1, port: {port}, uuid: {USER}, \
+                     tls: true, servername: example.test, client-fingerprint: {fingerprint}, \
+                     reality-opts: {{public-key: {KEY}, short-id: ab12, support-x25519mlkem768: {flag}}}, \
+                     alpn: {alpn}}}]\nrules: ['MATCH,proxy']"
+                );
+                let snapshot =
+                    RuntimeSnapshot::from_config(&parse_config_str(&yaml).unwrap()).unwrap();
+                assert!(snapshot.unsupported_proxies().is_empty());
+                let flow = FlowMetadata::new(
+                    Network::Tcp,
+                    Destination::Ip("192.0.2.1".parse().unwrap()),
+                    443,
+                );
+                let client = snapshot.connect_tcp(&flow);
+                let server = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut header = [0; 5];
+                    socket.read_exact(&mut header).await.unwrap();
+                    assert_eq!(header[0], 22);
+                    let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                    assert!(length <= 16_384);
+                    let mut hello = vec![0; length];
+                    socket.read_exact(&mut hello).await.unwrap();
+                    assert_eq!(
+                        reality_hello_extension(&hello, 16),
+                        b"\x00\x0c\x02h2\x08http/1.1"
+                    );
+                    let groups = reality_hello_extension(&hello, 10);
+                    assert_eq!(
+                        usize::from(u16::from_be_bytes([groups[0], groups[1]])),
+                        groups.len() - 2
+                    );
+                    assert!(!groups[2..].as_chunks::<2>().0.contains(&[0x11, 0xec]));
+                    assert!(groups[2..].as_chunks::<2>().0.contains(&[0, 29]));
+                    let shares = reality_hello_extension(&hello, 51);
+                    let mut cursor = 2;
+                    let mut actual = Vec::new();
+                    while cursor < shares.len() {
+                        let group = u16::from_be_bytes([shares[cursor], shares[cursor + 1]]);
+                        let length = usize::from(u16::from_be_bytes([
+                            shares[cursor + 2],
+                            shares[cursor + 3],
+                        ]));
+                        cursor += 4;
+                        let share = &shares[cursor..cursor + length];
+                        assert_ne!(group, 0x11ec);
+                        if group == 29 {
+                            assert_eq!(share.len(), 32);
+                        }
+                        if group == 23 {
+                            assert_eq!(share.len(), 65);
+                            assert_eq!(share[0], 4);
+                        }
+                        if group == 29 || group == 23 {
+                            actual.push(group);
+                        }
+                        cursor += length;
+                    }
+                    assert_eq!(
+                        actual,
+                        if fingerprint.starts_with("firefox") {
+                            vec![29, 23]
+                        } else {
+                            vec![29]
+                        }
+                    );
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::join!(client, server)
+                })
+                .await
+                .unwrap();
+                assert!(
+                    result.is_err(),
+                    "capture-only peer cannot authenticate Reality"
+                );
+            }
+        }
     }
 }

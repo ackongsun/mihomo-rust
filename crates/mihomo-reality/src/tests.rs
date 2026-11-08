@@ -315,13 +315,18 @@ async fn authenticates_both_profiles_and_real_firefox_p256_selection() {
 
 #[tokio::test]
 async fn authenticated_certificate_cannot_bypass_certificate_verify() {
-    for (bad_hmac, bad_signature) in [(true, false), (false, true)] {
+    for (browser, bad_hmac, bad_signature) in [
+        ("chrome", true, false),
+        ("chrome", false, true),
+        ("firefox", true, false),
+        ("firefox", false, true),
+    ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
-        let config = RealityConfig::new("example.test", &public_key(), "ab12", "chrome").unwrap();
+        let config = RealityConfig::new("example.test", &public_key(), "ab12", browser).unwrap();
         let client = connect(socket, &config);
         let server = async {
             let (prefix, config) = server_config(&mut server, false, bad_hmac, bad_signature)
@@ -401,3 +406,6 @@ async fn raw_handoff_drains_plaintext_and_flushes_tls_before_raw_without_close_n
     };
     tokio::join!(client, server);
 }
+
+#[path = "finished_tests.rs"]
+mod finished_tests;
