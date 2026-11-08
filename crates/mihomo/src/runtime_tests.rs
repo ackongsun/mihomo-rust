@@ -2,6 +2,9 @@ use super::*;
 use mihomo_config::parse_config_str;
 use tokio::sync::oneshot;
 
+#[path = "runtime_fallback_tests.rs"]
+mod fallback;
+
 async fn ui_runtime_ports<const N: usize>() -> [SocketAddr; N] {
     let mut reservations = Vec::new();
     for _ in 0..N {

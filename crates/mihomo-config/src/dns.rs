@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_yaml::Value;
 
-use crate::{ConfigError, EnhancedMode};
+use crate::{parse::MAXIMUM_CONFIG_BYTES, ConfigError, EnhancedMode};
 
 pub(crate) fn deserialize_redacted<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -32,6 +33,11 @@ pub struct Dns {
     pub proxy_server_nameserver: Vec<String>,
     #[serde(deserialize_with = "deserialize_strings")]
     pub direct_nameserver: Vec<String>,
+    #[serde(deserialize_with = "deserialize_fallback_strings")]
+    pub fallback: Vec<String>,
+    #[serde(deserialize_with = "deserialize_redacted")]
+    pub fallback_filter: DnsFallbackFilter,
+    pub fallback_lazy_query: bool,
     pub fake_ip_range: Option<String>,
     #[serde(deserialize_with = "deserialize_ttl")]
     pub fake_ip_ttl: u32,
@@ -54,6 +60,9 @@ impl Default for Dns {
             nameserver: Vec::new(),
             proxy_server_nameserver: Vec::new(),
             direct_nameserver: Vec::new(),
+            fallback: Vec::new(),
+            fallback_filter: DnsFallbackFilter::default(),
+            fallback_lazy_query: false,
             fake_ip_range: Some("198.18.0.1/16".into()),
             fake_ip_ttl: 1,
             fake_ip_filter: [
@@ -81,8 +90,304 @@ impl fmt::Debug for Dns {
                 &self.proxy_server_nameserver.len(),
             )
             .field("direct_nameserver_count", &self.direct_nameserver.len())
+            .field("fallback_nameserver_count", &self.fallback.len())
+            .field("fallback_filter", &self.fallback_filter)
+            .field("fallback_lazy_query", &self.fallback_lazy_query)
             .field("filter_count", &self.fake_ip_filter.len())
             .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct DnsFallbackFilter {
+    pub geoip: bool,
+    pub geoip_code: String,
+    pub ipcidr: Vec<String>,
+    pub domain: Vec<String>,
+    pub geosite: Vec<String>,
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for DnsFallbackFilter {
+    fn default() -> Self {
+        Self {
+            geoip: true,
+            geoip_code: "CN".into(),
+            ipcidr: Vec::new(),
+            domain: Vec::new(),
+            geosite: Vec::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl fmt::Debug for DnsFallbackFilter {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("DnsFallbackFilter")
+            .field("geoip", &self.geoip)
+            .field("ipcidr_count", &self.ipcidr.len())
+            .field("domain_count", &self.domain.len())
+            .field("geosite_count", &self.geosite.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DnsFallbackFilter {
+    fn resource_bytes(&self) -> Result<usize, ConfigError> {
+        let mut budget = FallbackBudget::default();
+        for value in std::iter::once(&self.geoip_code)
+            .chain(&self.ipcidr)
+            .chain(&self.domain)
+            .chain(&self.geosite)
+        {
+            budget.add(value.len()).map_err(fallback_resource_error)?;
+        }
+        for (key, value) in &self.extra {
+            if value != &Value::Null {
+                return Err(fallback_resource_error(
+                    "DNS fallback unknown fields require null placeholders",
+                ));
+            }
+            budget.add(key.len()).map_err(fallback_resource_error)?;
+        }
+        Ok(budget.bytes)
+    }
+
+    /// Active semantic checks follow the unconditional decoded-resource bound.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.resource_bytes()?;
+        let count = self
+            .ipcidr
+            .len()
+            .checked_add(self.domain.len())
+            .and_then(|count| count.checked_add(self.geosite.len()));
+        if count.is_none_or(|count| count > 1024) {
+            return Err(ConfigError::validation(
+                "dns.fallback-filter",
+                "at most 1024 aggregate filter entries are allowed",
+            ));
+        }
+        if !self.geosite.is_empty() {
+            return Err(ConfigError::Unsupported(
+                "DNS fallback GeoSite filters are not supported".into(),
+            ));
+        }
+        if self
+            .ipcidr
+            .iter()
+            .any(|cidr| cidr.parse::<IpNet>().is_err())
+        {
+            return Err(ConfigError::validation(
+                "dns.fallback-filter.ipcidr",
+                "expected IPv4 or IPv6 CIDR prefixes",
+            ));
+        }
+        if self
+            .domain
+            .iter()
+            .any(|domain| !valid_fallback_domain(domain))
+        {
+            return Err(ConfigError::validation(
+                "dns.fallback-filter.domain",
+                "invalid domain pattern",
+            ));
+        }
+        // Go's RawFallbackFilter ignores unrecognized mapping fields.
+        Ok(())
+    }
+}
+
+const FALLBACK_BUDGET_ERROR: &str = "DNS fallback metadata exceeds the 4 MiB size limit";
+
+#[derive(Default)]
+struct FallbackBudget {
+    bytes: usize,
+}
+impl FallbackBudget {
+    fn add(&mut self, bytes: usize) -> Result<(), &'static str> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .filter(|bytes| *bytes <= MAXIMUM_CONFIG_BYTES)
+            .ok_or(FALLBACK_BUDGET_ERROR)?;
+        Ok(())
+    }
+}
+
+fn fallback_resource_error(message: &'static str) -> ConfigError {
+    ConfigError::validation("dns.fallback", message)
+}
+
+struct FallbackString<'a>(&'a mut FallbackBudget);
+impl<'de> DeserializeSeed<'de> for FallbackString<'_> {
+    type Value = String;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for FallbackString<'_> {
+    type Value = String;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a DNS fallback string")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<String, E> {
+        self.0.add(value.len()).map_err(E::custom)?;
+        Ok(value.to_owned())
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<String, E> {
+        self.0.add(value.len()).map_err(E::custom)?;
+        Ok(value)
+    }
+}
+
+struct FallbackStrings<'a>(&'a mut FallbackBudget);
+impl<'de> DeserializeSeed<'de> for FallbackStrings<'_> {
+    type Value = Vec<String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Vec<String>, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+impl<'de> Visitor<'de> for FallbackStrings<'_> {
+    type Value = Vec<String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a list of DNS fallback strings")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Vec<String>, A::Error> {
+        // Do not reserve from an untrusted sequence length. Charge every string
+        // before its owned copy, including a YAML alias's decoded scalar.
+        let mut values = Vec::new();
+        while let Some(value) = sequence.next_element_seed(FallbackString(&mut *self.0))? {
+            values.push(value);
+        }
+        Ok(values)
+    }
+}
+
+fn deserialize_fallback_strings<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    FallbackStrings(&mut FallbackBudget::default())
+        .deserialize(deserializer)
+        .map_err(|_| de::Error::custom("invalid DNS fallback strings or decoded size"))
+}
+
+enum FallbackKey {
+    GeoIp,
+    GeoIpCode,
+    IpCidr,
+    Domain,
+    GeoSite,
+    Extra(String),
+}
+impl FallbackKey {
+    fn known(value: &str) -> Option<Self> {
+        match value {
+            "geoip" => Some(Self::GeoIp),
+            "geoip-code" => Some(Self::GeoIpCode),
+            "ipcidr" => Some(Self::IpCidr),
+            "domain" => Some(Self::Domain),
+            "geosite" => Some(Self::GeoSite),
+            _ => None,
+        }
+    }
+}
+
+struct FallbackKeySeed<'a>(&'a mut FallbackBudget);
+impl<'de> DeserializeSeed<'de> for FallbackKeySeed<'_> {
+    type Value = FallbackKey;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<FallbackKey, D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+impl<'de> Visitor<'de> for FallbackKeySeed<'_> {
+    type Value = FallbackKey;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a DNS fallback filter field")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<FallbackKey, E> {
+        if let Some(key) = FallbackKey::known(value) {
+            return Ok(key);
+        }
+        self.0.add(value.len()).map_err(E::custom)?;
+        Ok(FallbackKey::Extra(value.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<FallbackKey, E> {
+        if let Some(key) = FallbackKey::known(&value) {
+            return Ok(key);
+        }
+        self.0.add(value.len()).map_err(E::custom)?;
+        Ok(FallbackKey::Extra(value))
+    }
+}
+
+impl<'de> Deserialize<'de> for DnsFallbackFilter {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FilterVisitor;
+        impl<'de> Visitor<'de> for FilterVisitor {
+            type Value = DnsFallbackFilter;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a DNS fallback filter map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut filter = DnsFallbackFilter::default();
+                let mut budget = FallbackBudget::default();
+                let mut seen = 0u8;
+                while let Some(key) = map.next_key_seed(FallbackKeySeed(&mut budget))? {
+                    let bit = match &key {
+                        FallbackKey::GeoIp => 1,
+                        FallbackKey::GeoIpCode => 2,
+                        FallbackKey::IpCidr => 4,
+                        FallbackKey::Domain => 8,
+                        FallbackKey::GeoSite => 16,
+                        FallbackKey::Extra(_) => 0,
+                    };
+                    if seen & bit != 0 {
+                        return Err(de::Error::custom("duplicate DNS fallback filter field"));
+                    }
+                    seen |= bit;
+                    match key {
+                        FallbackKey::GeoIp => filter.geoip = map.next_value()?,
+                        FallbackKey::GeoIpCode => {
+                            filter.geoip_code = map.next_value_seed(FallbackString(&mut budget))?;
+                        }
+                        FallbackKey::IpCidr => {
+                            filter.ipcidr = map.next_value_seed(FallbackStrings(&mut budget))?;
+                        }
+                        FallbackKey::Domain => {
+                            filter.domain = map.next_value_seed(FallbackStrings(&mut budget))?;
+                        }
+                        FallbackKey::GeoSite => {
+                            filter.geosite = map.next_value_seed(FallbackStrings(&mut budget))?;
+                        }
+                        FallbackKey::Extra(key) => {
+                            // Go ignores unknown values. Never materialize an
+                            // alias-expanded Value tree merely to discard it.
+                            map.next_value::<IgnoredAny>()?;
+                            filter.extra.insert(key, Value::Null);
+                        }
+                    }
+                }
+                filter.resource_bytes().map_err(de::Error::custom)?;
+                Ok(filter)
+            }
+        }
+        deserializer
+            .deserialize_map(FilterVisitor)
+            .map_err(|_| de::Error::custom("invalid DNS fallback filter metadata"))
     }
 }
 
@@ -162,6 +467,44 @@ pub enum FakeIpFilterMode {
 }
 
 impl Dns {
+    fn validate_fallback_resources(&self) -> Result<(), ConfigError> {
+        let mut budget = FallbackBudget {
+            bytes: self.fallback_filter.resource_bytes()?,
+        };
+        for endpoint in &self.fallback {
+            budget
+                .add(endpoint.len())
+                .map_err(fallback_resource_error)?;
+        }
+        Ok(())
+    }
+
+    /// Pure resource requirement; disabled DNS retains the existing Rust policy.
+    pub fn fallback_needs_geoip(&self) -> bool {
+        self.enable
+            && !self.fallback.is_empty()
+            && self.fallback_filter.geoip
+            && !self.fallback_filter.geoip_code.eq_ignore_ascii_case("lan")
+    }
+
+    /// Pure active fallback checks, independent of the temporary runtime gate.
+    pub fn validate_fallback(&self) -> Result<(), ConfigError> {
+        self.validate_fallback_resources()?;
+        if !self.enable || self.fallback.is_empty() {
+            return Ok(());
+        }
+        if self.fallback.len() > 8 {
+            return Err(ConfigError::validation(
+                "dns.fallback",
+                "at most eight fallback nameservers are allowed",
+            ));
+        }
+        for server in &self.fallback {
+            DnsUpstream::parse(server)?;
+        }
+        self.fallback_filter.validate()
+    }
+
     pub fn resolved_enhanced_mode(&self) -> Result<Option<EnhancedMode>, ConfigError> {
         self.enhanced_mode
             .as_deref()
@@ -214,11 +557,13 @@ impl Dns {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_fallback_resources()?;
         self.resolved_enhanced_mode()?;
         // Previously unmodeled DNS metadata remains inert when DNS is disabled.
         if !self.enable {
             return Ok(());
         }
+        self.validate_fallback()?;
         self.listen_address()?;
         if self.nameserver.is_empty() {
             return Err(ConfigError::validation(
@@ -267,6 +612,22 @@ impl Dns {
     }
 }
 
+fn valid_fallback_domain(domain: &str) -> bool {
+    if domain.is_empty()
+        || domain.ends_with('.')
+        || domain.chars().next().is_some_and(char::is_whitespace)
+        || domain.chars().next_back().is_some_and(char::is_whitespace)
+    {
+        return false;
+    }
+    let multi_label = domain.contains('.');
+    domain.split('.').enumerate().all(|(index, label)| {
+        (index == 0 || !label.is_empty())
+            && (!label.contains('+') || index == 0 && label == "+" && multi_label)
+            && (!label.contains('*') || label == "*")
+    })
+}
+
 fn valid_filter(pattern: &str) -> bool {
     let lower = pattern.to_ascii_lowercase();
     if pattern.is_empty()
@@ -298,7 +659,7 @@ fn valid_filter(pattern: &str) -> bool {
 
 fn harmless_option(key: &str, value: &Value) -> bool {
     match key {
-        "default-nameserver" | "fallback" => value.as_sequence().is_some_and(Vec::is_empty),
+        "default-nameserver" => value.as_sequence().is_some_and(Vec::is_empty),
         "nameserver-policy" | "proxy-server-nameserver-policy" => value
             .as_mapping()
             .is_some_and(serde_yaml::Mapping::is_empty),
@@ -307,20 +668,6 @@ fn harmless_option(key: &str, value: &Value) -> bool {
         }
         "listen-routing-mark" => value.as_i64() == Some(0),
         "fake-ip-range6" => value.as_str() == Some(""),
-        // Nonempty fallback is rejected above; Go never constructs filters
-        // when fallback is absent. Retain mapping metadata without using it.
-        "fallback-filter" => value.as_mapping().is_some_and(|options| {
-            options.iter().all(|(key, value)| match key.as_str() {
-                Some("geoip") => value.is_bool(),
-                Some("geoip-code") => value.is_string(),
-                Some("ipcidr" | "domain" | "geosite") => value
-                    .as_sequence()
-                    .is_some_and(|values| values.iter().all(Value::is_string)),
-                // Go's struct decoder ignores unrecognized mapping fields.
-                Some(_) => true,
-                None => false,
-            })
-        }),
         _ => false,
     }
 }

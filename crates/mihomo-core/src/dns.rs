@@ -16,7 +16,27 @@ impl RuntimeSnapshot {
             return Ok(());
         };
         self.dns
-            .get_or_init(|| DnsRuntime::from_config(config, profile, directory))
+            .get_or_init(|| {
+                let geoip = if config.fallback_needs_geoip() {
+                    self.initialize_geoip(directory)?;
+                    Some(
+                        self.geoip
+                            .get()
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::NotConnected,
+                                    "GEOIP database is not initialized",
+                                )
+                            })?
+                            .as_ref()
+                            .map_err(copy_error)?
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
+                DnsRuntime::from_config_with_geoip(config, profile, directory, geoip)
+            })
             .as_ref()
             .map(|_| ())
             .map_err(copy_error)

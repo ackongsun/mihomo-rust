@@ -189,7 +189,6 @@ fn fake_ip_filters_accept_go_patterns_and_reject_unimplemented_matchers() {
 fn unsupported_effective_dns_options_are_fixed_errors_and_defaults_are_harmless() {
     for options in [
         ", default-nameserver: [127.0.0.1]",
-        ", fallback: [127.0.0.2]",
         ", nameserver-policy: {private: [127.0.0.1]}",
         ", proxy-server-nameserver-policy: {private: [127.0.0.1]}",
         ", direct-nameserver-follow-policy: true",

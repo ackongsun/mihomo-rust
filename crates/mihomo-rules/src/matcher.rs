@@ -1,7 +1,7 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
-use mihomo_common::FlowMetadata;
+use mihomo_common::{is_lan_ip as is_lan, FlowMetadata};
 
 use crate::rule::{parse_rule, Rule, RuleError};
 
@@ -158,27 +158,6 @@ impl Rule {
                 country == "lan" && flow.destination.as_ip().or(resolved_ip).is_some_and(is_lan)
             }
         }
-    }
-}
-
-fn is_lan(ip: IpAddr) -> bool {
-    fn ipv4_lan(ip: Ipv4Addr) -> bool {
-        ip.is_private() || ip.is_loopback() || ip.is_multicast() || ip.is_link_local()
-    }
-    match ip {
-        IpAddr::V4(ip) => ip.is_unspecified() || ipv4_lan(ip),
-        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-            // Go netip predicates unmap these four categories, but its
-            // IsUnspecified does not classify ::ffff:0.0.0.0 as unspecified.
-            Some(ip) => ipv4_lan(ip),
-            None => {
-                ip.is_unspecified()
-                    || ip.is_loopback()
-                    || ip.is_multicast()
-                    || ip.is_unique_local()
-                    || ip.is_unicast_link_local()
-            }
-        },
     }
 }
 

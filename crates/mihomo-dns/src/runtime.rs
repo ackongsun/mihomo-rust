@@ -9,11 +9,12 @@ use hickory_resolver::proto::op::{Edns, Message, Query};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
 use hickory_resolver::Hosts;
 use mihomo_config::{Dns, EnhancedMode, FakeIpFilterMode, Profile};
-use mihomo_transport::dns_exchange::{DnsBudget, DnsClient, DnsEndpoint};
+use mihomo_transport::dns_exchange::{DnsBudget, DnsClient, DnsEndpoint, DnsFallback};
 use mihomo_transport::AddressResolver;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::fallback::FallbackFilter;
 use crate::filter::DomainFilter;
 use crate::FakeIpPool;
 
@@ -33,15 +34,23 @@ pub struct DnsRuntime {
 }
 
 impl DnsRuntime {
+    pub fn from_config(config: &Dns, profile: &Profile, directory: &Path) -> io::Result<Arc<Self>> {
+        Self::from_config_with_geoip(config, profile, directory, None)
+    }
+
     /// Pure configuration compilation; performs no resource IO.
     pub fn validate(config: &Dns) -> io::Result<()> {
         config.validate().map_err(|_| invalid_options())?;
+        if !config.enable {
+            return Ok(());
+        }
         if let Some(listen) = config.listen_address().map_err(|_| invalid_options())? {
             for endpoint in config
                 .nameserver
                 .iter()
                 .chain(&config.proxy_server_nameserver)
                 .chain(&config.direct_nameserver)
+                .chain(&config.fallback)
             {
                 let endpoint = DnsEndpoint::parse(endpoint)?;
                 if endpoint.address.port() == listen.port()
@@ -69,20 +78,45 @@ impl DnsRuntime {
         Ok(())
     }
 
-    pub fn from_config(config: &Dns, profile: &Profile, directory: &Path) -> io::Result<Arc<Self>> {
+    pub fn from_config_with_geoip(
+        config: &Dns,
+        profile: &Profile,
+        directory: &Path,
+        geoip: Option<Arc<mihomo_geodata::CountryMatcher>>,
+    ) -> io::Result<Arc<Self>> {
         Self::validate(config)?;
+        // Bind required prepared data before hosts or Fake-IP persistence IO.
+        // Inactive fallback metadata must never be compiled or consulted.
+        let fallback_filter = if config.enable && !config.fallback.is_empty() {
+            Some(Arc::new(FallbackFilter::new(
+                &config.fallback_filter,
+                geoip,
+            )?))
+        } else {
+            None
+        };
+        let fallback_active = fallback_filter.is_some();
         let budget = Arc::new(DnsBudget::new());
         let endpoints = |list: &[String]| {
             list.iter()
                 .map(|text| DnsEndpoint::parse(text))
                 .collect::<io::Result<Vec<_>>>()
         };
-        let main = Arc::new(DnsClient::new(
-            endpoints(&config.nameserver)?,
-            budget.clone(),
-        )?);
+        let main_endpoints = endpoints(&config.nameserver)?;
+        let main = Arc::new(match fallback_filter {
+            Some(filter) => DnsClient::with_fallback(
+                main_endpoints,
+                DnsFallback {
+                    endpoints: endpoints(&config.fallback)?,
+                    lazy: config.fallback_lazy_query,
+                    filter,
+                },
+                budget.clone(),
+            )?,
+            None => DnsClient::new(main_endpoints, budget.clone())?,
+        });
         let proxy = if config.proxy_server_nameserver.is_empty()
-            || config.proxy_server_nameserver == config.nameserver
+            || !fallback_active && config.proxy_server_nameserver == config.nameserver
         {
             main.clone()
         } else {
@@ -92,7 +126,7 @@ impl DnsRuntime {
             )?)
         };
         let direct = if config.direct_nameserver.is_empty()
-            || config.direct_nameserver == config.nameserver
+            || !fallback_active && config.direct_nameserver == config.nameserver
         {
             main.clone()
         } else if config.direct_nameserver == config.proxy_server_nameserver {
@@ -277,7 +311,7 @@ impl DnsRuntime {
                         return Ok(response);
                     }
                     RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB => {
-                        return Ok(empty_suppressed(&request))
+                        return Ok(empty_suppressed(&request));
                     }
                     _ => {}
                 }
@@ -387,4 +421,9 @@ fn invalid_options() -> io::Error {
 #[cfg(test)]
 mod tests {
     include!("runtime_tests.rs");
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    include!("fallback_tests.rs");
 }

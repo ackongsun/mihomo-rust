@@ -129,7 +129,7 @@ fn inactive_fallback_filters_do_not_enable_fallback_or_require_its_resources() {
     for fallback in ["", ", fallback: []"] {
         assert!(parse_config_str(&format!("dns: {{enable: true, nameserver: [127.0.0.1]{fallback}, fallback-filter: {{geoip: true, ipcidr: ['192.0.2.0/24'], geosite: [fixture]}}}}")).is_ok());
     }
-    assert!(parse_config_str("dns: {enable: true, nameserver: [127.0.0.1], fallback: [127.0.0.2], fallback-filter: {ipcidr: ['192.0.2.0/24']}}").is_err());
+    assert!(parse_config_str("dns: {enable: true, nameserver: [127.0.0.1], fallback: [127.0.0.2], fallback-filter: {ipcidr: ['192.0.2.0/24']}}").is_ok());
     assert!(parse_config_str(
         "dns: {enable: true, nameserver: [127.0.0.1], fallback-filter: [invalid]}"
     )

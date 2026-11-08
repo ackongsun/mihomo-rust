@@ -6,6 +6,8 @@
 
 ## 当前状态（2026-11-08）
 
+最新普通DNS fallback批次已完成配置、服务/内部角色与资源初始化接线：**1189项Rust、300项Python、十二包ASan/TSan各795项**通过，Release/musl与Linux严格clippy通过。固定二进制主机Go/Rust **64组共同严格对照**，原DNS190/GeoIP122/TCP80严格回归通过；miwifi私有CLI五条路径各UDP/TCP/HTTP、两项资源启动策略及Linux库**497项**通过，两轮清理与宿主网络不变。musl主程序**9,097,088B（约8.68MiB）**。仅普通literal-IP UDP/TCP fallback，非生产Nikki或完整DNS兼容，证据与局限见末节。
+
 本批 Linux REDIR TCP＋同端口透明UDP已接线并通过最终私有内核矩阵：**88次功能尝试、76共同严格/13Rust策略/6Go观察**，另**2项Rust地址族回归**；全部身份清理及宿主网络指纹不变通过。最终473项冻结输入的门禁**1057项Rust、207项Python、十包ASan/TSan各604项**通过，Linux库493项与独立probe12项通过，固定主机产物普通12个Go工具1752严格/59Rust策略/4Go控制面观察通过。musl主程序8,701,592B，SHA256 `bfa2052618c0a5617958036e9028c8dad94e7b458ae5af51b5302486f5dd85ba`。UDP NAT-only的4项是supported=false诊断；生产Nikki/LAN/真实加密节点/长稳仍未验。最终证据及历史失败见末节。
 
 前一已验提交 `dd7f932` 合并基本TUN与Reality惰性兼容选项，**1036项Rust门禁、172项Python设施、ASan/TSan各583项**通过。固定产物12工具分项回归1752共同严格/59Rust策略/4Go控制面观察通过，初轮Go UDP超时仍未归因。miwifi私有namespace完整TUN矩阵与MTU1280边界退出0，范围限loopback UID拓扑下DIRECT/SOCKS、`stack: mixed`基本用户态TUN；尚无LAN/veth、生产Nikki接管、实际加密节点或长稳结论。该TUN/Reality旧产物不包含本批REDIR改动，两批证据分开记录。最终范围、完整SHA、统计及历史失败见末节。
@@ -18,7 +20,7 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 本批1057项Rust、207项Python、十包ASan/TSan各604项；主机/musl Release与Linux严格clippy通过，设备分项另列 |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 最新1189项Rust、300项Python、十二包ASan/TSan各795项；主机/musl Release与Linux严格clippy通过，设备分项另列 |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 12 项测试；容量检查、紧凑、复用，source_port/with_source_addr |
 | config | Go 顶层 port/socks-port/mixed-port/tproxy-port/redir-port、tun、controller、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 本批61项配置测试；TUN仅Linux基本子集，三mode大小写规范化、secret/CORS与profile；4MiB文档上限及集合容量，旧general嵌套拒绝；非空provider/UI等明确拒绝，其他未建模顶层仍有容忍范围 |
 | config | DNS/profile 子集 | 🟡 主机全量回归通过 | normal/fake-ip、普通 IP 上游/角色、IPv6 真实解析选项、filter、store-fake-ip；Vec<String> 严格拒绝数值/bool，未支持选项明确拒绝 |
@@ -420,3 +422,18 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 最后冻结Linux harness另轮执行`target/external-ui-linux-device-tests-final/results.json`退出0：**API64、config70、runtime UI7、probe15，共156项**。包含通过具体asset dev/inode识别FD、断开及停机后实际关闭的Linux测试；对应产物由上传SHA校验，日志`target/external-ui-linux-device-final-driver.log`及该目录保留。私有namespace/进程/目录身份清理和宿主网络不变检查均通过，handle77927已终态0。旧125与0-filter失败、旧62/70部分结果继续保留，未替换或合并成新harness结果。
 
 本批仅验已安装本地UI分支，未替换生产Nikki、访问真实UI/完整配置/节点、启用下载或自动更新，也不覆盖LAN访问、重载、遥测/WebSocket与长稳。主机、设备和历史阶段的范围分列；现有订阅其余缺口继续保留。
+
+## 普通DNS fallback阶段验证（2026-11-08）
+
+基于UI提交`9964808`，固定Go参考仍为`ac017cdd246ce8bd547653d927e7bf77d7ee73d5`。本批仅普通literal-IP UDP/TCP上游；GeoIP/CIDR/domain、lazy-query、整包选择、显式角色隔离和监听前资源准备均已接线。每组8端点、活动filter合计1024条，端点与filter解码后字符串合计4MiB；别名展开在复制前计费，未知filter值不保留任意Value树。域名键从Hickory已解析labels生成Go十进制转义，匹配遵循固定Go DomainSet的空段、宽模式及简单Unicode小写语义；没有第二DNS codec或新增外部crate。
+
+- `target/dns-fallback-check-third.log`：fmt、严格clippy、Rust workspace **1189项**通过；`target/dns-fallback-python-final.log`：现有与DNS设施 **300项**通过（并行开发的部署脚本测试为独立批次）。Release/musl、Linux workspace/all-targets严格clippy及Linux harness构建通过，见`target/dns-fallback-final-build-stages.json`。十二包ASan/TSan各**795项**通过，nightly重建std、RUSTFLAGS/RUSTDOCFLAGS一致、无新增豁免；不是第三方C/汇编、全workspace或设备SAN覆盖。构建流水线结束确认457项冻结输入一致，后续只增强Python查询类型证据与文档，Rust源/二进制未变。
+- 最终`target/dns-fallback-native-typed-final.json`为**64组Go/Rust共同严格对照**。main/fallback的完整question/answer/authority/additional、TTL/rcode、请求transport计数及真实QTYPE/QCLASS均核验，成功记录保留不含ID的typed_requests。覆盖主优先/强制域名/空IP/拒绝/失败、lazy与并发、TC转TCP、内部DIRECT/代理端点角色和七类合成GeoIP路径。DNS服务明确开启两项IPv6；内部角色关闭两项IPv6，范围只计IPv4，不声称默认双栈解析等价。原有DNS **190**、GeoIP **122**、TCP **80**严格回归通过，另TCP一项hosts观察相同，分项日志`target/dns-fallback-regression-*.log`。
+- miwifi实际CLI验收`target/dns-fallback-device-first.json`终态0：Go后端先验UDP/TCP与实际HEAD405共3条基线；Rust主备反事实、强制域名、显式DIRECT、必需GeoIP共**五条路径，各一次UDP、TCP、group HTTP请求**，不重发功能请求；另`-t`缺库纯校验退出0、正常启动缺库先于占用监听错误退出1。七个长寿命实例均核身份/实际发TERM/观测退出；未取得supervised wait状态，`exit_code=null`，不冒称正常exit0。最终私有namespace/目录清理和父网络不变检查通过，handle86628已终态0。
+- 冻结Linux库在设备执行`target/dns-fallback-linux-device-tests-final/results.json`：**common12/config91/DNS64/rules41/core143/app146，共497项**通过，上传SHA核验、进程/namespace/目录清理及父网络不变均通过，handle80862终态0。先前一次性runner误用60秒而工具最大30秒，测试尚未启动就拒绝，旧results为0项且passed=false；修正为既有30秒及允许的artifact名后重跑，旧失败不抹去。
+
+主机主程序**9,092,656B**、SHA256 `2c7306d901ffa65a087f2122894f4f3baeb1ecc59a4628c6ff46057b24e088fc`；aarch64 musl主程序**9,097,088B**、SHA256 `980959559d6a303e13618743a372921da1638be68247feafb568b961b9f810c9`，较UI版本增加39,024B。musl ELF为AArch64/static/stripped、无INTERP/NEEDED，见`target/dns-fallback-elf.log`；体积不是RSS或负载峰值。
+
+失败与局限继续保留：成组config/engine/core/runtime/DNS red日志在`target/dns-fallback-*red*.log`；首次全量门禁两处测试误搜通用private字段造成假阳性，改为完整合成secret，未改日志redaction；第二轮仅fmt失败，第三轮1189通过。Go初轮内部DIRECT数量2对1经真实QTYPE诊断证实是A+AAAA；两项IPv6按服务/内部作用域明确设置后通过，没有放宽计数或半关闭断言。后续审查又发现只计次数可漏过错误AAAA的工具缺口，六组反例先红，新增真实QTYPE/QCLASS断言后35项native设施及64对照重跑通过，原29项不变。旧失败及反事实日志均保留。
+
+设备legacy DNS探针只校验单IN A/受控198.18范围，不输出精确`.4`；DIRECT group结果不暴露远端HEAD状态，另用Go直连HEAD405和精确loopback listener作基线。设备GeoIP只验证资源初始化，非国家匹配。core/app的disabled-inert、服务IN-only、坏MMDB记录传播错误是显式Rust策略；公共低层DnsRuntime构造器直接接收disabled配置仍有既有资源行为，不能外推惰性承诺。原真实订阅没有重读、刷新或启动，不连接真实节点；GeoSite、加密DNS、bootstrap、policy、respect-rules、普通cache、provider和生产Nikki/LAN接管仍未完成。

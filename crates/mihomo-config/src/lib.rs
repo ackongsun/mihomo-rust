@@ -20,7 +20,7 @@ mod tun;
 mod ui;
 
 pub use controller::{Controller, ControllerCors, Secret};
-pub use dns::{DnsTransport, DnsUpstream, FakeIpFilterMode, Profile};
+pub use dns::{DnsFallbackFilter, DnsTransport, DnsUpstream, FakeIpFilterMode, Profile};
 pub use error::ConfigError;
 pub use model::{Config, Dns, EnhancedMode, General, ProxyGroup, ProxyNode};
 pub use parse::{load_config_file, parse_config_str};
@@ -29,6 +29,9 @@ pub use ui::UiOptions;
 
 #[cfg(test)]
 mod dns_tests;
+
+#[cfg(test)]
+mod fallback_config_tests;
 
 #[cfg(test)]
 mod controller_tests;

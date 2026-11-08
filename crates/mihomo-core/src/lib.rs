@@ -107,7 +107,7 @@ pub struct RuntimeSnapshot {
     resolver: OnceLock<io::Result<AddressResolver>>,
     tls: OnceLock<io::Result<TlsClient>>,
     ss: OnceLock<SsContext>,
-    geoip: OnceLock<io::Result<CountryMatcher>>,
+    geoip: OnceLock<io::Result<std::sync::Arc<CountryMatcher>>>,
     dns_config: Option<(mihomo_config::Dns, mihomo_config::Profile)>,
     dns: OnceLock<io::Result<std::sync::Arc<mihomo_dns::DnsRuntime>>>,
 }
@@ -757,6 +757,9 @@ fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
 
 #[cfg(test)]
 mod dns_tests;
+
+#[cfg(test)]
+mod dns_fallback_tests;
 
 #[cfg(test)]
 mod geoip_tests;

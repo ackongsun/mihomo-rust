@@ -546,9 +546,12 @@ async fn geoip_udp_resolution_retains_one_result_and_retries_next_datagram() {
     dns.install(&state);
     assert!(state
         .geoip
-        .set(mihomo_geodata::CountryMatcher::from_bytes(
-            include_bytes!("../../mihomo-geodata/tests/data/meta.mmdb").to_vec()
-        ))
+        .set(
+            mihomo_geodata::CountryMatcher::from_bytes(
+                include_bytes!("../../mihomo-geodata/tests/data/meta.mmdb").to_vec(),
+            )
+            .map(std::sync::Arc::new),
+        )
         .is_ok());
     let mut request = domain("geoip.test");
     request.destination_port = 443;

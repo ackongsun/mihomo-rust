@@ -2,7 +2,9 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
-最新本地 UI 批次已完成：流式提供已安装资源、公开 UI 与认证 REST 分离，并保留连接/文件操作上限。1113项Rust、246项Python、ASan/TSan各660项通过；主机Go对照51组共同严格，miwifi私有实例53组共同严格及Linux单元156项通过，两轮设备清理和宿主网络不变检查通过。ARM64 musl主程序 **9,058,064B（约8.64MiB）**；自动下载/升级、完整Nikki接管仍未实现或未验收。范围及历史失败见[兼容记录](COMPATIBILITY.md)。
+最新普通 DNS fallback 批次已完成限定验收：GeoIP/CIDR/domain、lazy-query、完整主备应答选择及内部角色隔离已接线。1189项Rust、300项Python、十二包ASan/TSan各795项、主机Go/Rust64组严格对照通过；miwifi私有CLI五条路径及Linux库497项通过，清理与宿主网络检查通过。ARM64 musl主程序 **9,097,088B（约8.68MiB）**；高级DNS、自动组、provider与完整Nikki接管仍有缺口。范围及历史失败见[兼容记录](COMPATIBILITY.md)。
+
+前一本地 UI 批次提供已安装资源、分离公开 UI 与认证 REST，并保留连接/文件操作上限。1113项Rust、246项Python、ASan/TSan各660项通过；主机Go对照51组共同严格，miwifi私有实例53组共同严格及Linux单元156项通过。其ARM64 musl主程序9,058,064B；自动下载/升级仍未实现。
 
 > 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础/GEOIP 规则和 select 组已接入 DIRECT、SOCKS5/HTTP、经典 Shadowsocks AEAD、VMess AEAD 与 VLESS/Reality 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT/SOCKS5/经典 Shadowsocks AEAD/VMess/XUDP 出站。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
@@ -163,7 +165,9 @@ GEOIP 规则使用 `GEOIP,CN,DIRECT`，可追加 `,no-resolve` 禁止该规则�
 
 非 LAN GEOIP 规则需在 `-d` 运行目录放置最多 64 MiB 的本地 `Country.mmdb`、`geoip.db` 或 `geoip.metadb`：文件名大小写不敏感，多个文件按实际名称词典序选择。正常启动在绑定监听前加载一次，缺失或无效元数据使启动失败；`-t` 仍只校验配置，不读取数据库。加载不代表逐条记录校验，遇到坏记录时匹配报错、连接/数据报失败，不转成未命中或直连；不自动下载。`geodata-mode: true`、GeoIP.dat、GeoSite 和 MRS/规则提供器仍未接入。
 
-DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal` 和 `fake-ip`。上游限普通 UDP/TCP 的 IP 字面量，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`；不提供公共 DNS 回退。`proxy-server-nameserver` 用于代理服务器域名，`direct-nameserver` 用于 DIRECT；省略时共享主上游。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通 DNS 缓存当前固定为 0，不等同于 Go 的缓存/stale 行为。DoH/DoT/DoQ、DNS bootstrap 域名、非空 nameserver-policy/fallback、respect-rules 和 redir-host 等仍明确拒绝；本批对齐 Go，在 fallback 缺失或为空时仅校验 fallback-filter 字段类型，不构造过滤器或加载其资源，不表示已实现 fallback。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
+DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal` 和 `fake-ip`。上游限普通 UDP/TCP 的 IP 字面量，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`；不提供公共 DNS 回退。`proxy-server-nameserver` 用于代理服务器域名，`direct-nameserver` 用于 DIRECT；省略时共享主上游。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通 DNS 缓存当前固定为 0，不等同于 Go 的缓存/stale 行为。DoH/DoT/DoQ、DNS bootstrap 域名、非空 nameserver-policy、respect-rules 和 redir-host 等仍明确拒绝。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
+
+`fallback` 支持同样的普通 IP 上游和 `fallback-lazy-query`，`fallback-filter` 已接 GeoIP、IP CIDR 与 domain。默认活动 GeoIP 为 CN，需要运行目录内有效数据库；`geoip: false` 或 `geoip-code: LAN` 免库。主答含至少一个 IP 且所有 IP 均合格时保留完整主答；强制域名、无 IP、任一 IP 拒绝或主查询失败时取完整备答，备答失败不恢复被拒主答。显式 proxy/direct 列表即使与主列表相同也不继承 fallback，省略才继承。两组各最多8上游，共享16次网络尝试和5秒总期限。空 fallback 不编译过滤语义或读取其资源，解码后存储预算仍生效；GeoSite 与其他高级 DNS 策略未开放。服务仍限 IN 类请求。
 
 Fake-IP 本批仅合成 IPv4 A，默认范围 `198.18.0.1/16`，从 `.4` 顺序分配；命中合成策略的 AAAA/HTTPS/SVCB 返回空应答，其余类型及被过滤域名走真实上游。`fake-ip-filter` 支持精确域名、单标签 `*`、前导 `.` 和 `+.`，模式为 blacklist/whitelist；rule/geosite/rule-set 过滤尚未实现。池最多 1000 条且不超过网段可用地址数，正反查刷新同一 LRU，DNS TTL 不使映射过期。DNS 响应与 TCP/UDP 路由共享同一池，路由先恢复域名再匹配规则/发送；整个配置 CIDR 内的未知地址均拒绝，不能回退 DIRECT。
 

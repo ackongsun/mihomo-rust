@@ -141,6 +141,43 @@ fn required_tls_trust_failure_propagates_before_listening_or_logging() {
 }
 
 #[test]
+fn dns_fallback_test_mode_is_pure_and_required_database_precedes_process_listeners() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let directory = RunDirectory::new(&format!(
+        "mixed-port: {}\ndns: {{enable: true, nameserver: ['127.0.0.1:9'], fallback: ['127.0.0.1:10'], use-hosts: false, use-system-hosts: false}}\nrules: ['MATCH,DIRECT']",
+        occupied.local_addr().unwrap().port()
+    ));
+    let checked = directory.test_config();
+    assert!(checked.status.success());
+    assert_eq!(checked.stdout, b"configuration OK\n");
+    assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mihomo"))
+        .args(["-d", directory.0.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            fail_with_child_diagnostics(child, "fallback GeoIP must fail before process listeners");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("initializing GEOIP resources"));
+    assert!(!diagnostic.contains(&directory.0.to_string_lossy().to_string()));
+    assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+}
+
+#[test]
 fn geoip_test_mode_is_pure_but_missing_database_fails_before_listening() {
     use std::process::Stdio;
     use std::time::{Duration, Instant};

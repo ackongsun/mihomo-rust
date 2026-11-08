@@ -34,7 +34,7 @@ fn flow(network: Network, ip: &str) -> FlowMetadata {
 fn install(state: &RuntimeSnapshot, bytes: &[u8]) {
     assert!(state
         .geoip
-        .set(CountryMatcher::from_bytes(bytes.to_vec()))
+        .set(CountryMatcher::from_bytes(bytes.to_vec()).map(std::sync::Arc::new))
         .is_ok());
 }
 

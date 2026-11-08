@@ -1,6 +1,12 @@
 # miwifi 已下载订阅与 Rust 迁移缺口
 
-核对时间：2026-11-08。最新已验阶段：本地已安装UI服务（musl产物`52120a…`）；REDIR及前一TUN/Reality功能基线`dd7f932`单列保留；原始逐文件审计基线：`ab54ebf`。以下首节记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
+核对时间：2026-11-08。最新已验阶段：普通DNS fallback（musl产物`980959…`）；本地UI、REDIR及TUN/Reality功能基线单列保留；原始逐文件审计基线：`ab54ebf`。以下首节记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
+
+## 普通DNS fallback验收（2026-11-08）
+
+普通literal-IP UDP/TCP fallback、GeoIP/CIDR/domain过滤、lazy-query以及服务/内部角色已接线。1189项Rust、300项Python、十二包ASan/TSan各795项、主机Go/Rust64组严格对照通过；原DNS190/GeoIP122/TCP80严格回归通过。miwifi私有loopback环境五条CLI路径各一次UDP、TCP、DIRECT健康请求，两项缺库启动策略以及Linux库497项通过，清理与宿主网络检查通过。主程序9,097,088B（约8.68MiB）；完整范围见COMPATIBILITY.md末节。
+
+这补齐既有审计在`cfg070caa.yaml`所列的普通fallback实现缺口；本批没有重读或启动该真实订阅，也未切换Nikki，不能据此宣称原文件或生产替换已验收。其他文件的bootstrap、DoH、nameserver-policy、respect-rules、自动组、RULE-SET/MRS、PROCESS-NAME和重复键/缺失成员问题继续保留。gRPC仍低优先级。设备旧探针只证明受控地址范围，非精确IP或完整目标机Go差分；GeoIP设备路径只证资源初始化，国家分类由主机合成库对照覆盖。
 
 ## 已安装 UI 资源服务验收（2026-11-08）
 

@@ -62,7 +62,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 延迟历史每节点最多 10 条；额外 URL 状态每节点 LRU 4 项、全局 256 项。HTTP expected mismatch 保留 Go 的两层语义：有效响应仍可 200/delay、global alive/history 保留真实结果，但该 URL 的 alive 为 false、delay 为 0；超时/拨号失败记录失败，delay 0 不伪造成正延迟。组返回成功成员映射，全失败 504。主动探测不表示 url-test/fallback/load-balance 自动策略已实现。
 - `profile.store-selected` 默认 true，仅 controller 开启才初始化运行目录 `selected-cache`；false 不读写该缓存。Rust 独立版本化二进制格式最多 512 KiB、257 条记录、每名最多 512B，不读写 Go bbolt。冷启动严格校验缓存与写权限；暂时缺失的组/成员保留其旧记录，live 使用当前有效默认，恢复配置可恢复旧选择；显式 PUT 覆盖该组旧记录。满额时为活动组优先保留位置，才有界淘汰缺席组的 stale 记录，此容量策略与 Go 无界保留不同。
 - 选择更新先实时发布，短锁只维护选择和 generation/dirty；文件 IO 不阻塞请求。单 writer 每 5 秒合并变化，最多一个 blocking IO 作业；同目录 create_new/0600 临时文件、sync、rename、目录 sync，正常停机最终 flush。保存失败保留 live 与 dirty，不回滚 PUT；周期错误限频记录，启动/最终保存错误传播。`-t` 不访问选择缓存，`-v` 直接输出真实 Rust 版本且不读取配置。
-- 同批收窄 DNS 校验：Go 在 fallback 缺失或为空时不构造 fallback-filter，本项目只检查已知字段类型，不做 CIDR/GeoIP/GeoSite 资源加载或过滤；非空 fallback 仍拒绝。忽略未生效的过滤元数据不表示补齐了 fallback 查询、策略或加密 DNS。
+- 同批收窄 DNS 校验：Go 在 fallback 缺失或为空时不构造 fallback-filter，本项目只检查已知字段类型，不做 CIDR/GeoIP/GeoSite 资源加载或过滤；后续普通 fallback 实现见下节，策略与加密 DNS 仍另列。
 
 ## 本地 UI 资源服务（2026-11-08，私有设备已验）
 
@@ -210,10 +210,18 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 服务编码继续复用 Hickory。截断 RR 时 BinEncoder rollback 仅恢复 offset，应用在输出前调用公开 `trim()` 裁去 Vec 中的旧尾部；跨 TXT 长度及 EDNS/512/1232/4096/65535 完整 wire 消费用例先复现失败、修复后通过，不为这一边界自建 codec 或 vendor。
 - 服务同时绑定 UDP/TCP，同端口第二次绑定失败会释放第一次绑定；app 启动失败也释放已有监听。单问题 IN/QUERY 子集，消息计数先检查再由 Hickory 解码，非 IN/签名/其他 opcode 拒绝；最多 32 个请求和 16 个 TCP 客户端，任务集有硬上限且及时回收完成项。查询/写响应 5 秒、TCP 每帧读取 15 秒，完整消息使用固定上限缓冲；TCP 分片/多帧、半关闭和 UDP 应答截断由相应有界路径承接。系统 hosts 在监听前最多读取 1MiB，失败向启动方传播；自定义顶层 hosts 仍未开放。
 - DNS 合成与 core 共享同一 `Arc<FakeIpPool>`。仅 IPv4 A，默认 `198.18.0.1/16` 掩码后保留 base..base+3 和最后地址，从 base+4 顺序分配/循环；容量为 `min(1000,可用地址数)`，单域名至多 253B，正查/反查刷新同一 LRU。一个短时 Mutex 原子维护 domain→IP LRU、IP→共享字符串及 cursor，逐出同步删除反向条目，不立即复用其 IP。DNS TTL 不控制映射寿命。整个配置 CIDR 内未知地址均失败，包括 Go 另作处理的 gateway/broadcast；这是明确的拒绝策略差异。
-- `fake-ip-filter` 支持精确域名、整标签 `*`、前导 `.` 与 `+.`，blacklist/whitelist 在启动时编译；最多 1024 条、每条 253B。hosts/排除域名优先，需合成的 AAAA/HTTPS/SVCB 返回空 NOERROR，其余类型走上游，PTR 不因已有映射自动生成。`dns.ipv6` 控制真实地址解析的 AAAA 回退，不代表 IPv6 Fake-IP 或透明接管；DNSSEC 验证未实现，DO 标志可透传。DoH/DoT/DoQ、域名 bootstrap、redir-host、fallback、nameserver-policy、respect-rules 和 provider 过滤等非空未支持配置仍拒绝。
+- `fake-ip-filter` 支持精确域名、整标签 `*`、前导 `.` 与 `+.`，blacklist/whitelist 在启动时编译；最多 1024 条、每条 253B。hosts/排除域名优先，需合成的 AAAA/HTTPS/SVCB 返回空 NOERROR，其余类型走上游，PTR 不因已有映射自动生成。`dns.ipv6` 控制真实地址解析的 AAAA 回退，不代表 IPv6 Fake-IP 或透明接管；DNSSEC 验证未实现，DO 标志可透传。普通 fallback 见下节；DoH/DoT/DoQ、域名 bootstrap、redir-host、nameserver-policy、respect-rules 和 provider 过滤等非空未支持配置仍拒绝。
 - core 在纯路由查询、TCP 和 UDP 规则前恢复 Fake-IP 域名，保留来源和端口，去掉作为 resolved IP 的合成地址；DIRECT、SOCKS/HTTP、SS、VMess、VLESS 的实际目标使用恢复后的 flow。数字 IP 即使通过 SOCKS ATYP_DOMAIN 传入，也与 IP 地址字段执行相同的映射/拒绝策略，包含尾点和 IPv4-mapped IPv6，不能经域名分支绕过。UDP 先按真实完整目标授权，再改客户端回复别名；通道缓存键包含 response alias，DIRECT Fake-IP 使用独立 connected socket，并与代理通道共用四槽限制，避免两个域名解析到同一真实 endpoint 后互串回复。正常非 Fake-IP DIRECT 仍使用原有双栈 socket；四槽/64 来源/60 秒限制继续适用。
 - `profile.store-fake-ip` 仍使用同一有界内存池，运行目录 `fake-ip-cache` 是 Rust 版本化二进制快照，不是 Go bbolt 文件兼容。输入/输出≤512KiB，校验版本、CIDR、cursor、count、域名、重复 host/IP 与保留地址；缺失文件可新建，其余错误不静默清空。快照保存 MRU→LRU 次序，IO 期间只持有有限 Arc 克隆，状态锁释放；成功保存仅在 generation 未变化时清 dirty。
 - app 在监听前加载并执行一次原子保存以验证写权限；唯一 writer 每 5 秒合并 dirty 状态，最多一个 blocking IO 作业，同目录 create_new/Unix0600 临时文件→sync→rename→目录 sync，没有逐请求写盘或无界队列。正常停机先排空 DNS/连接/周期 writer，再最终保存，最后关闭 resolver。`-t` 仅校验配置，不读 hosts/缓存或验证文件权限；任意强杀/取消不承诺最终保存。修后主机门禁850项、Python设施34项、Release/musl、Go DNS190/190及ASan/TSan各352项通过；后者覆盖config/dns/transport/core/app，nightly重建std、匹配编译/doc flags且不加豁免。miwifi完成TCP DNS/Fake-IP/70001B/重启持久化短测，设备UDP DNS/透明/IPv6/负载长稳未验收。普通10工具992严格/15策略通过；VMess520严格/32策略仅为增加debug日志/采样后的诊断结果，调度条件不同，初轮失败根因未解，不合并成1512/47普通整轮通过。
+
+## 普通 DNS fallback（2026-11-08）
+
+- 复用已锁定的 Hickory 完整消息/UDP-TCP codec、Tokio、futures-util、ipnet 和 maxminddb；没有新增外部 crate、TLS/HTTP 栈或运行时。`mihomo-dns` 只新增对已有 common/geodata 的单向依赖。配置、DNS服务、内部角色、共享资源与应用启动均已接线；对应主机与私有设备证据单列于兼容记录。
+- 在既有 `DnsClient` owned job 内编排 main/fallback，公开服务与 Hickory Raw provider 共用策略入口。main 具备非空且全部合格的 Answer IP 时保留整包；domain强制、无IP、任一IP拒绝或主查询失败时选择备答整包。lazy控制备查询启动时机，先到的备答不能抢过合格主答。两组各至多8端点，仍共用16个实际网络尝试及原始5秒总截止，不逐attempt新增任务。
+- DNS过滤通过最小纯匹配trait与transport分离，国家/CIDR/domain编译留在DNS层。Hickory的域名显示转义与固定Go不同，因此只从已解析Name生成有界Go匹配key，不自行解析DNS wire。规则和DNS共享同一 `Arc<CountryMatcher>`；按规则或活动fallback的需求在监听前准备一次，不复制64MiB数据库。LAN判断复用common，DNS先canonicalize映射地址而规则保留原raw分类。
+- fallback为空时不解析过滤语义、不新增GeoIP资源；默认活动GeoIP为CN，LAN国家特例免数据库。显式proxy/direct上游即使与main相同也不得继承其fallback；省略时才继承。core/app入口的disabled-inert和服务IN-only仍是明确Rust策略，坏数据库记录传播错误也不伪装成Go的unknown-country结果。公共低层构造器直接接收disabled配置的既有行为不在这一惰性承诺内。DoH/bootstrap/policy/GeoSite/provider/cache和Nikki接管不在这一批。
+- YAML别名展开可超过原始文档大小，因此fallback字段在复制字符串前累计解码后预算：端点与过滤元数据合计4MiB，固定默认CN计2B；未知filter只保留key与Null占位，值由Serde忽略，程序化非Null额外值拒绝。禁用/空fallback也执行存储预算，但不执行活动1024条限制或CIDR/domain语义。domain模式单份归一化字符串加常量元数据，借用分段匹配，避免宽模式逐标签分配。
 
 ## 系统地址解析与拨号资源预算（2026-11-07）
 

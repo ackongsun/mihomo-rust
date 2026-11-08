@@ -1,4 +1,7 @@
+use std::borrow::Cow;
 use std::io;
+
+use mihomo_config::DnsFallbackFilter;
 
 /// Compiled Clash DNS wildcard labels. A bare '*' matches one label; the '+.'
 /// prefix includes the apex and any number of labels. No regex engine or
@@ -9,22 +12,61 @@ pub(super) struct DomainFilter {
 }
 struct Pattern {
     suffix: String,
-    labels: Vec<String>,
+    minimum_bytes: usize,
     apex: bool,
     recursive: bool,
 }
 impl DomainFilter {
+    /// Go's fallback trie accepts a wider grammar than the fake-IP entrance.
+    pub(super) fn new_fallback(patterns: &[String]) -> io::Result<Self> {
+        DnsFallbackFilter {
+            geoip: false,
+            geoip_code: String::new(),
+            domain: patterns.to_vec(),
+            ..DnsFallbackFilter::default()
+        }
+        .validate()
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid DNS fallback domain filter",
+            )
+        })?;
+        let patterns = patterns
+            .iter()
+            .map(|raw| {
+                let (text, apex, recursive) = pattern_parts(raw);
+                let suffix = go_lower(text);
+                Pattern {
+                    minimum_bytes: minimum_pattern_bytes(&suffix),
+                    suffix,
+                    apex,
+                    recursive,
+                }
+            })
+            .collect();
+        Ok(Self {
+            patterns,
+            whitelist: false,
+        })
+    }
+
+    /// Match an already rendered Go DNS presentation key. The transport has
+    /// escaped labels and removed trailing dots; do not parse escapes or IDNA.
+    pub(super) fn matches(&self, name: &str) -> bool {
+        let normalized = if name.is_ascii() {
+            Cow::Borrowed(name)
+        } else {
+            Cow::Owned(go_lower(name))
+        };
+        self.matches_name(&normalized, true)
+    }
+
     pub(super) fn new(patterns: &[String], whitelist: bool) -> io::Result<Self> {
         let patterns = patterns
             .iter()
             .map(|raw| {
-                let (text, apex, recursive) = if let Some(text) = raw.strip_prefix("+.") {
-                    (text, true, true)
-                } else if let Some(text) = raw.strip_prefix('.') {
-                    (text, false, true)
-                } else {
-                    (raw.as_str(), true, false)
-                };
+                let (text, apex, recursive) = pattern_parts(raw);
                 if text.is_empty()
                     || text.len() > 253
                     || !text.is_ascii()
@@ -44,7 +86,7 @@ impl DomainFilter {
                 }
                 Ok(Pattern {
                     suffix: text.to_ascii_lowercase(),
-                    labels: text.split('.').map(str::to_ascii_lowercase).collect(),
+                    minimum_bytes: minimum_pattern_bytes(text),
                     apex,
                     recursive,
                 })
@@ -58,29 +100,68 @@ impl DomainFilter {
     /// True means this name receives a synthetic address.
     pub(super) fn should_fake(&self, name: &str) -> bool {
         let name = name.strip_suffix('.').unwrap_or(name);
-        let matched = self.patterns.iter().any(|pattern| {
-            if pattern.recursive && !pattern.suffix.contains('*') {
-                return (pattern.apex && name.eq_ignore_ascii_case(&pattern.suffix))
-                    || name.len() > pattern.suffix.len()
-                        && name.as_bytes()[name.len() - pattern.suffix.len() - 1] == b'.'
-                        && name.as_bytes()[name.len() - pattern.suffix.len()..]
-                            .eq_ignore_ascii_case(pattern.suffix.as_bytes());
+        self.matches_name(name, false) == self.whitelist
+    }
+
+    fn matches_name(&self, name: &str, go_domain_set: bool) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        self.patterns.iter().any(|pattern| {
+            // Internal Go DomainSet wildcards can consume an empty segment.
+            // All literal bytes are still required, so oversized patterns can
+            // be rejected without scanning their label contents per query.
+            if name.len() < pattern.minimum_bytes {
+                return false;
             }
             let mut labels = name.rsplit('.');
-            let matched = pattern.labels.iter().rev().all(|expected| {
+            let matched = pattern.suffix.rsplit('.').all(|expected| {
                 labels.next().is_some_and(|label| {
-                    !label.is_empty() && (expected == "*" || label.eq_ignore_ascii_case(expected))
+                    if expected == "*" {
+                        !label.is_empty() || go_domain_set && labels.clone().next().is_some()
+                    } else {
+                        label.eq_ignore_ascii_case(expected)
+                    }
                 })
             });
             matched
                 && (if pattern.recursive {
-                    pattern.apex || labels.next().is_some()
+                    if go_domain_set {
+                        match labels.next() {
+                            None => pattern.apex,
+                            Some(prefix) => !prefix.is_empty() || labels.next().is_some(),
+                        }
+                    } else {
+                        pattern.apex || labels.next().is_some()
+                    }
                 } else {
                     labels.next().is_none()
                 })
-        });
-        matched == self.whitelist
+        })
     }
+}
+
+fn minimum_pattern_bytes(suffix: &str) -> usize {
+    suffix.bytes().filter(|byte| *byte != b'*').count()
+}
+
+fn pattern_parts(raw: &str) -> (&str, bool, bool) {
+    if let Some(text) = raw.strip_prefix("+.") {
+        (text, true, true)
+    } else if let Some(text) = raw.strip_prefix('.') {
+        (text, false, true)
+    } else {
+        (raw, true, false)
+    }
+}
+
+/// Go strings.ToLower maps one rune at a time, without Rust str's contextual
+/// final sigma or the full lowercase expansion of U+0130.
+pub(super) fn go_lower(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| character.to_lowercase().next().unwrap_or(character))
+        .collect()
 }
 
 #[cfg(test)]

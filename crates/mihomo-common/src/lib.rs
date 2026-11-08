@@ -8,6 +8,8 @@
 
 pub mod buffer;
 pub mod flow;
+mod ip;
 
 pub use buffer::{BoundedBuffer, BufferError};
 pub use flow::{Destination, FlowMetadata, Network};
+pub use ip::is_lan_ip;

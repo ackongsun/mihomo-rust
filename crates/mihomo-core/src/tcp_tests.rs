@@ -601,7 +601,9 @@ async fn geoip_resolves_only_when_reached_and_preserves_pin_and_no_resolve() {
         dns.install(&state);
         assert!(state
             .geoip
-            .set(mihomo_geodata::CountryMatcher::from_bytes(bytes.to_vec()))
+            .set(
+                mihomo_geodata::CountryMatcher::from_bytes(bytes.to_vec()).map(std::sync::Arc::new)
+            )
             .is_ok());
         let before = dns.queries.lock().unwrap().len();
         let (route, pinned) = state.tcp_decision(&domain("geoip.test")).await.unwrap();
@@ -613,7 +615,7 @@ async fn geoip_resolves_only_when_reached_and_preserves_pin_and_no_resolve() {
     dns.install(&state);
     assert!(state
         .geoip
-        .set(mihomo_geodata::CountryMatcher::from_bytes(bytes.to_vec()))
+        .set(mihomo_geodata::CountryMatcher::from_bytes(bytes.to_vec()).map(std::sync::Arc::new))
         .is_ok());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut request = domain("geoip.test");

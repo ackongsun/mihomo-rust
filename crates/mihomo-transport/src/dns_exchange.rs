@@ -3,20 +3,23 @@
 //! DNS wire parsing/encoding belongs to Hickory. Tokio owns sockets, absolute
 //! deadlines and admission: at most 16 parent jobs per client and 16 actual
 //! network attempts across all roles sharing a DnsBudget. Up to eight upstream
-//! attempts are polled inside the parent job, without spawned child tasks.
+//! attempts per group are polled inside the parent job, without spawned child tasks.
 
 use std::fmt;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::future::maybe_done;
 use hickory_resolver::proto::op::{Header, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_resolver::proto::rr::{DNSClass, Name, RecordType};
 use hickory_resolver::proto::serialize::binary::{BinDecodable, BinDecoder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{oneshot, watch, Mutex, Semaphore, TryAcquireError};
+use tokio::sync::{oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -25,6 +28,7 @@ const MAX_RECORDS: usize = 1024;
 const MAX_ENDPOINTS: usize = 8;
 const MAX_WORK: usize = 16;
 const MAX_DISCARDS: usize = 16;
+const MAX_FALLBACK_DOMAIN_KEY_BYTES: usize = 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,8 +116,22 @@ impl fmt::Debug for DnsBudget {
     }
 }
 
+/// Pure domain selection and fallible main-answer IP qualification.
+/// Configuration and geodata matching remain outside the transport layer.
+pub trait DnsFallbackFilter: Send + Sync {
+    fn matches_domain(&self, name: &str) -> bool;
+    fn rejects_main_ip(&self, ip: IpAddr) -> io::Result<bool>;
+}
+
+pub struct DnsFallback {
+    pub endpoints: Vec<DnsEndpoint>,
+    pub lazy: bool,
+    pub filter: Arc<dyn DnsFallbackFilter>,
+}
+
 struct State {
     endpoints: Vec<DnsEndpoint>,
+    fallback: Option<DnsFallback>,
     budget: Arc<DnsBudget>,
     stop: watch::Sender<bool>,
 }
@@ -133,20 +151,39 @@ impl fmt::Debug for DnsClient {
 }
 impl DnsClient {
     pub fn new(endpoints: Vec<DnsEndpoint>, budget: Arc<DnsBudget>) -> io::Result<Self> {
-        if endpoints.is_empty()
-            || endpoints.len() > MAX_ENDPOINTS
-            || endpoints
-                .iter()
-                .any(|endpoint| endpoint.address.port() == 0)
+        Self::configured(endpoints, None, budget)
+    }
+
+    pub fn with_fallback(
+        main: Vec<DnsEndpoint>,
+        fallback: DnsFallback,
+        budget: Arc<DnsBudget>,
+    ) -> io::Result<Self> {
+        Self::configured(main, Some(fallback), budget)
+    }
+
+    fn configured(
+        endpoints: Vec<DnsEndpoint>,
+        fallback: Option<DnsFallback>,
+        budget: Arc<DnsBudget>,
+    ) -> io::Result<Self> {
+        for group in
+            std::iter::once(&endpoints).chain(fallback.iter().map(|value| &value.endpoints))
         {
-            return Err(invalid_input(
-                "DNS endpoint configuration exceeds its bounds",
-            ));
+            if group.is_empty()
+                || group.len() > MAX_ENDPOINTS
+                || group.iter().any(|endpoint| endpoint.address.port() == 0)
+            {
+                return Err(invalid_input(
+                    "DNS endpoint configuration exceeds its bounds",
+                ));
+            }
         }
         let (stop, _) = watch::channel(false);
         Ok(Self {
             state: Arc::new(State {
                 endpoints,
+                fallback,
                 budget,
                 stop,
             }),
@@ -217,50 +254,206 @@ async fn exchange_owned(
         return Err(closed());
     }
     let exchanges = async {
-        let mut attempts = FuturesUnordered::new();
-        for endpoint in &state.endpoints {
-            let Ok(permit) = state.budget.network.clone().try_acquire_owned() else {
-                break;
-            };
-            let request = request.clone();
-            let endpoint = *endpoint;
-            attempts.push(async move {
-                let _permit = permit;
-                exchange_one(endpoint, request).await
-            });
+        let fallback = state.fallback.as_ref().filter(|_| is_ip_request(&request));
+        let Some(fallback) = fallback else {
+            return exchange_group(admit(&state.endpoints, &state.budget), &request).await;
+        };
+        let domain = fallback_domain(request.queries[0].name())?;
+        if !domain.is_empty() && fallback.filter.matches_domain(&domain) {
+            return exchange_group(admit(&fallback.endpoints, &state.budget), &request).await;
         }
-        if attempts.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "DNS network work budget exhausted",
-            ));
+        if fallback.lazy {
+            if let Ok(message) =
+                exchange_group(admit(&state.endpoints, &state.budget), &request).await
+            {
+                if qualified_main(&message, fallback.filter.as_ref())? {
+                    return Ok(message);
+                }
+            }
+            return exchange_group(admit(&fallback.endpoints, &state.budget), &request).await;
         }
-        let mut last_error = None;
-        while let Some(response) = attempts.next().await {
-            match response {
-                // Go batchExchange treats these two codes as client failures;
-                // NXDOMAIN and NOERROR/NODATA remain ordinary winning answers.
-                Ok(message)
-                    if !matches!(
-                        message.response_code,
-                        ResponseCode::ServFail | ResponseCode::Refused
-                    ) =>
-                {
-                    return Ok(message)
+        // Alternate admission so another role leaving only part of the budget
+        // cannot let one group consume every available attempt before the other.
+        let mut main = Vec::with_capacity(state.endpoints.len());
+        let mut backup = Vec::with_capacity(fallback.endpoints.len());
+        for index in 0..state.endpoints.len().max(fallback.endpoints.len()) {
+            for (endpoints, admitted) in [
+                (&state.endpoints, &mut main),
+                (&fallback.endpoints, &mut backup),
+            ] {
+                if let Some(endpoint) = endpoints.get(index) {
+                    if let Ok(permit) = state.budget.network.clone().try_acquire_owned() {
+                        admitted.push((*endpoint, permit));
+                    }
                 }
-                Ok(_) => {
-                    last_error = Some(io::Error::other("DNS upstream returned a failure response"))
-                }
-                Err(error) => last_error = Some(error),
             }
         }
-        Err(last_error.unwrap_or_else(|| io::Error::other("DNS upstream query failed")))
+        let main = maybe_done(exchange_group(main, &request));
+        let backup = maybe_done(exchange_group(backup, &request));
+        tokio::pin!(main, backup);
+        let mut main_checked = false;
+        poll_fn(|cx| {
+            if !main_checked {
+                let _ = main.as_mut().poll(cx);
+            }
+            // Poll both admitted groups before inspecting a ready main result.
+            // A ready backup is retained, but never answers ahead of main.
+            let _ = backup.as_mut().poll(cx);
+            if !main_checked {
+                if let Some(result) = main.as_mut().take_output() {
+                    main_checked = true;
+                    if let Ok(message) = result {
+                        match qualified_main(&message, fallback.filter.as_ref()) {
+                            Ok(true) => return Poll::Ready(Ok(message)),
+                            Ok(false) => {}
+                            Err(error) => return Poll::Ready(Err(error)),
+                        }
+                    }
+                }
+            }
+            if main_checked {
+                if let Some(result) = backup.as_mut().take_output() {
+                    return Poll::Ready(result);
+                }
+            }
+            Poll::Pending
+        })
+        .await
     };
     tokio::select! {
         biased;
         _ = stop.changed() => Err(closed()),
         result = tokio::time::timeout_at(deadline, exchanges) => result.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "DNS query deadline exceeded"))),
     }
+}
+
+type AdmittedAttempt = (DnsEndpoint, OwnedSemaphorePermit);
+
+fn admit(endpoints: &[DnsEndpoint], budget: &DnsBudget) -> Vec<AdmittedAttempt> {
+    let mut admitted = Vec::with_capacity(endpoints.len());
+    for endpoint in endpoints {
+        let Ok(permit) = budget.network.clone().try_acquire_owned() else {
+            break;
+        };
+        admitted.push((*endpoint, permit));
+    }
+    admitted
+}
+
+async fn exchange_group(admitted: Vec<AdmittedAttempt>, request: &Message) -> io::Result<Message> {
+    if admitted.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "DNS network work budget exhausted",
+        ));
+    }
+    let mut attempts: Vec<_> = admitted
+        .into_iter()
+        .map(|(endpoint, permit)| {
+            let request = request.clone();
+            Some(Box::pin(async move {
+                let _permit = permit;
+                exchange_one(endpoint, request).await
+            }))
+        })
+        .collect();
+    let mut last_error = None;
+    poll_fn(|cx| {
+        let mut winner = None;
+        for attempt in &mut attempts {
+            let Some(future) = attempt else {
+                continue;
+            };
+            let Poll::Ready(response) = future.as_mut().poll(cx) else {
+                continue;
+            };
+            *attempt = None;
+            match response {
+                // Go batchExchange skips these failures; NXDOMAIN and NODATA
+                // remain ordinary winning packets within either group.
+                Ok(message)
+                    if !matches!(
+                        message.response_code,
+                        ResponseCode::ServFail | ResponseCode::Refused
+                    ) =>
+                {
+                    if winner.is_none() {
+                        winner = Some(message);
+                    }
+                }
+                Ok(_) => {
+                    last_error = Some(io::Error::other("DNS upstream returned a failure response"));
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        // Every admitted attempt has been polled before a winner can return.
+        if let Some(message) = winner {
+            return Poll::Ready(Ok(message));
+        }
+        if attempts.iter().all(Option::is_none) {
+            return Poll::Ready(Err(last_error
+                .take()
+                .unwrap_or_else(|| io::Error::other("DNS upstream query failed"))));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+fn is_ip_request(request: &Message) -> bool {
+    let question = &request.queries[0];
+    question.query_class() == DNSClass::IN
+        && matches!(
+            question.query_type(),
+            RecordType::A | RecordType::AAAA | RecordType::CNAME
+        )
+}
+
+fn fallback_domain(name: &Name) -> io::Result<String> {
+    let mut key = String::new();
+    for label in name.iter() {
+        for &byte in label {
+            match byte {
+                b'.' | b' ' | b'\'' | b'@' | b';' | b'(' | b')' | b'"' | b'\\' => {
+                    key.push('\\');
+                    key.push(char::from(byte));
+                }
+                0x20..=0x7e => key.push(char::from(byte)),
+                _ => {
+                    key.push('\\');
+                    key.push(char::from(b'0' + byte / 100));
+                    key.push(char::from(b'0' + byte / 10 % 10));
+                    key.push(char::from(b'0' + byte % 10));
+                }
+            }
+            if key.len() > MAX_FALLBACK_DOMAIN_KEY_BYTES {
+                return Err(invalid_input("DNS fallback domain key exceeds its bounds"));
+            }
+        }
+        key.push('.');
+    }
+    // Deliberately reproduce Go's miekg presentation and msgToDomain TrimRight,
+    // including a literal last-label dot leaving a trailing escape backslash.
+    // This is only a matcher key; the original wire Message is unchanged.
+    key.truncate(key.trim_end_matches('.').len());
+    Ok(key)
+}
+
+fn qualified_main(message: &Message, filter: &dyn DnsFallbackFilter) -> io::Result<bool> {
+    let mut has_ip = false;
+    for answer in &message.answers {
+        if let Some(ip) = answer.data.ip_addr() {
+            has_ip = true;
+            if filter
+                .rejects_main_ip(ip.to_canonical())
+                .map_err(|error| io::Error::new(error.kind(), "DNS fallback filter failed"))?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(has_ip)
 }
 
 async fn exchange_one(endpoint: DnsEndpoint, mut request: Message) -> io::Result<Message> {
@@ -462,3 +655,7 @@ fn invalid_data(message: &'static str) -> io::Error {
 #[cfg(test)]
 #[path = "dns_exchange_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dns_fallback_tests.rs"]
+mod fallback_tests;

@@ -2,6 +2,7 @@
 //! separate upstream clients; synthesized addresses never enter those clients.
 
 mod fakeip;
+mod fallback;
 mod filter;
 mod runtime;
 mod server;

@@ -1,6 +1,7 @@
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mihomo_geodata::CountryMatcher;
 
@@ -10,11 +11,20 @@ impl RuntimeSnapshot {
     /// Load a required local MMDB once before listeners start. Rules using only
     /// LAN do not need a file; pure configuration compilation never reads one.
     pub fn initialize_geoip(&self, directory: &Path) -> io::Result<()> {
-        if !self.rules.needs_geoip() {
+        if !self.rules.needs_geoip()
+            && !self
+                .dns_config
+                .as_ref()
+                .is_some_and(|(config, _)| config.fallback_needs_geoip())
+        {
             return Ok(());
         }
         self.geoip
-            .get_or_init(|| database_path(directory).and_then(CountryMatcher::load))
+            .get_or_init(|| {
+                database_path(directory)
+                    .and_then(CountryMatcher::load)
+                    .map(Arc::new)
+            })
             .as_ref()
             .map(|_| ())
             .map_err(copy_error)
