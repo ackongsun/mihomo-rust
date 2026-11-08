@@ -2,11 +2,13 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
+最新本地 UI 批次已完成：流式提供已安装资源、公开 UI 与认证 REST 分离，并保留连接/文件操作上限。1113项Rust、246项Python、ASan/TSan各660项通过；主机Go对照51组共同严格，miwifi私有实例53组共同严格及Linux单元156项通过，两轮设备清理和宿主网络不变检查通过。ARM64 musl主程序 **9,058,064B（约8.64MiB）**；自动下载/升级、完整Nikki接管仍未实现或未验收。范围及历史失败见[兼容记录](COMPATIBILITY.md)。
+
 > 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础/GEOIP 规则和 select 组已接入 DIRECT、SOCKS5/HTTP、经典 Shadowsocks AEAD、VMess AEAD 与 VLESS/Reality 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT/SOCKS5/经典 Shadowsocks AEAD/VMess/XUDP 出站。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
 Linux REDIR 本批已完成 TCP REDIRECT 原始目标恢复与同端口 UDP TPROXY：私有 namespace 双栈 DIRECT/SOCKS 矩阵88次功能尝试、76共同严格/13Rust策略/6Go观察（Rust项含另5项启动及2项TERM），另2项地址族回归通过，三轮身份清理及宿主网络不变检查通过。1057项Rust门禁、207项Python设施、十包ASan/TSan各604项、Linux库493项及独立probe12项通过；普通12工具Go回归1752严格/59Rust策略/4Go观察通过。ARM64 musl主程序 **8,701,592B（约8.70MB）**。UDP NAT REDIRECT仍不支持，LAN/veth、生产Nikki接管、实际加密节点和负载长稳仍待验，详见[兼容记录](COMPATIBILITY.md)。
 
-controller 批次支持认证/CORS、HTTP REST 查询、手动选择、rule/direct/global、选择持久化及真实 HTTP/HTTPS HEAD 延迟探测。该批940项Rust门禁、68项Python设施、八包ASan/TSan各476项通过；miwifi私有实例8组短测/精确3次HEAD/重启恢复通过并清理。外部UI、遥测/WebSocket、配置重载和完整Nikki对接仍缺；REDIR后续验收见本批记录，未切换现用服务。
+controller 批次支持认证/CORS、HTTP REST 查询、手动选择、rule/direct/global、选择持久化及真实 HTTP/HTTPS HEAD 延迟探测。该批940项Rust门禁、68项Python设施、八包ASan/TSan各476项通过；miwifi私有实例8组短测/精确3次HEAD/重启恢复通过并清理。本地UI由最新批次接入；遥测/WebSocket、配置重载和完整Nikki对接仍缺，未切换现用服务。
 
 Linux TUN 的已验提交 `dd7f932` 已通过私有 namespace 的完整矩阵与MTU1280边界：完整矩阵224次功能尝试、168项共同严格，边界48次尝试、16项共同严格；Rust过MTU回包已验，两轮身份清理及宿主网络指纹不变通过。范围限loopback UID拓扑下DIRECT/SOCKS出站、`stack: mixed`用户态基本TUN，不能据此称LAN/veth、Nikki接管、生产加密真实节点或负载长稳已验。历史失败和旧54项平台/3项启动证据继续分开保留，见[兼容记录](COMPATIBILITY.md)。
 
@@ -136,7 +138,16 @@ rules:
 
 节点和组的 `/delay` 接入真实 HTTP HEAD，强制经过指定节点或组当前链，绕过普通规则和 mode，不改变手动选择；HTTPS 验证证书，不跟随重定向。探测最多 8 个并发、组请求 admission 最多 2 个、总期限最多 30 秒；历史每项最多 10 条，每节点最多 4 个 URL、全局最多 256 个 URL。控制监听最多 32 个 HTTP 连接，头限 8 KiB/64 字段、body 限 64 KiB；普通响应 1 MiB、规则响应 4 MiB，全局输出预算 8 MiB。完整截止和资源所有权见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
-UI、connections/traffic/memory/logs、重载/升级等未接线操作明确返回 501，相应有效配置仍拒绝；没有接入 WebSocket 事件流。普通 HTTP query token 不作为认证；仅 WebSocket Upgrade 的非空 token 按 Go 优先校验，这不表示事件流已实现。本批门禁、Go/Rust对照、交叉编译及设备基础短测已完成；不代表完整Nikki兼容、设备HTTPS/加密透明流量或负载长稳验收。
+connections/traffic/memory/logs、重载/升级等未接线操作明确返回 501，相应有效配置仍拒绝；没有接入 WebSocket 事件流。普通 HTTP query token 不作为认证；仅 WebSocket Upgrade 的非空 token 按 Go 优先校验，这不表示事件流已实现。本批门禁、Go/Rust对照、交叉编译及设备基础短测已完成；不代表完整Nikki兼容、设备HTTPS/加密透明流量或负载长稳验收。
+
+启用本地 UI 时，在运行目录下预先安装 `ui/index.html` 等资源，并设置：
+
+```yaml
+external-controller: 127.0.0.1:9090
+external-ui: ui
+```
+
+通过 controller 的 `/ui/` 访问。UI 文件按 Go 行为公开提供，`secret` 继续保护 REST。`external-ui-name` 只改变 updater 目录，HTTP 始终服务 `external-ui` 基目录；name-only 不开启 UI 路由。资源目录需可读且非空；需要下载时启动明确失败，`POST /upgrade/ui` 仍返回501。文件流受共享8槽限制；不生成无首页目录列表，multipart range返回416，If-Range返回完整200。`-t` 只校验配置，不读 UI 文件或下载。
 
 Linux 可配置顶层 `tproxy-port`（0 为关闭），启动时同端口同时绑定 TCP 和 UDP；任一必需监听失败使整个启动失败并释放已绑定端口。`allow-lan: false` 固定绑定 `127.0.0.1`；`allow-lan: true` 配合 `bind-address: "*"` 显式建立 IPv4/IPv6 监听，IPv6 使用 v6only；只有地址族不可用才允许省去该族，权限、地址冲突等错误不会被忽略。显式 IP 只绑定该地址。非 Linux 启用时固定返回不支持。
 

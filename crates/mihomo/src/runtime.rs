@@ -222,9 +222,12 @@ impl ProxyServer {
         } else {
             None
         };
+        let ui = mihomo_api::PreparedUi::prepare(&config.controller.ui, directory)
+            .await
+            .context("initializing required controller UI resources")?;
         let controller = match config.controller.address {
             Some(address) => Some(
-                mihomo_api::ApiServer::bind(address, snapshot.clone(), config)
+                mihomo_api::ApiServer::bind(address, snapshot.clone(), config, ui)
                     .context("binding the required controller listener")?,
             ),
             None => None,

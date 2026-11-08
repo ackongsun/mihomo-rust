@@ -33,7 +33,7 @@ async fn request(
 }
 
 fn app(snapshot: Arc<RuntimeSnapshot>, config: &Config) -> axum::Router {
-    router::router(ApiState::new(snapshot, config).unwrap())
+    router::router(ApiState::new(snapshot, config, crate::PreparedUi::disabled()).unwrap())
 }
 
 const AUTH: &[(&str, &str)] = &[("authorization", "Bearer synthetic-controller-only")];
@@ -492,7 +492,7 @@ async fn config_patch_is_atomic_and_unknown_effective_fields_are_not_swallowed()
 #[tokio::test]
 async fn body_and_output_budgets_release_when_the_response_is_dropped() {
     let (snapshot, config) = fixture("");
-    let state = ApiState::new(snapshot, &config).unwrap();
+    let state = ApiState::new(snapshot, &config, crate::PreparedUi::disabled()).unwrap();
     let budget = state.output_budget.clone();
     let app = router::router(state);
     let oversized = vec![b' '; 65537];
@@ -588,7 +588,13 @@ async fn known_unimplemented_surfaces_return_501_and_missing_or_wrong_methods_st
 async fn server_shutdown_closes_incomplete_http_connections_and_releases_the_port() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (snapshot, config) = fixture("");
-    let server = ApiServer::bind("127.0.0.1:0".parse().unwrap(), snapshot, &config).unwrap();
+    let server = ApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        snapshot,
+        &config,
+        crate::PreparedUi::disabled(),
+    )
+    .unwrap();
     let address = server.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let running = tokio::spawn(server.serve(async {
@@ -613,7 +619,13 @@ async fn server_shutdown_closes_incomplete_http_connections_and_releases_the_por
 async fn http_parser_limits_header_count_and_bytes_before_routing() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (snapshot, config) = fixture("");
-    let server = ApiServer::bind("127.0.0.1:0".parse().unwrap(), snapshot, &config).unwrap();
+    let server = ApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        snapshot,
+        &config,
+        crate::PreparedUi::disabled(),
+    )
+    .unwrap();
     let address = server.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let running = tokio::spawn(server.serve(async {
@@ -721,7 +733,7 @@ async fn large_subscription_rules_fit_four_mib_and_output_permits_follow_the_las
         .map(|index| format!("DOMAIN,node-{index}.synthetic.test,DIRECT"))
         .collect();
     let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
-    let state = ApiState::new(snapshot, &config).unwrap();
+    let state = ApiState::new(snapshot, &config, crate::PreparedUi::disabled()).unwrap();
     let budget = state.output_budget.clone();
     let app = router::router(state);
     let query = |path| {
@@ -766,8 +778,13 @@ async fn large_subscription_rules_fit_four_mib_and_output_permits_follow_the_las
 async fn active_close_allows_controller_restart_on_the_same_port() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (snapshot, config) = fixture("");
-    let server =
-        ApiServer::bind("127.0.0.1:0".parse().unwrap(), snapshot.clone(), &config).unwrap();
+    let server = ApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        snapshot.clone(),
+        &config,
+        crate::PreparedUi::disabled(),
+    )
+    .unwrap();
     let address = server.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let running = tokio::spawn(server.serve(async {
@@ -786,7 +803,8 @@ async fn active_close_allows_controller_restart_on_the_same_port() {
     assert!(bytes.starts_with(b"HTTP/1.1 200"));
     stop.send(()).unwrap();
     running.await.unwrap().unwrap();
-    let rebound = ApiServer::bind(address, snapshot, &config).unwrap();
+    let rebound =
+        ApiServer::bind(address, snapshot, &config, crate::PreparedUi::disabled()).unwrap();
     assert_eq!(rebound.local_addr().unwrap(), address);
 }
 
@@ -803,7 +821,13 @@ async fn complete_body_at_sixty_four_kib_is_accepted_but_chunked_excess_is_rejec
             .0,
         StatusCode::NO_CONTENT
     );
-    let server = ApiServer::bind("127.0.0.1:0".parse().unwrap(), snapshot, &config).unwrap();
+    let server = ApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        snapshot,
+        &config,
+        crate::PreparedUi::disabled(),
+    )
+    .unwrap();
     let address = server.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let running = tokio::spawn(server.serve(async {
@@ -842,7 +866,7 @@ async fn incomplete_body_times_out_without_changing_selection_and_cancellation_r
         }
     }
     let (snapshot, config) = fixture("");
-    let state = ApiState::new(snapshot.clone(), &config).unwrap();
+    let state = ApiState::new(snapshot.clone(), &config, crate::PreparedUi::disabled()).unwrap();
     let budget = state.output_budget.clone();
     let app = router::router(state);
     let dropped = Arc::new(AtomicBool::new(false));
@@ -880,7 +904,7 @@ async fn maximal_long_member_edges_stop_at_the_response_budget_and_release_outpu
     config.proxy_groups[0].proxies = vec![long_name; 16384];
     config.rules = vec!["MATCH,chosen".into()];
     let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
-    let state = ApiState::new(snapshot, &config).unwrap();
+    let state = ApiState::new(snapshot, &config, crate::PreparedUi::disabled()).unwrap();
     let budget = state.output_budget.clone();
     let app = router::router(state);
     for path in ["/proxies", "/group", "/proxies/chosen"] {

@@ -5,7 +5,7 @@ use mihomo_transport::transparent::tcp_listener_addresses;
 fn state() -> ApiState {
     let config = Config::default();
     let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
-    ApiState::new(snapshot, &config).unwrap()
+    ApiState::new(snapshot, &config, crate::PreparedUi::disabled()).unwrap()
 }
 
 fn assert_addresses(server: &ApiServer, mut expected: Vec<SocketAddr>) {
@@ -23,7 +23,13 @@ fn assert_addresses(server: &ApiServer, mut expected: Vec<SocketAddr>) {
 async fn ordinary_ipv4_controller_reports_its_listener_on_every_platform() {
     let config = Config::default();
     let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
-    let server = ApiServer::bind("127.0.0.1:0".parse().unwrap(), snapshot, &config).unwrap();
+    let server = ApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        snapshot,
+        &config,
+        crate::PreparedUi::disabled(),
+    )
+    .unwrap();
     assert_addresses(&server, vec![server.local_addr().unwrap()]);
 }
 

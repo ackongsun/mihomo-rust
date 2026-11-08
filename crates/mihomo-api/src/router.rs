@@ -99,15 +99,22 @@ pub(crate) fn router(state: ApiState) -> Router {
         .route("/storage/zashboard", get(unsupported).put(unsupported).delete(unsupported))
         .route("/configs/geo", axum::routing::post(unsupported))
         .route("/rules/disable", axum::routing::patch(unsupported))
-        .route("/ui", get(unsupported))
-        .route("/ui/", get(unsupported))
-        .route("/ui/{*path}", get(unsupported))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "Resource not found") })
         .method_not_allowed_fallback(|| async {
             error(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed")
         })
+;
+    let app = if state.ui.enabled() {
+        app
+    } else {
+        app.route("/ui", get(unsupported))
+            .route("/ui/", get(unsupported))
+            .route("/ui/{*path}", get(unsupported))
+    };
+    let app = app
         .layer(middleware::from_fn_with_state(state.clone(), boundary))
-        .with_state(state.clone());
+        .with_state(state.clone())
+        .merge(crate::ui::router(state.ui.clone()));
     let options = OrdinaryOptions {
         app: app.clone(),
         origins: state.cors.allow_origins.clone(),

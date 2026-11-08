@@ -45,6 +45,7 @@ fn api(groups: &[(&str, &[&str])]) -> ApiState {
         secret: Arc::from([]),
         cors: config.controller.cors.clone(),
         output_budget: Arc::new(Semaphore::new(crate::OUTPUT_BUDGET)),
+        ui: crate::PreparedUi::disabled(),
     }
 }
 

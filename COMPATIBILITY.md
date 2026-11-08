@@ -394,3 +394,29 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - Rust启动样本DIRECT **4672KiB/4threads**、SOCKS **4652KiB/4threads**，不是峰值或负载指标。双入口双栈透明UDP载荷预算18.25MiB按需分配，不是RSS或全进程上限。范围仅私有loopback UID拓扑下合成DIRECT/SOCKS；未切换生产Nikki/服务/防火墙/路由、未刷新订阅或连接真实节点，LAN/veth、生产IPv6/DNS接管、实际加密透明协议、自动路由与负载长稳仍未验收或未支持。
 
 上述初轮错误、真实旧产物红测、测试设施修正及800样本probe诊断继续保留。共享配额的底层测试与接线审查通过，但本批没有跨所有入口耗尽256/32的设备负载测试。5份订阅仍有现有高级DNS、自动组、RULE-SET/MRS、进程规则及UI/重载/Nikki生命周期等缺口，不能据本节称完整配置或生产替换已完成。
+
+
+## 已安装 external UI 阶段验证（2026-11-08，私有设备已验）
+
+本批实现控制面提供本地已安装UI文件，固定Go仍为`ac017cdd246ce8bd547653d927e7bf77d7ee73d5`。miwifi只读谓词检查确认现用UI目录可读、非空且有index，serving/updater root相同，Go不会进入自动下载分支；证据`target/external-ui-runtime-predicate.json`对真实路径与URL仅保留布尔状态。下述验收全部使用合成目录、临时文件及loopback端点，没有用真实订阅或现用UI做替换验收。
+
+- 三个顶层UI字符串已接配置与启动资源边界。HTTP root仅取`external-ui`，updater root另附`external-ui-name`；name-only检查默认`run-dir/ui/name`，但不注册UI路由。仅URL配置保持惰性。只有updater目录可读且至少有一个目录项时才跳过下载判定，任意未使用URL不解析、不请求；缺失/空目录等会触发的自动下载语义由Rust以固定Unsupported启动失败传播，包括禁用controller的配置。`-t`仍不检查UI目录、不下载或绑定端口。**自动下载、解包替换仍未支持，认证后的`POST /upgrade/ui`保持501**。
+- UI是公开GET分支，API secret继续保护REST；HEAD/POST拒绝、CORS/preflight、`/ui`307、文件与目录相对301及查询保留、精确bytes/MIME charset/Content-Length、空文件Range和非法percent400均有对照。文件跟随symlink并提供dotfile，采用Go的可信安装根语义，不声称symlink jail或TOCTOU隔离。目录无index返回404、multipart range返回416、带If-Range统一完整200是明确HTTP子集；Go目录listing/multipart及有效If-Range206单列，不计共同严格。ETag与backslash也保留Go观察，不扩称完整HTTP语义相同。
+- 复用现有32连接与原30秒普通连接期限；UI至多8个有界流式响应、16KiB帧，不经REST整包收集。主机验收实际保持同一128MiB稀疏文件的8个响应，第9个Rust503而REST仍200；16MiB+37B文件完整传输并核hash。TERM后读取真实EOF/reset，限制实际drain而非按128MiB声明分配；客户端主动partial关闭不冒充EOF或完整传输。pending文件工作、最后帧所有权、取消及并发shutdown由确定性单元测试覆盖；这些边界不是进程RSS或负载峰值实测。
+- `target/external-ui-final-build-stages.json`的**11阶段全部退出0**：fmt/严格clippy与Rust workspace **1113项**、Python设施 **246项**、Release/cross、Linux全workspace/all-targets严格clippy、native/musl probe及Linux库/probe harness构建、十包ASan/TSan各**660项**。SAN沿用nightly重建std、相同RUSTFLAGS/RUSTDOCFLAGS，无新增豁免；不是全workspace/第三方C汇编或设备sanitizer覆盖。`target/external-ui-final-build-driver.log`末行确认门禁结束时**481项冻结输入**一致。Linux两项harness阶段仅`--no-run`构建，不算设备单元测试通过。
+- 同一final native主程序的UI完整对照`target/external-ui-native-final.json`退出0，**Go/Rust各67条结果：51组共同严格、13项Rust策略、16项Go观察**。16包含13项Rust策略的Go参考值及3项独立观察，不能相加成单候选用例数。最终同配置Go手动更新反事实只访问本地403 sentinel一次，排除其惰性分支0请求来自REJECT阻断；各功能请求不重发。独立普通回归controller **176 strict/16原始policy（12 Rust、4 Go）**、TCP **80 strict/1 observation**、HTTP **30 strict/3 observations**均退出0，共286 strict；与UI结果分列，见`target/external-ui-final-existing-interop-stages.json`及对应日志。
+
+冻结工件见`target/external-ui-final-artifacts/manifest.json`。主机主程序**9,058,768B**、SHA256 `d758881d086c1a85dcb2be965e182a61ca9489447b18021403d20da2ed032861`；aarch64 musl主程序**9,058,064B**、SHA256 `52120a68664c02de4a3e2c8d9d253f42837864b0a35b8c245b7f8c565d323b5c`；musl UI probe **1,143,264B**、SHA256 `86b4b15905b8966275f18504fb84ff5fe32e0af5075919e09e19e5675706e558`。musl两者为ELF64/LSB/AArch64、无INTERP/NEEDED，见`target/external-ui-final-elf.log`；格式与大小不替代设备运行验收。
+
+本批真实失败链继续保留，后续绿色不覆盖原记录：
+
+- `target/external-ui-lifecycle-red.log`先复现已reap的owner panic被遗忘、取消shutdown丢失pending工作、并发shutdown提前返回三项错误；修复保留owner及共享完成状态。实际wire又发现文件末尾slash Rust200/Go301、空文件Range Rust206/Go200，见`target/external-ui-http-adapters-wire-red.log`及unit red；完整native首轮末尾严格比较还发现非法percent Go400/Rust404，见`target/external-ui-native-adapters-full.log`与`target/external-ui-percent-unit-red.log`。均补回归后修产品，没有降共同断言。
+- probe的hold曾错误报告`partial=true`，实际红测`target/external-ui-probe-hold-flag-red.log`后按原合同修复；hold只表示真实关闭，永不表示完整验证。设施红`target/external-ui-fixture-bounds-red.log`覆盖绝对期限、cleanup期限恢复、活体TERM、sentinel活动流释放、child实际输出上限及回收；最终保持原5/30秒、无自关假EOF、无功能请求重发。首轮Go manual500但sentinel0的失败`target/external-ui-go-native-first.log`未抹去，修正仅精确loopback DIRECT且保留末尾REJECT后另存Go基线，随后final反事实确证1 accept/1 request。晚期比较失败现在输出脱敏差异并保存`comparison_complete=false`、无成功counts的报告，写报告失败也不遮盖原比较错误。
+- 初轮ASan在SS UDP relay测试出现AddrInUse，`target/external-ui-adapters-asan.log`保留127通过/1失败；8项定向通过记录`target/external-ui-asan-ss-pair.log`，随后最终十包ASan/TSan各660通过。原失败不是sanitizer诊断，定向及最终成功不单独证明旧端口占用者或竞争根因已确定。
+- root一次性Linux设备runner先因计时器工件名allowlist拒绝而退出125；改用既有允许名后，runtime筛选得到0 tests又被严格拒绝，没有把进程退出0当测试通过。两轮保留`target/external-ui-linux-device{,-fixednames}-driver.log`及对应results，均完成清理且宿主网络不变；其中旧api62/config70的部分结果不冒充最后冻结harness全量通过。
+
+最终设备整轮`target/external-ui-device-final.json`及日志退出0：**Go/Rust各68条结果，53组共同严格、12项Rust策略、15项Go观察**；15包含12个策略参考值与3项独立观察。完整16MiB+37B真实wire校验、公开UI/受保护REST、CORS、启动谓词及同端口重启通过；TERM阶段每端保持**1条**流，证据区分实际发TERM、身份退出观测与真实EOF/reset，`exit_status_verified=false`，不宣称设备候选正常exit0。主机8条背压和容量证据不冒充设备8条wire验收。两候选namespace及外层私有目录均清理完成，宿主网络比较不变；该作业handle59008已终态0，不再重启。
+
+最后冻结Linux harness另轮执行`target/external-ui-linux-device-tests-final/results.json`退出0：**API64、config70、runtime UI7、probe15，共156项**。包含通过具体asset dev/inode识别FD、断开及停机后实际关闭的Linux测试；对应产物由上传SHA校验，日志`target/external-ui-linux-device-final-driver.log`及该目录保留。私有namespace/进程/目录身份清理和宿主网络不变检查均通过，handle77927已终态0。旧125与0-filter失败、旧62/70部分结果继续保留，未替换或合并成新harness结果。
+
+本批仅验已安装本地UI分支，未替换生产Nikki、访问真实UI/完整配置/节点、启用下载或自动更新，也不覆盖LAN访问、重载、遥测/WebSocket与长稳。主机、设备和历史阶段的范围分列；现有订阅其余缺口继续保留。

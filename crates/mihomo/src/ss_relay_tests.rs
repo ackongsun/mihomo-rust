@@ -17,9 +17,26 @@ struct SsEndpoint {
 
 impl SsEndpoint {
     async fn new(cipher: &'static str) -> Self {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = udp.local_addr().unwrap();
-        let tcp_guard = TcpListener::bind(address).await.unwrap();
+        let mut attempts = 0;
+        let (udp, tcp_guard, address) = loop {
+            assert!(
+                attempts < 32,
+                "SS fixture could not reserve a UDP/TCP port pair"
+            );
+            attempts += 1;
+            let udp = match UdpSocket::bind("127.0.0.1:0").await {
+                Ok(udp) => udp,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("SS fixture UDP bind failed: {error}"),
+            };
+            let address = udp.local_addr().unwrap();
+            match TcpListener::bind(address).await {
+                Ok(tcp_guard) => break (udp, tcp_guard, address),
+                // The UDP reservation is dropped before selecting another port.
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("SS fixture TCP bind failed: {error}"),
+            }
+        };
         let config = SsConfig::new(
             &Destination::Ip(address.ip()),
             address.port(),

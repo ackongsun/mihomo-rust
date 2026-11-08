@@ -55,9 +55,6 @@ fn absent_providers_are_distinct_from_unimplemented_effective_resources() {
     for yaml in [
         "proxy-providers: {p: {type: http, url: 'https://example.test'}}",
         "rule-providers: {r: {type: file, path: fixture}}",
-        "external-ui: fixture",
-        "external-ui-url: 'https://example.test'",
-        "external-ui-name: fixture",
         "external-controller-tls: '127.0.0.1:9091'",
         "external-controller-unix: /tmp/fixture",
         "external-controller-pipe: fixture",
@@ -65,6 +62,52 @@ fn absent_providers_are_distinct_from_unimplemented_effective_resources() {
         assert!(parse_config_str(yaml).is_err(), "{yaml}");
     }
     assert!(parse_config_str("rule-providers: []").is_err());
+}
+
+#[test]
+fn external_ui_configuration_gate_is_pure_and_independent_of_controller() {
+    for controller in ["", "external-controller: '127.0.0.1:0'\n"] {
+        for options in [
+            "external-ui: synthetic-ui-does-not-exist/assets",
+            "external-ui-name: nested/dashboard",
+            "external-ui-url: 'not a parsed URL,private-ui-query?token=ui-sentinel'",
+            "external-ui: synthetic-ui-does-not-exist\nexternal-ui-name: nested/dashboard\nexternal-ui-url: 'invalid,unused-url'",
+        ] {
+            let config = parse_config_str(&format!("{controller}{options}"))
+                .expect("pure UI configuration must not require installed resources");
+            config.validate().unwrap();
+        }
+    }
+}
+
+#[test]
+fn external_ui_lazy_urls_are_not_network_protocol_validation() {
+    for url in [
+        "invalid,unused-url".to_owned(),
+        "private-ui-url\n\t\0?token=ui-sentinel".to_owned(),
+        format!("private-ui-url{}", "x".repeat(8192)),
+    ] {
+        let yaml_url = serde_yaml::to_string(&url).unwrap();
+        for prefix in ["", "external-ui: synthetic-ui-does-not-exist\n"] {
+            let config = parse_config_str(&format!("{prefix}external-ui-url: {yaml_url}"))
+                .expect("an unused UI URL must remain an unparsed string");
+            let debug = format!("{config:?}");
+            assert!(!debug.contains("private-ui-url"));
+            assert!(!debug.contains("ui-sentinel"));
+            assert!(!debug.contains("synthetic-ui-does-not-exist"));
+        }
+    }
+}
+
+#[test]
+fn external_ui_malformed_types_never_echo_field_contents() {
+    for key in ["external-ui", "external-ui-name", "external-ui-url"] {
+        for value in ["[private-ui-sentinel]", "{private-ui-sentinel: true}"] {
+            let error = parse_config_str(&format!("{key}: {value}")).unwrap_err();
+            assert!(!error.to_string().contains("private-ui-sentinel"));
+            assert!(!format!("{error:?}").contains("private-ui-sentinel"));
+        }
+    }
 }
 
 #[test]

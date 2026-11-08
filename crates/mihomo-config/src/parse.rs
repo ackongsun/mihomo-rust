@@ -91,19 +91,12 @@ mod tests {
 
     #[test]
     fn unwired_entrypoints_are_rejected_with_fixed_yaml_errors() {
-        for (yaml, feature) in [
-            (
-                "listeners: [{name: private-listener, type: http, port: 7890}]",
-                "listeners",
-            ),
-            ("external-ui: private-ui", "external-ui"),
-        ] {
-            let err = parse_config_str(yaml).unwrap_err();
-            assert!(matches!(err, ConfigError::Yaml(_)));
-            let message = err.to_string();
-            assert!(message.contains(&format!("{feature} is not yet supported")));
-            assert!(!message.contains("private-"));
-        }
+        let err = parse_config_str("listeners: [{name: private-listener, type: http, port: 7890}]")
+            .unwrap_err();
+        assert!(matches!(err, ConfigError::Yaml(_)));
+        let message = err.to_string();
+        assert!(message.contains("listeners is not yet supported"));
+        assert!(!message.contains("private-"));
         assert!(
             parse_config_str("tun: {enable: false}\nlisteners: []\nexternal-controller: ''")
                 .is_ok()

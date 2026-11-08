@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer};
 pub use crate::dns::Dns;
 use crate::dns::Profile;
 use crate::error::ConfigError;
-use crate::{Controller, ControllerCors, Secret, Tun};
+use crate::{Controller, ControllerCors, Secret, Tun, UiOptions};
 
 /// Modeled mihomo configuration. General options use the upstream top-level
 /// YAML layout; unrelated, unmodeled sections remain tolerated.
@@ -63,11 +63,11 @@ impl<'de> Deserialize<'de> for Config {
             external_controller_unix: String,
             #[serde(default)]
             external_controller_pipe: String,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "crate::ui::deserialize_string")]
             external_ui: String,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "crate::ui::deserialize_string")]
             external_ui_name: String,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "crate::ui::deserialize_string")]
             external_ui_url: String,
             #[serde(default)]
             proxy_providers: BTreeMap<String, serde_yaml::Value>,
@@ -84,6 +84,11 @@ impl<'de> Deserialize<'de> for Config {
                 .map_err(serde::de::Error::custom)?,
             secret: input.secret,
             cors: input.external_controller_cors,
+            ui: UiOptions {
+                path: input.external_ui,
+                name: input.external_ui_name,
+                url: input.external_ui_url,
+            },
         };
         controller
             .cors
@@ -114,9 +119,6 @@ impl<'de> Deserialize<'de> for Config {
                 !input.external_controller_pipe.is_empty(),
                 "external-controller-pipe",
             ),
-            (!input.external_ui.is_empty(), "external-ui"),
-            (!input.external_ui_name.is_empty(), "external-ui-name"),
-            (!input.external_ui_url.is_empty(), "external-ui-url"),
             (!input.proxy_providers.is_empty(), "proxy-providers"),
             (!input.rule_providers.is_empty(), "rule-providers"),
         ] {
@@ -287,6 +289,7 @@ impl Config {
     /// Validate the modeled subset before runtime compilation.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.controller.cors.validate()?;
+        self.controller.ui.validate()?;
         match self.general.mode.as_str() {
             "rule" | "direct" | "global" => {}
             _ => {

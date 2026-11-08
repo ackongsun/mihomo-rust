@@ -2,7 +2,7 @@ use std::{fmt, net::SocketAddr};
 
 use serde::{Deserialize, Deserializer};
 
-use crate::ConfigError;
+use crate::{ConfigError, UiOptions};
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Secret(String);
@@ -92,6 +92,7 @@ pub struct Controller {
     pub address: Option<SocketAddr>,
     pub secret: Secret,
     pub cors: ControllerCors,
+    pub ui: UiOptions,
 }
 
 impl fmt::Debug for Controller {
@@ -100,6 +101,7 @@ impl fmt::Debug for Controller {
             .field("address", &self.address)
             .field("authentication_configured", &!self.secret.is_empty())
             .field("cors", &self.cors)
+            .field("ui", &self.ui)
             .finish()
     }
 }

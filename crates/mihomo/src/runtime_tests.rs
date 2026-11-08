@@ -2,6 +2,307 @@ use super::*;
 use mihomo_config::parse_config_str;
 use tokio::sync::oneshot;
 
+async fn ui_runtime_ports<const N: usize>() -> [SocketAddr; N] {
+    let mut reservations = Vec::new();
+    for _ in 0..N {
+        for attempt in 0..32 {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = tcp.local_addr().unwrap();
+            match tokio::net::UdpSocket::bind(address).await {
+                Ok(udp) => {
+                    reservations.push((tcp, udp));
+                    break;
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+                    assert!(attempt < 31, "UI fixture could not reserve both protocols");
+                }
+            }
+        }
+    }
+    std::array::from_fn(|index| reservations[index].0.local_addr().unwrap())
+}
+
+async fn ui_assert_port_released(address: SocketAddr) {
+    let _tcp = TcpListener::bind(address).await.unwrap();
+    let _udp = tokio::net::UdpSocket::bind(address).await.unwrap();
+}
+
+fn ui_runtime_config(mixed: SocketAddr, dns: SocketAddr) -> mihomo_config::Config {
+    let mut config = fake_dns_config(Some(dns), false);
+    config.general.mixed_port = Some(mixed.port());
+    config.profile.store_selected = false;
+    config.controller.ui = mihomo_config::UiOptions {
+        path: "ui".into(),
+        name: String::new(),
+        url: "unused://synthetic.invalid/lazy-ui".into(),
+    };
+    config
+}
+
+#[tokio::test]
+async fn ui_runtime_validation_is_pure_with_missing_assets_and_an_occupied_port() {
+    let directory = DnsDirectory::new();
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = parse_config_str(
+        "external-ui: not-installed\nexternal-ui-url: 'unused://synthetic.invalid/lazy-ui'",
+    )
+    .unwrap();
+    config.general.mixed_port = Some(occupied.local_addr().unwrap().port());
+    ProxyServer::validate(&config).unwrap();
+    assert!(!directory.0.join("not-installed").exists());
+    assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn ui_required_resources_fail_without_a_controller_and_roll_back_earlier_listeners() {
+    for controller_enabled in [false, true] {
+        for make_empty_directory in [false, true] {
+            let directory = DnsDirectory::new();
+            if make_empty_directory {
+                std::fs::create_dir(directory.0.join("ui")).unwrap();
+            }
+            let [mixed, dns, controller] = ui_runtime_ports().await;
+            let mut config = ui_runtime_config(mixed, dns);
+            config.controller.address = controller_enabled.then_some(controller);
+            let error = ProxyServer::bind_in_dir(&config, &directory.0)
+                .await
+                .err()
+                .expect("missing/empty required UI must not be silently ignored");
+            assert!(error
+                .to_string()
+                .contains("initializing required controller UI resources"));
+            assert!(error.chain().any(|cause| cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::Unsupported)));
+            for address in [mixed, dns, controller] {
+                ui_assert_port_released(address).await;
+            }
+            assert!(!directory.0.join("selected-cache").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn ui_updater_name_checks_its_own_directory_before_controller_startup() {
+    let directory = DnsDirectory::new();
+    std::fs::create_dir(directory.0.join("ui")).unwrap();
+    std::fs::write(directory.0.join("ui/index.html"), b"base-ui").unwrap();
+    std::fs::create_dir(directory.0.join("ui/selected")).unwrap();
+    let [mixed, dns, controller] = ui_runtime_ports().await;
+    let mut config = ui_runtime_config(mixed, dns);
+    config.controller.address = Some(controller);
+    config.controller.ui.name = "selected".into();
+    let error = ProxyServer::bind_in_dir(&config, &directory.0)
+        .await
+        .err()
+        .expect("a nonempty serving root cannot replace an empty updater root");
+    assert!(error
+        .to_string()
+        .contains("initializing required controller UI resources"));
+    assert_eq!(
+        std::fs::read(directory.0.join("ui/index.html")).unwrap(),
+        b"base-ui"
+    );
+    assert_eq!(
+        std::fs::read_dir(directory.0.join("ui/selected"))
+            .unwrap()
+            .count(),
+        0
+    );
+    for address in [mixed, dns, controller] {
+        ui_assert_port_released(address).await;
+    }
+}
+
+async fn ui_runtime_get(address: SocketAddr, path: &str) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: synthetic.invalid\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        socket.take(16384).read_to_end(&mut response).await.unwrap();
+        response
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn ui_runtime_serves_the_prepared_base_publicly_while_rest_stays_authenticated() {
+    let directory = DnsDirectory::new();
+    std::fs::create_dir_all(directory.0.join("ui/selected")).unwrap();
+    std::fs::write(directory.0.join("ui/index.html"), b"base-ui").unwrap();
+    std::fs::write(directory.0.join("ui/selected/index.html"), b"updater-ui").unwrap();
+    let [mixed, _, controller] = ui_runtime_ports().await;
+    let config = parse_config_str(&format!("mixed-port: {}\nexternal-controller: '{controller}'\nsecret: synthetic-ui-key\nprofile: {{store-selected: false}}\nexternal-ui: ui\nexternal-ui-name: selected\nexternal-ui-url: 'unused://synthetic.invalid/lazy-ui'", mixed.port())).unwrap();
+    let server = ProxyServer::bind_in_dir(&config, &directory.0)
+        .await
+        .unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(server.serve(async {
+        let _ = stopped.await;
+    }));
+    for (path, expected) in [
+        ("/ui/", b"base-ui".as_slice()),
+        ("/ui/selected/", b"updater-ui".as_slice()),
+    ] {
+        let response = ui_runtime_get(controller, path).await;
+        assert!(response.starts_with(b"HTTP/1.1 200 "));
+        let body = response
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        assert_eq!(&response[body..], expected);
+    }
+    assert!(ui_runtime_get(controller, "/version")
+        .await
+        .starts_with(b"HTTP/1.1 401 "));
+    finish(stop, task).await;
+    ui_assert_port_released(mixed).await;
+    ui_assert_port_released(controller).await;
+}
+
+#[tokio::test]
+async fn ui_successful_preparation_still_rolls_back_on_a_busy_controller() {
+    let directory = DnsDirectory::new();
+    std::fs::create_dir(directory.0.join("ui")).unwrap();
+    std::fs::write(directory.0.join("ui/index.html"), b"unchanged-ui").unwrap();
+    let [mixed, dns, controller] = ui_runtime_ports().await;
+    let occupant = TcpListener::bind(controller).await.unwrap();
+    let mut config = ui_runtime_config(mixed, dns);
+    config.controller.address = Some(controller);
+    let error = ProxyServer::bind_in_dir(&config, &directory.0)
+        .await
+        .err()
+        .unwrap();
+    assert!(error
+        .to_string()
+        .contains("binding the required controller listener"));
+    assert!(error.chain().any(|cause| cause
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::AddrInUse)));
+    assert_eq!(occupant.local_addr().unwrap(), controller);
+    ui_assert_port_released(mixed).await;
+    ui_assert_port_released(dns).await;
+    assert_eq!(
+        std::fs::read(directory.0.join("ui/index.html")).unwrap(),
+        b"unchanged-ui"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ui_resource_failure_releases_both_transparent_modes_and_dns() {
+    let directory = DnsDirectory::new();
+    let [mixed, dns, controller, redir, tproxy] = ui_runtime_ports().await;
+    let mut config = ui_runtime_config(mixed, dns);
+    config.controller.address = Some(controller);
+    config.general.redir_port = Some(redir.port());
+    config.general.tproxy_port = Some(tproxy.port());
+    let error = ProxyServer::bind_in_dir(&config, &directory.0)
+        .await
+        .err()
+        .unwrap();
+    assert!(error
+        .to_string()
+        .contains("initializing required controller UI resources"));
+    for address in [mixed, dns, controller, redir, tproxy] {
+        ui_assert_port_released(address).await;
+    }
+}
+
+#[tokio::test]
+async fn ui_runtime_shutdown_joins_an_active_large_file_and_releases_all_listeners() {
+    let directory = DnsDirectory::new();
+    std::fs::create_dir(directory.0.join("ui")).unwrap();
+    const FILE_BYTES: u64 = 128 * 1024 * 1024;
+    let file = std::fs::File::create(directory.0.join("ui/large.bin")).unwrap();
+    file.set_len(FILE_BYTES).unwrap();
+    drop(file);
+    let [mixed, _, controller] = ui_runtime_ports().await;
+    let config = parse_config_str(&format!("mixed-port: {}\nexternal-controller: '{controller}'\nprofile: {{store-selected: false}}\nexternal-ui: ui\nexternal-ui-url: 'unused://synthetic.invalid/lazy-ui'", mixed.port())).unwrap();
+    let server = ProxyServer::bind_in_dir(&config, &directory.0)
+        .await
+        .unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(server.serve(async {
+        let _ = stopped.await;
+    }));
+    let mut client = TcpStream::connect(controller).await.unwrap();
+    client
+        .write_all(
+            b"GET /ui/large.bin HTTP/1.1\r\nHost: synthetic.invalid\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut prefix = Vec::new();
+    let mut bytes = [0; 8192];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let length = client.read(&mut bytes).await.unwrap();
+            assert!(
+                length > 0,
+                "UI file closed before streaming its first bytes"
+            );
+            prefix.extend_from_slice(&bytes[..length]);
+            assert!(
+                prefix.len() <= 16384,
+                "UI fixture response headers exceed their bound"
+            );
+            if prefix
+                .windows(4)
+                .position(|part| part == b"\r\n\r\n")
+                .is_some_and(|end| prefix.len() > end + 4)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(prefix.starts_with(b"HTTP/1.1 200 "));
+    finish(stop, task).await;
+    let remaining = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut total = 0_u64;
+        loop {
+            match client.read(&mut bytes).await {
+                Ok(0) => break,
+                Ok(length) => {
+                    total += length as u64;
+                    assert!(
+                        total < FILE_BYTES,
+                        "shutdown kept streaming the entire file"
+                    );
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    break
+                }
+                Err(error) => panic!("unexpected UI shutdown read failure: {error}"),
+            }
+        }
+        total
+    })
+    .await
+    .unwrap();
+    assert!(remaining + (prefix.len() as u64) < FILE_BYTES);
+    ui_assert_port_released(mixed).await;
+    ui_assert_port_released(controller).await;
+}
+
 async fn start(
     config: &str,
     kind: ListenerKind,

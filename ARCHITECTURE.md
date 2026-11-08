@@ -64,6 +64,17 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 选择更新先实时发布，短锁只维护选择和 generation/dirty；文件 IO 不阻塞请求。单 writer 每 5 秒合并变化，最多一个 blocking IO 作业；同目录 create_new/0600 临时文件、sync、rename、目录 sync，正常停机最终 flush。保存失败保留 live 与 dirty，不回滚 PUT；周期错误限频记录，启动/最终保存错误传播。`-t` 不访问选择缓存，`-v` 直接输出真实 Rust 版本且不读取配置。
 - 同批收窄 DNS 校验：Go 在 fallback 缺失或为空时不构造 fallback-filter，本项目只检查已知字段类型，不做 CIDR/GeoIP/GeoSite 资源加载或过滤；非空 fallback 仍拒绝。忽略未生效的过滤元数据不表示补齐了 fallback 查询、策略或加密 DNS。
 
+## 本地 UI 资源服务（2026-11-08，私有设备已验）
+
+- 复用既有 axum/tower-http，仅为 tower-http 增加 `fs`，以 ServeDir 承接文件、MIME、范围与修改条件请求。锁文件只新增 http-range-header 0.4.2、mime_guess 2.0.5、tokio-util 0.7.19、unicase 2.9.0；不另建服务器、运行时或全文件缓存。最终主机 Release 9,058,768B、aarch64 musl 9,058,064B，后者较 REDIR 增加356,472B；静态 ELF 构建不代表 RSS。
+- UI 的精确路径分支公开访问，REST 继续认证，共用原 CORS、32连接、8KiB/64字段头限制和普通30秒连接寿命。请求体仍限64KiB/5秒，UI 响应直接流式发送，不经过 REST 的整包收集或占用其8MiB输出预算。GET-only、HEAD405、`/ui`307及文件/目录301、非法百分号400由窄适配对齐 Go。
+- ServeDir 显式使用16KiB块，共享8个文件操作 owner；容量1帧队列在开始下一次读取前预留位置，满额立即503。取消后仍完成已经开始的库 response/frame future，再丢弃结果，不启动下一次读取；队列及 Hyper 持有的尾部 Bytes 继续持有同一额度。没有额外运行时、每连接 OS 线程、无界工作队列或按文件长度分配。
+- 正常停机先关闭 UI 准入、取消并回收 HTTP 连接，再等待文件 owner。已回收任务的失败保留；取消、并发和重复 shutdown 共用同一个完成结果。不能宣称中止 Tokio 已派发的 OS 文件操作，也不为任意卡住的 OS 调用承诺硬墙钟停止期限。
+- `-t` 只做三字段类型、纯词法和既有4MiB总输入预算检查，不读资源、绑定或下载。运行时以显式目录解析路径：HTTP 服务 `external-ui` 的基目录；非空 name 只参与 updater 目录。只有 updater 目录可读且非空才跳过自动下载，name-only 不开启 UI 路由；URL在惰性分支原样保留且不解析。即使 controller 关闭也检查所需资源，失败回滚先前监听且不激活 TUN。
+- 当前只接入已安装资源。需要自动下载时启动返回固定 Unsupported，手动 `/upgrade/ui` 保持认证并返回501。空文件 Range、文件尾斜线及条件优先级已有适配；multipart416、If-Range始终完整200、无首页目录404为明确子集。ETag条件和 Unix反斜线行为仅记录观察，不计共同严格对齐。
+- 文件根是操作员安装的公开资源目录。沿用 Go 的 dotfile 和跟随软链语义；词法路径/遍历检查不等于抵抗本地并发修改的文件系统隔离。路径、URL、认证和原始 IO 错误不进入公共配置视图、Debug或错误日志。
+- 本批1113项Rust、246项Python、十包ASan/TSan各660项通过；主机Go每端67条（51共同严格、13Rust策略、16Go观察），设备每端68条（53共同严格、12Rust策略、15Go观察）通过，Go观察含策略对应参考值。设备另过API64、config70、runtime UI7、probe15共156项，包含具体asset inode的断开/停机FD回收；两轮身份清理及宿主网络不变通过。设备TERM只保持1条HTTP流，8条背压准入归主机和确定性单元证据。详细边界及历史失败保留在 COMPATIBILITY.md；旧 controller 段落的 UI 未实现描述属于其历史时点。
+
 ## SOCKS5 UDP 运行时与资源边界（2026-11-07）
 
 - UDP 复用现有 `tokio::net::UdpSocket`、SOCKS wire 编解码、Hickory 地址解析和快照路由，不新增依赖或运行时。中继只在 `mihomo` 组装层持有 socket；core 的 `udp_route` 返回 DIRECT 地址、SOCKS5 leaf/目标或静默拒绝；`connect_udp_proxy` 复用已有 SOCKS5 握手，返回同时持有控制 TCP 和连接到 BND 的 UDP socket，无后台 watcher。原 `udp_destination` 保留 direct-only 调用语义。

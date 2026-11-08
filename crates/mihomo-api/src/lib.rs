@@ -13,9 +13,11 @@ mod auth;
 mod health;
 mod router;
 mod server;
+mod ui;
 mod views;
 
 pub use server::ApiServer;
+pub use ui::PreparedUi;
 
 const BODY_LIMIT: usize = 64 * 1024;
 const RESPONSE_LIMIT: usize = 1024 * 1024;
@@ -30,6 +32,7 @@ pub(crate) struct ApiState {
     secret: Arc<[u8]>,
     cors: ControllerCors,
     output_budget: Arc<Semaphore>,
+    pub(crate) ui: PreparedUi,
 }
 
 #[derive(serde::Serialize)]
@@ -46,7 +49,7 @@ struct ConfigView {
 }
 
 impl ApiState {
-    fn new(snapshot: Arc<RuntimeSnapshot>, config: &Config) -> io::Result<Self> {
+    fn new(snapshot: Arc<RuntimeSnapshot>, config: &Config, ui: PreparedUi) -> io::Result<Self> {
         config.controller.cors.validate().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -74,6 +77,7 @@ impl ApiState {
             secret: Arc::from(config.controller.secret.as_bytes()),
             cors: config.controller.cors.clone(),
             output_budget: Arc::new(Semaphore::new(OUTPUT_BUDGET)),
+            ui,
         })
     }
 }

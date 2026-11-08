@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use tower::ServiceExt;
 
 use crate::router::{router, HealthConnection};
-use crate::ApiState;
+use crate::{ApiState, PreparedUi};
 
 const MAX_CONNECTIONS: usize = 32;
 const HEADER_BYTES: usize = 8192;
@@ -34,8 +34,9 @@ impl ApiServer {
         address: SocketAddr,
         snapshot: Arc<RuntimeSnapshot>,
         config: &Config,
+        ui: PreparedUi,
     ) -> io::Result<Self> {
-        let state = ApiState::new(snapshot, config)?;
+        let state = ApiState::new(snapshot, config, ui)?;
         let socket = if address.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
@@ -61,11 +62,16 @@ impl ApiServer {
     /// health requests may extend that to 35 seconds. All active connections
     /// are aborted and joined when shutdown or a required accept failure occurs.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+        let ui = self.state.ui.clone();
+        let stopping_ui = ui.clone();
         let app = router(self.state);
-        mihomo_transport::serve_with_shutdown(
+        let result = mihomo_transport::serve_with_shutdown(
             self.listener,
             Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-            shutdown,
+            async move {
+                shutdown.await;
+                stopping_ui.stop();
+            },
             move |socket| {
                 let app = app.clone();
                 async move {
@@ -103,7 +109,9 @@ impl ApiServer {
                 }
             },
         )
-        .await
+        .await;
+        let cleanup = ui.shutdown().await;
+        result.and(cleanup)
     }
 }
 
