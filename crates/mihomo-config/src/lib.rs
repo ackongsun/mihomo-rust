@@ -14,6 +14,7 @@
 mod controller;
 mod dns;
 pub mod error;
+mod logging;
 pub mod model;
 pub mod parse;
 mod tun;

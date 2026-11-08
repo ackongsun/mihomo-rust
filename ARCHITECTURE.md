@@ -244,7 +244,9 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 - 异步运行时：`tokio`（多线程调度器）替代 tRPC Fiber Reactor。
 - 控制面：`axum`/`tower-http`/`tower` 复用既有 Hyper 1，HTTP REST 与主动 HEAD 已通过本批限定验收；WebSocket 事件未接入，资源和依赖评估见 controller 节。
-- 日志：`tracing` + `tracing-subscriber` + `tracing-appender`，有界滚动文件，单一日志运行时。
+- 日志：保留 `tracing` + `tracing-subscriber` + `tracing-appender`，后者提供 1024 条 lossy 有界队列和单一后台 writer。直接接入 `file-rotate =0.8.0` 的 `FileRotate<AppendCount>`，使用 `ContentLimit::Bytes` 和 `Compression::None`，不自行实现队列、格式器、轮转或健康状态机。默认 `<运行目录>/mihomo.log`、1 MiB、两个数字备份（`.log.1`、`.log.2`）。`log-file` 相对路径按运行目录解析，空/null 使用默认，路径最多 4096 字节并拒绝控制字符；`log-max-size` 为 64 KiB..1 MiB，`log-max-backups` 为 0..32，零备份由库直接处理。正常 I/O 下按字节切分，记录/UTF-8 可跨文件；同名旧数字备份在轮转时按当前数量清理，不迁移旧日文件，不协调多进程或外部 logrotate。
+- 滚动库选型：`file-rotate` 为 MIT 许可、纯 Rust，依赖 `chrono`、`flate2`；禁用实际压缩，无额外运行时或后台线程。它原生支持字节切分及零备份，避免维护自定义轮转适配。`tracing-appender` 内置轮转仅按时间；`rolling-file` 零备份语义不符且自动轮转失败会继续追加；`flexi_logger` 也采用大小阈值及失败回退；`log4rs 1.4.0` 固定窗口失败分支会向 stdout 输出路径，均未采用。`file-rotate` 构造器会吞文件打开错误并对部分目录操作 panic，因此接入前以标准文件 API 验证目录可读、活动文件可打开以及数字备份路径未被非文件占用，错误固定脱敏；预检不防本地并发篡改文件系统。`-t` 不读写日志文件，普通日志初始化失败阻止启动。
+- 日志故障边界：运行期 I/O 错误沿用上游行为，可能丢日志，部分写后计数不保证准确；本批不承诺故障恢复、自动停机或异常 I/O 后的严格大小上限。队列按条数有界，不宣称格式化内存或全进程内存有严格字节上限；正常退出由 guard 请求上游有限时排空，卡死存储不承诺完整排空。本批验证范围见兼容记录。
 - Linux 透明入口：`socket2` + `nix` safe socket/recvmsg，与 Tokio UdpSocket/async_io 配合；Linux-only 依赖，理由和验收边界见 TPROXY 节。
 - TLS：常规 TLS 用纯 Rust 的 `rustls`（利于 musl 交叉编译与内存安全）；VLESS Reality/uTLS 指纹在 `crates/` 下单独建包定制（对齐 cpp 的 OpenSSL `reality_hook.patch` 思路），本阶段实现的边界见上文。
 - 序列化：`serde` + `serde_yaml`（注意 `serde_yaml` 上游已标记 deprecated，仍广泛使用；若维护状态恶化，切换到 `serde_yml` 等后继 crate，属受测的兼容迁移）。

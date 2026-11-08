@@ -6,12 +6,14 @@
 //! Startup errors that occur before logging is installed are reported on stderr
 //! by the process entry, mirroring the mihomo-cpp convention.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use mihomo::ProxyServer;
 use mihomo_config::load_config_file;
+
+mod logging;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -81,8 +83,13 @@ async fn run() -> Result<ExitCode> {
         .context("initializing the TCP proxy")?;
     let listener_count = server.local_addrs()?.len();
     let dns_listening = server.dns_addr()?.is_some();
-    let _logging = init_tracing(&args.dir, config.general.log_level.as_deref())
-        .context("initializing logging")?;
+    let _logging = logging::init(
+        config.resolved_log_file(&args.dir),
+        config.general.log_max_size(),
+        config.general.log_max_backups(),
+        log_filter(config.general.log_level.as_deref()),
+    )
+    .context("initializing logging")?;
     tracing::info!(
         proxies = config.proxies.len(),
         rules = config.rules.len(),
@@ -109,32 +116,6 @@ async fn run() -> Result<ExitCode> {
     }
     tracing::info!("mihomo shutting down");
     Ok(ExitCode::SUCCESS)
-}
-
-fn init_tracing(
-    dir: &Path,
-    level: Option<&str>,
-) -> Result<tracing_appender::non_blocking::WorkerGuard> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating run dir {}", dir.display()))?;
-    let appender = tracing_appender::rolling::Builder::new()
-        .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix("mihomo")
-        .filename_suffix("log")
-        .max_log_files(7)
-        .build(dir)
-        .context("opening the rolling log file")?;
-    let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
-        .buffered_lines_limit(1024)
-        .lossy(true)
-        .finish(appender);
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(writer)
-        .with_ansi(false)
-        .with_target(true)
-        .with_env_filter(log_filter(level))
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).context("installing tracing subscriber")?;
-    Ok(guard)
 }
 
 fn log_filter(level: Option<&str>) -> tracing_subscriber::EnvFilter {

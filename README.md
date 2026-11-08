@@ -25,7 +25,7 @@ Linux TUN 的已验提交 `dd7f932` 已通过私有 namespace 的完整矩阵与
 - **运行时**：`tokio`（多线程异步调度器）
 - **HTTP 数据面**：`hyper` + `hyper-util` + `http-body-util`（HTTP/1）
 - **控制面**：`axum` + `tower-http` + 既有 `hyper`（HTTP REST 已验子集；WebSocket 事件未接入）
-- **日志**：`tracing` + `tracing-appender`（有界滚动文件）
+- **日志**：`tracing` + `tracing-subscriber` + `tracing-appender`，复用 `rolling-file` 按大小轮转
 - **TLS**：`rustls` + `tokio-rustls`（常规代理传输）；`mihomo-tls` 保留精确 TLS 记录供 VLESS Vision 交接原始流，Reality 独立定制 ClientHello 与认证，均保留 rustls 验证引擎
 - **DNS**：`hickory-resolver`/Hickory wire 类型（共享有界地址解析、普通 UDP/TCP DNS 服务）；`lru`（Fake-IP 双向映射）
 - **Linux 透明 socket**：`socket2` + `nix`（有界原始目标接收与 Tokio 接线）
@@ -180,7 +180,20 @@ Fake-IP 本批仅合成 IPv4 A，默认范围 `198.18.0.1/16`，从 `.4` 顺序�
 
 `profile.store-fake-ip: true` 将同一有界池保存到运行目录的 `fake-ip-cache`，文件限 512 KiB；启动严格加载并验证写入，缺失文件可新建，坏缓存或 IO 失败阻止启动。唯一 writer 每 5 秒合并变化，使用同目录临时文件、同步和原子替换，正常停止服务后最终保存；不逐请求写盘。`-t` 不读取 hosts/缓存或验证写权限。持久化格式为 Rust 本项目版本化快照，不读取 Go 的 bbolt 缓存文件；选择持久化见当前 controller 批次，IPv6 Fake-IP及完整 DNS 缓存仍待实现。
 
-mixed/HTTP/SOCKS 与透明 TCP 共用 256 个连接额度。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析每角色最多 16 项在途工作，单查询 5 秒、最多 64 个结果；DNS 服务最多 32 个请求和 16 个 TCP 客户端，显式上游各角色共用最多 16 个网络尝试、每角色最多 8 个端点。调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。日志异步队列上限 1024 行，按日滚动保留最多 7 个文件。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。未实现代理组策略会明确拒绝；REDIR、TPROXY与TUN仅在上文明确的私有拓扑范围验收。其他 UDP 代理出站、https 绝对 URL 转发、尚未列出的加密代理协议、provider、完整控制面和完整 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
+日志在 `config.yaml` 顶层配置：
+
+```yaml
+log-level: warning
+log-file: logs/core.log
+log-max-size: 1048576  # 字节，64 KiB..1 MiB
+log-max-backups: 2     # 0..32，不含活动文件
+```
+
+`log-file` 未设置、为空或为 null 时使用 `<运行目录>/mihomo.log`；相对路径按 `-d` 运行目录解析（默认 `.`），父目录按需创建。路径禁止控制字符且最多 4096 字节。默认按 1 MiB 切分，保留两个数字备份 `mihomo.log.1`、`mihomo.log.2`；`log-max-backups: 0` 只保留活动文件。正常 I/O 下默认文件容量合计约 3 MiB。切分按字节进行，记录或 UTF-8 字符可能跨文件；既有超限文件在下一次写入时轮转，原内容可能超过当前限制。同名数字旧备份在轮转时按保留数量清理，旧的按日命名文件不自动迁移。
+
+日志使用 `tracing` / `tracing-subscriber` 格式化和过滤，`tracing-appender` 提供 1024 条有界异步队列，`file-rotate` 负责大小切分和备份清理。队列满时丢弃日志，不阻塞数据转发；条数限制不等于内存字节上限。日志目录、文件打开或备份路径检查失败会阻止启动；`-t` 只校验配置，不创建日志文件。正常退出由库的 guard 请求有限时排空。运行期 I/O 故障沿用上游行为，可能丢失日志；本批不承诺存储故障后自动退出、恢复或严格容量保证。不同进程须使用不同文件，不与外部 logrotate 共同管理同一文件。验证范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
+
+mixed/HTTP/SOCKS 与透明 TCP 共用 256 个连接额度。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析每角色最多 16 项在途工作，单查询 5 秒、最多 64 个结果；DNS 服务最多 32 个请求和 16 个 TCP 客户端，显式上游各角色共用最多 16 个网络尝试、每角色最多 8 个端点。调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。未实现代理组策略会明确拒绝；REDIR、TPROXY与TUN仅在上文明确的私有拓扑范围验收。其他 UDP 代理出站、https 绝对 URL 转发、尚未列出的加密代理协议、provider、完整控制面和完整 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
 
 SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，与 TPROXY/REDIR/TUN UDP 共用全局 32 个关联/流额度，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联的 DIRECT 路径最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。SOCKS5、SS、VMess、VLESS 每关联共用最多 4 条 UDP 通道，每槽有 64 KiB 接收缓冲及最多 64 个授权目标；SOCKS5/SS 使用 connected UDP socket；SOCKS5 另持有 TCP 控制连接，SS 不需要控制连接；按活跃时间淘汰、空闲 60 秒回收。代理握手上限 10 秒，失败静默丢弃而不直连。合法下行也更新来源有效期，连续回包不再被最后一次上行后的 60 秒期限切断。
 

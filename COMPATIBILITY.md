@@ -25,7 +25,7 @@
 | config | Go 顶层 port/socks-port/mixed-port/tproxy-port/redir-port、tun、controller、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 本批61项配置测试；TUN仅Linux基本子集，三mode大小写规范化、secret/CORS与profile；4MiB文档上限及集合容量，旧general嵌套拒绝；非空provider/UI等明确拒绝，其他未建模顶层仍有容忍范围 |
 | config | DNS/profile 子集 | 🟡 主机全量回归通过 | normal/fake-ip、普通 IP 上游/角色、IPv6 真实解析选项、filter、store-fake-ip；Vec<String> 严格拒绝数值/bool，未支持选项明确拒绝 |
 | app | 启动全部必需 listener、编译完整快照、-t/-v、信号关闭 | 🟡 主机全量回归通过 | 本批主机122项app库＋1项main＋6项进程＋3项controller集成，Linux app库136项另验；必需资源失败回滚已绑端口，TUN/显式入口共享配额；-t不绑定/读缓存，-v不读配置 |
-| 日志 | tracing 异步滚动文件 | 🟡 已接线 | 队列 1024 行，最多 7 个日文件，日志级别支持 Go 常用值；隔离诊断仅输出索引和固定原因；无逐连接失败日志 |
+| 日志 | tracing + file-rotate 大小滚动 | 🟡 主机验证通过，设备待验收 | 开源库直接负责大小切分/数字备份；默认 1 MiB / 2 备份，支持路径和保留数量配置；1024 条异步队列，满时丢弃。正常 I/O 按字节切分；日志级别和第三方过滤保持不变，异常存储故障不保证日志完整或自动退出 |
 | inbound | mixed、HTTP CONNECT、SOCKS4/4a/5 TCP | 🟡 主机全量回归通过 | 77 项值握手测试，另有运行时端到端测试；纯 HTTP/SOCKS 端口拒绝异类协议；成功应答时机/BND/HTTP 版本已对齐下述固定 Go 契约 |
 | inbound | HTTP absolute-form forward、keep-alive、101 Upgrade | 🟡 本地真实 Go 互通通过 | Hyper 流式 body、chunked/trailers、Host 选路、认证缓存及取消；不支持 https 绝对 URL；资源策略差异单独记录 |
 | inbound | SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 已接入 mixed/SOCKS 认证、规则/select → DIRECT/REJECT/SOCKS5/经典 SS/VMess/XUDP；双栈/域名/空报文；32 关联、60 秒空闲、客户端及上游源过滤 |
@@ -438,3 +438,16 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 失败与局限继续保留：成组config/engine/core/runtime/DNS red日志在`target/dns-fallback-*red*.log`；首次全量门禁两处测试误搜通用private字段造成假阳性，改为完整合成secret，未改日志redaction；第二轮仅fmt失败，第三轮1189通过。Go初轮内部DIRECT数量2对1经真实QTYPE诊断证实是A+AAAA；两项IPv6按服务/内部作用域明确设置后通过，没有放宽计数或半关闭断言。后续审查又发现只计次数可漏过错误AAAA的工具缺口，六组反例先红，新增真实QTYPE/QCLASS断言后35项native设施及64对照重跑通过，原29项不变。旧失败及反事实日志均保留。
 
 设备legacy DNS探针只校验单IN A/受控198.18范围，不输出精确`.4`；DIRECT group结果不暴露远端HEAD状态，另用Go直连HEAD405和精确loopback listener作基线。设备GeoIP只验证资源初始化，非国家匹配。core/app的disabled-inert、服务IN-only、坏MMDB记录传播错误是显式Rust策略；公共低层DnsRuntime构造器直接接收disabled配置仍有既有资源行为，不能外推惰性承诺。原真实订阅没有重读、刷新或启动，不连接真实节点；GeoSite、加密DNS、bootstrap、policy、respect-rules、普通cache、provider和生产Nikki/LAN接管仍未完成。
+
+## 大小滚动文件日志验证（2026-11-08）
+
+基于主干 `e82461b`，在独立分支 `codex/bounded-file-logging` 开发。保留 tracing 的格式、过滤和异步队列，直接使用 `file-rotate =0.8.0` 管理字节切分和数字备份；本批增加的三个配置项见 README。没有新增自定义轮转器、格式器或健康状态机。
+
+- 新增 **17 项**测试：config 6、日志库接线 7、真实进程 4。覆盖路径/default/null、配置类型与资源边界、错误脱敏、大小切分、备份顺序/零备份、已有文件计数、备份目录冲突、真实格式化字段及正常退出排空；真实进程验证默认/相对/绝对路径、纯 `-t`、启动错误及 SIGTERM 后的停机记录。
+- `target/logging-check.log`：`./build.sh check` 的 fmt、workspace/all-targets 严格 Clippy 与 workspace **1206 项测试**全部通过。随后仅增强进程测试失败时的诊断保留，最终进程 **11 项**与严格 Clippy 复验通过，分别见 `target/logging-process-final.log`、`target/logging-clippy-final.log`；生产源码未改变。
+- `target/logging-release.log`、`target/logging-cross.log`：workspace Release 和 aarch64 musl Release 构建通过。主机程序 9,109,984 B，SHA256 `6ffc990e7cc35d9b65558a4ed7a438a889cf7e84d111a72b3625a68d18a29a7c`；musl 程序 9,093,088 B，SHA256 `3f2761533f544ce120e77a8f4518e64f822a3dbe8066f8b8253e0645164d9abc`，`file` 确认为 ARM64 ELF、static、stripped。体积不是运行时内存测量。
+- `target/logging-asan.log`、`target/logging-tsan.log`：nightly 重建标准库，RUSTFLAGS/RUSTDOCFLAGS 使用一致的 address/thread sanitizer，各执行 `mihomo --bin mihomo --test process` **19 项**并通过，无跳过或新增豁免。不是全 workspace、第三方 C/汇编全量插桩或设备 sanitizer 覆盖。
+
+正常 I/O 按字节切分，记录及 UTF-8 字符可能跨文件。启动预检覆盖普通文件系统错误和已有数字备份非文件冲突，不防本地并发改路径。运行期存储错误仍可能丢日志，部分写入后不保证容量计数准确；没有健康故障自动停机/恢复承诺。队列上限是条数而非内存字节数。日志文件策略属于本项目资源选择，本批未执行新的 Go 差分、连接真实代理节点或 OpenWrt 设备验收。
+
+合并验证：与包含自动代理组及进程规则的主干 `726e7e9` 合并后，在独立 worktree 执行 `./build.sh check`，fmt、严格 Clippy 及 workspace **1224 项测试**全部通过，记录为 `target/logging-merge-check.log`。这次验证不包含主目录尚未提交的 DNS 测试改动。
