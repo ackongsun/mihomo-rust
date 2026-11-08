@@ -12,6 +12,20 @@ use mihomo_transport::AddressResolver;
 
 impl RuntimeSnapshot {
     pub fn initialize_dns(&self, directory: &Path) -> io::Result<()> {
+        self.initialize_dns_impl(directory, None)
+    }
+
+    /// Install rule-driven upstream routing without retaining this snapshot.
+    pub fn initialize_dns_with_router(self: &Arc<Self>, directory: &Path) -> io::Result<()> {
+        let dialer = Arc::new(crate::dns_routing::RuleDnsDialer(Arc::downgrade(self)));
+        self.initialize_dns_impl(directory, Some(dialer))
+    }
+
+    fn initialize_dns_impl(
+        &self,
+        directory: &Path,
+        dialer: Option<Arc<dyn mihomo_transport::dns_exchange::DnsDialer>>,
+    ) -> io::Result<()> {
         let Some((config, profile)) = &self.dns_config else {
             return Ok(());
         };
@@ -35,7 +49,7 @@ impl RuntimeSnapshot {
                 } else {
                     None
                 };
-                DnsRuntime::from_config_with_geoip(config, profile, directory, geoip)
+                DnsRuntime::from_config_with_dialer(config, profile, directory, geoip, dialer)
             })
             .as_ref()
             .map(|_| ())

@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer};
 pub use crate::dns::Dns;
 use crate::dns::Profile;
 use crate::error::ConfigError;
-use crate::{Controller, ControllerCors, Secret, Tun, UiOptions};
+use crate::{Controller, ControllerCors, LogConfig, Secret, Tun, UiOptions};
 
 /// Modeled mihomo configuration. General options use the upstream top-level
 /// YAML layout; unrelated, unmodeled sections remain tolerated.
@@ -16,6 +16,7 @@ use crate::{Controller, ControllerCors, Secret, Tun, UiOptions};
 pub struct Config {
     pub controller: Controller,
     pub general: General,
+    pub log: LogConfig,
     pub dns: Dns,
     pub tun: Tun,
     pub profile: Profile,
@@ -32,6 +33,23 @@ impl<'de> Deserialize<'de> for Config {
         struct Input {
             #[serde(flatten)]
             general_options: General,
+            #[serde(default, deserialize_with = "crate::logging::deserialize_log")]
+            log: LogConfig,
+            // Legacy top-level fields are normalized into the same log config.
+            #[serde(
+                default,
+                deserialize_with = "crate::logging::deserialize_optional_string"
+            )]
+            log_level: Option<String>,
+            #[serde(
+                default,
+                deserialize_with = "crate::logging::deserialize_optional_string"
+            )]
+            log_file: Option<String>,
+            #[serde(default)]
+            log_max_size: Option<u64>,
+            #[serde(default)]
+            log_max_backups: Option<usize>,
             #[serde(default, deserialize_with = "crate::dns::deserialize_redacted")]
             dns: Dns,
             #[serde(default, deserialize_with = "crate::dns::deserialize_redacted")]
@@ -132,6 +150,12 @@ impl<'de> Deserialize<'de> for Config {
         Ok(Self {
             controller,
             general: input.general_options,
+            log: LogConfig {
+                log_level: input.log.log_level.or(input.log_level),
+                log_file: input.log.log_file.or(input.log_file),
+                log_max_size: input.log.log_max_size.or(input.log_max_size),
+                log_max_backups: input.log.log_max_backups.or(input.log_max_backups),
+            },
             dns: input.dns,
             tun: input.tun,
             profile: input.profile,
@@ -148,6 +172,7 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("controller", &self.controller)
             .field("general", &self.general)
+            .field("log", &self.log)
             .field("dns", &self.dns)
             .field("tun", &self.tun)
             .field("profile", &self.profile)
@@ -159,7 +184,7 @@ impl fmt::Debug for Config {
     }
 }
 
-/// General listener ports and logging. A present port must be a valid u16; a
+/// General listener options. A present port must be a valid u16; a
 /// port of `0` is treated as "disabled" and left to the runtime layer.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -169,14 +194,6 @@ pub struct General {
     pub mixed_port: Option<u16>,
     pub redir_port: Option<u16>,
     pub tproxy_port: Option<u16>,
-    pub log_level: Option<String>,
-    /// Log file path, resolved against the run directory when relative.
-    #[serde(deserialize_with = "crate::logging::deserialize_log_file")]
-    pub log_file: Option<String>,
-    /// Maximum bytes per log file; 64 KiB..=1 MiB, default 1 MiB.
-    pub log_max_size: Option<u64>,
-    /// Rotated files retained beside the active file; 0..=32, default 2.
-    pub log_max_backups: Option<usize>,
     pub allow_lan: bool,
     pub bind_address: String,
     pub mode: String,
@@ -192,10 +209,6 @@ impl Default for General {
             mixed_port: None,
             redir_port: None,
             tproxy_port: None,
-            log_level: None,
-            log_file: None,
-            log_max_size: None,
-            log_max_backups: None,
             allow_lan: false,
             bind_address: "*".into(),
             mode: "rule".into(),
@@ -425,14 +438,14 @@ impl ProxyNode {
 impl Config {
     /// Resolve the configured log path or default to `<dir>/mihomo.log`.
     pub fn resolved_log_file(&self, dir: &Path) -> PathBuf {
-        crate::logging::resolve_log_file(self.general.log_file.as_deref(), dir)
+        crate::logging::resolve_log_file(self.log.log_file.as_deref(), dir)
     }
 
     /// Validate the modeled subset before runtime compilation.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.controller.cors.validate()?;
         self.controller.ui.validate()?;
-        self.general.validate_logging()?;
+        self.log.validate()?;
         match self.general.mode.as_str() {
             "rule" | "direct" | "global" => {}
             _ => {
@@ -455,14 +468,6 @@ impl Config {
             return Err(ConfigError::validation(
                 "bind-address",
                 "expected * or an IP address",
-            ));
-        }
-        if self.general.log_level.as_deref().is_some_and(|level| {
-            !matches!(level, "debug" | "info" | "warning" | "error" | "silent")
-        }) {
-            return Err(ConfigError::validation(
-                "log-level",
-                "expected debug, info, warning, error or silent",
             ));
         }
         self.dns.validate()?;
@@ -766,7 +771,9 @@ mod tests {
             let err = config_from(&format!("log-level: '{level}'"))
                 .validate()
                 .unwrap_err();
-            assert!(matches!(err, ConfigError::Validation { ref path, .. } if path == "log-level"));
+            assert!(
+                matches!(err, ConfigError::Validation { ref path, .. } if path == "log.log-level")
+            );
             assert!(!err.to_string().contains("private-invalid-level"));
         }
         for allow_lan in [false, true] {

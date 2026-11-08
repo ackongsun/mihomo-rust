@@ -30,11 +30,15 @@ mod automatic_group_tests;
 mod automatic_groups;
 mod control;
 mod dns;
+#[cfg(test)]
+mod dns_respect_tests;
+mod dns_routing;
 mod geoip;
 mod process;
 mod selected;
 mod ss;
 mod udp;
+pub mod udp_channel;
 mod vless;
 mod vmess;
 pub use automatic_groups::AutomaticGroupPlan;

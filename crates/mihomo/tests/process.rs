@@ -307,14 +307,15 @@ impl Drop for LogProcess {
 
 #[test]
 fn logging_test_mode_validates_without_touching_the_log_path() {
-    let directory =
-        RunDirectory::new("log-file: logs/core.log\nlog-max-size: 65536\nlog-max-backups: 0");
+    let directory = RunDirectory::new(
+        "log:\n  log-file: logs/core.log\n  log-max-size: 65536\n  log-max-backups: 0",
+    );
     assert!(directory.test_config().status.success());
     assert!(!directory.0.join("logs").exists());
     for invalid in [
-        "log-max-size: 65535",
-        "log-max-backups: 33",
-        "log-file: [private-log-secret]",
+        "log: {log-max-size: 65535}",
+        "log: {log-max-backups: 33}",
+        "log: {log-file: [private-log-secret]}",
     ] {
         std::fs::write(directory.0.join("config.yaml"), invalid).unwrap();
         let result = directory.test_config();
@@ -341,7 +342,7 @@ fn logging_paths_and_term_shutdown_flush_are_wired_in_the_real_process() {
             };
             std::fs::write(
                 directory.0.join("config.yaml"),
-                format!("log-file: {configured}\nrules: ['MATCH,DIRECT']"),
+                format!("log:\n  log-file: {configured}\nrules: ['MATCH,DIRECT']"),
             )
             .unwrap();
         }
@@ -377,7 +378,7 @@ fn logging_paths_and_term_shutdown_flush_are_wired_in_the_real_process() {
 
 #[test]
 fn logging_open_failure_is_a_redacted_startup_error() {
-    let directory = RunDirectory::new("log-file: private-log-path/core.log");
+    let directory = RunDirectory::new("log: {log-file: private-log-path/core.log}");
     std::fs::write(directory.0.join("private-log-path"), b"not a directory").unwrap();
     let mut child = LogProcess::start(&directory);
     assert_eq!(child.wait().code(), Some(1));
@@ -388,8 +389,32 @@ fn logging_open_failure_is_a_redacted_startup_error() {
 }
 
 #[test]
+fn nested_silent_log_level_suppresses_startup_and_shutdown_records() {
+    let directory = RunDirectory::new("log: {log-file: silent.log, log-level: silent}");
+    let path = directory.0.join("silent.log");
+    let mut child = LogProcess::start(&directory);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !path.exists() {
+        if child.0.try_wait().unwrap().is_some() || std::time::Instant::now() >= deadline {
+            child.fail("silent logging did not initialize its configured file");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(Command::new("kill")
+        .args(["-TERM", &child.0.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    if !child.wait().success() {
+        child.fail("silent log process failed during TERM shutdown");
+    }
+    assert!(std::fs::read(path).unwrap().is_empty());
+    assert_eq!(child.output(), (String::new(), String::new()));
+}
+
+#[test]
 fn logging_existing_file_rolls_using_the_configured_size_and_backup_count() {
-    let directory = RunDirectory::new("log-max-size: 65536\nlog-max-backups: 1");
+    let directory = RunDirectory::new("log: {log-max-size: 65536, log-max-backups: 1}");
     std::fs::write(directory.0.join("mihomo.log"), vec![b'x'; 65536]).unwrap();
     let mut child = LogProcess::start(&directory);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

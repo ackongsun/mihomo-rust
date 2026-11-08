@@ -70,7 +70,7 @@ impl ApiState {
                 allow_lan: config.general.allow_lan,
                 bind_address: config.general.bind_address.clone(),
                 log_level: config
-                    .general
+                    .log
                     .log_level
                     .clone()
                     .unwrap_or_else(|| "info".into()),

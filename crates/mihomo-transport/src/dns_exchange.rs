@@ -9,6 +9,7 @@ use std::fmt;
 use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -17,7 +18,7 @@ use futures_util::future::maybe_done;
 use hickory_resolver::proto::op::{Header, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_resolver::proto::rr::{DNSClass, Name, RecordType};
 use hickory_resolver::proto::serialize::binary::{BinDecodable, BinDecoder};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::task::JoinSet;
@@ -27,6 +28,7 @@ pub const MAX_DNS_MESSAGE_BYTES: usize = u16::MAX as usize;
 const MAX_RECORDS: usize = 1024;
 const MAX_ENDPOINTS: usize = 8;
 const MAX_WORK: usize = 16;
+const MAX_ROUTED_WORK: usize = 8;
 const MAX_DISCARDS: usize = 16;
 const MAX_FALLBACK_DOMAIN_KEY_BYTES: usize = 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -87,10 +89,34 @@ impl DnsEndpoint {
     }
 }
 
+/// Caller-owned, cancellable DNS transport operations. No additional runtime
+/// or per-socket task is needed by a routed dialer.
+pub type DnsFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
+
+pub trait DnsStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> DnsStream for T {}
+
+/// A connected logical datagram channel. `recv` returns the unwrapped source
+/// endpoint, which the DNS client still validates before accepting a response.
+pub trait DnsDatagram: Send {
+    fn send<'a>(&'a mut self, wire: &'a [u8]) -> DnsFuture<'a, usize>;
+    fn recv<'a>(&'a mut self, buffer: &'a mut [u8]) -> DnsFuture<'a, (usize, SocketAddr)>;
+}
+
+/// Optional rule-aware network boundary. Errors propagate without retrying a
+/// direct socket. Truncated UDP answers obtain a fresh TCP routing decision.
+pub trait DnsDialer: Send + Sync {
+    fn connect_tcp(&self, address: SocketAddr) -> DnsFuture<'_, Box<dyn DnsStream>>;
+    fn connect_udp(&self, address: SocketAddr) -> DnsFuture<'_, Box<dyn DnsDatagram>>;
+}
+
 /// A fixed network-work cap shared by service, proxy and bootstrap roles.
 /// A role's shutdown never closes this budget for other independent roles.
 pub struct DnsBudget {
     network: Arc<Semaphore>,
+    // Routed queries may bootstrap a domain-named proxy with this same global
+    // budget. Limit them to eight, leaving capacity for bootstrap exchanges.
+    routed: Arc<Semaphore>,
 }
 impl Default for DnsBudget {
     fn default() -> Self {
@@ -101,6 +127,7 @@ impl DnsBudget {
     pub fn new() -> Self {
         Self {
             network: Arc::new(Semaphore::new(MAX_WORK)),
+            routed: Arc::new(Semaphore::new(MAX_ROUTED_WORK)),
         }
     }
     pub fn available_work(&self) -> usize {
@@ -133,6 +160,7 @@ struct State {
     endpoints: Vec<DnsEndpoint>,
     fallback: Option<DnsFallback>,
     budget: Arc<DnsBudget>,
+    dialer: Option<Arc<dyn DnsDialer>>,
     stop: watch::Sender<bool>,
 }
 
@@ -151,7 +179,7 @@ impl fmt::Debug for DnsClient {
 }
 impl DnsClient {
     pub fn new(endpoints: Vec<DnsEndpoint>, budget: Arc<DnsBudget>) -> io::Result<Self> {
-        Self::configured(endpoints, None, budget)
+        Self::configured(endpoints, None, budget, None)
     }
 
     pub fn with_fallback(
@@ -159,13 +187,25 @@ impl DnsClient {
         fallback: DnsFallback,
         budget: Arc<DnsBudget>,
     ) -> io::Result<Self> {
-        Self::configured(main, Some(fallback), budget)
+        Self::configured(main, Some(fallback), budget, None)
+    }
+
+    /// Apply the dialer to both main and fallback attempts. Bootstrap clients
+    /// must use `new`/`with_fallback` so proxy endpoint DNS stays independent.
+    pub fn with_dialer(
+        endpoints: Vec<DnsEndpoint>,
+        fallback: Option<DnsFallback>,
+        budget: Arc<DnsBudget>,
+        dialer: Arc<dyn DnsDialer>,
+    ) -> io::Result<Self> {
+        Self::configured(endpoints, fallback, budget, Some(dialer))
     }
 
     fn configured(
         endpoints: Vec<DnsEndpoint>,
         fallback: Option<DnsFallback>,
         budget: Arc<DnsBudget>,
+        dialer: Option<Arc<dyn DnsDialer>>,
     ) -> io::Result<Self> {
         for group in
             std::iter::once(&endpoints).chain(fallback.iter().map(|value| &value.endpoints))
@@ -185,6 +225,7 @@ impl DnsClient {
                 endpoints,
                 fallback,
                 budget,
+                dialer,
                 stop,
             }),
             admission: Arc::new(Semaphore::new(MAX_WORK)),
@@ -256,21 +297,40 @@ async fn exchange_owned(
     let exchanges = async {
         let fallback = state.fallback.as_ref().filter(|_| is_ip_request(&request));
         let Some(fallback) = fallback else {
-            return exchange_group(admit(&state.endpoints, &state.budget), &request).await;
+            return exchange_group(
+                admit(&state.endpoints, &state.budget, state.dialer.is_some()),
+                &request,
+                state.dialer.as_deref(),
+            )
+            .await;
         };
         let domain = fallback_domain(request.queries[0].name())?;
         if !domain.is_empty() && fallback.filter.matches_domain(&domain) {
-            return exchange_group(admit(&fallback.endpoints, &state.budget), &request).await;
+            return exchange_group(
+                admit(&fallback.endpoints, &state.budget, state.dialer.is_some()),
+                &request,
+                state.dialer.as_deref(),
+            )
+            .await;
         }
         if fallback.lazy {
-            if let Ok(message) =
-                exchange_group(admit(&state.endpoints, &state.budget), &request).await
+            if let Ok(message) = exchange_group(
+                admit(&state.endpoints, &state.budget, state.dialer.is_some()),
+                &request,
+                state.dialer.as_deref(),
+            )
+            .await
             {
                 if qualified_main(&message, fallback.filter.as_ref())? {
                     return Ok(message);
                 }
             }
-            return exchange_group(admit(&fallback.endpoints, &state.budget), &request).await;
+            return exchange_group(
+                admit(&fallback.endpoints, &state.budget, state.dialer.is_some()),
+                &request,
+                state.dialer.as_deref(),
+            )
+            .await;
         }
         // Alternate admission so another role leaving only part of the budget
         // cannot let one group consume every available attempt before the other.
@@ -282,14 +342,16 @@ async fn exchange_owned(
                 (&fallback.endpoints, &mut backup),
             ] {
                 if let Some(endpoint) = endpoints.get(index) {
-                    if let Ok(permit) = state.budget.network.clone().try_acquire_owned() {
-                        admitted.push((*endpoint, permit));
+                    if let Some(attempt) =
+                        admit_one(*endpoint, &state.budget, state.dialer.is_some())
+                    {
+                        admitted.push(attempt);
                     }
                 }
             }
         }
-        let main = maybe_done(exchange_group(main, &request));
-        let backup = maybe_done(exchange_group(backup, &request));
+        let main = maybe_done(exchange_group(main, &request, state.dialer.as_deref()));
+        let backup = maybe_done(exchange_group(backup, &request, state.dialer.as_deref()));
         tokio::pin!(main, backup);
         let mut main_checked = false;
         poll_fn(|cx| {
@@ -327,20 +389,42 @@ async fn exchange_owned(
     }
 }
 
-type AdmittedAttempt = (DnsEndpoint, OwnedSemaphorePermit);
+struct AdmittedAttempt {
+    endpoint: DnsEndpoint,
+    permit: OwnedSemaphorePermit,
+    routed_permit: Option<OwnedSemaphorePermit>,
+}
 
-fn admit(endpoints: &[DnsEndpoint], budget: &DnsBudget) -> Vec<AdmittedAttempt> {
+fn admit_one(endpoint: DnsEndpoint, budget: &DnsBudget, routed: bool) -> Option<AdmittedAttempt> {
+    let routed_permit = if routed {
+        Some(budget.routed.clone().try_acquire_owned().ok()?)
+    } else {
+        None
+    };
+    let permit = budget.network.clone().try_acquire_owned().ok()?;
+    Some(AdmittedAttempt {
+        endpoint,
+        permit,
+        routed_permit,
+    })
+}
+
+fn admit(endpoints: &[DnsEndpoint], budget: &DnsBudget, routed: bool) -> Vec<AdmittedAttempt> {
     let mut admitted = Vec::with_capacity(endpoints.len());
     for endpoint in endpoints {
-        let Ok(permit) = budget.network.clone().try_acquire_owned() else {
+        let Some(attempt) = admit_one(*endpoint, budget, routed) else {
             break;
         };
-        admitted.push((*endpoint, permit));
+        admitted.push(attempt);
     }
     admitted
 }
 
-async fn exchange_group(admitted: Vec<AdmittedAttempt>, request: &Message) -> io::Result<Message> {
+async fn exchange_group(
+    admitted: Vec<AdmittedAttempt>,
+    request: &Message,
+    dialer: Option<&dyn DnsDialer>,
+) -> io::Result<Message> {
     if admitted.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -349,11 +433,12 @@ async fn exchange_group(admitted: Vec<AdmittedAttempt>, request: &Message) -> io
     }
     let mut attempts: Vec<_> = admitted
         .into_iter()
-        .map(|(endpoint, permit)| {
+        .map(|attempt| {
             let request = request.clone();
             Some(Box::pin(async move {
-                let _permit = permit;
-                exchange_one(endpoint, request).await
+                let _permit = attempt.permit;
+                let _routed_permit = attempt.routed_permit;
+                exchange_one(attempt.endpoint, request, dialer).await
             }))
         })
         .collect();
@@ -456,7 +541,11 @@ fn qualified_main(message: &Message, filter: &dyn DnsFallbackFilter) -> io::Resu
     Ok(has_ip)
 }
 
-async fn exchange_one(endpoint: DnsEndpoint, mut request: Message) -> io::Result<Message> {
+async fn exchange_one(
+    endpoint: DnsEndpoint,
+    mut request: Message,
+    dialer: Option<&dyn DnsDialer>,
+) -> io::Result<Message> {
     let original_id = request.id;
     let mut id = [0; 2];
     getrandom::fill(&mut id).map_err(|_| io::Error::other("cannot generate DNS query identity"))?;
@@ -464,12 +553,14 @@ async fn exchange_one(endpoint: DnsEndpoint, mut request: Message) -> io::Result
     let wire = encode_request(&request)?;
     let mut discarded = 0;
     let mut response = match endpoint.protocol {
-        DnsProtocol::Tcp => exchange_tcp(endpoint.address, &request, &wire, &mut discarded).await?,
+        DnsProtocol::Tcp => {
+            exchange_tcp(endpoint.address, &request, &wire, &mut discarded, dialer).await?
+        }
         DnsProtocol::Udp => {
-            match exchange_udp(endpoint.address, &request, &wire, &mut discarded).await? {
+            match exchange_udp(endpoint.address, &request, &wire, &mut discarded, dialer).await? {
                 UdpResponse::Complete(message) => message,
                 UdpResponse::Truncated => {
-                    exchange_tcp(endpoint.address, &request, &wire, &mut discarded).await?
+                    exchange_tcp(endpoint.address, &request, &wire, &mut discarded, dialer).await?
                 }
             }
         }
@@ -487,16 +578,38 @@ async fn exchange_udp(
     request: &Message,
     wire: &[u8],
     discarded: &mut usize,
+    dialer: Option<&dyn DnsDialer>,
 ) -> io::Result<UdpResponse> {
     let bind = if address.is_ipv4() {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     };
-    let socket = UdpSocket::bind(SocketAddr::new(bind, 0))
-        .await
-        .map_err(network_error)?;
-    if socket.send_to(wire, address).await.map_err(network_error)? != wire.len() {
+    let mut routed = match dialer {
+        Some(dialer) => Some(dialer.connect_udp(address).await.map_err(network_error)?),
+        None => None,
+    };
+    let native = if routed.is_none() {
+        Some(
+            UdpSocket::bind(SocketAddr::new(bind, 0))
+                .await
+                .map_err(network_error)?,
+        )
+    } else {
+        None
+    };
+    let sent = match routed.as_mut() {
+        Some(socket) => socket.send(wire).await,
+        None => {
+            native
+                .as_ref()
+                .expect("native DNS socket")
+                .send_to(wire, address)
+                .await
+        }
+    }
+    .map_err(network_error)?;
+    if sent != wire.len() {
         return Err(io::Error::new(
             io::ErrorKind::WriteZero,
             "DNS datagram was not sent completely",
@@ -504,7 +617,21 @@ async fn exchange_udp(
     }
     let mut bytes = vec![0; MAX_DNS_MESSAGE_BYTES + 1];
     while *discarded < MAX_DISCARDS {
-        let (size, source) = socket.recv_from(&mut bytes).await.map_err(network_error)?;
+        let (size, source) = match routed.as_mut() {
+            Some(socket) => socket.recv(&mut bytes).await,
+            None => {
+                native
+                    .as_ref()
+                    .expect("native DNS socket")
+                    .recv_from(&mut bytes)
+                    .await
+            }
+        }
+        .map_err(network_error)?;
+        if size > bytes.len() {
+            *discarded += 1;
+            continue;
+        }
         if source.ip().to_canonical() != address.ip().to_canonical()
             || source.port() != address.port()
         {
@@ -542,8 +669,12 @@ async fn exchange_tcp(
     request: &Message,
     wire: &[u8],
     discarded: &mut usize,
+    dialer: Option<&dyn DnsDialer>,
 ) -> io::Result<Message> {
-    let mut socket = TcpStream::connect(address).await.map_err(network_error)?;
+    let mut socket: Box<dyn DnsStream> = match dialer {
+        Some(dialer) => dialer.connect_tcp(address).await.map_err(network_error)?,
+        None => Box::new(TcpStream::connect(address).await.map_err(network_error)?),
+    };
     socket
         .write_all(&(wire.len() as u16).to_be_bytes())
         .await
@@ -659,3 +790,7 @@ mod tests;
 #[cfg(test)]
 #[path = "dns_fallback_tests.rs"]
 mod fallback_tests;
+
+#[cfg(test)]
+#[path = "dns_dialer_tests.rs"]
+mod dialer_tests;

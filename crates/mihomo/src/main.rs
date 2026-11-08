@@ -85,9 +85,9 @@ async fn run() -> Result<ExitCode> {
     let dns_listening = server.dns_addr()?.is_some();
     let _logging = logging::init(
         config.resolved_log_file(&args.dir),
-        config.general.log_max_size(),
-        config.general.log_max_backups(),
-        log_filter(config.general.log_level.as_deref()),
+        config.log.log_max_size(),
+        config.log.log_max_backups(),
+        log_filter(config.log.log_level.as_deref()),
     )
     .context("initializing logging")?;
     tracing::info!(

@@ -23,6 +23,7 @@ mod ui;
 pub use controller::{Controller, ControllerCors, Secret};
 pub use dns::{DnsFallbackFilter, DnsTransport, DnsUpstream, FakeIpFilterMode, Profile};
 pub use error::ConfigError;
+pub use logging::LogConfig;
 pub use model::{Config, Dns, EnhancedMode, General, ProxyGroup, ProxyNode};
 pub use parse::{load_config_file, parse_config_str};
 pub use tun::{Tun, TunDnsHijack};

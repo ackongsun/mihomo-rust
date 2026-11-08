@@ -22,6 +22,7 @@ where
 #[serde(default, rename_all = "kebab-case")]
 pub struct Dns {
     pub enable: bool,
+    pub respect_rules: bool,
     pub listen: String,
     pub enhanced_mode: Option<String>,
     pub ipv6: bool,
@@ -52,6 +53,7 @@ impl Default for Dns {
     fn default() -> Self {
         Self {
             enable: false,
+            respect_rules: false,
             listen: String::new(),
             enhanced_mode: None,
             ipv6: false,
@@ -83,6 +85,7 @@ impl fmt::Debug for Dns {
         output
             .debug_struct("Dns")
             .field("enable", &self.enable)
+            .field("respect_rules", &self.respect_rules)
             .field("ipv6", &self.ipv6)
             .field("nameserver_count", &self.nameserver.len())
             .field(
@@ -559,6 +562,12 @@ impl Dns {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.validate_fallback_resources()?;
         self.resolved_enhanced_mode()?;
+        if self.respect_rules && self.proxy_server_nameserver.is_empty() {
+            return Err(ConfigError::validation(
+                "dns.proxy-server-nameserver",
+                "at least one explicit bootstrap nameserver is required when dns.respect-rules is true",
+            ));
+        }
         // Previously unmodeled DNS metadata remains inert when DNS is disabled.
         if !self.enable {
             return Ok(());
@@ -599,14 +608,23 @@ impl Dns {
                 "invalid or unsupported domain filter, or filter count exceeds its bound",
             ));
         }
-        if self
-            .extra
-            .iter()
-            .any(|(key, value)| !harmless_option(key, value))
-        {
-            return Err(ConfigError::Unsupported(
-                "DNS options are unsupported in this batch".into(),
-            ));
+        let mut unsupported = false;
+        let mut names = Vec::new();
+        for (key, value) in &self.extra {
+            if !harmless_option(key, value) {
+                unsupported = true;
+                if let Some(name) = known_option_name(key) {
+                    names.push(name);
+                }
+            }
+        }
+        if unsupported {
+            let reason = "DNS options are unsupported in this batch";
+            return Err(ConfigError::Unsupported(if names.is_empty() {
+                reason.into()
+            } else {
+                format!("{reason}: {}", names.join(", "))
+            }));
         }
         Ok(())
     }
@@ -663,12 +681,28 @@ fn harmless_option(key: &str, value: &Value) -> bool {
         "nameserver-policy" | "proxy-server-nameserver-policy" => value
             .as_mapping()
             .is_some_and(serde_yaml::Mapping::is_empty),
-        "respect-rules" | "direct-nameserver-follow-policy" | "prefer-h3" => {
-            value.as_bool() == Some(false)
-        }
+        "direct-nameserver-follow-policy" | "prefer-h3" => value.as_bool() == Some(false),
         "listen-routing-mark" => value.as_i64() == Some(0),
         "fake-ip-range6" => value.as_str() == Some(""),
         _ => false,
+    }
+}
+
+// Only fixed, recognized names may appear in diagnostics. Unknown keys and
+// their values may contain credentials or control characters.
+fn known_option_name(key: &str) -> Option<&'static str> {
+    match key {
+        "default-nameserver" => Some("dns.default-nameserver"),
+        "nameserver-policy" => Some("dns.nameserver-policy"),
+        "proxy-server-nameserver-policy" => Some("dns.proxy-server-nameserver-policy"),
+        "direct-nameserver-follow-policy" => Some("dns.direct-nameserver-follow-policy"),
+        "prefer-h3" => Some("dns.prefer-h3"),
+        "listen-routing-mark" => Some("dns.listen-routing-mark"),
+        "fake-ip-range6" => Some("dns.fake-ip-range6"),
+        "cache-algorithm" => Some("dns.cache-algorithm"),
+        "cache-max-size" => Some("dns.cache-max-size"),
+        "ipv6-timeout" => Some("dns.ipv6-timeout"),
+        _ => None,
     }
 }
 
@@ -711,3 +745,7 @@ impl fmt::Debug for Profile {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+#[path = "respect_rules_config_tests.rs"]
+mod respect_rules_config_tests;

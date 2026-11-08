@@ -208,6 +208,32 @@ fn unsupported_effective_dns_options_are_fixed_errors_and_defaults_are_harmless(
 }
 
 #[test]
+fn unsupported_dns_options_name_recognized_keys_and_keep_unknown_ones_silent() {
+    let diagnostic = |options: &str| format!("{:?}", enabled(options).unwrap_err());
+    for options in [", prefer-h3: true", ", prefer-h3: private-token"] {
+        let message = diagnostic(options);
+        assert!(message.contains("DNS options are unsupported in this batch"));
+        assert!(message.contains("dns.prefer-h3"), "{message}");
+        assert!(!message.contains("private-token"), "{message}");
+    }
+    let message = diagnostic(", cache-algorithm: arc, prefer-h3: true");
+    assert!(message.contains("dns.cache-algorithm"), "{message}");
+    assert!(message.contains("dns.prefer-h3"), "{message}");
+    assert!(!message.contains("arc"), "{message}");
+    for options in [
+        ", private-unknown-key: secret",
+        ", unknown-key: private-value",
+        ", private-unknown-key: secret, prefer-h3: true",
+    ] {
+        let message = diagnostic(options);
+        assert!(message.contains("DNS options are unsupported in this batch"));
+        assert!(!message.contains("private"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+        assert!(!message.contains("unknown-key"), "{message}");
+    }
+}
+
+#[test]
 fn disabled_dns_retains_legacy_metadata_without_enabling_it() {
     let config = parse_config_str("dns: {enable: false, nameserver: ['https://secret.test/path?token=secret'], default-nameserver: [1.1.1.1], fake-ip-range6: 'fd00::/64', fallback-filter: {private: secret}, private-unknown-key: secret}").unwrap();
     assert!(!config.dns.enable);

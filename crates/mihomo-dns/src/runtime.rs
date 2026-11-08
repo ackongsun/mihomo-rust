@@ -9,7 +9,7 @@ use hickory_resolver::proto::op::{Edns, Message, Query};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
 use hickory_resolver::Hosts;
 use mihomo_config::{Dns, EnhancedMode, FakeIpFilterMode, Profile};
-use mihomo_transport::dns_exchange::{DnsBudget, DnsClient, DnsEndpoint, DnsFallback};
+use mihomo_transport::dns_exchange::{DnsBudget, DnsClient, DnsDialer, DnsEndpoint, DnsFallback};
 use mihomo_transport::AddressResolver;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -84,6 +84,16 @@ impl DnsRuntime {
         directory: &Path,
         geoip: Option<Arc<mihomo_geodata::CountryMatcher>>,
     ) -> io::Result<Arc<Self>> {
+        Self::from_config_with_dialer(config, profile, directory, geoip, None)
+    }
+
+    pub fn from_config_with_dialer(
+        config: &Dns,
+        profile: &Profile,
+        directory: &Path,
+        geoip: Option<Arc<mihomo_geodata::CountryMatcher>>,
+        dialer: Option<Arc<dyn DnsDialer>>,
+    ) -> io::Result<Arc<Self>> {
         Self::validate(config)?;
         // Bind required prepared data before hosts or Fake-IP persistence IO.
         // Inactive fallback metadata must never be compiled or consulted.
@@ -103,20 +113,32 @@ impl DnsRuntime {
                 .collect::<io::Result<Vec<_>>>()
         };
         let main_endpoints = endpoints(&config.nameserver)?;
-        let main = Arc::new(match fallback_filter {
-            Some(filter) => DnsClient::with_fallback(
-                main_endpoints,
-                DnsFallback {
+        let fallback = fallback_filter
+            .map(|filter| -> io::Result<DnsFallback> {
+                Ok(DnsFallback {
                     endpoints: endpoints(&config.fallback)?,
                     lazy: config.fallback_lazy_query,
                     filter,
-                },
-                budget.clone(),
-            )?,
-            None => DnsClient::new(main_endpoints, budget.clone())?,
+                })
+            })
+            .transpose()?;
+        let main = Arc::new(if config.respect_rules {
+            let dialer = dialer.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "dns.respect-rules requires a routing-aware DNS initializer",
+                )
+            })?;
+            DnsClient::with_dialer(main_endpoints, fallback, budget.clone(), dialer)?
+        } else if let Some(fallback) = fallback {
+            DnsClient::with_fallback(main_endpoints, fallback, budget.clone())?
+        } else {
+            DnsClient::new(main_endpoints, budget.clone())?
         });
         let proxy = if config.proxy_server_nameserver.is_empty()
-            || !fallback_active && config.proxy_server_nameserver == config.nameserver
+            || !config.respect_rules
+                && !fallback_active
+                && config.proxy_server_nameserver == config.nameserver
         {
             main.clone()
         } else {
@@ -126,7 +148,9 @@ impl DnsRuntime {
             )?)
         };
         let direct = if config.direct_nameserver.is_empty()
-            || !fallback_active && config.direct_nameserver == config.nameserver
+            || !config.respect_rules
+                && !fallback_active
+                && config.direct_nameserver == config.nameserver
         {
             main.clone()
         } else if config.direct_nameserver == config.proxy_server_nameserver {

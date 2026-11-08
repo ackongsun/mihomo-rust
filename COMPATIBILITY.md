@@ -451,3 +451,11 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 正常 I/O 按字节切分，记录及 UTF-8 字符可能跨文件。启动预检覆盖普通文件系统错误和已有数字备份非文件冲突，不防本地并发改路径。运行期存储错误仍可能丢日志，部分写入后不保证容量计数准确；没有健康故障自动停机/恢复承诺。队列上限是条数而非内存字节数。日志文件策略属于本项目资源选择，本批未执行新的 Go 差分、连接真实代理节点或 OpenWrt 设备验收。
 
 合并验证：与包含自动代理组及进程规则的主干 `726e7e9` 合并后，在独立 worktree 执行 `./build.sh check`，fmt、严格 Clippy 及 workspace **1224 项测试**全部通过，记录为 `target/logging-merge-check.log`。这次验证不包含主目录尚未提交的 DNS 测试改动。
+
+### DNS respect-rules（2026-11-08）
+
+- `dns.respect-rules: true` 已接入完整 DNS 服务及内部地址解析的 UDP/TCP 出站；目标按 DNS 服务器 IP/端口进入当前 Rule/Direct/Global 模式，不以问题域名或客户端进程/来源作为选路身份。要求显式 `proxy-server-nameserver`；其连接独立直连，显式 `direct-nameserver` 同样直连，即使与 main 地址相同也不复用 routed client。未配置 direct 角色时仍继承 main。UDP TC 回退重新按 TCP 选路；拒绝、失败或不具备 UDP 能力的已匹配目标不降级直连。
+- 复用既有 Hickory wire 校验、Tokio 绝对五秒截止及共享预算；新增可注入拨号接口，不引入新依赖。共享网络上限仍为16，规则拨号最多占用8项，给节点域名引导查询留出容量；UDP协议通道移到core供入站及DNS共用，不复制SOCKS/SS/VMess/VLESS编解码。回调仅弱引用快照；裸DNS runtime未提供拨号接口时明确拒绝启用此选项。
+- 主机严格 Clippy 通过；工作区回归 **1239项通过、4项失败**，失败全部为此前工作区未完成的 redir-host 契约测试。新增配置4项、transport3项及core5项全部通过；记录 `target/respect-rules-clippy.log`、`target/respect-rules-workspace-tests.log`。不声称当前工作区全量门禁通过。
+- ARM64 musl主程序及core测试程序构建通过，传输后SHA256校验通过；miwifi私有目录内core五项本地DNS/SOCKS测试全部通过（`target/respect-rules-device-tests.log`）。将设备运行配置复制到私有目录并只把respect-rules改为true后，新二进制 `-t` 返回configuration OK；未启动该真实配置或连接其代理节点。私有产物及配置副本已清理，生产配置/服务/软链接未变更。
+- 仍只支持原有IP字面量普通UDP/TCP DNS端点；加密DNS、域名bootstrap端点、`#proxy`与nameserver-policy没有随本批开放。设备测试只证明本地合成端点路径，不代表真实加密节点、LAN生产DNS接管、Go互通或负载长稳验收；既有Rust UDP能力不足时失败关闭的策略与Go可继续后续规则的行为存在差异。

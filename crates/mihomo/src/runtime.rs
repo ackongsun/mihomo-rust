@@ -86,7 +86,7 @@ impl ProxyServer {
             .initialize_geoip(directory)
             .context("initializing GEOIP resources")?;
         snapshot
-            .initialize_dns(directory)
+            .initialize_dns_with_router(directory)
             .context("initializing DNS resources")?;
         snapshot
             .initialize_tls()

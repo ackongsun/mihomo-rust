@@ -39,6 +39,24 @@ fn app(snapshot: Arc<RuntimeSnapshot>, config: &Config) -> axum::Router {
 const AUTH: &[(&str, &str)] = &[("authorization", "Bearer synthetic-controller-only")];
 
 #[tokio::test]
+async fn configs_reports_effective_nested_log_level() {
+    let (snapshot, config) = fixture("log-level: debug\nlog: {log-level: warning}");
+    let (status, _, body) = request(
+        app(snapshot, &config),
+        Method::GET,
+        "/configs",
+        Body::empty(),
+        AUTH,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["log-level"],
+        "warning"
+    );
+}
+
+#[tokio::test]
 async fn authentication_matches_bearer_and_upgrade_query_precedence_without_leaking_tokens() {
     let (snapshot, config) = fixture("");
     let app = app(snapshot, &config);

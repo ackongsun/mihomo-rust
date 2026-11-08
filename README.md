@@ -172,7 +172,9 @@ GEOIP 规则使用 `GEOIP,CN,DIRECT`，可追加 `,no-resolve` 禁止该规则�
 
 非 LAN GEOIP 规则需在 `-d` 运行目录放置最多 64 MiB 的本地 `Country.mmdb`、`geoip.db` 或 `geoip.metadb`：文件名大小写不敏感，多个文件按实际名称词典序选择。正常启动在绑定监听前加载一次，缺失或无效元数据使启动失败；`-t` 仍只校验配置，不读取数据库。加载不代表逐条记录校验，遇到坏记录时匹配报错、连接/数据报失败，不转成未命中或直连；不自动下载。`geodata-mode: true`、GeoIP.dat、GeoSite 和 MRS/规则提供器仍未接入。
 
-DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal` 和 `fake-ip`。上游限普通 UDP/TCP 的 IP 字面量，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`；不提供公共 DNS 回退。`proxy-server-nameserver` 用于代理服务器域名，`direct-nameserver` 用于 DIRECT；省略时共享主上游。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通 DNS 缓存当前固定为 0，不等同于 Go 的缓存/stale 行为。DoH/DoT/DoQ、DNS bootstrap 域名、非空 nameserver-policy、respect-rules 和 redir-host 等仍明确拒绝。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
+DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal` 和 `fake-ip`。上游限普通 UDP/TCP 的 IP 字面量，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`；不提供公共 DNS 回退。`proxy-server-nameserver` 用于代理服务器域名，`direct-nameserver` 用于 DIRECT；省略时共享主上游。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通 DNS 缓存当前固定为 0，不等同于 Go 的缓存/stale 行为。DoH/DoT/DoQ、DNS bootstrap 域名、非空 nameserver-policy 和 redir-host 等仍明确拒绝。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
+
+`dns.respect-rules: true` 让主上游和 fallback 的连接按当前模式及代理规则选路，匹配对象是 DNS 上游的 IP、端口和 TCP/UDP 类型，而非本次查询的域名。必须显式设置非空 `proxy-server-nameserver`；它直连解析代理节点域名，避免引导循环。显式 `direct-nameserver` 同样直连，即使地址与主上游相同也保持独立；省略时沿用规则驱动的主上游。内部 DNS 连接不带客户端来源或进程身份，未知/拒绝/不支持的 UDP 代理路径不会转为直连。UDP 截断后重新按 TCP 规则选路；规则驱动的网络尝试最多 8 项，与引导和其他 DNS 角色共享原有 16 项总额度。
 
 `fallback` 支持同样的普通 IP 上游和 `fallback-lazy-query`，`fallback-filter` 已接 GeoIP、IP CIDR 与 domain。默认活动 GeoIP 为 CN，需要运行目录内有效数据库；`geoip: false` 或 `geoip-code: LAN` 免库。主答含至少一个 IP 且所有 IP 均合格时保留完整主答；强制域名、无 IP、任一 IP 拒绝或主查询失败时取完整备答，备答失败不恢复被拒主答。显式 proxy/direct 列表即使与主列表相同也不继承 fallback，省略才继承。两组各最多8上游，共享16次网络尝试和5秒总期限。空 fallback 不编译过滤语义或读取其资源，解码后存储预算仍生效；GeoSite 与其他高级 DNS 策略未开放。服务仍限 IN 类请求。
 
@@ -180,16 +182,19 @@ Fake-IP 本批仅合成 IPv4 A，默认范围 `198.18.0.1/16`，从 `.4` 顺序�
 
 `profile.store-fake-ip: true` 将同一有界池保存到运行目录的 `fake-ip-cache`，文件限 512 KiB；启动严格加载并验证写入，缺失文件可新建，坏缓存或 IO 失败阻止启动。唯一 writer 每 5 秒合并变化，使用同目录临时文件、同步和原子替换，正常停止服务后最终保存；不逐请求写盘。`-t` 不读取 hosts/缓存或验证写权限。持久化格式为 Rust 本项目版本化快照，不读取 Go 的 bbolt 缓存文件；选择持久化见当前 controller 批次，IPv6 Fake-IP及完整 DNS 缓存仍待实现。
 
-日志在 `config.yaml` 顶层配置：
+日志统一放在 `config.yaml` 的 `log` 配置段：
 
 ```yaml
-log-level: warning
-log-file: logs/core.log
-log-max-size: 1048576  # 字节，64 KiB..1 MiB
-log-max-backups: 2     # 0..32，不含活动文件
+log:
+  log-level: warning
+  log-file: logs/core.log
+  log-max-size: 1048576  # 字节，64 KiB..1 MiB
+  log-max-backups: 2     # 0..32，不含活动文件
 ```
 
-`log-file` 未设置、为空或为 null 时使用 `<运行目录>/mihomo.log`；相对路径按 `-d` 运行目录解析（默认 `.`），父目录按需创建。路径禁止控制字符且最多 4096 字节。默认按 1 MiB 切分，保留两个数字备份 `mihomo.log.1`、`mihomo.log.2`；`log-max-backups: 0` 只保留活动文件。正常 I/O 下默认文件容量合计约 3 MiB。切分按字节进行，记录或 UTF-8 字符可能跨文件；既有超限文件在下一次写入时轮转，原内容可能超过当前限制。同名数字旧备份在轮转时按保留数量清理，旧的按日命名文件不自动迁移。
+旧顶层 `log-level`、`log-file`、`log-max-size`、`log-max-backups` 继续兼容；同时配置时，`log` 下的非 null 同名字段优先。
+
+合并后的日志路径未设置、为空或为 null 时使用 `<运行目录>/mihomo.log`；相对路径按 `-d` 运行目录解析（默认 `.`），父目录按需创建。路径禁止控制字符且最多 4096 字节。默认按 1 MiB 切分，保留两个数字备份 `mihomo.log.1`、`mihomo.log.2`；`log.log-max-backups: 0` 只保留活动文件。正常 I/O 下默认文件容量合计约 3 MiB。切分按字节进行，记录或 UTF-8 字符可能跨文件；既有超限文件在下一次写入时轮转，原内容可能超过当前限制。同名数字旧备份在轮转时按保留数量清理，旧的按日命名文件不自动迁移。
 
 日志使用 `tracing` / `tracing-subscriber` 格式化和过滤，`tracing-appender` 提供 1024 条有界异步队列，`file-rotate` 负责大小切分和备份清理。队列满时丢弃日志，不阻塞数据转发；条数限制不等于内存字节上限。日志目录、文件打开或备份路径检查失败会阻止启动；`-t` 只校验配置，不创建日志文件。正常退出由库的 guard 请求有限时排空。运行期 I/O 故障沿用上游行为，可能丢失日志；本批不承诺存储故障后自动退出、恢复或严格容量保证。不同进程须使用不同文件，不与外部 logrotate 共同管理同一文件。验证范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
