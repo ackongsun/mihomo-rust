@@ -19,6 +19,8 @@ Commands:
   fmt-check    cargo fmt --all --check
   check        fmt-check + clippy + test  (batch verification gate)
   cross [target]  musl release build (default: aarch64-unknown-linux-musl)
+  deploy [host] [binary]  deploy an existing ARM64 musl binary to Nikki
+  deploy --status [host]  query the last deployment without changing services
 EOF
 }
 
@@ -38,6 +40,10 @@ case "$cmd" in
   cross)
     shift
     exec ./tools/openwrt-cross.sh "$@"
+    ;;
+  deploy)
+    shift
+    exec bash ./deploy/openwrt/deploy-miwifi.sh "$@"
     ;;
   ""|-h|--help|help) usage ;;
   *) echo "unknown command: $cmd" >&2; usage >&2; exit 2 ;;

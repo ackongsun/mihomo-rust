@@ -1,4 +1,4 @@
-# OpenWrt musl 交叉构建
+# OpenWrt musl 交叉构建与部署
 
 `./build.sh cross [target]` 构建 release 的 mihomo 可执行程序，默认 `aarch64-unknown-linux-musl`，并固定使用 Cargo.lock。它只调用已安装工具，不安装 SDK、不读取运行配置、不连接设备，也不替换任何现用服务。
 
@@ -65,5 +65,27 @@ ELF/链接检查只证明构建格式，不能证明目标固件的内核、musl
 - 先运行待测二进制的 -d 临时目录 -t。运行时选择已确认空闲的高位 loopback mixed-port，规则只用 DIRECT/REJECT、合成认证，避免影响现有端口。
 - 在前台启动该临时实例，只对本地合成 TCP/UDP/HTTP/TLS 端点验证；通过该进程自己的 SIGTERM/退出路径回收，不停止/改名/覆盖任何现有服务。
 - 记录 /proc 中该实例的 RSS、线程、fd、空闲和负载变化，验证取消、半关闭、关联回收和日志目录有界；TLS 用临时 CA 与本地端点，单独验证目标固件的信任加载。
-- 验收后只删除本次 mktemp 目录和本次实例；升级现用服务是另一项需要明确范围的任务。本入口不包含 SSH、上传、安装、服务切换或真实路由修改。
+- 验收后只删除本次 mktemp 目录和本次实例。`cross`本身不包含SSH或服务切换；升级现用服务使用下面的显式`deploy`入口。
+
+## 部署到 miwifi 的 Nikki
+
+参考 mihomo-cpp 的独立部署脚本，`deploy`使用已有产物，不自动构建。默认目标是SSH主机别名`miwifi`，可用`MIHOMO_ROUTER_HOST`或第一个位置参数覆盖；默认产物是`${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-musl/release/mihomo`，相对路径按仓库根目录解释。
+
+```sh
+./build.sh cross
+./build.sh deploy
+./build.sh deploy miwifi /path/to/mihomo
+./build.sh deploy --status miwifi
+./build.sh deploy --help
+```
+
+**执行部署会切换现用Nikki核心并重启服务。** 这一入口针对root/aarch64、`/etc/init.d/nikki`、`/etc/nikki/run`和执行链接`/usr/libexec/mihomo`的既有布局。缺失、悬空或非符号链接会拒绝，不自动修复链接；不生成配置或修改UCI、路由、防火墙。它不是通用OpenWrt安装器。
+
+本机需要Bash、OpenSSH的`ssh`/支持`-O`的`scp`和`sha256sum`或`shasum`等常用工具；路由器沿用C++脚本的BusyBox命令、`setsid`、`curl`、`netstat`、`uci`与`ip`，不安装依赖。设备预检和私有目录锁通过后，先将当前核心下载至`dist/router-backups/mihomo-router-<SHA前12位>`并核对完整SHA；已有备份校验异常时停止。完整上传候选与worker后，路由器以独立会话执行，因此SSH断开后仍可完成或回滚。
+
+worker复核完整SHA、`Mihomo Rust`版本标识，并运行候选的`-d /etc/nikki/run -t`。配置检查失败在切换前停止；通过后安装`/usr/libexec/mihomo-rust-<SHA前12位>`，原子更新执行链接，再重启Nikki。检查服务、实际进程可执行文件、9090控制端口、7890监听，以及当前TUN模式需要的`nikki`接口；连续三轮通过才确认成功。重启或健康检查失败会恢复原链接、重启并检查旧核心。相同SHA且服务健康时不重启。失败时只清理本次新建且校验未变的候选文件；所有原有binary和本地备份均保留。
+
+部署状态放在`/tmp/mihomo-rust-deploy`。`--status`不要求本地产物，不发起新部署：退出0为明确成功；1为失败、已回滚或回滚失败；2为准备中、执行中或未知；3为连接失败或状态无法确认。收到启动请求后若回包丢失，只查询状态，避免重复部署。现有C++部署锁会使Rust预检拒绝，但两个项目没有共同的原子锁协议，不应同时发起部署。
+
+上述健康门禁验证服务生命周期；它不证明真实订阅、WAN代理、LAN/DNS接管或负载长稳通过。
 

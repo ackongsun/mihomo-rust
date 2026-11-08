@@ -1,0 +1,193 @@
+#!/bin/sh
+# Nikki/OpenWrt transaction worker. The launch survives loss of the SSH client.
+# Configuration, UCI, firewall and routing state remain owned by Nikki.
+set -eu
+umask 077
+trap '' HUP
+work=/tmp/mihomo-rust-deploy
+service=/etc/init.d/nikki
+link=/usr/libexec/mihomo
+run_dir=/etc/nikki/run
+phase=validate
+activated=0
+committed=0
+new_owned=0
+temp_owned=0
+next_owned=0
+old_target=''
+old_binary=''
+new_binary=''
+temporary=''
+next=''
+
+[ "$#" -eq 2 ] || exit 1
+sha=$1
+old_sha=$2
+for value in "$sha" "$old_sha"; do
+  [ "${#value}" -eq 64 ] || exit 1
+  case "$value" in *[!0-9a-f]*) exit 1 ;; esac
+done
+[ "$(id -u)" = 0 ] && [ "$(uname -m)" = aarch64 ] || exit 1
+[ -d "$work" ] && [ ! -L "$work" ] || exit 1
+[ -d "$work/lock" ] && [ ! -L "$work/lock" ] || exit 1
+metadata="$(LC_ALL=C ls -nd "$work")"
+[ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ]
+[ -f "$work/status" ] && [ ! -L "$work/status" ] || exit 1
+[ "$(wc -c <"$work/status")" -le 160 ]
+[ "$(wc -l <"$work/status")" -eq 1 ]
+[ "$(cat "$work/status")" = "preparing upload $sha" ]
+mkdir "$work/running" 2>/dev/null || exit 1
+printf '%s\n' "$$" >"$work/job.pid"
+
+digest() { sha256sum "$1" | awk '{print $1}'; }
+record() {
+  printf '%s %s %s\n' "$1" "$2" "$sha" >"$work/status.next" &&
+    mv -f "$work/status.next" "$work/status" || return 1
+  printf 'state=%s phase=%s\n' "$1" "$2"
+}
+set_phase() { phase=$1; record running "$phase"; }
+
+# Lifecycle checks use only loopback and the installed Nikki layout. They do
+# not claim working WAN routes or successful upstream proxy authentication.
+healthy() {
+  expected=$1
+  "$service" running >/dev/null 2>&1 || return 1
+  pid="$(pidof mihomo 2>/dev/null | awk '{print $1}')"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$(readlink -f "$link")" = "$expected" ] &&
+    [ "$(readlink -f "/proc/$pid/exe")" = "$expected" ] || return 1
+  code="$(curl -sS --noproxy '*' --connect-timeout 1 --max-time 2 \
+    -o /dev/null -w '%{http_code}' http://127.0.0.1:9090/version 2>/dev/null)" || return 1
+  case "$code" in 200|401) ;; *) return 1 ;; esac
+  netstat -lnt 2>/dev/null | grep -Eq '[:.]7890[[:space:]]' || return 1
+  tcp_mode="$(uci -q get nikki.proxy.tcp_mode || true)"
+  udp_mode="$(uci -q get nikki.proxy.udp_mode || true)"
+  if [ "$tcp_mode" = tun ] || [ "$udp_mode" = tun ]; then
+    ip link show nikki >/dev/null 2>&1 || return 1
+  fi
+}
+wait_healthy() {
+  stable=0
+  attempt=0
+  while [ "$attempt" -lt 20 ]; do
+    attempt=$((attempt + 1))
+    if healthy "$1"; then stable=$((stable + 1)); else stable=0; fi
+    [ "$stable" -lt 3 ] || return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Only this transaction's new file may be removed on failure, and only after
+# the exact old target is active again. Existing files are never adopted.
+remove_failed_binary() {
+  [ "$new_owned" -eq 1 ] && [ -f "$new_binary" ] && [ ! -L "$new_binary" ] &&
+    [ "$(digest "$new_binary")" = "$sha" ] &&
+    [ "$(readlink -f "$link")" = "$old_binary" ] || return 0
+  rm -f "$new_binary" || printf 'cleanup=retained\n'
+}
+rollback() {
+  phase=rollback
+  # A broken status store must not prevent recovery of the active service.
+  record running "$phase" || printf 'deployment status update failed during rollback; attempting recovery\n' >&2
+  [ -x "$old_binary" ] && [ "$(digest "$old_binary")" = "$old_sha" ] || return 1
+  [ "$next_owned" -eq 0 ] || rm -f "$next" || return 1
+  ln -s "$old_target" "$next" && mv -f "$next" "$link" || return 1
+  "$service" restart >/dev/null 2>&1 || return 1
+  wait_healthy "$old_binary" || return 1
+  remove_failed_binary
+}
+finish() {
+  result=$?
+  trap - 0 INT TERM
+  set +e
+  if [ "$activated" -eq 1 ] && [ "$committed" -eq 0 ]; then
+    if rollback; then record rolled-back rollback; else record rollback-failed rollback; fi
+    result=1
+  elif [ "$committed" -eq 1 ]; then
+    record success done || result=1
+  else
+    record failed "$phase"
+    [ -z "$old_binary" ] || remove_failed_binary
+    result=1
+  fi
+  rm -f "$work/artifact" "$work/version" "$work/status.next"
+  [ "$temp_owned" -eq 0 ] || rm -f "$temporary"
+  [ "$next_owned" -eq 0 ] || rm -f "$next"
+  rmdir "$work/running" "$work/lock" 2>/dev/null || true
+  exit "$result"
+}
+trap finish 0
+trap 'exit 1' INT TERM
+
+set_phase validate
+for dependency in sha256sum awk head readlink cp chmod ln mv pidof curl netstat uci ip wc df grep; do
+  command -v "$dependency" >/dev/null
+done
+[ -x "$service" ] && [ -L "$link" ] && [ -f "$link" ] && [ -x "$link" ] || exit 1
+[ -f "$work/artifact" ] && [ ! -L "$work/artifact" ] || exit 1
+[ "$(digest "$work/artifact")" = "$sha" ]
+chmod 0755 "$work/artifact"
+# Bound version output without piping service or child output into head.
+(ulimit -f 4; exec "$work/artifact" -v) >"$work/version" 2>/dev/null
+case "$(head -c 128 "$work/version")" in 'Mihomo Rust '*) ;; *) exit 1 ;; esac
+old_target="$(readlink "$link")"
+old_binary="$(readlink -f "$link")"
+[ "$(digest "$old_binary")" = "$old_sha" ]
+release_id="$(printf '%.12s' "$sha")"
+new_binary="/usr/libexec/mihomo-rust-$release_id"
+next="$link.next.$$"
+temporary="$new_binary.tmp.$$"
+
+set_phase config-check
+# Test mode is pure in the Rust CLI. A rejected configuration must leave the
+# installed binary and running service untouched; do not echo private inputs.
+(ulimit -f 4; exec "$work/artifact" -d "$run_dir" -t) >/dev/null 2>&1
+
+# Identical healthy binaries require no switch or service restart. An unhealthy
+# instance gets one recovery restart; repeated health failures remain failures.
+if [ "$old_sha" = "$sha" ]; then
+  set_phase health
+  if ! healthy "$old_binary"; then
+    set_phase restart
+    "$service" restart >/dev/null 2>&1 || true
+    set_phase health
+  fi
+  wait_healthy "$old_binary"
+  committed=1
+  exit 0
+fi
+
+set_phase install
+size="$(wc -c <"$work/artifact")"
+available="$(df -k /overlay | awk 'NR == 2 {print $4}')"
+case "$available" in ''|*[!0-9]*) exit 1 ;; esac
+[ "$available" -ge "$(((size + 1023) / 1024 + 2048))" ]
+if [ -e "$new_binary" ] || [ -L "$new_binary" ]; then
+  [ -f "$new_binary" ] && [ ! -L "$new_binary" ] &&
+    [ "$(digest "$new_binary")" = "$sha" ] || exit 1
+else
+  [ ! -e "$temporary" ] && [ ! -L "$temporary" ] || exit 1
+  temp_owned=1
+  cp "$work/artifact" "$temporary"
+  chmod 0755 "$temporary"
+  [ "$(digest "$temporary")" = "$sha" ]
+  mv -f "$temporary" "$new_binary"
+  new_owned=1
+fi
+[ "$(readlink "$link")" = "$old_target" ] && [ "$(digest "$old_binary")" = "$old_sha" ] || exit 1
+[ ! -e "$next" ] && [ ! -L "$next" ] || exit 1
+ln -s "mihomo-rust-$release_id" "$next"
+next_owned=1
+# Set before the atomic move: TERM between the move and the next statement
+# must still restore the old target and service.
+activated=1
+mv -f "$next" "$link"
+set_phase restart
+"$service" restart >/dev/null 2>&1
+set_phase health
+wait_healthy "$new_binary"
+committed=1
+
+# Keep every previously installed binary for manual rollback.
+exit 0

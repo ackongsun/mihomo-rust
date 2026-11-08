@@ -81,6 +81,8 @@ mihomo-rust/
 ./build.sh fmt          # cargo fmt --all
 ./build.sh check        # 批次门禁：fmt-check + clippy(-D warnings) + test
 ./build.sh cross        # 已安装工具链的 aarch64 Linux musl Release 构建
+./build.sh deploy       # 将已构建的 ARM64 产物部署到 miwifi 的 Nikki，失败回滚
+./build.sh deploy --status  # 只读查询部署状态
 ```
 
 本地互通验收只使用合成配置和 loopback 服务；需预先准备固定基线的 Go 二进制，不会读取真实配置：
