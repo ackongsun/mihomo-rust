@@ -7,7 +7,7 @@ mod auth;
 mod profile;
 mod stream;
 
-pub use auth::RealityConfig;
+pub use auth::{RealityConfig, RealityConfigError};
 pub use stream::{connect, RealityStream};
 
 #[cfg(test)]

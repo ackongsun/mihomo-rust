@@ -40,6 +40,117 @@ fn low_order_reality_public_key_is_rejected() {
 }
 
 #[test]
+fn unavailable_optional_profiles_use_chrome_while_supported_profiles_remain_exact() {
+    for (requested, firefox) in [
+        (None, false),
+        (Some(""), false),
+        (Some("none"), false),
+        (Some("safari"), false),
+        (Some("ios"), false),
+        (Some("private-profile-sentinel"), false),
+        (Some("chrome"), false),
+        (Some("chrome120"), false),
+        (Some("firefox"), true),
+        (Some("firefox120"), true),
+    ] {
+        let config = RealityConfig::new_with_fingerprint_fallback(
+            "example.test",
+            &public_key(),
+            "ab12",
+            requested,
+        )
+        .unwrap();
+        let (mut connection, _) = auth::connection(&config).unwrap();
+        let mut wire = Vec::new();
+        connection.write_tls(&mut wire).unwrap();
+        let hello = profile::Hello::parse(&wire[5..]).unwrap();
+        let shares = hello.extension(51).unwrap();
+        if firefox {
+            assert_eq!(&shares[2..6], &[0, 29, 0, 32]);
+            assert_eq!(hello.ciphers[1], 0x1303);
+        } else {
+            assert_eq!(&shares[7..11], &[0, 29, 0, 32]);
+            assert_eq!(&hello.ciphers[1..3], &[0x1301, 0x1302]);
+        }
+        assert!(!format!("{config:?}").contains("private-profile-sentinel"));
+    }
+    // The strict constructor still rejects unsupported profile requests.
+    let error = RealityConfig::new("example.test", &public_key(), "", "safari").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<RealityConfigError>(),
+        Some(&RealityConfigError::Fingerprint)
+    );
+}
+
+#[test]
+fn fingerprint_fallback_never_relaxes_authentication_and_diagnostics_are_typed() {
+    let low_order = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0; 32]);
+    let wrong_length = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7; 31]);
+    for (name, key, short_id, expected) in [
+        (
+            "private invalid name",
+            public_key(),
+            "",
+            RealityConfigError::ServerName,
+        ),
+        (
+            "127.0.0.1",
+            public_key(),
+            "",
+            RealityConfigError::ServerName,
+        ),
+        (
+            "example.test",
+            "private-key-sentinel".into(),
+            "",
+            RealityConfigError::PublicKey,
+        ),
+        (
+            "example.test",
+            wrong_length,
+            "",
+            RealityConfigError::PublicKey,
+        ),
+        ("example.test", low_order, "", RealityConfigError::PublicKey),
+        (
+            "example.test",
+            public_key(),
+            "a",
+            RealityConfigError::ShortId,
+        ),
+        (
+            "example.test",
+            public_key(),
+            "private-short-id",
+            RealityConfigError::ShortId,
+        ),
+        (
+            "example.test",
+            public_key(),
+            "123456789012345678",
+            RealityConfigError::ShortId,
+        ),
+    ] {
+        let error =
+            RealityConfig::new_with_fingerprint_fallback(name, &key, short_id, Some("safari"))
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<RealityConfigError>(),
+            Some(&expected)
+        );
+        assert!(!format!("{error:?}").contains("private"));
+    }
+}
+
+#[test]
 fn profiles_preserve_real_key_shares_and_browser_signature_lists() {
     for browser in ["chrome", "firefox"] {
         let config = RealityConfig::new("example.test", &public_key(), "", browser).unwrap();
@@ -276,13 +387,28 @@ impl AsyncWrite for PrefixSocket {
 
 #[tokio::test]
 async fn authenticates_both_profiles_and_real_firefox_p256_selection() {
-    for (browser, p256) in [("chrome", false), ("firefox", false), ("firefox", true)] {
+    for (browser, p256) in [
+        ("chrome", false),
+        ("firefox", false),
+        ("firefox", true),
+        ("safari", false),
+    ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
-        let config = RealityConfig::new("example.test", &public_key(), "ab12", browser).unwrap();
+        let config = if browser == "safari" {
+            RealityConfig::new_with_fingerprint_fallback(
+                "example.test",
+                &public_key(),
+                "ab12",
+                Some(browser),
+            )
+            .unwrap()
+        } else {
+            RealityConfig::new("example.test", &public_key(), "ab12", browser).unwrap()
+        };
         let client = async {
             let mut client = connect(socket, &config).await.unwrap();
             client.write_all(b"ping").await.unwrap();
@@ -320,13 +446,25 @@ async fn authenticated_certificate_cannot_bypass_certificate_verify() {
         ("chrome", false, true),
         ("firefox", true, false),
         ("firefox", false, true),
+        ("safari", true, false),
+        ("safari", false, true),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
-        let config = RealityConfig::new("example.test", &public_key(), "ab12", browser).unwrap();
+        let config = if browser == "safari" {
+            RealityConfig::new_with_fingerprint_fallback(
+                "example.test",
+                &public_key(),
+                "ab12",
+                Some(browser),
+            )
+            .unwrap()
+        } else {
+            RealityConfig::new("example.test", &public_key(), "ab12", browser).unwrap()
+        };
         let client = connect(socket, &config);
         let server = async {
             let (prefix, config) = server_config(&mut server, false, bad_hmac, bad_signature)

@@ -40,6 +40,139 @@ fn compiles_vless_reality_vision_and_ordinary_streams_without_io() {
 }
 
 #[test]
+fn optional_browser_fingerprints_preserve_native_tls_names_and_verification() {
+    for fingerprint in ["chrome", "safari", "ios", "private-unimplemented-profile"] {
+        for (transport, expected_name) in [
+            (", network: tcp, servername: sni.example", "sni.example"),
+            (
+                ", network: ws, servername: sni.example, ws-opts: {headers: {Host: cdn.example}}",
+                "sni.example",
+            ),
+            (
+                ", network: ws, ws-opts: {headers: {Host: cdn.example}}",
+                "cdn.example",
+            ),
+        ] {
+            let state = state(&format!(
+                ", tls: true, client-fingerprint: {fingerprint}{transport}"
+            ));
+            assert!(
+                state.unsupported_proxies().is_empty(),
+                "{fingerprint}/{transport}"
+            );
+            let TcpAdapter::Vless(settings) = &state.adapters[0] else {
+                panic!("optional browser metadata must not isolate the VLESS node");
+            };
+            let tls = settings.endpoint.tls.as_ref().unwrap();
+            assert_eq!(tls.server_name, expected_name);
+            assert!(
+                !tls.skip_cert_verify,
+                "fingerprint fallback must not disable certificate verification"
+            );
+            assert_eq!(state.tls_requirement(), Some(true));
+            assert!(state.tls.get().is_none());
+            assert!(state.resolver.get().is_none());
+        }
+        let inactive = state(&format!(", client-fingerprint: {fingerprint}"));
+        assert!(inactive.unsupported_proxies().is_empty());
+        assert_eq!(inactive.tls_requirement(), None);
+    }
+}
+
+#[test]
+fn optional_fingerprint_fallback_keeps_malformed_and_authentication_options_isolated() {
+    for options in [
+        ", client-fingerprint: false".to_owned(),
+        ", tls: true, client-fingerprint: 7".into(),
+        ", tls: true, client-fingerprint: [private-sentinel]".into(),
+        ", tls: true, client-fingerprint: {private-sentinel: value}".into(),
+        ", tls: true, client-fingerprint: safari, servername: 'bad:name'".into(),
+        ", tls: true, client-fingerprint: safari, fingerprint: private-sentinel".into(),
+        ", tls: true, client-fingerprint: safari, certificate: private-sentinel".into(),
+        format!(", tls: true, servername: example.test, client-fingerprint: safari, reality-opts: {{public-key: {KEY}, short-id: zz}}"),
+        ", tls: true, servername: example.test, client-fingerprint: ios, reality-opts: {public-key: private-sentinel}".into(),
+    ] {
+        let state = state(&options);
+        assert_eq!(state.unsupported_proxies().len(), 1, "{options}");
+        assert!(state.tls.get().is_none());
+        assert!(state.resolver.get().is_none());
+        assert!(!state.unsupported_proxies()[0].reason.contains("private-sentinel"));
+    }
+    for fingerprint in [
+        "safari",
+        "ios",
+        "chrome133",
+        "private-unimplemented-profile",
+    ] {
+        let state = state(&format!(", tls: true, servername: example.test, client-fingerprint: {fingerprint}, reality-opts: {{public-key: {KEY}, short-id: ab12}}"));
+        assert!(state.unsupported_proxies().is_empty(), "{fingerprint}");
+        assert_eq!(
+            state.tls_requirement(),
+            None,
+            "Reality retains its own authenticated TLS transport"
+        );
+        assert!(state.tls.get().is_none());
+        assert!(state.resolver.get().is_none());
+    }
+}
+
+#[tokio::test]
+async fn optional_browser_fingerprint_native_tls_validates_certificates_and_carries_vless() {
+    use std::sync::Arc;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (fingerprint, trusted, servername, accepted) in [
+            ("chrome", true, "proxy.test", true),
+            ("safari", true, "proxy.test", true),
+            ("private-unimplemented-profile", false, "proxy.test", false),
+            ("chrome", true, "wrong.test", false),
+        ] {
+            let (config, certificate) = vision_tls_server(&[&rustls::version::TLS13]);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let yaml = format!("proxies: [{{name: proxy, type: vless, server: 127.0.0.1, port: {}, uuid: {USER}, tls: true, servername: {servername}, client-fingerprint: {fingerprint}}}]\nrules: ['MATCH,proxy']", listener.local_addr().unwrap().port());
+            let state = RuntimeSnapshot::from_config(&parse_config_str(&yaml).unwrap()).unwrap();
+            assert!(state.unsupported_proxies().is_empty());
+            let mut roots = rustls::RootCertStore::empty();
+            if trusted {
+                roots.add(certificate).unwrap();
+            }
+            state.tls.set(Ok(TlsClient::from_roots(roots).unwrap())).unwrap();
+            let client = async {
+                let flow = FlowMetadata::new(Network::Tcp, Destination::Domain("private.invalid".into()), 443);
+                let result = state.connect_tcp(&flow).await;
+                if accepted {
+                    let mut stream = result.unwrap();
+                    let mut bytes = [0; 2];
+                    stream.read_exact(&mut bytes).await.unwrap();
+                    assert_eq!(&bytes, b"ok");
+                } else {
+                    assert!(result.is_err(), "fallback must retain certificate and SNI validation");
+                }
+            };
+            let server = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let result = tokio_rustls::TlsAcceptor::from(Arc::new(config)).accept(socket).await;
+                if accepted {
+                    let mut stream = result.unwrap();
+                    assert_eq!(stream.get_ref().1.server_name(), Some("proxy.test"));
+                    let mut request = [0; 22];
+                    stream.read_exact(&mut request).await.unwrap();
+                    assert_eq!(&request[17..], &[0, 1, 1, 187, 2]);
+                    let length = stream.read_u8().await.unwrap();
+                    let mut host = vec![0; usize::from(length)];
+                    stream.read_exact(&mut host).await.unwrap();
+                    assert_eq!(host, b"private.invalid");
+                    stream.write_all(&[0, 0, b'o', b'k']).await.unwrap();
+                    stream.flush().await.unwrap();
+                } else {
+                    assert!(result.is_err());
+                }
+            };
+            tokio::join!(client, server);
+        }
+    }).await.expect("bounded local native-TLS fingerprint fallback fixture");
+}
+
+#[test]
 fn vless_websocket_tcp_and_xudp_compile_and_tls_uses_host_fallback() {
     for options in [
         ", network: ws",
@@ -110,15 +243,12 @@ async fn unsupported_vless_options_remain_isolated_and_fail_before_dns() {
         ", udp: 'true'".into(),
         ", packet-encoding: packetaddr".into(),
         ", packet-addr: true".into(),
-        ", client-fingerprint: chrome".into(),
-        ", tls: true, client-fingerprint: chrome".into(),
         ", username: synthetic-secret".into(),
         ", headers: {X-Test: synthetic-secret}".into(),
         ", reality-opts: {}".into(),
         format!(", reality-opts: {{public-key: {KEY}}}"),
         ", tls: true, reality-opts: {public-key: synthetic-secret}".into(),
         format!(", tls: true, reality-opts: {{public-key: {KEY}, short-id: zz}}"),
-        format!(", tls: true, reality-opts: {{public-key: {KEY}}}, client-fingerprint: chrome133"),
     ] {
         let state = state(&options);
         assert_eq!(state.unsupported_proxies().len(), 1, "{options}");

@@ -163,10 +163,16 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - `support-x25519mlkem768` 接受布尔 false/true。当前固定 Chrome120/Firefox120 都没有该组，true 表示保留 profile 能力，不等于新增 PQ；不改 RealityConfig、加密引擎或 vendor，不引新依赖。Chrome_Auto133/PQ 及真实节点可达性仍需单独实现/验收。
 - 合成测试从编译配置入口捕获实际 ClientHello，检查 profile ALPN、组和真实 key share；额外正确重封 TLS1.3 AEAD，仅篡改 Finished verify_data，确保有效 Reality HMAC/CertificateVerify 不能绕过 Finished。所有临时密钥仅在内存中保留并清零。
 
+### 可选指纹默认降级（2026-11-08）
+
+- 普通 VLESS TLS/WSS 对类型正确的 `client-fingerprint` 默认关闭浏览器伪装，沿用原生 TLS；未启用 TLS 时该元数据不产生行为。证书验证、SNI、握手前禁止发送身份及 WS 协议限制均保留，不把配置可接受称为浏览器指纹已实现。
+- Reality 仍必须执行认证的指纹握手。配置层使用明确的默认降级入口：缺省、空值或未实现的指纹选择既有 Chrome120，已支持的 Chrome120/Firefox120 选择保持不变；底层严格构造入口仍可拒绝不支持的指纹。Safari、iOS、Auto/PQ 等没有新增 profile。可选项降级不产生逐节点 WARN，也不将节点标为不支持。
+- `servername`、`reality-opts.public-key`、`reality-opts.short-id`、证书 pinning/mTLS、协议及错误字段类型仍严格校验；失败使用固定字段原因且不输出配置值。此策略只应用于已确认可安全关闭或回退的可选能力，不能把未知关键字段一律忽略。
+
 ## 普通 TLS Vision 与共享记录引擎（2026-11-08）
 
 - 新建 `mihomo-tls`，从 Reality 抽取 `TlsRecordStream<S>`，接收 caller-owned IO 和已配置的 rustls `ClientConnection`。它只承接有界记录 IO、完整握手与两个方向的 raw 交接；证书链、名称、CertificateVerify、Finished 仍由 rustls 验证。`mihomo-reality::connect` 保留独立认证入口，在共享握手成功后另确认 Reality 临时证书认证状态和 TLS 1.3。`mihomo-vless` 继续只依赖 `VisionTransport` 能力，不依赖具体 TLS 引擎；core 统一接入普通 PKI 和 Reality，未形成协议与传输循环依赖。
-- 普通 `tls: true`＋`flow: xtls-rprx-vision` 仅开放 TCP/空 network，TCP 与 Command3 XUDP 共用同一认证 endpoint。独立 TLS 1.3 profile 在握手阶段拒绝 TLS 1.2；默认无 ALPN，对齐 Go TCP 的默认配置。普通无 flow TLS 和 WSS 继续使用原 tokio-rustls 路径；Vision＋WS、非 TLS Vision、普通 TLS 浏览器指纹和显式 ALPN 仍隔离。
+- 普通 `tls: true`＋`flow: xtls-rprx-vision` 仅开放 TCP/空 network，TCP 与 Command3 XUDP 共用同一认证 endpoint。独立 TLS 1.3 profile 在握手阶段拒绝 TLS 1.2；默认无 ALPN，对齐 Go TCP 的默认配置。普通无 flow TLS 和 WSS 继续使用原 tokio-rustls 路径；可选 `client-fingerprint` 默认不启用浏览器伪装，不改变原生 TLS 的证书校验、SNI 或 WebSocket 处理。Vision＋WS、非 TLS Vision和显式 ALPN 仍隔离。
 - 共享引擎每次精确读取一个完整记录，记录缓冲 16645 字节（5 字节头＋16 KiB＋256），握手累计最多 64 KiB，输出最多 64 KiB，单次明文写入最多 16 KiB。握手必须先完成 rustls 验证，再排空并 flush 客户端 Finished 输出，才返回可用 stream。取消保留部分记录和待发密文；raw 读取先排空解密尾部与已读原始字节，raw 写入先刷新全部 TLS，原始关闭只发送 TCP FIN。无新运行时、线程或每连接 watcher 任务，既有 owner 承接建立期限与取消。
 - 聚合 read/write waker 保护单槽底层 readiness；读侧机会排空输出不覆盖等待中的 writer。首次 write/WriteZero/flush/shutdown 错误保留，普通与 direct 写入口此后均拒绝继续发送；进入底层 shutdown 后不再 flush，取消后的 shutdown 可继续，读取方向保留。测试覆盖部分读写、取消、同读尾部、原始交接、背压、半关闭、错误状态和资源上限；独立负例用有效证书与 CertificateVerify、有效 TLS 记录但错误 Finished verify-data，确认 Finished 不能被证书认证状态绕过。
 - `tools/vision_interop.py` 使用原生 Go 普通证书 TLS Vision 后端，以实际内层 TLS 1.3 密文记录匹配证明双向 raw 交接，内层 TLS 1.2 保持外层封装；证书信任、名称、flow mismatch、XUDP 与 TLS 1.3 前置策略分别验收。具体门禁、sanitizer、Release 体积和互通结果见 `COMPATIBILITY.md`，主机结果不代替 OpenWrt 验收或 RSS 测量。

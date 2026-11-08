@@ -1,7 +1,7 @@
-use std::io;
-
 use ring::rand::SecureRandom;
 use rustls::client::{ClientHelloCallback, ClientHelloProfile};
+
+use crate::auth::RealityConfigError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fingerprint {
@@ -10,14 +10,21 @@ pub(crate) enum Fingerprint {
 }
 
 impl Fingerprint {
-    pub(crate) fn parse(value: &str) -> io::Result<Self> {
+    pub(crate) fn parse(value: &str) -> Result<Self, RealityConfigError> {
         match value {
             "chrome" | "chrome120" => Ok(Self::Chrome120),
             "firefox" | "firefox120" => Ok(Self::Firefox120),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Reality fingerprint is unsupported",
-            )),
+            _ => Err(RealityConfigError::Fingerprint),
+        }
+    }
+
+    pub(crate) fn fallback_name(requested: Option<&str>) -> &'static str {
+        match requested
+            .and_then(|value| Self::parse(value).ok())
+            .unwrap_or(Self::Chrome120)
+        {
+            Self::Chrome120 => "chrome120",
+            Self::Firefox120 => "firefox120",
         }
     }
 }

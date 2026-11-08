@@ -8,7 +8,7 @@ use mihomo_common::{Destination, FlowMetadata, Network};
 use mihomo_config::ProxyNode;
 use mihomo_outbound::{Kind, RouteId, TunnelStream, FIRST_ADAPTER_ROUTE};
 use mihomo_protocol::valid_endpoint_host;
-use mihomo_reality::{RealityConfig, RealityStream};
+use mihomo_reality::{RealityConfig, RealityConfigError, RealityStream};
 use mihomo_transport::{connect_destination, valid_tls_server_name, ProxyStream, WebSocketConfig};
 use mihomo_vless::{VisionStream, VisionTransport, VlessConfig, VlessDatagram, VlessStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -360,13 +360,32 @@ pub(super) fn compile_vless(node: &ProxyNode) -> TcpAdapter {
             .get("short-id")
             .and_then(|value| value.as_str())
             .unwrap_or("");
-        let fingerprint = text("client-fingerprint")
-            .filter(|value| !value.is_empty())
-            .unwrap_or("chrome");
-        let Ok(reality) = RealityConfig::new(server_name, public_key, short_id, fingerprint) else {
-            return unsupported(
-                "Reality server name, authentication or fingerprint is invalid or unsupported",
-            );
+        let reality = match RealityConfig::new_with_fingerprint_fallback(
+            server_name,
+            public_key,
+            short_id,
+            text("client-fingerprint"),
+        ) {
+            Ok(reality) => reality,
+            Err(error) => {
+                let reason = match error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<RealityConfigError>())
+                {
+                    Some(RealityConfigError::ServerName) => {
+                        "VLESS servername is invalid for Reality"
+                    }
+                    Some(RealityConfigError::PublicKey) => {
+                        "VLESS reality-opts.public-key is invalid"
+                    }
+                    Some(RealityConfigError::ShortId) => "VLESS reality-opts.short-id is invalid",
+                    Some(RealityConfigError::Fingerprint) => {
+                        "VLESS Reality client-fingerprint could not be initialized"
+                    }
+                    None => "Reality configuration could not be initialized",
+                };
+                return unsupported(reason);
+            }
         };
         Some(reality)
     } else {
@@ -378,9 +397,8 @@ pub(super) fn compile_vless(node: &ProxyNode) -> TcpAdapter {
     if config.is_vision() && !node.tls {
         return unsupported("Vision requires TLS");
     }
-    if reality.is_none() && text("client-fingerprint").is_some_and(|value| !value.is_empty()) {
-        return unsupported("VLESS ordinary TLS browser fingerprints are not yet supported");
-    }
+    // Browser camouflage is optional for ordinary TLS. Unsupported fingerprint
+    // metadata leaves the native TLS client and certificate verification intact.
     let tls = if node.tls && reality.is_none() {
         if !valid_tls_server_name(server_name) {
             return unsupported("VLESS TLS server name is invalid");

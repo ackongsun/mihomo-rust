@@ -214,9 +214,9 @@ Shadowsocks 节点使用 `type: ss`、`cipher`、非空 `password` 与服务器�
 
 VMess 节点使用 `type: vmess`、`uuid`，支持 TCP 和 `tls: true`，TLS 可配 `servername`、`skip-cert-verify`。仅支持 AEAD 请求头和 `alterId: 0`，`cipher` 可选 `auto`（默认）、`aes-128-gcm`、`chacha20-poly1305`、`none`、`zero`，可配 `global-padding`；显式 `udp: true` 开放固定目标 UDP 隧道。每个目标占用一个共享 UDP 缓存槽，不复用到其他目标；`none`/`zero` 空 UDP 明确拒绝；AEAD 空包可送达目标，但固定 Go 回程不返回空包，相关送达/恢复行为单独验收。H2/gRPC、旧 alterId 与 authenticated-length 尚未接入，相关节点隔离。
 
-VLESS 支持普通 TCP、常规 TLS，以及 Reality。常规 TLS 无 flow 时支持 TLS 1.2/1.3；设置 `flow: xtls-rprx-vision` 时要求 `tls: true`、`network: tcp`（或省略 network）及 TLS 1.3，TCP 和显式开启的 XUDP 共用通过认证的记录传输。可配 `servername` 和 `skip-cert-verify`，默认校验证书；TLS 认证完成前不发送 VLESS 身份或应用数据。普通 PKI Vision 节点沿用下方示例的 `tls`、`flow`、`uuid`、`servername` 等字段，省略 `reality-opts` 和 `client-fingerprint`。
+VLESS 支持普通 TCP、常规 TLS，以及 Reality。常规 TLS 无 flow 时支持 TLS 1.2/1.3；设置 `flow: xtls-rprx-vision` 时要求 `tls: true`、`network: tcp`（或省略 network）及 TLS 1.3，TCP 和显式开启的 XUDP 共用通过认证的记录传输。可配 `servername` 和 `skip-cert-verify`，默认校验证书；TLS 认证完成前不发送 VLESS 身份或应用数据。普通 PKI Vision 节点沿用下方示例的 `tls`、`flow`、`uuid`、`servername` 等字段，省略 `reality-opts`。普通 TLS/WSS 的 `client-fingerprint` 是可选元数据：当前默认关闭浏览器伪装，使用原生 TLS，保留 SNI、证书校验和 WebSocket 行为；订阅带有该字段不会因此隔离节点。
 
-Reality 支持无 flow/`xtls-rprx-vision`，必须 `tls: true`，通过 `reality-opts.public-key`、`short-id` 和 `servername` 认证；`client-fingerprint` 支持 `chrome`/`chrome120`（固定 Chrome120）及 `firefox`/`firefox120`。不代表当前 Chrome Auto/PQ 指纹。显式 `udp: true` 开放 Command3 XUDP，可在一个通道内访问多个目标。XUDP 空帧在 codec 中保留，固定 Go mux 服务端会丢弃空包，空包回显不计为互通通过。Vision＋WS、普通 TLS 浏览器指纹、显式 ALPN、H2/gRPC、packetaddr、PQ 和其他指纹仍隔离；本批不提供 VMess/VLESS 入站。
+Reality 支持无 flow/`xtls-rprx-vision`，必须 `tls: true`，通过 `reality-opts.public-key`、`short-id` 和 `servername` 认证；`client-fingerprint` 使用 `chrome`/`chrome120`（固定 Chrome120）及 `firefox`/`firefox120`。缺省、空值或未实现的指纹（如 `safari`、`ios`）默认回退 Chrome120，不因此隔离节点或记录逐节点告警；这不代表实现了 Safari、iOS、当前 Chrome Auto 或 PQ 指纹。SNI、认证公钥、short-id、证书校验和字段类型仍严格检查。显式 `udp: true` 开放 Command3 XUDP，可在一个通道内访问多个目标。XUDP 空帧在 codec 中保留，固定 Go mux 服务端会丢弃空包，空包回显不计为互通通过。Vision＋WS、普通 TLS 的显式 ALPN、H2/gRPC 和 packetaddr 等无法安全降级的功能仍隔离；本批不提供 VMess/VLESS 入站。
 
 ```yaml
 proxies:

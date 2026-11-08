@@ -18,6 +18,32 @@ use zeroize::Zeroizing;
 
 use crate::profile::Fingerprint;
 
+/// Credential-free categories for invalid Reality configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RealityConfigError {
+    ServerName,
+    PublicKey,
+    ShortId,
+    Fingerprint,
+}
+
+impl fmt::Display for RealityConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ServerName => "Reality server name is invalid",
+            Self::PublicKey => "Reality public key is invalid",
+            Self::ShortId => "Reality short ID is invalid",
+            Self::Fingerprint => "Reality fingerprint is unsupported",
+        })
+    }
+}
+
+impl std::error::Error for RealityConfigError {}
+
+fn config_error(reason: RealityConfigError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
 #[derive(Clone)]
 pub struct RealityConfig {
     server_name: ServerName<'static>,
@@ -42,25 +68,23 @@ impl RealityConfig {
         fingerprint: &str,
     ) -> io::Result<Self> {
         let server_name = ServerName::try_from(name.to_owned())
-            .map_err(|_| invalid("Reality server name is invalid"))?;
+            .map_err(|_| config_error(RealityConfigError::ServerName))?;
         if !matches!(server_name, ServerName::DnsName(_)) {
-            return Err(invalid("Reality requires a DNS server name"));
+            return Err(config_error(RealityConfigError::ServerName));
         }
         let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(public_key_b64)
-            .map_err(|_| invalid("Reality public key is invalid"))?;
+            .map_err(|_| config_error(RealityConfigError::PublicKey))?;
         let public_key: [u8; 32] = decoded
             .try_into()
-            .map_err(|_| invalid("Reality public key must contain 32 bytes"))?;
+            .map_err(|_| config_error(RealityConfigError::PublicKey))?;
         // All known low-order X25519 inputs produce zero with any clamped scalar.
         let probe = StaticSecret::from([0x5a; 32]).diffie_hellman(&PublicKey::from(public_key));
         if !probe.was_contributory() {
-            return Err(invalid("Reality public key is low order"));
+            return Err(config_error(RealityConfigError::PublicKey));
         }
         if short_id_hex.len() > 16 || !short_id_hex.len().is_multiple_of(2) {
-            return Err(invalid(
-                "Reality short ID must contain at most eight hexadecimal bytes",
-            ));
+            return Err(config_error(RealityConfigError::ShortId));
         }
         let mut short_id = [0; 8];
         for (output, input) in short_id
@@ -71,14 +95,30 @@ impl RealityConfig {
             *output = digit(input[0])
                 .zip(digit(input[1]))
                 .map(|(a, b)| (a << 4) | b)
-                .ok_or_else(|| invalid("Reality short ID is not hexadecimal"))?;
+                .ok_or_else(|| config_error(RealityConfigError::ShortId))?;
         }
         Ok(Self {
             server_name,
             public_key,
             short_id,
-            fingerprint: Fingerprint::parse(fingerprint)?,
+            fingerprint: Fingerprint::parse(fingerprint).map_err(config_error)?,
         })
+    }
+
+    /// Use the default fixed Chrome profile when the requested browser profile
+    /// is unavailable. Server identity and authentication remain strictly checked.
+    pub fn new_with_fingerprint_fallback(
+        name: &str,
+        public_key_b64: &str,
+        short_id_hex: &str,
+        requested: Option<&str>,
+    ) -> io::Result<Self> {
+        Self::new(
+            name,
+            public_key_b64,
+            short_id_hex,
+            Fingerprint::fallback_name(requested),
+        )
     }
 }
 
@@ -339,9 +379,6 @@ pub(crate) fn connection(config: &RealityConfig) -> io::Result<(ClientConnection
     Ok((connection, state))
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
-}
 fn tls_error(message: &'static str) -> Error {
     Error::General(message.into())
 }

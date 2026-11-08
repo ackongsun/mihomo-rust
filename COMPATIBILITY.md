@@ -468,3 +468,10 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - 首轮保留在 `target/redir-host-check.log`：core原有用例仍把redir-host作为非法模式，另有新夹具将非FQDN问题与DNS wire绝对名称比较导致三个超时；已修正用例输入。`target/redir-host-dns-focused.log` 为修正本地上游记录owner后DNS包65项通过的定向记录；最终完整门禁如上，不将测试夹具问题称为生产缺陷。
 - `target/redir-host-cross-final.log`、`target/redir-host-linux-build-final.log`：ARM64 musl主程序及core/DNS测试程序构建通过。主程序9,652,416B，SHA256 `4c77c108afe7799673627e8af21326acdd63f76c3e58ec1ef7ac2ffbac6cf8c8`。传输后校验SHA256，miwifi私有目录内core/DNS各五项、共 **10项定向测试通过**（`target/redir-host-device-tests.log`）。设备运行配置的私有副本同时设redir-host和respect-rules:true后，新二进制 `-t` 返回configuration OK。未启动真实配置或连接实际代理节点，私有文件已清理，生产配置/服务/软链接均未修改。
 - 缓存TTL新鲜度与固定Go参考mapping缓存实际保留到LRU逐出的行为不同，详见ARCHITECTURE；未扩展Fake-IP模式下过滤域名的真实应答映射。本批未做新的Go互通、sanitizer、生产透明接管或负载长稳验收。
+
+### 可选 TLS 指纹降级（2026-11-08）
+
+- 普通 VLESS TLS/WSS 对类型正确的 `client-fingerprint` 关闭未实现的浏览器伪装并使用原生 TLS，不再因此隔离节点；证书链/SNI验证、握手前身份保护和WS限制不变。Reality配置入口对缺省、空值及未实现的Safari/iOS等指纹回退既有Chrome120，保留支持的Chrome/Firefox；没有新增Safari/iOS/Auto/PQ profile。严格底层构造入口保持拒绝不支持指纹，SNI、公钥、short-id和错误字段类型继续严格校验，配置错误通过固定类型和字段名诊断，不输出原值。
+- `target/fingerprint-fallback-check.log`：完整 `./build.sh check` 的fmt、严格Clippy及 **1258项Rust测试全部通过**。本地TLS用例验证正常收发、未受信证书及错误SNI仍失败；Reality降级用例检查真实ClientHello，并验证有效认证、错误HMAC/CertificateVerify仍严格拒绝。ARM64 musl构建及两个测试程序构建通过；miwifi私有目录中core三项、Reality十四项共 **17项通过**，记录 `target/fingerprint-fallback-device-tests.log`，测试程序已清理，没有手工测试真实代理节点。
+- 发布产物SHA256为 `56212f67b7edead8ed71469078f98a3e85edd392464e9575a3df57b5b05da47f`。初次部署在安装前因overlay预留空间不足退出；一个未使用旧Rust版本经本机备份及SHA校验后移出设备。后续曾出现健康检查回退失败，记录 `target/fingerprint-fallback-first-worker.log`；再次执行的旧版部署脚本返回success/done（`target/fingerprint-fallback-deploy-retry.log`），但随后观察到设备链接改为 `mihomo-rust`、运行中原哈希文件被删除，故不据此认定最终安装状态稳定或真实节点可达。设备最新旧版本告警与源代码验证结果分开记录。
+- 同批暂存的部署脚本改动新增ARM64 ELF校验、准备阶段诊断、临时回滚副本和损坏链接备份恢复。提交前通过bash/sh语法检查；这些新脚本未重新执行设备部署验收，不将上述旧脚本运行结果作为新脚本通过的证据。
