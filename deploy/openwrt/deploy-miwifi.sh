@@ -130,6 +130,12 @@ readonly sha="$(hash_file "$artifact")"
 artifact_bytes=$(wc -c <"$artifact" | tr -d '[:space:]')
 [[ "$artifact_bytes" =~ $NUMBER_PATTERN && "$artifact_bytes" -gt 0 ]] || fail '二进制大小无效'
 readonly artifact_kib=$(((artifact_bytes + 1023) / 1024))
+# Deploying a host build (Mach-O) or a script bricks the router, so require a
+# Linux AArch64 ELF: magic 0x7f454c46 and e_machine 0xB7 (little-endian).
+elf_head="$(od -An -tx1 -N20 "$artifact" 2>/dev/null | tr -d ' \n')"
+[[ "$elf_head" == 7f454c46* && "${elf_head:36:4}" == b700 ]] ||
+  fail '二进制不是 Linux aarch64 ELF（拒绝部署宿主机或其他架构产物）'
+readonly backup_dir="$REPOSITORY/dist/router-backups"
 prepared=0
 launched=0
 work_inode=''
@@ -172,46 +178,121 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+# The newest hash-verified local backup is the last known-good active binary.
+newest_verified_backup() {
+  local file candidate value
+  candidate=''
+  for file in "$backup_dir"/mihomo-router-????????????; do
+    [[ -e "$file" && -f "$file" && ! -L "$file" ]] || continue
+    [[ "${file##*-}" =~ ^[0-9a-f]{12}$ ]] || continue
+    value=$(hash_file "$file") || continue
+    [[ "${value:0:12}" == "${file##*-}" ]] || continue
+    [[ -z "$candidate" || "$file" -nt "$candidate" ]] && candidate=$file
+  done
+  [[ -n "$candidate" ]] || fail '本地没有可用的已校验路由器备份'
+  printf '%s' "$candidate"
+}
+
+remote_link_state() {
+  ssh "${ssh_options[@]}" -- "$router" sh -s <<'LINKSTATE'
+set -eu
+link=/usr/libexec/mihomo
+if [ -L "$link" ] && [ -f "$link" ] && [ -x "$link" ]; then
+  printf 'ok\n'
+else
+  printf 'broken\n'
+fi
+LINKSTATE
+}
+
+# A missing, dangling or nonexecutable link has no authoritative rollback base
+# on the device. Restore the newest hash-verified backup first so the deploy
+# keeps a real rollback target, mirroring manual recovery.
+repair_remote_link() {
+  local reply backup sha12
+  reply=$(remote_link_state) || fail '无法确认设备链接状态'
+  [[ "$reply" == ok || "$reply" == broken ]] || fail '设备链接状态响应无效'
+  [[ "$reply" == ok ]] && return 0
+  mkdir -p -- "$backup_dir"
+  [[ -d "$backup_dir" && ! -L "$backup_dir" ]] || fail '备份目录异常'
+  backup=$(newest_verified_backup)
+  sha12="${backup##*-}"
+  printf '设备链接损坏，先用已校验备份 mihomo-router-%s 恢复：\n' "$sha12"
+  scp -O -q "${ssh_options[@]}" -- "$backup" "$router:/tmp/mihomo-repair"
+  ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha12" <<'REPAIR'
+set -eu
+umask 077
+sha12=$1
+link=/usr/libexec/mihomo
+target="/usr/libexec/mihomo-rust-$sha12"
+[ "$(id -u)" = 0 ] && [ "$(uname -m)" = aarch64 ] || exit 1
+[ -f /tmp/mihomo-repair ] && [ ! -L /tmp/mihomo-repair ] || exit 1
+repair_digest=$(sha256sum /tmp/mihomo-repair | awk '{print $1}')
+case "$repair_digest" in "$sha12"*) ;; *) exit 1 ;; esac
+chmod 0755 /tmp/mihomo-repair
+if [ -e "$target" ] || [ -L "$target" ]; then
+  if [ "$(sha256sum "$target" 2>/dev/null | awk '{print $1}')" = "$repair_digest" ]; then
+    rm -f /tmp/mihomo-repair
+  else
+    mv -f "$target" "$target.stale.$$"
+    mv -f /tmp/mihomo-repair "$target"
+  fi
+else
+  mv -f /tmp/mihomo-repair "$target"
+fi
+chmod 0755 "$target"
+next="$link.repair.$$"
+[ ! -e "$next" ] && [ ! -L "$next" ] || exit 1
+ln -s "mihomo-rust-$sha12" "$next" && mv -f "$next" "$link"
+[ "$(readlink -f "$link")" = "$target" ] && [ -x "$target" ]
+REPAIR
+  printf '已恢复设备链接指向 mihomo-rust-%s，随后部署会重启服务\n' "$sha12"
+}
+
 prepare_remote() {
   ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$artifact_kib" <<'PREPARE'
 set -eu
 umask 077
 work=/tmp/mihomo-rust-deploy
 link=/usr/libexec/mihomo
-[ "$(id -u)" = 0 ] && [ "$(uname -m)" = aarch64 ] || exit 1
+fail() { printf 'prepare: %s\n' "$1" >&2; exit 1; }
+[ "$(id -u)" = 0 ] && [ "$(uname -m)" = aarch64 ] || fail '需要 root 与 aarch64 设备'
 for tool in setsid sha256sum readlink df awk ls wc tr dd mkdir chmod rm rmdir mv ln cp head pidof curl netstat uci ip grep; do
-  command -v "$tool" >/dev/null 2>&1
+  command -v "$tool" >/dev/null 2>&1 || fail "缺少设备工具：$tool"
 done
-[ -x /etc/init.d/nikki ] && [ -d /etc/nikki/run ] || exit 1
+[ -x /etc/init.d/nikki ] && [ -d /etc/nikki/run ] || fail '设备缺少 Nikki 服务或运行目录'
 # Missing, dangling and nonsymlink layouts have no authoritative rollback base.
-[ -L "$link" ] && [ -f "$link" ] && [ -x "$link" ] || exit 1
+[ -L "$link" ] && [ -f "$link" ] && [ -x "$link" ] || fail '链接缺失、悬空或不可执行'
 [ ! -e /tmp/mihomo-cpp-deploy/lock ] && [ ! -L /tmp/mihomo-cpp-deploy/lock ] || {
   printf '%s\n' '检测到 CPP 部署锁；未开始 Rust 部署' >&2
   exit 1
 }
 if [ ! -e "$work" ] && [ ! -L "$work" ]; then mkdir -m 700 "$work"; fi
-[ -d "$work" ] && [ ! -L "$work" ] || exit 1
+[ -d "$work" ] && [ ! -L "$work" ] || fail '部署工作目录异常'
 metadata=$(LC_ALL=C ls -nd "$work")
-[ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ]
+[ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ] || fail '部署工作目录权限异常'
 inode=$(ls -id "$work" | awk '{print $1}')
-case "$inode" in ''|*[!0-9]*|0) exit 1 ;; esac
-[ ! -e "$work/running" ] && [ ! -L "$work/running" ] || exit 1
+case "$inode" in ''|*[!0-9]*|0) fail '无法确定部署工作目录身份' ;; esac
+[ ! -e "$work/running" ] && [ ! -L "$work/running" ] || fail '部署任务仍在执行'
 for name in artifact worker.sh status job.log job.pid; do
   if [ -e "$work/$name" ] || [ -L "$work/$name" ]; then
-    [ -f "$work/$name" ] && [ ! -L "$work/$name" ] || exit 1
+    [ -f "$work/$name" ] && [ ! -L "$work/$name" ] || fail "部署工作目录残留异常文件：$name"
   fi
 done
 available=$(df -k /tmp | awk 'NR == 2 {print $4}')
-case "$available" in ''|*[!0-9]*) exit 1 ;; esac
-[ "$available" -ge "$(($2 + 2048))" ]
+case "$available" in ''|*[!0-9]*) fail '无法确认 /tmp 空间' ;; esac
+old_kib=0
+[ -f "$link" ] && old_kib=$(( ($(wc -c <"$link") + 1023) / 1024 ))
+case "$old_kib" in ''|*[!0-9]*) fail '无法确定旧二进制大小' ;; esac
+[ "$available" -ge "$(($2 + old_kib + 4096))" ] || fail '/tmp 空间不足以暂存新旧二进制'
 mkdir "$work/lock" 2>/dev/null || {
   printf '%s\n' '已有 Rust 部署任务，请先查询 --status' >&2
   exit 1
 }
 trap 'rmdir "$work/lock" 2>/dev/null || true' 0
 old_sha=$(sha256sum "$link" | awk '{print $1}')
-case "$old_sha" in ''|*[!0-9a-f]*) exit 1 ;; esac
-[ "${#old_sha}" -eq 64 ]
+case "$old_sha" in ''|*[!0-9a-f]*) fail '无法读取当前二进制校验和' ;; esac
+[ "${#old_sha}" -eq 64 ] || fail '当前二进制校验和格式异常'
 next="$work/status.local.$$"
 [ ! -e "$next" ] && [ ! -L "$next" ] || exit 1
 printf 'preparing upload %s\n' "$1" >"$next"
@@ -221,6 +302,7 @@ printf '%s %s\n' "$old_sha" "$inode"
 trap - 0
 PREPARE
 }
+repair_remote_link
 prepare_reply=$(prepare_remote) || fail '设备准备失败，未请求切换；可用 --status 查询'
 [[ "$prepare_reply" != *$'\n'* ]] || fail '设备准备响应无效'
 IFS=' ' read -r old_sha work_inode extra <<<"$prepare_reply"
@@ -228,7 +310,6 @@ IFS=' ' read -r old_sha work_inode extra <<<"$prepare_reply"
    -z "${extra:-}" && "$prepare_reply" == "$old_sha $work_inode" ]] || fail '设备准备身份无效'
 prepared=1
 
-readonly backup_dir="$REPOSITORY/dist/router-backups"
 readonly backup="$backup_dir/mihomo-router-${old_sha:0:12}"
 mkdir -p -- "$backup_dir"
 [[ -d "$backup_dir" && ! -L "$backup_dir" ]] || fail '备份目录异常'

@@ -90,7 +90,17 @@ rollback() {
   phase=rollback
   # A broken status store must not prevent recovery of the active service.
   record running "$phase" || printf 'deployment status update failed during rollback; attempting recovery\n' >&2
-  [ -x "$old_binary" ] && [ "$(digest "$old_binary")" = "$old_sha" ] || return 1
+  if [ -x "$old_binary" ] && [ "$(digest "$old_binary")" = "$old_sha" ]; then
+    :
+  elif [ -f "$work/rollback.bin" ] && [ "$(digest "$work/rollback.bin")" = "$old_sha" ]; then
+    # Concurrent cleanup may have removed the installed old binary; the staged
+    # tmpfs copy restores it so the exact previous state comes back.
+    cp "$work/rollback.bin" "$old_binary"
+    chmod 0755 "$old_binary"
+    [ "$(digest "$old_binary")" = "$old_sha" ] || return 1
+  else
+    return 1
+  fi
   [ "$next_owned" -eq 0 ] || rm -f "$next" || return 1
   ln -s "$old_target" "$next" && mv -f "$next" "$link" || return 1
   "$service" restart >/dev/null 2>&1 || return 1
@@ -111,7 +121,7 @@ finish() {
     [ -z "$old_binary" ] || remove_failed_binary
     result=1
   fi
-  rm -f "$work/artifact" "$work/version" "$work/status.next"
+  rm -f "$work/artifact" "$work/version" "$work/status.next" "$work/rollback.bin"
   [ "$temp_owned" -eq 0 ] || rm -f "$temporary"
   [ "$next_owned" -eq 0 ] || rm -f "$next"
   rmdir "$work/running" "$work/lock" 2>/dev/null || true
@@ -126,6 +136,7 @@ for dependency in sha256sum awk head readlink cp chmod ln mv pidof curl netstat 
 done
 [ -x "$service" ] && [ -L "$link" ] && [ -f "$link" ] && [ -x "$link" ] || exit 1
 [ -f "$work/artifact" ] && [ ! -L "$work/artifact" ] || exit 1
+[ ! -e "$work/rollback.bin" ] && [ ! -L "$work/rollback.bin" ] || exit 1
 [ "$(digest "$work/artifact")" = "$sha" ]
 chmod 0755 "$work/artifact"
 # Bound version output without piping service or child output into head.
@@ -176,6 +187,16 @@ else
   new_owned=1
 fi
 [ "$(readlink "$link")" = "$old_target" ] && [ "$(digest "$old_binary")" = "$old_sha" ] || exit 1
+# Stage a rollback base in tmpfs before the link switch: rollback must survive
+# concurrent cleanup of /usr/libexec, which was observed on the device.
+old_size="$(wc -c <"$old_binary")"
+case "$old_size" in ''|*[!0-9]*) exit 1 ;; esac
+tmp_available="$(df -k /tmp | awk 'NR == 2 {print $4}')"
+case "$tmp_available" in ''|*[!0-9]*) exit 1 ;; esac
+[ "$tmp_available" -ge "$(((old_size + 1023) / 1024 + 1024))" ] || exit 1
+cp "$old_binary" "$work/rollback.bin"
+chmod 0755 "$work/rollback.bin"
+[ "$(digest "$work/rollback.bin")" = "$old_sha" ] || exit 1
 [ ! -e "$next" ] && [ ! -L "$next" ] || exit 1
 ln -s "mihomo-rust-$release_id" "$next"
 next_owned=1
