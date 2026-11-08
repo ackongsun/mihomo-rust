@@ -58,9 +58,43 @@ mod tests {
     }
 
     #[test]
-    fn parse_surfaces_unsupported_redir_host() {
-        let err = parse_config_str("dns:\n  enhanced-mode: redir-host\n").unwrap_err();
-        assert!(matches!(err, ConfigError::Unsupported(_)));
+    fn parse_enhanced_modes_with_enabled_and_disabled_dns() {
+        for enable in [false, true] {
+            for mode in [
+                "normal",
+                "fake-ip",
+                "redir-host",
+                "REDIR-HOST",
+                "Redir-Host",
+            ] {
+                let cfg = parse_config_str(&format!(
+                    "dns: {{enable: {enable}, nameserver: [127.0.0.1], enhanced-mode: {mode}}}"
+                ))
+                .unwrap();
+                assert_eq!(cfg.dns.enable, enable);
+                assert_eq!(cfg.dns.enhanced_mode.as_deref(), Some(mode));
+                assert_eq!(
+                    cfg.dns.resolved_enhanced_mode().unwrap(),
+                    Some(crate::model::EnhancedMode::parse(mode).unwrap())
+                );
+            }
+            for mode in [
+                "''",
+                "bogus",
+                "redir_host",
+                "' redir-host'",
+                "'redir-host '",
+            ] {
+                let err = parse_config_str(&format!(
+                    "dns: {{enable: {enable}, nameserver: [127.0.0.1], enhanced-mode: {mode}}}"
+                ))
+                .unwrap_err();
+                assert!(matches!(
+                    err,
+                    ConfigError::Validation { path, .. } if path == "dns.enhanced-mode"
+                ));
+            }
+        }
     }
 
     #[test]

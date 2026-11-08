@@ -144,7 +144,7 @@ impl Rule {
     /// the caller. Matching itself never performs network I/O or allocates.
     /// Database-backed GeoIP rules are false; LAN is evaluated locally.
     pub fn matches(&self, flow: &FlowMetadata, resolved_ip: Option<IpAddr>) -> bool {
-        let host = flow.destination.as_domain();
+        let host = flow.routing_host();
         match self {
             Self::Match { .. } => true,
             Self::Domain { host: expected, .. } => {

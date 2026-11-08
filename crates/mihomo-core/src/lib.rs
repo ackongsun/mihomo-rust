@@ -35,6 +35,8 @@ mod dns_respect_tests;
 mod dns_routing;
 mod geoip;
 mod process;
+#[cfg(test)]
+mod redir_host_tests;
 mod selected;
 mod ss;
 mod udp;
@@ -366,7 +368,9 @@ impl RuntimeSnapshot {
         resolved_ip: Option<IpAddr>,
     ) -> io::Result<Option<&str>> {
         let restored = self.restore_fake_destination(flow)?;
-        let resolved_ip = if matches!(restored, std::borrow::Cow::Owned(_)) {
+        let resolved_ip = if restored.dns_host.is_some() {
+            restored.destination.as_ip()
+        } else if matches!(restored, std::borrow::Cow::Owned(_)) {
             None
         } else {
             resolved_ip
@@ -432,7 +436,15 @@ impl RuntimeSnapshot {
 
     async fn tcp_decision(&self, flow: &FlowMetadata) -> io::Result<(RouteId, Option<IpAddr>)> {
         let restored = self.restore_fake_destination(flow)?;
-        let flow = restored.as_ref();
+        self.tcp_decision_prepared(restored.as_ref()).await
+    }
+
+    // Client flows are restored before this call. Internal DNS connections
+    // intentionally retain their literal upstream endpoint for rule matching.
+    async fn tcp_decision_prepared(
+        &self,
+        flow: &FlowMetadata,
+    ) -> io::Result<(RouteId, Option<IpAddr>)> {
         if flow.network != Network::Tcp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -493,7 +505,7 @@ impl RuntimeSnapshot {
                 "destination port is zero",
             ));
         }
-        let (route, resolved_ip) = self.tcp_decision(flow).await?;
+        let (route, resolved_ip) = self.tcp_decision_prepared(flow).await?;
         self.connect_tcp_leaf(flow, route, resolved_ip).await
     }
 
@@ -512,6 +524,23 @@ impl RuntimeSnapshot {
         let Some(adapter) = self.adapters.get(usize::from(route - FIRST_ADAPTER_ROUTE)) else {
             return Err(rejected(false));
         };
+        // Go retains both host and IP for rule matching. TCP proxy codecs use
+        // the recovered host, while DIRECT and all UDP plans retain the real IP.
+        let proxy_flow = flow
+            .dns_host
+            .as_ref()
+            .filter(|_| {
+                !matches!(
+                    adapter,
+                    TcpAdapter::Direct | TcpAdapter::Reject | TcpAdapter::Unsupported(_)
+                )
+            })
+            .map(|host| {
+                let mut mapped = flow.clone();
+                mapped.destination = Destination::Domain(host.clone());
+                mapped
+            });
+        let flow = proxy_flow.as_ref().unwrap_or(flow);
         match adapter {
             TcpAdapter::Direct => self.connect_direct(flow, resolved_ip).await,
             TcpAdapter::Reject => Err(rejected(false)),
@@ -915,9 +944,11 @@ mod tests {
     #[test]
     fn invalid_config_propagates() {
         let mut cfg = config([], []);
-        cfg.dns.enhanced_mode = Some("redir-host".into());
-        let err = RuntimeSnapshot::from_config(&cfg).expect_err("redir-host is unsupported");
-        assert!(matches!(err, CoreError::Config(_)));
+        cfg.dns.enhanced_mode = Some("unknown-mode".into());
+        let err = RuntimeSnapshot::from_config(&cfg).expect_err("unknown DNS mode must fail");
+        assert!(
+            matches!(err, CoreError::Config(ConfigError::Validation { path, .. }) if path == "dns.enhanced-mode")
+        );
     }
 
     #[test]

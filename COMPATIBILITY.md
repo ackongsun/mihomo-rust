@@ -23,7 +23,7 @@
 | 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 最新1189项Rust、300项Python、十二包ASan/TSan各795项；主机/musl Release与Linux严格clippy通过，设备分项另列 |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 12 项测试；容量检查、紧凑、复用，source_port/with_source_addr |
 | config | Go 顶层 port/socks-port/mixed-port/tproxy-port/redir-port、tun、controller、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 本批61项配置测试；TUN仅Linux基本子集，三mode大小写规范化、secret/CORS与profile；4MiB文档上限及集合容量，旧general嵌套拒绝；非空provider/UI等明确拒绝，其他未建模顶层仍有容忍范围 |
-| config | DNS/profile 子集 | 🟡 主机全量回归通过 | normal/fake-ip、普通 IP 上游/角色、IPv6 真实解析选项、filter、store-fake-ip；Vec<String> 严格拒绝数值/bool，未支持选项明确拒绝 |
+| config | DNS/profile 子集 | 🟡 主机全量回归通过 | normal/fake-ip/redir-host、普通 IP 上游/角色、IPv6 真实解析选项、filter、store-fake-ip；Vec<String> 严格拒绝数值/bool，未支持选项明确拒绝 |
 | app | 启动全部必需 listener、编译完整快照、-t/-v、信号关闭 | 🟡 主机全量回归通过 | 本批主机122项app库＋1项main＋6项进程＋3项controller集成，Linux app库136项另验；必需资源失败回滚已绑端口，TUN/显式入口共享配额；-t不绑定/读缓存，-v不读配置 |
 | 日志 | tracing + file-rotate 大小滚动 | 🟡 主机验证通过，设备待验收 | 开源库直接负责大小切分/数字备份；默认 1 MiB / 2 备份，支持路径和保留数量配置；1024 条异步队列，满时丢弃。正常 I/O 按字节切分；日志级别和第三方过滤保持不变，异常存储故障不保证日志完整或自动退出 |
 | inbound | mixed、HTTP CONNECT、SOCKS4/4a/5 TCP | 🟡 主机全量回归通过 | 77 项值握手测试，另有运行时端到端测试；纯 HTTP/SOCKS 端口拒绝异类协议；成功应答时机/BND/HTTP 版本已对齐下述固定 Go 契约 |
@@ -459,3 +459,12 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - 主机严格 Clippy 通过；工作区回归 **1239项通过、4项失败**，失败全部为此前工作区未完成的 redir-host 契约测试。新增配置4项、transport3项及core5项全部通过；记录 `target/respect-rules-clippy.log`、`target/respect-rules-workspace-tests.log`。不声称当前工作区全量门禁通过。
 - ARM64 musl主程序及core测试程序构建通过，传输后SHA256校验通过；miwifi私有目录内core五项本地DNS/SOCKS测试全部通过（`target/respect-rules-device-tests.log`）。将设备运行配置复制到私有目录并只把respect-rules改为true后，新二进制 `-t` 返回configuration OK；未启动该真实配置或连接其代理节点。私有产物及配置副本已清理，生产配置/服务/软链接未变更。
 - 仍只支持原有IP字面量普通UDP/TCP DNS端点；加密DNS、域名bootstrap端点、`#proxy`与nameserver-policy没有随本批开放。设备测试只证明本地合成端点路径，不代表真实加密节点、LAN生产DNS接管、Go互通或负载长稳验收；既有Rust UDP能力不足时失败关闭的策略与Go可继续后续规则的行为存在差异。
+
+
+### DNS redir-host 与全量门禁恢复（2026-11-08）
+
+- 补齐 `EnhancedMode::RedirHost` 及运行时真实地址映射，原四项配置契约测试全部通过。复用既有 `lru` crate，最多4096项、域名253B，按地址记录TTL过期且至少保留一秒；外部DNS应答写入，内部resolver查询不写入。客户端同时保留恢复域名与真实IP供规则匹配，DIRECT/UDP使用原IP，TCP代理使用域名；内部DNS拨号与显式IP测速不读取客户端映射。未命中保留原IP，不创建Fake-IP或持久化文件。
+- `target/redir-host-check-final.log`：最终 `./build.sh check` 的fmt、workspace/all-targets严格Clippy及 **1253项Rust测试全部通过**。新增DNS映射五组及core五组覆盖TTL/LRU/CNAME/A/AAAA、普通/Fake-IP隔离、原IP规则、真实本地SOCKS域名握手、内部DNS和显式IP测速边界。旧的core无效配置用例改用真正无效的DNS模式并校验具体错误路径；没有跳过用例、放宽断言或延长截止时间。
+- 首轮保留在 `target/redir-host-check.log`：core原有用例仍把redir-host作为非法模式，另有新夹具将非FQDN问题与DNS wire绝对名称比较导致三个超时；已修正用例输入。`target/redir-host-dns-focused.log` 为修正本地上游记录owner后DNS包65项通过的定向记录；最终完整门禁如上，不将测试夹具问题称为生产缺陷。
+- `target/redir-host-cross-final.log`、`target/redir-host-linux-build-final.log`：ARM64 musl主程序及core/DNS测试程序构建通过。主程序9,652,416B，SHA256 `4c77c108afe7799673627e8af21326acdd63f76c3e58ec1ef7ac2ffbac6cf8c8`。传输后校验SHA256，miwifi私有目录内core/DNS各五项、共 **10项定向测试通过**（`target/redir-host-device-tests.log`）。设备运行配置的私有副本同时设redir-host和respect-rules:true后，新二进制 `-t` 返回configuration OK。未启动真实配置或连接实际代理节点，私有文件已清理，生产配置/服务/软链接均未修改。
+- 缓存TTL新鲜度与固定Go参考mapping缓存实际保留到LRU逐出的行为不同，详见ARCHITECTURE；未扩展Fake-IP模式下过滤域名的真实应答映射。本批未做新的Go互通、sanitizer、生产透明接管或负载长稳验收。

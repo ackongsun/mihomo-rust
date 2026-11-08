@@ -81,16 +81,13 @@ impl RuntimeSnapshot {
 
 pub(super) fn flow_key(flow: &FlowMetadata) -> RouteFlowKey {
     let mut destination = 0xcbf29ce484222325;
-    match &flow.destination {
-        Destination::Domain(host) => {
-            for byte in host.bytes() {
-                add_byte(&mut destination, byte.to_ascii_lowercase());
-            }
+    if let Some(host) = flow.routing_host() {
+        for byte in host.bytes() {
+            add_byte(&mut destination, byte.to_ascii_lowercase());
         }
-        Destination::Ip(ip) => {
-            for byte in ip.to_canonical().to_string().bytes() {
-                add_byte(&mut destination, byte);
-            }
+    } else if let Destination::Ip(ip) = &flow.destination {
+        for byte in ip.to_canonical().to_string().bytes() {
+            add_byte(&mut destination, byte);
         }
     }
     let mut session = destination;

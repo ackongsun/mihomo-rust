@@ -1,5 +1,5 @@
 use std::io::{self, Read};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 
 use crate::fallback::FallbackFilter;
 use crate::filter::DomainFilter;
+use crate::redir_host::RedirHostCache;
 use crate::FakeIpPool;
 
 pub struct DnsRuntime {
@@ -29,6 +30,7 @@ pub struct DnsRuntime {
     hosts: Arc<Hosts>,
     filter: DomainFilter,
     pool: Option<Arc<FakeIpPool>>,
+    mapping: Option<RedirHostCache>,
     persistence: Option<PathBuf>,
     closed: AtomicBool,
 }
@@ -178,12 +180,11 @@ impl DnsRuntime {
                 .map_err(|error| io::Error::new(error.kind(), "cannot parse DNS system hosts"))?;
         }
         let hosts = Arc::new(hosts);
-        let fake = matches!(
-            config
-                .resolved_enhanced_mode()
-                .map_err(|_| invalid_options())?,
-            Some(EnhancedMode::FakeIp)
-        );
+        let mode = config
+            .resolved_enhanced_mode()
+            .map_err(|_| invalid_options())?;
+        let fake = matches!(mode, Some(EnhancedMode::FakeIp));
+        let mapping = matches!(mode, Some(EnhancedMode::RedirHost)).then(RedirHostCache::new);
         let fake_range = if fake {
             Some(config.fake_ip_network().map_err(|_| invalid_options())?)
         } else {
@@ -243,6 +244,7 @@ impl DnsRuntime {
                 ),
             )?,
             pool,
+            mapping,
             persistence,
             closed: AtomicBool::new(false),
         }))
@@ -250,6 +252,11 @@ impl DnsRuntime {
 
     pub fn pool(&self) -> Option<&Arc<FakeIpPool>> {
         self.pool.as_ref()
+    }
+    /// Recover a client-facing DNS name without changing its real IP address.
+    /// Entries are bounded and expire without extending TTL on lookup.
+    pub fn mapped_host(&self, ip: IpAddr) -> Option<String> {
+        self.mapping.as_ref().and_then(|mapping| mapping.get(ip))
     }
     pub fn route_resolver(&self) -> &AddressResolver {
         &self.route_resolver
@@ -295,6 +302,7 @@ impl DnsRuntime {
                         RData::A(Ipv4Addr::LOCALHOST.into()),
                     ));
                 }
+                self.remember_answer(&request, &response, true);
                 return Ok(response);
             }
             if self.config.use_system_hosts {
@@ -317,6 +325,7 @@ impl DnsRuntime {
                             response.add_answer(record);
                         }
                     }
+                    self.remember_answer(&request, &response, true);
                     return Ok(response);
                 }
             }
@@ -352,7 +361,14 @@ impl DnsRuntime {
         response.metadata.authoritative = true;
         response.queries = request.queries.clone();
         add_edns_if_missing(&request, &mut response);
+        self.remember_answer(&request, &response, false);
         Ok(response)
+    }
+
+    fn remember_answer(&self, request: &Message, response: &Message, hosts: bool) {
+        if let Some(mapping) = &self.mapping {
+            mapping.observe(request, response, hosts);
+        }
     }
 
     /// Exactly one writer is owned by this future. DNS changes only mark the

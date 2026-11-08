@@ -69,6 +69,9 @@ pub struct FlowMetadata {
     pub source_port: Option<u16>,
     /// Executable basename supplied by a trusted local process lookup.
     pub process_name: Option<String>,
+    /// Host recovered from the local redir-host DNS mapping. The destination
+    /// retains the original real IP for IP rules, DIRECT and UDP delivery.
+    pub dns_host: Option<String>,
 }
 
 impl FlowMetadata {
@@ -80,12 +83,17 @@ impl FlowMetadata {
             source_ip: None,
             source_port: None,
             process_name: None,
+            dns_host: None,
         }
     }
 
     pub fn with_source_ip(mut self, source_ip: IpAddr) -> Self {
         self.source_ip = Some(source_ip);
         self
+    }
+
+    pub fn routing_host(&self) -> Option<&str> {
+        self.destination.as_domain().or(self.dns_host.as_deref())
     }
 
     pub fn with_source_addr(mut self, source: SocketAddr) -> Self {

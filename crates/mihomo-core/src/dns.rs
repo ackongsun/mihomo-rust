@@ -104,9 +104,33 @@ impl RuntimeSnapshot {
         &self,
         flow: &'a FlowMetadata,
     ) -> io::Result<Cow<'a, FlowMetadata>> {
+        if flow.dns_host.is_some() {
+            return Ok(Cow::Borrowed(flow));
+        }
         let Some(ip) = destination_ip(&flow.destination) else {
             return Ok(Cow::Borrowed(flow));
         };
+        let redir_host = self.dns_config.as_ref().is_some_and(|(config, _)| {
+            matches!(
+                config.resolved_enhanced_mode(),
+                Ok(Some(EnhancedMode::RedirHost))
+            )
+        });
+        if redir_host {
+            let runtime = self.dns_runtime()?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "DNS runtime is not initialized",
+                )
+            })?;
+            if let Some(host) = runtime.mapped_host(ip) {
+                let mut restored = flow.clone();
+                restored.destination = Destination::Ip(ip.to_canonical());
+                restored.dns_host = Some(host);
+                return Ok(Cow::Owned(restored));
+            }
+            return Ok(Cow::Borrowed(flow));
+        }
         let fake = self.dns_config.as_ref().is_some_and(|(config, _)| {
             matches!(
                 config.resolved_enhanced_mode(),
@@ -135,6 +159,24 @@ impl RuntimeSnapshot {
         restored.destination = Destination::Domain(host.to_string());
         Ok(Cow::Owned(restored))
     }
+    /// Explicit probes retain their URL target. Only synthetic Fake-IP targets
+    /// need restoration; redir-host hints belong to ordinary client routing.
+    pub(super) fn restore_probe_destination<'a>(
+        &self,
+        flow: &'a FlowMetadata,
+    ) -> io::Result<Cow<'a, FlowMetadata>> {
+        if self.dns_config.as_ref().is_some_and(|(config, _)| {
+            matches!(
+                config.resolved_enhanced_mode(),
+                Ok(Some(EnhancedMode::FakeIp))
+            )
+        }) {
+            self.restore_fake_destination(flow)
+        } else {
+            Ok(Cow::Borrowed(flow))
+        }
+    }
+
     /// The client-facing response alias is recorded only after an authorized
     /// upstream send. This never authorizes an upstream peer by itself.
     pub fn fake_reply_target(&self, flow: &FlowMetadata) -> io::Result<Option<SocketAddr>> {

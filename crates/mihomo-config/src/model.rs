@@ -217,13 +217,12 @@ impl Default for General {
     }
 }
 
-/// DNS enhanced-mode values the port understands. `redir-host` is recognized but
-/// not implemented, matching mihomo-cpp; it is reported as `Unsupported` rather
-/// than silently accepted.
+/// Supported DNS response and destination recovery modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnhancedMode {
     FakeIp,
     Normal,
+    RedirHost,
 }
 
 impl EnhancedMode {
@@ -232,12 +231,10 @@ impl EnhancedMode {
         match raw.to_ascii_lowercase().as_str() {
             "fake-ip" => Ok(EnhancedMode::FakeIp),
             "normal" => Ok(EnhancedMode::Normal),
-            "redir-host" => Err(ConfigError::Unsupported(
-                "dns.enhanced-mode redir-host is not yet supported".into(),
-            )),
+            "redir-host" => Ok(EnhancedMode::RedirHost),
             _ => Err(ConfigError::validation(
                 "dns.enhanced-mode",
-                "expected normal or fake-ip",
+                "expected normal, fake-ip or redir-host",
             )),
         }
     }
@@ -613,27 +610,42 @@ mod tests {
 
     #[test]
     fn enhanced_mode_mapping() {
-        assert_eq!(
-            EnhancedMode::parse("fake-ip").unwrap(),
-            EnhancedMode::FakeIp
-        );
-        assert_eq!(EnhancedMode::parse("normal").unwrap(), EnhancedMode::Normal);
-
-        let err = EnhancedMode::parse("redir-host").unwrap_err();
-        assert!(matches!(err, ConfigError::Unsupported(msg)
-            if msg == "dns.enhanced-mode redir-host is not yet supported"));
-
-        assert!(matches!(
-            EnhancedMode::parse("bogus").unwrap_err(),
-            ConfigError::Validation { .. }
-        ));
+        for mode in ["fake-ip", "FAKE-IP", "Fake-Ip"] {
+            assert_eq!(EnhancedMode::parse(mode).unwrap(), EnhancedMode::FakeIp);
+        }
+        for mode in ["normal", "NORMAL", "Normal"] {
+            assert_eq!(EnhancedMode::parse(mode).unwrap(), EnhancedMode::Normal);
+        }
+        let redir_host = EnhancedMode::parse("redir-host").unwrap();
+        assert_ne!(redir_host, EnhancedMode::Normal);
+        assert_ne!(redir_host, EnhancedMode::FakeIp);
+        for mode in ["REDIR-HOST", "Redir-Host"] {
+            assert_eq!(EnhancedMode::parse(mode).unwrap(), redir_host);
+        }
+        for mode in ["", "bogus", "redir_host", " redir-host", "redir-host "] {
+            assert!(matches!(
+                EnhancedMode::parse(mode).unwrap_err(),
+                ConfigError::Validation { path, .. } if path == "dns.enhanced-mode"
+            ));
+        }
     }
 
     #[test]
-    fn dns_resolved_mode_propagates_unsupported() {
-        let dns = config_from("dns:\n  enable: true\n  enhanced-mode: redir-host\n").dns;
-        let err = dns.resolved_enhanced_mode().unwrap_err();
-        assert!(matches!(err, ConfigError::Unsupported(_)));
+    fn dns_resolved_mode_preserves_redir_host_and_absent_mode() {
+        assert_eq!(
+            config_from("{}").dns.resolved_enhanced_mode().unwrap(),
+            None
+        );
+        for enable in [false, true] {
+            let dns = config_from(&format!(
+                "dns: {{enable: {enable}, enhanced-mode: redir-host}}"
+            ))
+            .dns;
+            assert_eq!(
+                dns.resolved_enhanced_mode().unwrap(),
+                Some(EnhancedMode::parse("redir-host").unwrap())
+            );
+        }
     }
 
     #[test]
@@ -643,11 +655,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_redir_host() {
-        let cfg = config_from("dns:\n  enhanced-mode: redir-host\n");
+    fn validate_accepts_redir_host_and_keeps_enabled_nameservers_required() {
+        let disabled = config_from("dns: {enhanced-mode: redir-host}");
+        assert!(disabled.validate().is_ok());
+        let enabled =
+            config_from("dns: {enable: true, nameserver: [127.0.0.1], enhanced-mode: redir-host}");
+        assert!(enabled.validate().is_ok());
+        let missing_nameserver = config_from("dns: {enable: true, enhanced-mode: redir-host}");
         assert!(matches!(
-            cfg.validate().unwrap_err(),
-            ConfigError::Unsupported(_)
+            missing_nameserver.validate().unwrap_err(),
+            ConfigError::Validation { path, .. } if path == "dns.nameserver"
         ));
     }
 

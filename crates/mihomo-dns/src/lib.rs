@@ -4,6 +4,7 @@
 mod fakeip;
 mod fallback;
 mod filter;
+mod redir_host;
 mod runtime;
 mod server;
 pub mod wire;

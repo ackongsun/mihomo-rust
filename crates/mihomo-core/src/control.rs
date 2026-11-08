@@ -216,7 +216,7 @@ impl RuntimeSnapshot {
                 "destination port is zero",
             ));
         }
-        let restored = self.restore_fake_destination(flow)?;
+        let restored = self.restore_probe_destination(flow)?;
         let route = self
             .routes
             .lookup(name)

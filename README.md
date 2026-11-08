@@ -172,7 +172,9 @@ GEOIP 规则使用 `GEOIP,CN,DIRECT`，可追加 `,no-resolve` 禁止该规则�
 
 非 LAN GEOIP 规则需在 `-d` 运行目录放置最多 64 MiB 的本地 `Country.mmdb`、`geoip.db` 或 `geoip.metadb`：文件名大小写不敏感，多个文件按实际名称词典序选择。正常启动在绑定监听前加载一次，缺失或无效元数据使启动失败；`-t` 仍只校验配置，不读取数据库。加载不代表逐条记录校验，遇到坏记录时匹配报错、连接/数据报失败，不转成未命中或直连；不自动下载。`geodata-mode: true`、GeoIP.dat、GeoSite 和 MRS/规则提供器仍未接入。
 
-DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal` 和 `fake-ip`。上游限普通 UDP/TCP 的 IP 字面量，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`；不提供公共 DNS 回退。`proxy-server-nameserver` 用于代理服务器域名，`direct-nameserver` 用于 DIRECT；省略时共享主上游。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通 DNS 缓存当前固定为 0，不等同于 Go 的缓存/stale 行为。DoH/DoT/DoQ、DNS bootstrap 域名、非空 nameserver-policy 和 redir-host 等仍明确拒绝。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
+DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal`、`fake-ip` 和 `redir-host`。上游限普通 UDP/TCP 的 IP 字面量，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`；不提供公共 DNS 回退。`proxy-server-nameserver` 用于代理服务器域名，`direct-nameserver` 用于 DIRECT；省略时共享主上游。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通 DNS 应答缓存当前固定为 0，不等同于 Go 的缓存/stale 行为。DoH/DoT/DoQ、DNS bootstrap 域名、非空 nameserver-policy 等仍明确拒绝。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
+
+`dns.enhanced-mode: redir-host` 返回真实 DNS 地址，并从面向客户端的 IN A/AAAA/CNAME 应答中记录 A/AAAA 地址到原查询域名的映射；CNAME 仍使用原始别名。映射复用有界 LRU，最多 4096 项，域名最多 253 字节；每条地址按记录 TTL 过期，最短 1 秒，查询映射不延长有效期。命中后同时保留域名与真实 IP：域名规则可匹配，IP 规则、DIRECT 和 UDP 使用原地址，TCP 代理握手携带恢复出的域名；未命中时继续按原 IP 处理。内部解析器不写入该映射，规则驱动的 DNS 上游连接及显式 IP 测速也不读取映射。此模式不分配 Fake-IP，也不持久化映射。
 
 `dns.respect-rules: true` 让主上游和 fallback 的连接按当前模式及代理规则选路，匹配对象是 DNS 上游的 IP、端口和 TCP/UDP 类型，而非本次查询的域名。必须显式设置非空 `proxy-server-nameserver`；它直连解析代理节点域名，避免引导循环。显式 `direct-nameserver` 同样直连，即使地址与主上游相同也保持独立；省略时沿用规则驱动的主上游。内部 DNS 连接不带客户端来源或进程身份，未知/拒绝/不支持的 UDP 代理路径不会转为直连。UDP 截断后重新按 TCP 规则选路；规则驱动的网络尝试最多 8 项，与引导和其他 DNS 角色共享原有 16 项总额度。
 

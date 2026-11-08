@@ -214,7 +214,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 服务编码继续复用 Hickory。截断 RR 时 BinEncoder rollback 仅恢复 offset，应用在输出前调用公开 `trim()` 裁去 Vec 中的旧尾部；跨 TXT 长度及 EDNS/512/1232/4096/65535 完整 wire 消费用例先复现失败、修复后通过，不为这一边界自建 codec 或 vendor。
 - 服务同时绑定 UDP/TCP，同端口第二次绑定失败会释放第一次绑定；app 启动失败也释放已有监听。单问题 IN/QUERY 子集，消息计数先检查再由 Hickory 解码，非 IN/签名/其他 opcode 拒绝；最多 32 个请求和 16 个 TCP 客户端，任务集有硬上限且及时回收完成项。查询/写响应 5 秒、TCP 每帧读取 15 秒，完整消息使用固定上限缓冲；TCP 分片/多帧、半关闭和 UDP 应答截断由相应有界路径承接。系统 hosts 在监听前最多读取 1MiB，失败向启动方传播；自定义顶层 hosts 仍未开放。
 - DNS 合成与 core 共享同一 `Arc<FakeIpPool>`。仅 IPv4 A，默认 `198.18.0.1/16` 掩码后保留 base..base+3 和最后地址，从 base+4 顺序分配/循环；容量为 `min(1000,可用地址数)`，单域名至多 253B，正查/反查刷新同一 LRU。一个短时 Mutex 原子维护 domain→IP LRU、IP→共享字符串及 cursor，逐出同步删除反向条目，不立即复用其 IP。DNS TTL 不控制映射寿命。整个配置 CIDR 内未知地址均失败，包括 Go 另作处理的 gateway/broadcast；这是明确的拒绝策略差异。
-- `fake-ip-filter` 支持精确域名、整标签 `*`、前导 `.` 与 `+.`，blacklist/whitelist 在启动时编译；最多 1024 条、每条 253B。hosts/排除域名优先，需合成的 AAAA/HTTPS/SVCB 返回空 NOERROR，其余类型走上游，PTR 不因已有映射自动生成。`dns.ipv6` 控制真实地址解析的 AAAA 回退，不代表 IPv6 Fake-IP 或透明接管；DNSSEC 验证未实现，DO 标志可透传。普通 fallback 见下节；DoH/DoT/DoQ、域名 bootstrap、redir-host、nameserver-policy 和 provider 过滤等非空未支持配置仍拒绝。
+- `fake-ip-filter` 支持精确域名、整标签 `*`、前导 `.` 与 `+.`，blacklist/whitelist 在启动时编译；最多 1024 条、每条 253B。hosts/排除域名优先，需合成的 AAAA/HTTPS/SVCB 返回空 NOERROR，其余类型走上游，PTR 不因已有映射自动生成。`dns.ipv6` 控制真实地址解析的 AAAA 回退，不代表 IPv6 Fake-IP 或透明接管；DNSSEC 验证未实现，DO 标志可透传。普通 fallback 见下节；DoH/DoT/DoQ、域名 bootstrap、nameserver-policy 和 provider 过滤等非空未支持配置仍拒绝。
 - core 在纯路由查询、TCP 和 UDP 规则前恢复 Fake-IP 域名，保留来源和端口，去掉作为 resolved IP 的合成地址；DIRECT、SOCKS/HTTP、SS、VMess、VLESS 的实际目标使用恢复后的 flow。数字 IP 即使通过 SOCKS ATYP_DOMAIN 传入，也与 IP 地址字段执行相同的映射/拒绝策略，包含尾点和 IPv4-mapped IPv6，不能经域名分支绕过。UDP 先按真实完整目标授权，再改客户端回复别名；通道缓存键包含 response alias，DIRECT Fake-IP 使用独立 connected socket，并与代理通道共用四槽限制，避免两个域名解析到同一真实 endpoint 后互串回复。正常非 Fake-IP DIRECT 仍使用原有双栈 socket；四槽/64 来源/60 秒限制继续适用。
 - `profile.store-fake-ip` 仍使用同一有界内存池，运行目录 `fake-ip-cache` 是 Rust 版本化二进制快照，不是 Go bbolt 文件兼容。输入/输出≤512KiB，校验版本、CIDR、cursor、count、域名、重复 host/IP 与保留地址；缺失文件可新建，其余错误不静默清空。快照保存 MRU→LRU 次序，IO 期间只持有有限 Arc 克隆，状态锁释放；成功保存仅在 generation 未变化时清 dirty。
 - app 在监听前加载并执行一次原子保存以验证写权限；唯一 writer 每 5 秒合并 dirty 状态，最多一个 blocking IO 作业，同目录 create_new/Unix0600 临时文件→sync→rename→目录 sync，没有逐请求写盘或无界队列。正常停机先排空 DNS/连接/周期 writer，再最终保存，最后关闭 resolver。`-t` 仅校验配置，不读 hosts/缓存或验证文件权限；任意强杀/取消不承诺最终保存。修后主机门禁850项、Python设施34项、Release/musl、Go DNS190/190及ASan/TSan各352项通过；后者覆盖config/dns/transport/core/app，nightly重建std、匹配编译/doc flags且不加豁免。miwifi完成TCP DNS/Fake-IP/70001B/重启持久化短测，设备UDP DNS/透明/IPv6/负载长稳未验收。普通10工具992严格/15策略通过；VMess520严格/32策略仅为增加debug日志/采样后的诊断结果，调度条件不同，初轮失败根因未解，不合并成1512/47普通整轮通过。
@@ -226,6 +226,13 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - DNS过滤通过最小纯匹配trait与transport分离，国家/CIDR/domain编译留在DNS层。Hickory的域名显示转义与固定Go不同，因此只从已解析Name生成有界Go匹配key，不自行解析DNS wire。规则和DNS共享同一 `Arc<CountryMatcher>`；按规则或活动fallback的需求在监听前准备一次，不复制64MiB数据库。LAN判断复用common，DNS先canonicalize映射地址而规则保留原raw分类。
 - fallback为空时不解析过滤语义、不新增GeoIP资源；默认活动GeoIP为CN，LAN国家特例免数据库。显式proxy/direct上游即使与main相同也不得继承其fallback；省略时才继承。core/app入口的disabled-inert和服务IN-only仍是明确Rust策略，坏数据库记录传播错误也不伪装成Go的unknown-country结果。公共低层构造器直接接收disabled配置的既有行为不在这一惰性承诺内。DoH/bootstrap/policy/GeoSite/provider/cache和Nikki接管不在这一批。
 - YAML别名展开可超过原始文档大小，因此fallback字段在复制字符串前累计解码后预算：端点与过滤元数据合计4MiB，固定默认CN计2B；未知filter只保留key与Null占位，值由Serde忽略，程序化非Null额外值拒绝。禁用/空fallback也执行存储预算，但不执行活动1024条限制或CIDR/domain语义。domain模式单份归一化字符串加常量元数据，借用分段匹配，避免宽模式逐标签分配。
+
+## DNS redir-host 真实地址映射（2026-11-08）
+
+- `EnhancedMode::RedirHost` 保留真实 DNS 应答，不创建 `FakeIpPool`。`mihomo-dns::RedirHostCache` 复用现有 `lru` crate，以短时 Mutex 管理最多4096项 IP→共享域名条目，无新增任务、队列、依赖或持久化文件。IN A/AAAA/CNAME 问题的 answer-section A/AAAA 地址映射到原查询域名，包含 CNAME 别名；域名最多253字节，地址归一化 IPv4-mapped IPv6，碰撞由后写覆盖并刷新有效期。普通 DNS 应答缓存仍为0。
+- 只有面向客户端的 `DnsRuntime::answer` 写映射，UDP/TCP监听与TUN DNS wire共用该入口。上游地址采用 Go 的 global-unicast 分类，排除未指定、回环、组播、链路本地及 IPv4 broadcast，允许私有/文档地址；本地 hosts 应答沿用十秒 TTL并绕过该上游地址过滤。内部主/引导/direct 地址解析器不写映射；`respect-rules` 的内部连接走预处理后的选路接口，保留配置中的 DNS 上游 IP，不做域名映射恢复。
+- core 在纯规则查询和客户端 TCP/UDP 选路前查询映射，将恢复域名放入 `FlowMetadata.dns_host`，同时保留原始真实 IP。域名规则与自动组目的哈希使用恢复域名，IP/GEOIP规则继续看到真实 IP；纯查询中的 sniffed-host 覆盖也保留该 IP。DIRECT和UDP沿原地址拨号/发送，TCP代理编解码器使用恢复域名；缓存未命中继续按IP处理，不采用Fake-IP未知地址的拒绝策略。显式IP测速保留URL指定的地址，只保留既有Fake-IP恢复保护，不读取redir-host映射。
+- 映射按每条地址记录的TTL过期，TTL0按一秒处理，读取只刷新LRU顺序，不延长TTL。固定Go参考 `ac017cdd246ce8bd547653d927e7bf77d7ee73d5` 虽写入过期时间，其mapping LRU的maxAge为0，实际保留到LRU逐出；Rust采用TTL新鲜度是明确差异，不声称缓存寿命严格相同。本批只为redir-host新增真实地址映射，没有扩展fake-ip模式下过滤域名的真实应答映射；既有Fake-IP池和持久化语义保持独立。
 
 ## DNS 规则驱动上游连接（2026-11-08）
 

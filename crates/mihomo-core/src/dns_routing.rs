@@ -18,7 +18,8 @@ impl DnsDialer for RuleDnsDialer {
             let snapshot = self.0.upgrade().ok_or_else(closed)?;
             let flow =
                 FlowMetadata::new(Network::Tcp, Destination::Ip(address.ip()), address.port());
-            let stream = snapshot.connect_tcp(&flow).await?;
+            let (route, resolved) = snapshot.tcp_decision_prepared(&flow).await?;
+            let stream = snapshot.connect_tcp_leaf(&flow, route, resolved).await?;
             Ok(Box::new(stream) as Box<dyn DnsStream>)
         })
     }
@@ -28,7 +29,7 @@ impl DnsDialer for RuleDnsDialer {
             let snapshot = self.0.upgrade().ok_or_else(closed)?;
             let flow =
                 FlowMetadata::new(Network::Udp, Destination::Ip(address.ip()), address.port());
-            let route = snapshot.udp_route(&flow).await?;
+            let route = snapshot.udp_route_prepared(&flow).await?;
             let channel = UdpChannel::open(&snapshot, route).await?;
             Ok(Box::new(RoutedDatagram {
                 channel,

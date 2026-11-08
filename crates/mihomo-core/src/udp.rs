@@ -76,7 +76,10 @@ impl RuntimeSnapshot {
     /// prevent a later domain/source/MATCH rule from rejecting the datagram.
     pub async fn udp_route(&self, flow: &FlowMetadata) -> io::Result<UdpRoute> {
         let restored = self.restore_fake_destination(flow)?;
-        let flow = restored.as_ref();
+        self.udp_route_prepared(restored.as_ref()).await
+    }
+
+    pub(crate) async fn udp_route_prepared(&self, flow: &FlowMetadata) -> io::Result<UdpRoute> {
         if flow.network != Network::Udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

@@ -3,12 +3,12 @@
 //! Mirrors the mihomo-cpp `//src/config` contract for the subset it models:
 //! structural/malformed errors are rejected strictly, and features that are
 //! recognized-but-not-yet-implemented surface a precise `Unsupported` reason
-//! (e.g. `dns.enhanced-mode: redir-host`) instead of a generic parse failure.
+//! (e.g. `dns.nameserver-policy`) instead of a generic parse failure.
 //!
 //! General listener options use the Go top-level layout. TCP proxy options,
 //! inbound authentication and select-group structure are modeled here; rule
 //! semantics and supported outbound capabilities are compiled by the runtime.
-//! DNS models the bounded normal/fake-IP service subset; advanced transports,
+//! DNS models bounded normal/fake-IP/redir-host services; advanced transports,
 //! policies and providers remain outside this subset.
 
 mod controller;
