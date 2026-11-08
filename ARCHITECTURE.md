@@ -14,7 +14,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
                          └──> tracker / metrics ──> controller (REST/WS)
 ```
 
-图中含规划模块。当前 controller 的 HTTP REST 与主动探测由 `mihomo-api` 接入共享 core；tracker/metrics、WebSocket 事件、动态 provider 与自动组仍未接线。
+图中含规划模块。当前 controller 的 HTTP REST 与主动探测由 `mihomo-api` 接入共享 core；tracker/metrics、WebSocket 事件与动态 provider 仍未接线。静态自动组见下述实现。
 
 - `FlowMetadata`（`mihomo-common`）是 TCP、UDP、TUN、redir/TPROXY 等入口共享的规范化流描述，路由层不依赖具体 listener。来源包含 `source_ip` 和可选 `source_port`，透明入口使用 `with_source_addr` 保留内核给出的完整来源。
 - `Outbound` 只暴露 connect/packet 能力和元数据；协议握手、TLS、复用与底层 dialer 分层实现，路由不按协议分支。
@@ -59,7 +59,11 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - controller 独立最多 32 个 HTTP 连接；头（含请求行/trailers）限 8 KiB/64 字段，decoded body 累计限 64 KiB。header/body 分别 5 秒，普通 handler 5 秒、health handler 31 秒；普通连接绝对寿命 30 秒，health 连接 35 秒。停机取消并回收连接任务，不为每连接创建 OS 线程。
 - 普通响应限 1 MiB，规则响应限 4 MiB，全局输出预算 8 MiB。公共大集合以借用视图和 Serde 有界 writer 流式序列化，避免先建立完整 JSON DOM；在构造响应前取得预算，permit 随 Bytes owner 保留到最终发送或丢弃，不能在 Hyper 预取 body frame 时提前释放。预算不含共享配置、协议/TLS、内核内存，不等于 RSS；超额请求返回明确容量错误。
 - `/proxies/:name/delay` 和 `/group/:name/delay` 发送真实 HTTP HEAD，不跟随重定向；HTTPS 校验证书。`connect_tcp_via` 强制指定节点或组当前链，忽略普通 rules/mode且不改组选择；未知、隔离或拒绝路径不落回 DIRECT。node timeout 按 signed16、group 按 signed32 解析，重复 query 取首值；非正数立即 504，正值最多采用 30 秒。URL 最多 2048B、仅 HTTP/HTTPS，userinfo/fragment 拒绝属于 Rust 策略。probe 全局 8 并发、group admission 2，总截止内有界推进成员，不创建未跟踪后台工作。
-- 延迟历史每节点最多 10 条；额外 URL 状态每节点 LRU 4 项、全局 256 项。HTTP expected mismatch 保留 Go 的两层语义：有效响应仍可 200/delay、global alive/history 保留真实结果，但该 URL 的 alive 为 false、delay 为 0；超时/拨号失败记录失败，delay 0 不伪造成正延迟。组返回成功成员映射，全失败 504。主动探测不表示 url-test/fallback/load-balance 自动策略已实现。
+- 延迟历史每节点最多 10 条；额外 URL 状态每节点 LRU 4 项、全局 256 项。HTTP expected mismatch 保留 Go 的两层语义：有效响应仍可 200/delay、global alive/history 保留真实结果，但该 URL 的 alive 为 false、delay 为 0；超时/拨号失败记录失败，delay 0 不伪造成正延迟。组返回成功成员映射，全失败 504。该段描述既有REST主动探测；静态自动组在后续批次共享其协议实现。
+- 静态自动组：`mihomo-routing` 持有有界健康状态和组策略，core 将 `url-test/fallback/load-balance` 编译成真实组类型，TCP/UDP/全局模式共享选路。url-test 按延迟及容差稳定选择，fallback 按顺序，load-balance 支持 rendezvous 目的哈希、round-robin 和最多1000项/10分钟的sticky会话。组图每节点最多展开一次；只提交实际选中路径的策略状态，纯查看/非命中规则不消费RR。全部健康失败返回REJECT，避免后续DIRECT泄漏。rendezvous与Go具体节点映射存在算法差异。
+- 探测复用 `mihomo-api` 既有 HEAD/TLS 协议实现，不增加HTTP栈。app在监听前 `group_health::Prepared` 校验URL/所需信任资源，`serve` 才由单scheduler启动最多8项在途探测；同组无重叠轮次，interval从整轮结束后计时；关闭取消排空。健康状态不持久化，不支持动态provider或lazy。URL不进入Debug/失败日志；配置校验与探测解析共同使用2048B HTTP(S)边界。
+- 进程规则：`FlowMetadata.process_name` 只接收可信平台查询结果；规则编译缓存needs_process，rule模式每次选路最多一次查询。Linux来源tuple→/proc socket inode→PID fd→exe basename，非本机来源不归属本地wildcard socket；最多4个blocking作业，许可随作业持有以抵抗调用者取消，65536 socket行/4096目录项/65536fd预算。未知身份不匹配进程规则；非Linux暂只支持已有可信metadata匹配，ASCII忽略大小写是当前Unicode对齐边界。不引入全系统socket/PID快照依赖或额外OS常驻线程；本机UDP查询缓存与更高效内核接口待后续性能批次。
+
 - `profile.store-selected` 默认 true，仅 controller 开启才初始化运行目录 `selected-cache`；false 不读写该缓存。Rust 独立版本化二进制格式最多 512 KiB、257 条记录、每名最多 512B，不读写 Go bbolt。冷启动严格校验缓存与写权限；暂时缺失的组/成员保留其旧记录，live 使用当前有效默认，恢复配置可恢复旧选择；显式 PUT 覆盖该组旧记录。满额时为活动组优先保留位置，才有界淘汰缺席组的 stale 记录，此容量策略与 Go 无界保留不同。
 - 选择更新先实时发布，短锁只维护选择和 generation/dirty；文件 IO 不阻塞请求。单 writer 每 5 秒合并变化，最多一个 blocking IO 作业；同目录 create_new/0600 临时文件、sync、rename、目录 sync，正常停机最终 flush。保存失败保留 live 与 dirty，不回滚 PUT；周期错误限频记录，启动/最终保存错误传播。`-t` 不访问选择缓存，`-v` 直接输出真实 Rust 版本且不读取配置。
 - 同批收窄 DNS 校验：Go 在 fallback 缺失或为空时不构造 fallback-filter，本项目只检查已知字段类型，不做 CIDR/GeoIP/GeoSite 资源加载或过滤；后续普通 fallback 实现见下节，策略与加密 DNS 仍另列。
@@ -277,8 +281,8 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表、普通 SOCKS5/HTTP CONNECT 异步握手与 TunnelStream 已受测；TCP 工厂、UDP 计划及 SOCKS5 BND 初始化在 core 统一装配，普通 HTTP/SOCKS5 TLS 已接入；经典 SS AEAD TCP/UDP 已接入；其他代理 packet/加密代理待接入 |
 | `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（仅 200 成功）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，经典 SS 由独立适配 crate 承接；其余协议（SS2022/VMess/VLESS/Trojan）待接入 |
 | `outbound`（SS 适配） | 经典 AEAD TCP、UDP 密码边界与重放 | `mihomo-shadowsocks` | 🟡 复用成熟生态三种 cipher，TCP 首写与 UDP checked 解析边界独立测试；AEAD2022/插件待接入 |
-| `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` | 🟡 基础规则与 GEOIP/LAN 解析、首匹配及 fallible GeoIP callback 已接线+测试；GEOSITE/PROCESS/正则/sub-rules 待接入 |
-| `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | 🟡 有界组图、环/名称/边校验、手动 select 与能力过滤已受测并接入；自动策略待接入 |
+| `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` | 🟡 基础规则、GEOIP/LAN、PROCESS-NAME 已接线；Linux本机进程查询定向受测，GEOSITE/其他PROCESS规则/正则/sub-rules 待接入 |
+| `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | 🟡 有界组图、手动 select、静态 url-test/fallback/load-balance 与能力过滤已接线并定向受测；provider动态成员未接入 |
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` + transport 上游交换 | 🟡 普通 UDP/TCP、显式角色、IPv4 Fake-IP/filter/快照主机及 Go 验收通过；设备 TCP 短测通过，普通缓存/加密 DNS 待实现 |
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-provider` | ⬜ 规划 |
 | `controller` | HTTP REST、认证/CORS、公共视图与选择 | `mihomo-api` | 🟡 本地Go与设备基础短测通过；UI/WS/遥测/重载仍未实现 |
@@ -287,7 +291,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geodata` | 🟡 有界只读 GeoIP2/sing/Meta MMDB 已接线；资源启动前加载、坏记录错误传播；GeoIP.dat/GeoSite/MRS/下载更新待实现 |
 | `storage`（bbolt） | Fake-IP/selected 持久化，Go cache.db 兼容 | Fake-IP 在 `mihomo-dns`；selected 在 `mihomo-core`/app writer | 🟡 Fake-IP 原子快照前批已验；独立 selected-cache 本批重启短测通过，Go bbolt 文件兼容未实现 |
 | `auth` | inbound 认证 | `mihomo-auth` | 🟡 用户名/口令 + HTTP Basic（常数时间比较）已实现+测试 |
-| `health` | 主动探测执行与自动组策略 | 主动 HEAD 在 `mihomo-api::health`；自动策略未建包 | 🟡 主动节点/组延迟本批已验子集；自动组/provider 健康策略未实现 |
+| `health` | 主动探测执行与自动组策略 | HEAD 在 `mihomo-api::health`；调度在 app，策略在 routing | 🟡 静态自动组共享 HEAD，8项有界调度及关闭回收已定向受测；provider/lazy 未接入 |
 | `profile` | 多配置 profile | `mihomo-profile` | ⬜ 规划 |
 | `runtime_telemetry` | 指标/遥测 | `mihomo-telemetry` | ⬜ 规划 |
 

@@ -16,6 +16,7 @@ mod server;
 mod ui;
 mod views;
 
+pub use health::{HealthProbe, HealthProbeUrl};
 pub use server::ApiServer;
 pub use ui::PreparedUi;
 

@@ -71,10 +71,30 @@ impl RuntimeSnapshot {
 
     pub fn proxy_info(&self, name: &str) -> Option<ProxyInfo<'_>> {
         let route = self.routes.lookup(name)?;
-        let selected = self.routes.selected_member(route);
-        let leaf = self
+        let (selected, leaf) = if self
             .routes
-            .resolve_data_path(selected.unwrap_or(route), None);
+            .group_kind(route)
+            .is_some_and(|kind| kind != GroupKind::Select)
+        {
+            let path = self.routes.peek_data_path(
+                route,
+                Some(&|leaf| {
+                    self.registry.decide(leaf, Network::Tcp).kind
+                        != mihomo_outbound::Kind::Unsupported
+                }),
+            );
+            (
+                path.and_then(|(_, member)| member),
+                path.map(|(leaf, _)| leaf),
+            )
+        } else {
+            let selected = self.routes.selected_member(route);
+            (
+                selected,
+                self.routes
+                    .resolve_data_path(selected.unwrap_or(route), None),
+            )
+        };
         let unsupported_reason = leaf.and_then(|leaf| self.unsupported_reason(leaf));
         let udp = leaf.is_some_and(|leaf| {
             self.registry.describe(leaf).udp && self.unsupported_reason(leaf).is_none()
@@ -167,10 +187,10 @@ impl RuntimeSnapshot {
         Ok(())
     }
 
-    pub(super) fn global_route(&self) -> io::Result<RouteId> {
+    pub(super) fn global_route(&self, flow: &FlowMetadata) -> io::Result<RouteId> {
         self.routes
             .lookup("GLOBAL")
-            .and_then(|route| self.routes.resolve_data_path(route, None))
+            .and_then(|route| self.available_route(route, flow))
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::Unsupported, "GLOBAL route is unavailable")
             })
@@ -201,9 +221,12 @@ impl RuntimeSnapshot {
             .routes
             .lookup(name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "proxy does not exist"))?;
-        let leaf = self.routes.resolve_data_path(route, None).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Unsupported, "proxy route is unavailable")
-        })?;
+        let leaf = self
+            .routes
+            .resolve_data_path_with_key(route, None, crate::automatic_groups::flow_key(flow))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "proxy route is unavailable")
+            })?;
         self.connect_tcp_leaf(restored.as_ref(), leaf, None).await
     }
 }

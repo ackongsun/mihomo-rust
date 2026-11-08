@@ -98,8 +98,10 @@ impl RuntimeSnapshot {
         let mut route = DIRECT_ROUTE;
         let mode = self.mode();
         if mode == RoutingMode::Global {
-            route = self.global_route()?;
+            route = self.global_route(flow)?;
         } else if mode == RoutingMode::Rule {
+            let identified = self.prepare_process_flow(flow).await;
+            let flow = identified.as_ref();
             for (rule, target) in self.rules.rules().iter().zip(&self.rule_routes) {
                 if rule.needs_resolution() && resolution.is_none() {
                     if let Destination::Domain(host) = &flow.destination {
@@ -115,7 +117,7 @@ impl RuntimeSnapshot {
                 if rule.matches_with_geoip(flow, resolved_ip, |ip, country| {
                     self.geoip_matches(ip, country)
                 })? {
-                    route = self.available_route(*target, Network::Udp).ok_or_else(|| {
+                    route = self.available_route(*target, flow).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::Unsupported, "UDP route is unavailable")
                     })?;
                     break;

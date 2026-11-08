@@ -10,11 +10,18 @@ use crate::rule::{parse_rule, Rule, RuleError};
 #[derive(Debug)]
 pub struct RuleSet {
     rules: Vec<Rule>,
+    needs_process: bool,
 }
 
 impl RuleSet {
     pub fn new(rules: Vec<Rule>) -> Self {
-        Self { rules }
+        let needs_process = rules
+            .iter()
+            .any(|rule| matches!(rule, Rule::ProcessName { .. }));
+        Self {
+            rules,
+            needs_process,
+        }
     }
 
     /// Parse and compile an iterator of rule strings, preserving order. Fails on
@@ -53,6 +60,11 @@ impl RuleSet {
     /// address classification and does not require any external resource.
     pub fn needs_geoip(&self) -> bool {
         self.rules.iter().any(Rule::needs_geoip)
+    }
+
+    /// Whether the data path needs one local process lookup for each flow.
+    pub fn needs_process(&self) -> bool {
+        self.needs_process
     }
 
     /// Return the first matching target without DNS or database access.
@@ -148,6 +160,12 @@ impl Rule {
                         .windows(keyword.len())
                         .any(|window| window.eq_ignore_ascii_case(keyword.as_bytes()))
             }),
+            // Match a complete executable basename; ASCII case folding covers
+            // the common process-name payloads without allocating per rule.
+            Self::ProcessName { name, .. } => flow
+                .process_name
+                .as_deref()
+                .is_some_and(|process| process.eq_ignore_ascii_case(name)),
             Self::IpCidr { net, .. } => flow
                 .destination
                 .as_ip()
@@ -207,6 +225,30 @@ mod tests {
             set.resolve(&tcp_domain("api.example.com", 443), None),
             Some("FIRST")
         );
+    }
+
+    #[test]
+    fn process_rules_match_complete_names_case_insensitively_and_unknown_falls_through() {
+        let set = RuleSet::from_strings(["PROCESS-NAME,Curl.EXE,APP", "MATCH,FALLBACK"]).unwrap();
+        assert!(set.needs_process());
+        let flow = tcp_domain("example.test", 443);
+        assert_eq!(set.resolve(&flow, None), Some("FALLBACK"));
+        assert_eq!(
+            set.resolve(&flow.clone().with_process_name("curl.exe"), None),
+            Some("APP")
+        );
+        assert_eq!(
+            set.resolve(&flow.clone().with_process_name("curl.exe.old"), None),
+            Some("FALLBACK")
+        );
+        assert_eq!(
+            set.resolve_with(&flow.with_process_name("CURL.EXE"), None, |target| target
+                != "APP"),
+            Some("FALLBACK")
+        );
+        assert!(!RuleSet::from_strings(["MATCH,DIRECT"])
+            .unwrap()
+            .needs_process());
     }
 
     #[test]

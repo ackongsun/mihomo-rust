@@ -22,6 +22,10 @@ pub enum Rule {
         keyword: String,
         target: String,
     },
+    ProcessName {
+        name: String,
+        target: String,
+    },
     IpCidr {
         net: IpNet,
         target: String,
@@ -50,6 +54,7 @@ impl Rule {
             | Rule::Domain { target, .. }
             | Rule::DomainSuffix { target, .. }
             | Rule::DomainKeyword { target, .. }
+            | Rule::ProcessName { target, .. }
             | Rule::IpCidr { target, .. }
             | Rule::SrcIpCidr { target, .. }
             | Rule::GeoIp { target, .. } => target,
@@ -88,7 +93,8 @@ fn is_ip_type(t: &str) -> bool {
 /// Parse a mihomo rule string of the form `TYPE,ARGUMENT,TARGET[,no-resolve]`.
 ///
 /// Supported types: `MATCH`, `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`,
-/// `IP-CIDR` (IPv4), `IP-CIDR6` (IPv6), `SRC-IP-CIDR` (IPv4/IPv6), `GEOIP`.
+/// `PROCESS-NAME`, `IP-CIDR` (IPv4), `IP-CIDR6` (IPv6),
+/// `SRC-IP-CIDR` (IPv4/IPv6), `GEOIP`.
 /// Type tokens are case-insensitive. GeoIP labels are lowercased without
 /// restricting them to ISO codes: Meta databases may contain arbitrary tags.
 /// Parsing never opens a GeoIP database. Other types yield [`RuleError::Unsupported`].
@@ -171,6 +177,22 @@ pub fn parse_rule(raw: &str) -> Result<Rule, RuleError> {
                 no_resolve,
             })
         }
+        "PROCESS-NAME" => {
+            if tokens.len() != 3 {
+                return Err(invalid(raw, "PROCESS-NAME expects TYPE,NAME,TARGET"));
+            }
+            let name = tokens[1];
+            if name.is_empty() || name.len() > 4096 || name.chars().any(char::is_control) {
+                return Err(invalid(
+                    raw,
+                    "expected a process name of 1..4096 bytes without control characters",
+                ));
+            }
+            Ok(Rule::ProcessName {
+                name: name.to_string(),
+                target: target_or_err(raw, tokens[2])?,
+            })
+        }
         "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" => {
             if tokens.len() != 3 {
                 return Err(invalid(
@@ -251,6 +273,29 @@ mod tests {
             Rule::DomainSuffix { .. }
         ));
         assert!(matches!(parse_rule("match,X").unwrap(), Rule::Match { .. }));
+    }
+
+    #[test]
+    fn process_name_preserves_payload_and_requires_exact_shape() {
+        let rule = parse_rule("process-name,Curl.EXE,PROXY").unwrap();
+        assert_eq!(
+            rule,
+            Rule::ProcessName {
+                name: "Curl.EXE".into(),
+                target: "PROXY".into()
+            }
+        );
+        assert!(!rule.needs_resolution());
+        assert!(!rule.needs_geoip());
+        for raw in [
+            "PROCESS-NAME,curl",
+            "PROCESS-NAME,,DIRECT",
+            "PROCESS-NAME,curl,",
+            "PROCESS-NAME,curl,DIRECT,extra",
+            "PROCESS-NAME,curl,DIRECT,no-resolve",
+        ] {
+            assert!(matches!(parse_rule(raw), Err(RuleError::Invalid { .. })));
+        }
     }
 
     #[test]
@@ -353,10 +398,6 @@ mod tests {
             RuleError::Unsupported(t) => assert_eq!(t, "UNKNOWN"),
             other => panic!("unexpected error: {other:?}"),
         }
-        assert!(matches!(
-            parse_rule("PROCESS-NAME,curl,DIRECT").unwrap_err(),
-            RuleError::Unsupported(_)
-        ));
         assert!(matches!(
             parse_rule("RULE-SET,myset,PROXY").unwrap_err(),
             RuleError::Unsupported(_)

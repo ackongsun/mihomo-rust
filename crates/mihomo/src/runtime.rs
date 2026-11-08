@@ -50,6 +50,7 @@ pub struct ProxyServer {
     transparent_local_ips: Arc<[IpAddr]>,
     transparent_targets: Arc<[SocketAddr]>,
     controller: Option<mihomo_api::ApiServer>,
+    group_health: Option<crate::group_health::Prepared>,
     selected_persistence: bool,
     tun: Option<crate::tun_runtime::TunRuntime>,
     tcp_budget: Arc<Semaphore>,
@@ -93,6 +94,14 @@ impl ProxyServer {
         snapshot
             .initialize_resolver()
             .context("initializing the system address resolver")?;
+        let group_health = if snapshot.automatic_group_plans().is_empty() {
+            None
+        } else {
+            Some(
+                crate::group_health::Prepared::new(snapshot.clone())
+                    .context("initializing automatic group health checks")?,
+            )
+        };
         let selected_persistence =
             config.controller.address.is_some() && config.profile.store_selected;
         let tcp_budget = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -281,6 +290,7 @@ impl ProxyServer {
             transparent_local_ips,
             transparent_targets,
             controller,
+            group_health,
             selected_persistence,
             tun,
             tcp_budget,
@@ -342,6 +352,9 @@ impl ProxyServer {
         let budget = self.tcp_budget.clone();
         let udp_budget = self.udp_budget.clone();
         let (stop, stopped) = watch::channel(false);
+        if let Some(health) = self.group_health {
+            listeners.spawn(health.serve(stopped.clone()));
+        }
         if let Some(tun) = self.tun {
             let mut stopped = stopped.clone();
             listeners.spawn(tun.serve(async move {

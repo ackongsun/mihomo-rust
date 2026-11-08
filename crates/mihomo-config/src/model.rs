@@ -269,6 +269,132 @@ pub struct ProxyGroup {
     pub extra: BTreeMap<String, serde_yaml::Value>,
 }
 
+/// Validated automatic-group settings. Probe URLs are deliberately omitted
+/// from Debug because their query strings may contain operator credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AutomaticGroupOptions {
+    pub url: String,
+    pub interval: u64,
+    pub timeout: u64,
+    pub tolerance: u16,
+    pub strategy: String,
+}
+
+impl fmt::Debug for AutomaticGroupOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutomaticGroupOptions")
+            .field("interval", &self.interval)
+            .field("timeout", &self.timeout)
+            .field("tolerance", &self.tolerance)
+            .field("strategy", &self.strategy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProxyGroup {
+    pub fn automatic_options(&self) -> Result<Option<AutomaticGroupOptions>, ConfigError> {
+        if self.kind == "select" {
+            return if self.extra.is_empty() {
+                Ok(None)
+            } else {
+                Err(ConfigError::Unsupported(
+                    "proxy group options are not yet supported".into(),
+                ))
+            };
+        }
+        if !matches!(self.kind.as_str(), "url-test" | "fallback" | "load-balance") {
+            return Err(ConfigError::Unsupported(
+                "unsupported proxy group type".into(),
+            ));
+        }
+        if self.extra.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "url" | "interval" | "timeout" | "tolerance" | "strategy"
+            )
+        }) {
+            return Err(ConfigError::Unsupported(
+                "proxy group options are not yet supported".into(),
+            ));
+        }
+        let number = |key: &str, default: u64, maximum: u64| -> Result<u64, ConfigError> {
+            let value = match self.extra.get(key) {
+                None => default,
+                Some(value) => value.as_u64().ok_or_else(|| {
+                    ConfigError::validation(
+                        format!("proxy-groups.{key}"),
+                        "expected a non-negative integer",
+                    )
+                })?,
+            };
+            if value > maximum {
+                return Err(ConfigError::validation(
+                    format!("proxy-groups.{key}"),
+                    "value exceeds the supported limit",
+                ));
+            }
+            Ok(value)
+        };
+        let interval = match number("interval", 300, 86400)? {
+            0 => 300,
+            value => value,
+        };
+        let timeout = match number("timeout", 5000, 5000)? {
+            0 => 5000,
+            value => value,
+        };
+        let tolerance = number("tolerance", 0, u16::MAX.into())? as u16;
+        let string = |key: &str, default: &str| -> Result<String, ConfigError> {
+            match self.extra.get(key) {
+                None => Ok(default.to_string()),
+                Some(value) => value.as_str().map(str::to_string).ok_or_else(|| {
+                    ConfigError::validation(format!("proxy-groups.{key}"), "expected a string")
+                }),
+            }
+        };
+        let url = string("url", "https://www.gstatic.com/generate_204")?;
+        if url.len() > 2048
+            || url.bytes().any(|byte| byte <= b' ' || byte == 127)
+            || !url::Url::parse(&url).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host_str().is_some()
+                    && url.port_or_known_default().is_some_and(|port| port != 0)
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.fragment().is_none()
+            })
+        {
+            return Err(ConfigError::validation(
+                "proxy-groups.url",
+                "expected a bounded HTTP(S) URL without userinfo or fragment",
+            ));
+        }
+        let strategy = string("strategy", "consistent-hashing")?;
+        if self.kind != "load-balance" && self.extra.contains_key("strategy") {
+            return Err(ConfigError::validation(
+                "proxy-groups.strategy",
+                "strategy is only valid for load-balance",
+            ));
+        }
+        if !matches!(
+            strategy.as_str(),
+            "consistent-hashing" | "round-robin" | "sticky-sessions"
+        ) {
+            return Err(ConfigError::validation(
+                "proxy-groups.strategy",
+                "unsupported load-balance strategy",
+            ));
+        }
+        Ok(Some(AutomaticGroupOptions {
+            url,
+            interval,
+            timeout,
+            tolerance,
+            strategy,
+        }))
+    }
+}
+
 impl fmt::Debug for ProxyGroup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProxyGroup")
@@ -357,16 +483,7 @@ impl Config {
         let mut edges = 0;
         for (index, group) in self.proxy_groups.iter().enumerate() {
             validate_name(&format!("proxy-groups[{index}].name"), &group.name)?;
-            if group.kind != "select" {
-                return Err(ConfigError::Unsupported(
-                    "only select proxy groups are supported in this batch".into(),
-                ));
-            }
-            if !group.extra.is_empty() {
-                return Err(ConfigError::Unsupported(
-                    "proxy group options are not yet supported".into(),
-                ));
-            }
+            group.automatic_options()?;
             if group.proxies.is_empty() {
                 return Err(ConfigError::validation(
                     format!("proxy-groups[{index}].proxies"),
@@ -674,10 +791,13 @@ mod tests {
                 Err(ConfigError::Validation { .. })
             ));
         }
-        assert!(matches!(
-            config_from("proxy-groups: [{name: g, type: url-test, proxies: [DIRECT]}]").validate(),
-            Err(ConfigError::Unsupported(_))
-        ));
+        for kind in ["url-test", "fallback", "load-balance"] {
+            assert!(config_from(&format!(
+                "proxy-groups: [{{name: g, type: {kind}, proxies: [DIRECT]}}]"
+            ))
+            .validate()
+            .is_ok());
+        }
     }
 
     #[test]
@@ -734,6 +854,46 @@ mod tests {
         cfg.proxies.clear();
         cfg.authentication = vec!["u:p".into(); 1025];
         assert!(cfg.validate().is_err());
+    }
+    #[test]
+    fn automatic_group_options_are_validated_without_network_or_secret_echo() {
+        for kind in ["url-test", "fallback", "load-balance"] {
+            let config = config_from(&format!("proxy-groups: [{{name: auto, type: {kind}, proxies: [DIRECT], url: 'http://127.0.0.1:9/check', interval: 300, tolerance: 150}}]"));
+            config.validate().unwrap();
+            let options = config.proxy_groups[0].automatic_options().unwrap().unwrap();
+            assert_eq!(options.interval, 300);
+            assert_eq!(options.tolerance, 150);
+        }
+        for option in [
+            "interval: -1",
+            "interval: true",
+            "timeout: 5001",
+            "tolerance: 65536",
+            "strategy: private-invalid-strategy",
+            "url: 'file:///private-token'",
+            "url: 'http://private-token@localhost/'",
+            "url: 'http://localhost:0/'",
+            "url: 'http://localhost/private token'",
+        ] {
+            let config = config_from(&format!(
+                "proxy-groups: [{{name: auto, type: load-balance, proxies: [DIRECT], {option}}}]"
+            ));
+            let error = config.validate().unwrap_err();
+            assert!(matches!(error, ConfigError::Validation { .. }));
+            assert!(!error.to_string().contains("private-"));
+            assert!(!format!("{config:?}").contains("private-"));
+        }
+        for strategy in ["consistent-hashing", "round-robin", "sticky-sessions"] {
+            config_from(&format!("proxy-groups: [{{name: auto, type: load-balance, proxies: [DIRECT], strategy: {strategy}}}]")).validate().unwrap();
+        }
+        let prefix = "http://127.0.0.1/";
+        for (length, accepted) in [(2048, true), (2049, false)] {
+            let url = format!("{prefix}{}", "a".repeat(length - prefix.len()));
+            let config = config_from(&format!(
+                "proxy-groups: [{{name: auto, type: url-test, proxies: [DIRECT], url: '{url}'}}]"
+            ));
+            assert_eq!(config.validate().is_ok(), accepted);
+        }
     }
 }
 

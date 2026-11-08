@@ -33,6 +33,64 @@ const MAX_EXTRA_URLS: usize = 256;
 const MAX_URL_BYTES: usize = 2048;
 const MAX_TIMEOUT_MS: u64 = 30_000;
 
+/// A validated HTTP(S) health endpoint. Its contents are deliberately not
+/// exposed through Debug or error messages because query strings may be secret.
+pub struct HealthProbeUrl(HealthUrl);
+
+impl HealthProbeUrl {
+    pub fn parse(value: &str) -> io::Result<Self> {
+        HealthUrl::parse(value)
+            .map(Self)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid health check URL"))
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.0.https
+    }
+}
+
+/// Shared HEAD probe implementation for controller requests and automatic
+/// proxy groups. Callers own concurrency, scheduling and health state.
+pub struct HealthProbe {
+    snapshot: Arc<RuntimeSnapshot>,
+    tls: TlsClient,
+}
+
+impl HealthProbe {
+    /// HTTP-only schedules need no system trust resources. Callers preparing
+    /// HTTPS endpoints must request verified trust before starting service.
+    pub fn new(snapshot: Arc<RuntimeSnapshot>, require_https: bool) -> io::Result<Self> {
+        Ok(Self {
+            snapshot,
+            tls: TlsClient::from_system(require_https)?,
+        })
+    }
+
+    /// Probe the named outbound directly, bypassing ordinary routing rules.
+    /// The response body is never downloaded and redirects are not followed.
+    pub async fn check(
+        &self,
+        name: &str,
+        url: &HealthProbeUrl,
+        deadline: Instant,
+    ) -> io::Result<Duration> {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "health check timed out",
+            ));
+        }
+        let start = Instant::now();
+        timeout_at(
+            deadline,
+            probe_head(&self.snapshot, &self.tls, name, &url.0),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "health check timed out"))??;
+        Ok(start.elapsed())
+    }
+}
+
 pub(crate) struct HealthState {
     snapshot: Arc<RuntimeSnapshot>,
     tls: TlsClient,
@@ -173,17 +231,7 @@ impl HealthState {
             return ProbeResult::Timeout;
         }
         let start = Instant::now();
-        let result = timeout_at(deadline, async {
-            let stream = self.snapshot.connect_tcp_via(name, &url.flow).await?;
-            if url.https {
-                let mut stream = self.tls.connect_http1_stream(stream, &url.identity).await?;
-                exchange_head(&mut stream, url).await
-            } else {
-                let mut stream = stream;
-                exchange_head(&mut stream, url).await
-            }
-        })
-        .await;
+        let result = timeout_at(deadline, probe_head(&self.snapshot, &self.tls, name, url)).await;
         match result {
             Ok(Ok(status)) => {
                 let delay = start.elapsed().as_millis().min(u128::from(u16::MAX)) as u16;
@@ -216,6 +264,22 @@ impl HealthState {
             }
         };
         (name, result)
+    }
+}
+
+async fn probe_head(
+    snapshot: &RuntimeSnapshot,
+    tls: &TlsClient,
+    name: &str,
+    url: &HealthUrl,
+) -> io::Result<u16> {
+    let stream = snapshot.connect_tcp_via(name, &url.flow).await?;
+    if url.https {
+        let mut stream = tls.connect_http1_stream(stream, &url.identity).await?;
+        exchange_head(&mut stream, url).await
+    } else {
+        let mut stream = stream;
+        exchange_head(&mut stream, url).await
     }
 }
 

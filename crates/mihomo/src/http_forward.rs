@@ -57,7 +57,7 @@ enum Upgrade {
 
 #[derive(Clone)]
 struct ForwardState {
-    source: IpAddr,
+    source: std::net::SocketAddr,
     snapshot: Arc<RuntimeSnapshot>,
     auth: Arc<Authenticator>,
     trusted: Arc<AtomicBool>,
@@ -117,7 +117,7 @@ pub(crate) async fn serve(
     snapshot: Arc<RuntimeSnapshot>,
     auth: Arc<Authenticator>,
 ) -> io::Result<()> {
-    let source = socket.peer_addr()?.ip();
+    let source = socket.peer_addr()?;
     let trusted = Arc::new(AtomicBool::new(auth.allow_anonymous()));
     let (commands, mut received) = mpsc::channel(1);
     let state = ForwardState {
@@ -450,7 +450,7 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
         else {
             return error_response(StatusCode::BAD_REQUEST, version);
         };
-        let flow = FlowMetadata::new(Network::Tcp, destination, port).with_source_ip(source);
+        let flow = FlowMetadata::new(Network::Tcp, destination, port).with_source_addr(source);
         let downstream = hyper::upgrade::on(&mut request);
         if commands
             .send(Command::Upgrade(Upgrade::Connect { downstream, flow }))
@@ -489,7 +489,7 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
     let Some((destination, port, host)) = authority(host, false) else {
         return error_response(StatusCode::BAD_REQUEST, version);
     };
-    let flow = FlowMetadata::new(Network::Tcp, destination, port).with_source_ip(source);
+    let flow = FlowMetadata::new(Network::Tcp, destination, port).with_source_addr(source);
     let keep_alive = request
         .headers()
         .get("proxy-connection")

@@ -10,12 +10,16 @@
 //!
 //! [`RouteTable::resolve_data_path`] walks a route through selected members to
 //! a leaf, applying the caller's `accept` predicate to the leaf so rule-mode
-//! matching can fall back to later rules. Load-balance groups are not
-//! implemented yet: like cpp's load-balance group without a network facet they
-//! resolve to `None` and let rule mode continue.
+//! matching can fall back to later rules. Automatic groups use bounded
+//! per-edge probe state; flow-aware load balancing preserves nested identities.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Mutex;
+
+mod automatic;
+use automatic::AutomaticState;
+pub use automatic::{LoadBalanceStrategy, RouteFlowKey};
 
 use mihomo_outbound::{RouteId, BUILTIN_NAMES, MAXIMUM_ENTRIES, MAXIMUM_NAME_BYTES, REJECT_ROUTE};
 
@@ -37,13 +41,13 @@ pub enum GroupKind {
     UrlTest,
     /// Automatic health-based selection with fallback semantics.
     Fallback,
-    /// Automatic load-balancing over healthy members (unsupported this batch).
+    /// Automatic load-balancing over healthy members.
     LoadBalance,
 }
 
 /// Immutable proxy-group plan consumed by [`RouteTable::new`], matching cpp's
-/// `ProxyGroupSpec` fields that affect the route graph. Health probe options
-/// (url, intervals, providers) belong to the future health-check batch.
+/// `ProxyGroupSpec` fields that affect the route graph. Probe URLs and timing
+/// are owned by the app's automatic health-check lifecycle.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupSpec {
     pub name: String,
@@ -104,6 +108,7 @@ pub struct RouteTable {
     selected: Vec<AtomicU16>,
     /// Group kind per slot; `None` for leaves.
     kinds: Vec<Option<GroupKind>>,
+    automatic: Vec<Option<Mutex<AutomaticState>>>,
 }
 
 impl RouteTable {
@@ -271,11 +276,20 @@ impl RouteTable {
         }
 
         let selected = (0..names.len()).map(|_| AtomicU16::new(0)).collect();
+        let automatic = kinds
+            .iter()
+            .zip(&members)
+            .map(|(kind, choices)| {
+                kind.filter(|kind| *kind != GroupKind::Select)
+                    .map(|_| Mutex::new(AutomaticState::new(choices.len())))
+            })
+            .collect();
         Ok(Self {
             names,
             members,
             selected,
             kinds,
+            automatic,
         })
     }
 
@@ -302,19 +316,8 @@ impl RouteTable {
     /// Follow the selected member of each group to a leaf. Out-of-range ids
     /// and walks exceeding the name-space bound fail closed as
     /// [`REJECT_ROUTE`], matching cpp.
-    pub fn resolve(&self, mut route: RouteId) -> RouteId {
-        for _ in 0..self.names.len() {
-            let index = route as usize;
-            if index >= self.members.len() {
-                return REJECT_ROUTE;
-            }
-            let choices = &self.members[index];
-            if choices.is_empty() {
-                return route;
-            }
-            route = choices[self.selected[index].load(Ordering::Relaxed) as usize];
-        }
-        REJECT_ROUTE
+    pub fn resolve(&self, route: RouteId) -> RouteId {
+        self.resolve_data_path(route, None).unwrap_or(REJECT_ROUTE)
     }
 
     /// Policy of a group, or `None` for a leaf/out-of-range identity.
@@ -340,6 +343,21 @@ impl RouteTable {
         let choices = self.members.get(group as usize)?;
         if choices.is_empty() {
             return None;
+        }
+        if let Some(state) = &self.automatic[group as usize] {
+            let state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let first = state
+                .candidates(
+                    self.kinds[group as usize]?,
+                    choices,
+                    &self.names,
+                    RouteFlowKey::default(),
+                )
+                .first()
+                .copied()?;
+            return choices.get(first).copied();
         }
         let index = self.selected[group as usize].load(Ordering::Relaxed) as usize;
         choices.get(index).copied()
@@ -370,42 +388,149 @@ impl RouteTable {
         if choices.is_empty() {
             return None;
         }
-        let index = self.selected[id as usize].load(Ordering::Relaxed) as usize;
-        let choice = choices.get(index)?;
-        Some(self.names[*choice as usize].as_str())
+        let choice = self.selected_member(id)?;
+        Some(self.names[choice as usize].as_str())
     }
 
     /// Walk `route` through selected members to a leaf, returning the leaf
     /// only when `accept` admits it (or unconditionally when `accept` is
     /// `None`), matching cpp's `ResolveDataPath` for rule-mode fallback:
-    /// a rejected leaf or an unsupported load-balance group yields `None` so
-    /// the caller can continue evaluating later rules. Out-of-range ids yield
+    /// a rejected manual selection yields `None` so the caller can continue
+    /// evaluating later rules. Exhausted automatic groups reject. Out-of-range ids yield
     /// `None`.
     pub fn resolve_data_path(
         &self,
         route: RouteId,
         accept: Option<&dyn Fn(RouteId) -> bool>,
     ) -> Option<RouteId> {
-        let mut route = route;
-        for _ in 0..MAXIMUM_TRAVERSAL_DEPTH {
+        self.resolve_with_key(route, accept, RouteFlowKey::default(), false)
+            .map(|(leaf, _)| leaf)
+    }
+
+    /// Inspect a route without advancing load-balancing state. Alongside the
+    /// leaf, return the root group's direct member which led to that leaf, so
+    /// control views use the same capability filtering as the data path.
+    /// Leaves and exhausted automatic groups have no selected direct member.
+    pub fn peek_data_path(
+        &self,
+        route: RouteId,
+        accept: Option<&dyn Fn(RouteId) -> bool>,
+    ) -> Option<(RouteId, Option<RouteId>)> {
+        self.resolve_with_key(route, accept, RouteFlowKey::default(), false)
+    }
+
+    pub fn resolve_data_path_with_key(
+        &self,
+        route: RouteId,
+        accept: Option<&dyn Fn(RouteId) -> bool>,
+        key: RouteFlowKey,
+    ) -> Option<RouteId> {
+        self.resolve_with_key(route, accept, key, true)
+            .map(|(leaf, _)| leaf)
+    }
+
+    pub fn configure_automatic(
+        &self,
+        group: &str,
+        tolerance_ms: u16,
+        strategy: LoadBalanceStrategy,
+    ) -> bool {
+        let Some(route) = self.lookup(group) else {
+            return false;
+        };
+        let Some(state) = &self.automatic[route as usize] else {
+            return false;
+        };
+        let mut state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.tolerance = tolerance_ms;
+        state.strategy = strategy;
+        true
+    }
+
+    /// Only the direct member edges of this group can acquire probe state.
+    /// Unknown is distinct from failed: unprobed members remain usable.
+    pub fn record_probe(&self, group: &str, member: &str, delay_ms: Option<u32>) -> bool {
+        let Some(route) = self.lookup(group) else {
+            return false;
+        };
+        let Some(state) = &self.automatic[route as usize] else {
+            return false;
+        };
+        let Some(index) = self.members[route as usize]
+            .iter()
+            .position(|&member_id| self.names[member_id as usize] == member)
+        else {
+            return false;
+        };
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(index, delay_ms);
+        true
+    }
+
+    fn resolve_with_key(
+        &self,
+        route: RouteId,
+        accept: Option<&dyn Fn(RouteId) -> bool>,
+        key: RouteFlowKey,
+        touch: bool,
+    ) -> Option<(RouteId, Option<RouteId>)> {
+        // Each graph node expands at most once. Shared DAG branches therefore
+        // cannot repeatedly allocate candidate lists or grow an exponential stack.
+        let mut pending = vec![(route, None)];
+        let mut visited = vec![false; self.names.len()];
+        let mut parents = vec![None; self.names.len()];
+        let mut automatic_seen = false;
+        while let Some((route, parent)) = pending.pop() {
             let index = route as usize;
-            if index >= self.members.len() {
-                return None;
+            let Some(choices) = self.members.get(index) else {
+                continue;
+            };
+            if std::mem::replace(&mut visited[index], true) {
+                continue;
             }
-            if self.members[index].is_empty() {
-                return accept
-                    .is_none_or(|admitted| admitted(route))
-                    .then_some(route);
+            parents[index] = parent;
+            if choices.is_empty() {
+                if accept.is_none_or(|admitted| admitted(route)) {
+                    let mut current = route;
+                    let mut root_member = None;
+                    while let Some((group, member)) = parents[current as usize] {
+                        if parents[group as usize].is_none() {
+                            root_member = Some(current);
+                        }
+                        if touch {
+                            if let Some(state) = &self.automatic[group as usize] {
+                                state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .commit(self.kinds[group as usize]?, member, key);
+                            }
+                        }
+                        current = group;
+                    }
+                    return Some((route, root_member));
+                }
+                continue;
             }
-            if self.kinds[index] == Some(GroupKind::LoadBalance) {
-                // Unsupported this batch: like cpp's load-balance group
-                // without a network facet, rule mode falls back.
-                return None;
+            if let Some(state) = &self.automatic[index] {
+                automatic_seen = true;
+                let state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let candidates = state.candidates(self.kinds[index]?, choices, &self.names, key);
+                for candidate in candidates.into_iter().rev() {
+                    pending.push((choices[candidate], Some((route, candidate))));
+                }
+            } else if let Some(next) = self.selected_member(route) {
+                pending.push((next, Some((route, 0))));
             }
-            let next = self.selected_member(route)?;
-            route = next;
         }
-        None
+        // Exhausted automatic policies must never become an implicit DIRECT
+        // fallback through a later rule. A rejecting leaf preserves fail-closed.
+        automatic_seen.then_some((REJECT_ROUTE, None))
     }
 }
 
@@ -816,7 +941,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_data_path_treats_load_balance_groups_as_unavailable() {
+    fn resolve_data_path_supports_load_balance_groups() {
         let group = GroupSpec {
             name: "lb".to_string(),
             kind: GroupKind::LoadBalance,
@@ -831,7 +956,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             routes.resolve_data_path(routes.lookup("lb").unwrap(), None),
-            None
+            routes.lookup("p1")
         );
     }
 
@@ -871,5 +996,253 @@ mod tests {
             Some(leaf)
         );
         assert_eq!(routes.resolve(routes.lookup("g0").unwrap()), leaf);
+    }
+    fn automatic(name: &str, kind: GroupKind, members: &[&str]) -> GroupSpec {
+        let mut group = select(name, members);
+        group.kind = kind;
+        group
+    }
+
+    #[test]
+    fn url_test_tolerance_failure_and_nested_selection_are_live() {
+        let routes = table(
+            vec![
+                automatic("auto", GroupKind::UrlTest, &["p1", "p2"]),
+                select("outer", &["auto"]),
+            ],
+            &["p1", "p2"],
+        );
+        routes.configure_automatic("auto", 50, LoadBalanceStrategy::ConsistentHashing);
+        let outer = routes.find("outer").unwrap();
+        routes.record_probe("auto", "p1", Some(100));
+        routes.record_probe("auto", "p2", Some(80));
+        assert_eq!(routes.resolve(outer), routes.find("p1").unwrap());
+        routes.record_probe("auto", "p2", Some(40));
+        assert_eq!(routes.resolve(outer), routes.find("p2").unwrap());
+        routes.record_probe("auto", "p2", None);
+        assert_eq!(routes.resolve(outer), routes.find("p1").unwrap());
+        routes.record_probe("auto", "p1", None);
+        assert_eq!(routes.resolve(outer), REJECT_ROUTE);
+        assert_eq!(routes.selected("auto"), None);
+    }
+
+    #[test]
+    fn fallback_prefers_order_and_skips_unavailable_nested_leaves() {
+        let routes = table(
+            vec![
+                select("manual", &["p1"]),
+                automatic("auto", GroupKind::Fallback, &["manual", "p2"]),
+            ],
+            &["p1", "p2"],
+        );
+        let group = routes.find("auto").unwrap();
+        let p1 = routes.find("p1").unwrap();
+        let p2 = routes.find("p2").unwrap();
+        assert_eq!(routes.resolve_data_path(group, None), Some(p1));
+        assert_eq!(
+            routes.resolve_data_path(group, Some(&|route| route == p2)),
+            Some(p2)
+        );
+        routes.record_probe("auto", "manual", None);
+        assert_eq!(routes.resolve_data_path(group, None), Some(p2));
+        routes.record_probe("auto", "p2", None);
+        assert_eq!(routes.resolve_data_path(group, None), Some(REJECT_ROUTE));
+        routes.record_probe("auto", "manual", Some(200));
+        assert_eq!(routes.resolve_data_path(group, None), Some(p1));
+    }
+
+    #[test]
+    fn round_robin_advances_only_for_flow_resolution() {
+        let routes = table(
+            vec![automatic("lb", GroupKind::LoadBalance, &["p1", "p2", "p3"])],
+            &["p1", "p2", "p3"],
+        );
+        routes.configure_automatic("lb", 0, LoadBalanceStrategy::RoundRobin);
+        let group = routes.find("lb").unwrap();
+        for expected in ["p1", "p2", "p3", "p1"] {
+            for _ in 0..3 {
+                let _ = routes.resolve_data_path(group, None);
+            }
+            let selected = routes
+                .resolve_data_path_with_key(group, None, RouteFlowKey::default())
+                .unwrap();
+            assert_eq!(routes.names()[selected as usize], expected);
+        }
+    }
+
+    #[test]
+    fn pure_peek_reports_the_actual_root_member_without_advancing_round_robin() {
+        let routes = table(
+            vec![
+                automatic("auto", GroupKind::Fallback, &["isolated", "inner"]),
+                select("inner", &["p2"]),
+                automatic("lb", GroupKind::LoadBalance, &["auto", "p3"]),
+            ],
+            &["isolated", "p2", "p3"],
+        );
+        routes.configure_automatic("lb", 0, LoadBalanceStrategy::RoundRobin);
+        let auto = routes.find("auto").unwrap();
+        let inner = routes.find("inner").unwrap();
+        let lb = routes.find("lb").unwrap();
+        let isolated = routes.find("isolated").unwrap();
+        let p2 = routes.find("p2").unwrap();
+        let p3 = routes.find("p3").unwrap();
+        let available = |route| route != isolated;
+        assert_eq!(
+            routes.peek_data_path(auto, Some(&available)),
+            Some((p2, Some(inner)))
+        );
+        assert_eq!(
+            routes.peek_data_path(p2, Some(&available)),
+            Some((p2, None))
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                routes.peek_data_path(lb, Some(&available)),
+                Some((p2, Some(auto)))
+            );
+        }
+        assert_eq!(
+            routes.resolve_data_path_with_key(lb, Some(&available), RouteFlowKey::default()),
+            Some(p2)
+        );
+        assert_eq!(
+            routes.peek_data_path(lb, Some(&available)),
+            Some((p3, Some(p3)))
+        );
+        routes.record_probe("auto", "isolated", None);
+        routes.record_probe("auto", "inner", None);
+        assert_eq!(
+            routes.peek_data_path(auto, Some(&available)),
+            Some((REJECT_ROUTE, None))
+        );
+    }
+
+    #[test]
+    fn load_balancers_commit_the_available_member_instead_of_the_first_candidate() {
+        let routes = table(
+            vec![automatic("lb", GroupKind::LoadBalance, &["p1", "p2", "p3"])],
+            &["p1", "p2", "p3"],
+        );
+        routes.configure_automatic("lb", 0, LoadBalanceStrategy::RoundRobin);
+        let group = routes.find("lb").unwrap();
+        let p1 = routes.find("p1").unwrap();
+        let p2 = routes.find("p2").unwrap();
+        let p3 = routes.find("p3").unwrap();
+        let available = |route| route != p1;
+        let key = RouteFlowKey {
+            destination: 12,
+            session: 34,
+        };
+        assert_eq!(
+            routes.resolve_data_path_with_key(group, Some(&available), key),
+            Some(p2)
+        );
+        assert_eq!(
+            routes.resolve_data_path_with_key(group, Some(&available), key),
+            Some(p3)
+        );
+
+        routes.configure_automatic("lb", 0, LoadBalanceStrategy::StickySessions);
+        let selected = routes
+            .resolve_data_path_with_key(group, Some(&available), key)
+            .unwrap();
+        assert_ne!(selected, p1);
+        // The previously unavailable first candidate is now admitted. Session
+        // affinity still refers to the member that actually handled the flow.
+        assert_eq!(
+            routes.resolve_data_path_with_key(group, None, key),
+            Some(selected)
+        );
+    }
+
+    #[test]
+    fn shared_automatic_graph_expands_each_leaf_only_once() {
+        let mut groups = Vec::new();
+        for level in 0..20 {
+            for branch in 0..2 {
+                let members = if level == 19 {
+                    vec!["p1".to_string()]
+                } else {
+                    vec![format!("g{}a", level + 1), format!("g{}b", level + 1)]
+                };
+                groups.push(GroupSpec {
+                    name: format!("g{level}{}", if branch == 0 { "a" } else { "b" }),
+                    kind: GroupKind::Fallback,
+                    members,
+                    route_members: Vec::new(),
+                });
+            }
+        }
+        let routes = table(groups, &["p1"]);
+        let calls = std::cell::Cell::new(0);
+        let unavailable = |_| {
+            calls.set(calls.get() + 1);
+            false
+        };
+        assert_eq!(
+            routes.resolve_data_path(routes.find("g0a").unwrap(), Some(&unavailable)),
+            Some(REJECT_ROUTE)
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn consistent_hashing_keeps_existing_assignments_when_a_member_is_added() {
+        let before = table(
+            vec![automatic("lb", GroupKind::LoadBalance, &["p1", "p2"])],
+            &["p1", "p2"],
+        );
+        let after = table(
+            vec![automatic("lb", GroupKind::LoadBalance, &["p1", "p2", "p3"])],
+            &["p1", "p2", "p3"],
+        );
+        for destination in 0..100 {
+            let key = RouteFlowKey {
+                destination,
+                session: 0,
+            };
+            let old = before
+                .resolve_data_path_with_key(before.find("lb").unwrap(), None, key)
+                .unwrap();
+            let new = after
+                .resolve_data_path_with_key(after.find("lb").unwrap(), None, key)
+                .unwrap();
+            let new_name = &after.names()[new as usize];
+            assert!(new_name == "p3" || new_name == &before.names()[old as usize]);
+        }
+    }
+
+    #[test]
+    fn sticky_sessions_retain_a_member_until_it_fails() {
+        let routes = table(
+            vec![automatic("lb", GroupKind::LoadBalance, &["p1", "p2"])],
+            &["p1", "p2"],
+        );
+        routes.configure_automatic("lb", 0, LoadBalanceStrategy::StickySessions);
+        let group = routes.find("lb").unwrap();
+        let key = RouteFlowKey {
+            destination: 12,
+            session: 34,
+        };
+        let first = routes.resolve_data_path_with_key(group, None, key).unwrap();
+        for session in 50..80 {
+            let _ = routes.resolve_data_path_with_key(
+                group,
+                None,
+                RouteFlowKey {
+                    destination: 12,
+                    session,
+                },
+            );
+        }
+        assert_eq!(
+            routes.resolve_data_path_with_key(group, None, key),
+            Some(first)
+        );
+        routes.record_probe("lb", &routes.names()[first as usize], None);
+        let second = routes.resolve_data_path_with_key(group, None, key).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(second, REJECT_ROUTE);
     }
 }

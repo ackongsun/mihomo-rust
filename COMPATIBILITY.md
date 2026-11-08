@@ -44,7 +44,7 @@
 | transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 本批98项主机库测试、119项Linux库及独立probe12项，非Linux透明bind拒绝；Linux透明socket/cmsg与TUN基本路径另有私有设备证据；含DNS完整消息/资源/角色解析、WS、普通Vision TLS13、部分写入/背压/半关闭与停机清理；REDIR本批私有内核范围另列 |
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、GEOIP/LAN、no-resolve | 🟡 已接入 TCP/UDP | 41 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
-| routing | 有界组图、手动select、隐式GLOBAL、能力过滤 | 🟡 已接入 TCP/UDP | 25项测试；保留256用户组/16384用户边额度，GLOBAL另有有界槽/边；组初选/原子切换接入API，自动组选项仍拒绝 |
+| routing | 有界组图、select/url-test/fallback/load-balance、隐式GLOBAL | 🟡 主机及Linux设备定向通过 | 256用户组/16384用户边；自动组定时HEAD健康检查、容差/顺序/哈希/RR/sticky策略，TCP/UDP能力过滤；全部失败拒绝；静态成员，provider/lazy未支持；未验真实节点自动切换 |
 | core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 已验137项测试；三mode每入口一次原子读取、强制节点不绕过Fake-IP保护、选择缓存与并发保存；隔离节点不直连；重载/连接跟踪待接入 |
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机全量回归通过 | Hickory 0.26.3；每角色 16 查询/5 秒/64 结果/cache0；显式 main/proxy/direct，跨角色 16 个网络尝试 |
@@ -52,7 +52,8 @@
 | DNS/Fake-IP | 普通 UDP/TCP 服务、IPv4 合成/反查/filter/持久化 | 🟡 本地Go与隔离设备路径通过 | 本批DNS包主机36项/Linux40项及core/app接线；Go DNS190/190、旧设备TCP持久化短测；dd7f932私有TUN矩阵已验双栈TCP/UDP劫持；1000条/512KiB快照/5秒单writer；IPv6 Fake-IP、普通cache、加密DNS及生产DNS接管仍未实现或验收 |
 | storage | 手动选择持久化 | 🟡 本地Go与设备重启短测通过 | 默认store-selected=true，当前仅controller启用时初始化；独立512KiB/257记录缓存，5秒合并与正常停机保存；失败不回滚live选择，非Go bbolt兼容 |
 | 控制面 | 认证/CORS、查询、手动切换、mode、指定节点/组HEAD | 🟡 本地Go与设备基础短测通过 | 本批33项主机/37项Linux API库测试；真实强制节点路径与verified HTTPS，历史/取消/并发有界；设备为HTTP合成路径，UI/WS/遥测/重载/通用storage仍501 |
-| provider/geo/自动组 | provider、GeoSite/GeoIP.dat、MRS、url-test/fallback/load-balance | ⬜ 未实现 | 非空provider配置严格拒绝；空provider查询不代表已实现下载或动态成员，主动组测速不代表自动选择 |
+| provider/geo | provider、GeoSite/GeoIP.dat、MRS | ⬜ 未实现 | 非空provider配置严格拒绝；空provider查询不代表已实现下载或动态成员 |
+| rules | PROCESS-NAME | 🟡 主机及Linux设备定向通过 | Linux本机TCP/UDP来源查询，未知及转发来源继续后续规则；miwifi真实本机socket识别2项通过；ASCII忽略大小写，非Linux平台查询、完整Unicode及缓存未实现 |
 | 其他加密代理 | SS2022/Trojan | ⬜ 未实现 | SS2022/Trojan仍未实现；REDIR、TPROXY与TUN基本子集及其设备边界分别列示 |
 | OpenWrt | aarch64 musl构建与隔离设备基本运行 | 🟡 构建及私有内核矩阵通过 | 本批bfa205…/a6b153…完成REDIR私有内核矩阵、地址族回归及清理；miwifi旧HTTP/SOCKS/CONNECT/GEOIP、TCP DNS/Fake-IP持久化及TPROXY短测保留；dd7f932/2af694…通过loopback UID的TUN完整/MTU1280矩阵，含双栈基本TCP/UDP与DNS劫持；旧54平台/3启动专项另属原阶段；LAN/veth/Nikki、生产IPv6/DNS接管、设备TLS/真实加密节点/真实数据库及负载长稳未验收 |
 

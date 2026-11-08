@@ -25,14 +25,19 @@ use mihomo_transport::{
     connect_destination, valid_tls_server_name, AddressResolver, ProxyStream, TlsClient,
 };
 
+#[cfg(test)]
+mod automatic_group_tests;
+mod automatic_groups;
 mod control;
 mod dns;
 mod geoip;
+mod process;
 mod selected;
 mod ss;
 mod udp;
 mod vless;
 mod vmess;
+pub use automatic_groups::AutomaticGroupPlan;
 pub use control::{ProxyInfo, RoutingMode, SelectionError};
 use ss::SsSettings;
 pub use ss::SsUdpProxy;
@@ -98,6 +103,7 @@ pub struct RuntimeSnapshot {
     rule_routes: Vec<RouteId>,
     registry: OutboundRegistry,
     routes: RouteTable,
+    automatic_groups: Vec<AutomaticGroupPlan>,
     adapters: Vec<TcpAdapter>,
     unsupported: Vec<UnsupportedProxy>,
     mode: AtomicU8,
@@ -187,7 +193,12 @@ impl RuntimeSnapshot {
             .iter()
             .map(|group| GroupSpec {
                 name: group.name.clone(),
-                kind: GroupKind::Select,
+                kind: match group.kind.as_str() {
+                    "url-test" => GroupKind::UrlTest,
+                    "fallback" => GroupKind::Fallback,
+                    "load-balance" => GroupKind::LoadBalance,
+                    _ => GroupKind::Select,
+                },
                 members: group.proxies.clone(),
                 route_members: Vec::new(),
             })
@@ -197,6 +208,7 @@ impl RuntimeSnapshot {
             registry.names().to_vec(),
             RouteNameLayout::CompleteNamespace,
         )?;
+        let automatic_groups = Self::compile_automatic_groups(config, &routes)?;
         let rule_routes = rules
             .targets()
             .map(|target| {
@@ -210,6 +222,7 @@ impl RuntimeSnapshot {
             rule_routes,
             registry,
             routes,
+            automatic_groups,
             adapters,
             unsupported,
             mode: AtomicU8::new(match config.general.mode.to_ascii_lowercase().as_str() {
@@ -375,7 +388,7 @@ impl RuntimeSnapshot {
             })? && self
                 .routes
                 .lookup(rule.target())
-                .and_then(|route| self.available_route(route, flow.network))
+                .and_then(|route| self.capable_route(route, flow.network))
                 .is_some()
             {
                 return Ok(Some(rule.target()));
@@ -384,10 +397,20 @@ impl RuntimeSnapshot {
         Ok(None)
     }
 
-    fn available_route(&self, route: RouteId, network: Network) -> Option<RouteId> {
+    fn available_route(&self, route: RouteId, flow: &FlowMetadata) -> Option<RouteId> {
+        // Automatic groups can try another capable member. An unavailable
+        // manual UDP target remains an error in udp_route, never a later rule.
+        self.routes.resolve_data_path_with_key(
+            route,
+            Some(&|leaf| self.registry.decide(leaf, flow.network).kind != Kind::Unsupported),
+            automatic_groups::flow_key(flow),
+        )
+    }
+
+    fn capable_route(&self, route: RouteId, network: Network) -> Option<RouteId> {
+        // Pure rule inspection must preserve an unsupported UDP target; the
+        // matched data path either finds a capable automatic member or fails.
         if network == Network::Udp {
-            // A matched target without a UDP implementation must reject the
-            // datagram, rather than disappear and expose it through DIRECT.
             return self.routes.resolve_data_path(route, None);
         }
         self.routes.resolve_data_path(
@@ -418,16 +441,22 @@ impl RuntimeSnapshot {
         let mut resolved_ip = builtin_host_ip(&flow.destination);
         match self.mode() {
             RoutingMode::Direct => return Ok((DIRECT_ROUTE, resolved_ip)),
-            RoutingMode::Global => return self.global_route().map(|route| (route, resolved_ip)),
+            RoutingMode::Global => {
+                return self.global_route(flow).map(|route| (route, resolved_ip))
+            }
             RoutingMode::Rule => {}
         }
+        let identified = self.prepare_process_flow(flow).await;
+        let flow = identified.as_ref();
         let mut attempted_resolution = resolved_ip.is_some();
         for (rule, route) in self.rules.rules().iter().zip(&self.rule_routes) {
-            let Some(leaf) = self.available_route(*route, Network::Tcp) else {
-                continue;
-            };
             if rule.needs_resolution() && !attempted_resolution {
                 if let Destination::Domain(host) = &flow.destination {
+                    // Only an eligible IP rule may disclose a proxy target to
+                    // DNS. This check does not consume a round-robin selection.
+                    if self.capable_route(*route, Network::Tcp).is_none() {
+                        continue;
+                    }
                     attempted_resolution = true;
                     resolved_ip = self
                         .resolver()?
@@ -440,7 +469,9 @@ impl RuntimeSnapshot {
             if rule.matches_with_geoip(flow, resolved_ip, |ip, country| {
                 self.geoip_matches(ip, country)
             })? {
-                return Ok((leaf, resolved_ip));
+                if let Some(leaf) = self.available_route(*route, flow) {
+                    return Ok((leaf, resolved_ip));
+                }
             }
         }
         Ok((DIRECT_ROUTE, resolved_ip))

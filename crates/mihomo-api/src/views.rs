@@ -135,6 +135,10 @@ impl Serialize for RuleEntry<'_> {
                 map.serialize_entry("type", "DomainKeyword")?;
                 map.serialize_entry("payload", keyword)?;
             }
+            Rule::ProcessName { name, .. } => {
+                map.serialize_entry("type", "ProcessName")?;
+                map.serialize_entry("payload", name)?;
+            }
             Rule::IpCidr { net, .. } => {
                 map.serialize_entry("type", "IPCIDR")?;
                 map.serialize_entry("payload", &DisplayPayload(net))?;

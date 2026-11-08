@@ -67,6 +67,8 @@ pub struct FlowMetadata {
     pub destination_port: u16,
     pub source_ip: Option<IpAddr>,
     pub source_port: Option<u16>,
+    /// Executable basename supplied by a trusted local process lookup.
+    pub process_name: Option<String>,
 }
 
 impl FlowMetadata {
@@ -77,6 +79,7 @@ impl FlowMetadata {
             destination_port,
             source_ip: None,
             source_port: None,
+            process_name: None,
         }
     }
 
@@ -88,6 +91,13 @@ impl FlowMetadata {
     pub fn with_source_addr(mut self, source: SocketAddr) -> Self {
         self.source_ip = Some(source.ip().to_canonical());
         self.source_port = Some(source.port());
+        self
+    }
+
+    /// Supply an executable basename from a trusted local owner. Inbound
+    /// protocol fields must never be used as process identity.
+    pub fn with_process_name(mut self, process_name: impl Into<String>) -> Self {
+        self.process_name = Some(process_name.into());
         self
     }
 }
@@ -122,12 +132,17 @@ mod tests {
         let flow = FlowMetadata::new(Network::Tcp, Destination::Domain("a.test".into()), 443);
         assert_eq!(flow.source_ip, None);
         assert_eq!(flow.source_port, None);
+        assert_eq!(flow.process_name, None);
 
         let src = Ipv4Addr::new(10, 0, 0, 5).into();
         let with_src = flow.clone().with_source_ip(src);
         assert_eq!(with_src.source_ip, Some(src));
         // Original is unchanged.
         assert_eq!(flow.source_ip, None);
+        assert_eq!(
+            flow.with_process_name("curl").process_name.as_deref(),
+            Some("curl")
+        );
     }
 
     #[test]
