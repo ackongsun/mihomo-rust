@@ -66,6 +66,15 @@ impl DnsServer {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.udp.local_addr()
     }
+
+    pub fn tcp_listener_addresses(&self) -> io::Result<Vec<SocketAddr>> {
+        mihomo_transport::transparent::tcp_listener_addresses(&self.tcp)
+    }
+
+    pub fn udp_listener_addresses(&self) -> io::Result<Vec<SocketAddr>> {
+        mihomo_transport::transparent::udp_listener_addresses(&self.udp)
+    }
+
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let udp = Arc::new(self.udp);
         let work = self.work;

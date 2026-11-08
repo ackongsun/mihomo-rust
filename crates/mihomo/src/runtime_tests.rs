@@ -802,11 +802,12 @@ fn transparent_self_guard_distinguishes_bound_addresses_from_foreign_targets() {
     let local = ["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
     for listen in ["0.0.0.0:7895", "[::]:7895"] {
         for target in ["127.0.0.1:7895", "192.0.2.1:7895", "[2001:db8::1]:7895"] {
-            assert!(crate::transparent_tcp::self_target(
-                target.parse().unwrap(),
-                listen.parse().unwrap(),
-                &local
-            ));
+            let target: SocketAddr = target.parse().unwrap();
+            let listen: SocketAddr = listen.parse().unwrap();
+            assert_eq!(
+                crate::transparent_tcp::self_target(target, listen, &local),
+                target.is_ipv4() == listen.is_ipv4()
+            );
         }
         for target in ["203.0.113.2:7895", "192.0.2.1:443", "[2001:db8::2]:7895"] {
             assert!(!crate::transparent_tcp::self_target(
@@ -829,4 +830,593 @@ fn transparent_self_guard_distinguishes_bound_addresses_from_foreign_targets() {
         "192.0.2.1:7895".parse().unwrap(),
         &local
     ));
+}
+
+#[tokio::test]
+async fn zero_redir_port_stays_disabled_without_creating_either_protocol() {
+    let config = parse_config_str("redir-port: 0\ntproxy-port: 0").unwrap();
+    ProxyServer::validate(&config).unwrap();
+    let server = ProxyServer::bind(&config).await.unwrap();
+    assert!(server.local_addrs().unwrap().is_empty());
+    assert!(server.tproxy_udp_addrs().unwrap().is_empty());
+    assert!(server.redir_udp_addrs().unwrap().is_empty());
+    assert_eq!(server.tcp_budget.available_permits(), MAX_CONNECTIONS);
+    assert_eq!(server.udp_budget.available_permits(), MAX_UDP_ASSOCIATIONS);
+    server.serve(async {}).await.unwrap();
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn redir_validation_has_fixed_non_linux_error_without_consuming_resources() {
+    let mut config = Config::default();
+    config.general.redir_port = Some(7892);
+    let error = ProxyServer::validate(&config).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid configuration: redir-port requires Linux"
+    );
+}
+
+#[cfg(target_os = "linux")]
+async fn free_redir_address(ip: IpAddr) -> SocketAddr {
+    let tcp = TcpListener::bind((ip, 0)).await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let udp = tokio::net::UdpSocket::bind(address).await.unwrap();
+    drop((tcp, udp));
+    address
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_redir_address_released(address: SocketAddr) {
+    let _tcp = TcpListener::bind(address).await.unwrap();
+    let _udp = tokio::net::UdpSocket::bind(address).await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redir_validate_is_pure_even_when_both_required_ports_are_occupied() {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let udp = tokio::net::UdpSocket::bind(address).await.unwrap();
+    let config = parse_config_str(&format!("redir-port: {}", address.port())).unwrap();
+    ProxyServer::validate(&config).unwrap();
+    assert_eq!(tcp.local_addr().unwrap(), address);
+    assert_eq!(udp.local_addr().unwrap(), address);
+    assert_eq!(config.general.redir_port, Some(address.port()));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redir_local_only_binds_tcp_and_udp_and_preserves_tproxy_accessor_identity() {
+    let address = free_redir_address(Ipv4Addr::LOCALHOST.into()).await;
+    let config = parse_config_str(&format!(
+        "redir-port: {}\nallow-lan: false\nbind-address: '::'",
+        address.port()
+    ))
+    .unwrap();
+    let server = ProxyServer::bind(&config).await.unwrap();
+    assert_eq!(server.local_addrs().unwrap(), [address]);
+    assert!(server.tproxy_udp_addrs().unwrap().is_empty());
+    assert_eq!(server.redir_udp_addrs().unwrap(), [address]);
+    assert!(TcpListener::bind(address).await.is_err());
+    assert!(tokio::net::UdpSocket::bind(address).await.is_err());
+    drop(server);
+    assert_redir_address_released(address).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redir_explicit_address_binds_only_its_selected_family() {
+    for ip in [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ] {
+        let address = free_redir_address(ip).await;
+        let config = parse_config_str(&format!(
+            "redir-port: {}\nallow-lan: true\nbind-address: '{ip}'",
+            address.port()
+        ))
+        .unwrap();
+        let server = ProxyServer::bind(&config).await.unwrap();
+        assert_eq!(server.local_addrs().unwrap(), [address]);
+        assert!(server.tproxy_udp_addrs().unwrap().is_empty());
+        assert_eq!(server.redir_udp_addrs().unwrap(), [address]);
+        assert!(tokio::net::UdpSocket::bind(address).await.is_err());
+        drop(server);
+        assert_redir_address_released(address).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redir_busy_tcp_releases_earlier_listener_and_leaves_occupant_untouched() {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let mixed = free_redir_address(Ipv4Addr::LOCALHOST.into()).await;
+    let config = parse_config_str(&format!(
+        "mixed-port: {}\nredir-port: {}",
+        mixed.port(),
+        address.port()
+    ))
+    .unwrap();
+    let error = ProxyServer::bind(&config).await.err().unwrap();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::AddrInUse
+    );
+    assert_eq!(tcp.local_addr().unwrap(), address);
+    assert_redir_address_released(mixed).await;
+    let _udp = tokio::net::UdpSocket::bind(address).await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redir_busy_udp_rolls_back_same_port_tcp_and_earlier_listener_for_both_families() {
+    for ip in [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ] {
+        let udp = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+        let address = udp.local_addr().unwrap();
+        let mixed = free_redir_address(ip).await;
+        let config = parse_config_str(&format!(
+            "allow-lan: true\nbind-address: '{ip}'\nmixed-port: {}\nredir-port: {}",
+            mixed.port(),
+            address.port()
+        ))
+        .unwrap();
+        let error = ProxyServer::bind(&config).await.err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert_eq!(udp.local_addr().unwrap(), address);
+        assert_redir_address_released(mixed).await;
+        let _tcp = TcpListener::bind(address).await.unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redir_and_mixed_or_tproxy_port_collisions_fail_atomically() {
+    for other in ["mixed-port", "tproxy-port"] {
+        let address = free_redir_address(Ipv4Addr::LOCALHOST.into()).await;
+        let config = parse_config_str(&format!(
+            "{other}: {}\nredir-port: {}",
+            address.port(),
+            address.port()
+        ))
+        .unwrap();
+        let error = ProxyServer::bind(&config).await.err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert_redir_address_released(address).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn later_dns_failure_releases_all_redir_sockets_and_earlier_mixed_listener() {
+    for busy_tcp in [false, true] {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dns = tcp.local_addr().unwrap();
+        let udp = tokio::net::UdpSocket::bind(dns).await.unwrap();
+        let occupied = if busy_tcp {
+            drop(udp);
+            (Some(tcp), None)
+        } else {
+            drop(tcp);
+            (None, Some(udp))
+        };
+        let redir = free_redir_address(Ipv4Addr::LOCALHOST.into()).await;
+        let mixed = free_redir_address(Ipv4Addr::LOCALHOST.into()).await;
+        let mut config = fake_dns_config(Some(dns), false);
+        config.general.redir_port = Some(redir.port());
+        config.general.mixed_port = Some(mixed.port());
+        let error = ProxyServer::bind(&config).await.err().unwrap();
+        assert!(error.to_string().contains("binding required DNS listeners"));
+        assert_redir_address_released(redir).await;
+        assert_redir_address_released(mixed).await;
+        if busy_tcp {
+            let _udp = tokio::net::UdpSocket::bind(dns).await.unwrap();
+        } else {
+            let _tcp = TcpListener::bind(dns).await.unwrap();
+        }
+        drop(occupied);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn later_controller_failure_releases_redir_tcp_and_udp() {
+    let controller = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_address = controller.local_addr().unwrap();
+    let redir = free_redir_address(Ipv4Addr::LOCALHOST.into()).await;
+    let config = parse_config_str(&format!(
+        "redir-port: {}\nexternal-controller: '{control_address}'",
+        redir.port()
+    ))
+    .unwrap();
+    let error = ProxyServer::bind(&config).await.err().unwrap();
+    assert!(error
+        .to_string()
+        .contains("binding the required controller listener"));
+    assert_eq!(controller.local_addr().unwrap(), control_address);
+    assert_redir_address_released(redir).await;
+}
+
+#[tokio::test]
+async fn redir_dispatch_cannot_emit_proxy_handshakes_or_consume_payload_on_target_failure() {
+    for payload in [
+        b"".as_slice(),
+        b"\x05\x01\x00".as_slice(),
+        b"CONNECT 192.0.2.1:443 HTTP/1.1\r\nHost: example.test\r\n\r\n".as_slice(),
+    ] {
+        let config = parse_config_str("authentication: ['synthetic:credential']").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut server = ProxyServer::bind(&config).await.unwrap();
+        server
+            .listeners
+            .push((listener, ListenerKind::Redir(address)));
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(server.serve(async {
+            let _ = stopped.await;
+        }));
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(payload).await.unwrap();
+        let mut received = Vec::new();
+        let closed =
+            tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut received))
+                .await
+                .unwrap();
+        assert!(
+            closed.is_ok()
+                || matches!(closed, Err(error) if error.kind() == io::ErrorKind::ConnectionReset)
+        );
+        assert!(received.is_empty());
+        finish(stop, task).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redir_shutdown_releases_both_protocols_and_cancels_shared_listener_tasks() {
+    let address = free_redir_address(Ipv4Addr::LOCALHOST.into()).await;
+    let config = parse_config_str(&format!("redir-port: {}", address.port())).unwrap();
+    let server = ProxyServer::bind(&config).await.unwrap();
+    let tcp_budget = server.tcp_budget.clone();
+    let udp_budget = server.udp_budget.clone();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(server.serve(async {
+        let _ = stopped.await;
+    }));
+    finish(stop, task).await;
+    assert_eq!(tcp_budget.available_permits(), MAX_CONNECTIONS);
+    assert_eq!(udp_budget.available_permits(), MAX_UDP_ASSOCIATIONS);
+    assert_redir_address_released(address).await;
+}
+
+#[test]
+fn transparent_tcp_shared_guard_covers_other_bound_listener_kinds() {
+    let listen = "127.0.0.1:7892".parse().unwrap();
+    let local = ["192.0.2.7".parse().unwrap(), "2001:db8::7".parse().unwrap()];
+    let targets = [
+        "127.0.0.1:7890".parse().unwrap(),
+        "0.0.0.0:7895".parse().unwrap(),
+        "[::]:1053".parse().unwrap(),
+        "127.0.0.1:9090".parse().unwrap(),
+    ];
+    for destination in [
+        "127.0.0.1:7892",
+        "127.0.0.1:7890",
+        "192.0.2.7:7895",
+        "[2001:db8::7]:1053",
+        "127.0.0.1:9090",
+    ] {
+        assert!(transparent_self_target(
+            destination.parse().unwrap(),
+            listen,
+            &local,
+            &targets
+        ));
+    }
+    for destination in [
+        "192.0.2.8:7895",
+        "[2001:db8::8]:1053",
+        "192.0.2.7:443",
+        "192.0.2.7:9090",
+    ] {
+        assert!(!transparent_self_target(
+            destination.parse().unwrap(),
+            listen,
+            &local,
+            &targets
+        ));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redir_wildcard_binds_both_families_with_distinct_udp_endpoints() {
+    let ipv4 = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = ipv4.local_addr().unwrap().port();
+    let ipv6 = mihomo_transport::transparent::bind_redir_tcp(SocketAddr::new(
+        Ipv6Addr::UNSPECIFIED.into(),
+        port,
+    ))
+    .unwrap();
+    let udp4 = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))
+        .await
+        .unwrap();
+    let udp6 = mihomo_transport::transparent::TransparentUdpSocket::bind(SocketAddr::new(
+        Ipv6Addr::UNSPECIFIED.into(),
+        port,
+    ))
+    .unwrap();
+    drop((ipv4, ipv6, udp4, udp6));
+    let config = parse_config_str(&format!(
+        "allow-lan: true\nbind-address: '*'\nredir-port: {port}"
+    ))
+    .unwrap();
+    let server = ProxyServer::bind(&config).await.unwrap();
+    let addresses = server.local_addrs().unwrap();
+    assert_eq!(
+        addresses,
+        [
+            SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
+            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)
+        ]
+    );
+    assert!(server.tproxy_udp_addrs().unwrap().is_empty());
+    assert_eq!(server.redir_udp_addrs().unwrap(), addresses);
+    assert!(TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+        .await
+        .is_err());
+    assert!(TcpListener::bind((Ipv6Addr::UNSPECIFIED, port))
+        .await
+        .is_err());
+    assert!(tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))
+        .await
+        .is_err());
+    assert!(tokio::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, port))
+        .await
+        .is_err());
+    drop(server);
+    assert_redir_address_released(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port)).await;
+    assert_redir_address_released(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redir_wildcard_second_family_udp_failure_unwinds_first_family() {
+    let occupied = tokio::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = occupied.local_addr().unwrap();
+    let mixed = free_redir_address(Ipv4Addr::LOCALHOST.into()).await;
+    let config = parse_config_str(&format!(
+        "allow-lan: true\nbind-address: '*'\nmixed-port: {}\nredir-port: {}",
+        mixed.port(),
+        address.port()
+    ))
+    .unwrap();
+    let error = ProxyServer::bind(&config).await.err().unwrap();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::AddrInUse
+    );
+    assert_eq!(occupied.local_addr().unwrap(), address);
+    assert_redir_address_released(SocketAddr::new(
+        Ipv4Addr::UNSPECIFIED.into(),
+        address.port(),
+    ))
+    .await;
+    let _tcp6 = TcpListener::bind((Ipv6Addr::UNSPECIFIED, address.port()))
+        .await
+        .unwrap();
+    assert_redir_address_released(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), mixed.port()))
+        .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn selected_persistence_failure_after_binding_releases_all_redir_and_controller_sockets() {
+    let directory = DnsDirectory::new();
+    let invalid_directory = directory.0.join("synthetic-file");
+    std::fs::write(&invalid_directory, b"unchanged synthetic file").unwrap();
+    let redir = free_redir_address(Ipv4Addr::LOCALHOST.into()).await;
+    let controller = free_redir_address(Ipv4Addr::LOCALHOST.into()).await;
+    let config = parse_config_str(&format!(
+        "redir-port: {}\nexternal-controller: '{controller}'\nprofile: {{store-selected: true}}",
+        redir.port()
+    ))
+    .unwrap();
+    let error = ProxyServer::bind_in_dir(&config, &invalid_directory)
+        .await
+        .err()
+        .unwrap();
+    assert!(error
+        .to_string()
+        .contains("initializing selected-group persistence"));
+    assert_eq!(
+        std::fs::read(&invalid_directory).unwrap(),
+        b"unchanged synthetic file"
+    );
+    assert_redir_address_released(redir).await;
+    assert_redir_address_released(controller).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redir_and_tproxy_keep_distinct_udp_accessors_and_share_runtime_limits() {
+    let redir = free_redir_address(Ipv4Addr::LOCALHOST.into()).await;
+    let tproxy = free_redir_address(Ipv4Addr::LOCALHOST.into()).await;
+    let config = parse_config_str(&format!(
+        "redir-port: {}\ntproxy-port: {}",
+        redir.port(),
+        tproxy.port()
+    ))
+    .unwrap();
+    let server = ProxyServer::bind(&config).await.unwrap();
+    assert_eq!(server.local_addrs().unwrap(), [tproxy, redir]);
+    assert_eq!(server.tproxy_udp_addrs().unwrap(), [tproxy]);
+    assert_eq!(server.redir_udp_addrs().unwrap(), [redir]);
+    assert_eq!(server.tcp_budget.available_permits(), MAX_CONNECTIONS);
+    assert_eq!(server.udp_budget.available_permits(), MAX_UDP_ASSOCIATIONS);
+    drop(server);
+    assert_redir_address_released(tproxy).await;
+    assert_redir_address_released(redir).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn transparent_udp_target_snapshot_excludes_tcp_only_listeners() {
+    let mut reserved = Vec::new();
+    let mut addresses = Vec::new();
+    for _ in 0..7 {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let udp = tokio::net::UdpSocket::bind(address).await.unwrap();
+        addresses.push(address);
+        reserved.push((tcp, udp));
+    }
+    let [mixed, http, socks, tproxy, redir, dns, controller] = addresses.as_slice() else {
+        unreachable!()
+    };
+    let mut config = fake_dns_config(Some(*dns), false);
+    config.general.mixed_port = Some(mixed.port());
+    config.general.port = Some(http.port());
+    config.general.socks_port = Some(socks.port());
+    config.general.tproxy_port = Some(tproxy.port());
+    config.general.redir_port = Some(redir.port());
+    config.controller.address = Some(*controller);
+    drop(reserved);
+    let server = ProxyServer::bind(&config).await.unwrap();
+    for tcp in &addresses {
+        assert!(server.transparent_targets.contains(tcp));
+    }
+    assert_eq!(server.tproxy_udp.len(), 1);
+    assert_eq!(server.redir_udp.len(), 1);
+    for udp in server.tproxy_udp.iter().chain(server.redir_udp.iter()) {
+        assert_eq!(udp.guarded_targets(), [*tproxy, *redir, *dns]);
+        for tcp_only in [mixed, http, socks, controller] {
+            assert!(!udp.guarded_targets().contains(tcp_only));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn transparent_target_snapshot_allows_other_family_services_on_ipv4_listener_ports() {
+    let origin_tcp = TcpListener::bind("[::1]:0").await.unwrap();
+    let origin_udp = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+    let tcp_target = origin_tcp.local_addr().unwrap();
+    let udp_target = origin_udp.local_addr().unwrap();
+    let dns = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), udp_target.port());
+    let redir = free_redir_address(Ipv4Addr::UNSPECIFIED.into()).await;
+    let mut config = fake_dns_config(Some(dns), false);
+    config.general.mixed_port = Some(tcp_target.port());
+    config.general.redir_port = Some(redir.port());
+    config.general.allow_lan = true;
+    config.general.bind_address = "*".to_owned();
+    let server = ProxyServer::bind(&config).await.unwrap();
+    let mixed = server.local_addrs().unwrap()[0];
+    assert_eq!(
+        mixed,
+        SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), tcp_target.port())
+    );
+    assert_eq!(server.dns_addr().unwrap(), Some(dns));
+    assert!(server.transparent_targets.contains(&mixed));
+    assert!(!transparent_self_target(
+        tcp_target,
+        redir,
+        &server.transparent_local_ips,
+        &server.transparent_targets
+    ));
+    assert!(transparent_self_target(
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), mixed.port()),
+        redir,
+        &server.transparent_local_ips,
+        &server.transparent_targets
+    ));
+    for udp in &server.redir_udp {
+        assert!(!crate::transparent_udp::guarded_target(
+            udp.local_addr().unwrap(),
+            udp_target,
+            &server.transparent_local_ips,
+            udp.guarded_targets()
+        ));
+        assert!(crate::transparent_udp::guarded_target(
+            udp.local_addr().unwrap(),
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), dns.port()),
+            &server.transparent_local_ips,
+            udp.guarded_targets()
+        ));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn transparent_target_snapshot_preserves_actual_ipv6_socket_coverage() {
+    let mut reserved = Vec::new();
+    let mut addresses = Vec::new();
+    for _ in 0..4 {
+        let tcp = TcpListener::bind("[::]:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let udp = tokio::net::UdpSocket::bind(address).await.unwrap();
+        addresses.push(address);
+        reserved.push((tcp, udp));
+    }
+    let [mixed, dns, controller, redir] = addresses.as_slice() else {
+        unreachable!()
+    };
+    let mut config = fake_dns_config(Some(*dns), false);
+    config.general.mixed_port = Some(mixed.port());
+    config.general.redir_port = Some(redir.port());
+    config.general.allow_lan = true;
+    config.general.bind_address = "::".to_owned();
+    config.controller.address = Some(*controller);
+    drop(reserved);
+    let server = ProxyServer::bind(&config).await.unwrap();
+    let mixed_socket = &server.listeners[0].0;
+    let dns_server = server.dns.as_ref().unwrap();
+    let controller_server = server.controller.as_ref().unwrap();
+    for coverage in [
+        mihomo_transport::transparent::tcp_listener_addresses(mixed_socket).unwrap(),
+        dns_server.tcp_listener_addresses().unwrap(),
+        controller_server.tcp_listener_addresses().unwrap(),
+    ] {
+        let v4 = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), coverage[0].port());
+        let v4_target = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), coverage[0].port());
+        for address in &coverage {
+            assert!(server.transparent_targets.contains(address));
+        }
+        assert_eq!(
+            transparent_self_target(
+                v4_target,
+                *redir,
+                &server.transparent_local_ips,
+                &server.transparent_targets
+            ),
+            coverage.contains(&v4)
+        );
+    }
+    let dns_coverage = dns_server.udp_listener_addresses().unwrap();
+    for udp in &server.redir_udp {
+        for address in &dns_coverage {
+            assert!(udp.guarded_targets().contains(address));
+        }
+        assert_eq!(
+            crate::transparent_udp::guarded_target(
+                udp.local_addr().unwrap(),
+                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), dns.port()),
+                &server.transparent_local_ips,
+                udp.guarded_targets()
+            ),
+            dns_coverage.contains(&SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), dns.port()))
+        );
+    }
 }

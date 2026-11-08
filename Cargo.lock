@@ -1597,6 +1597,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "subtle",
  "time",
  "tokio",
@@ -1669,6 +1670,7 @@ dependencies = [
  "lru",
  "mihomo-config",
  "mihomo-transport",
+ "socket2",
  "tokio",
 ]
 

@@ -3,6 +3,29 @@ use mihomo_config::parse_config_str;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[test]
+fn wildcard_guards_respect_canonical_address_family() {
+    let local = ["192.0.2.7".parse().unwrap(), "2001:db8::7".parse().unwrap()];
+    let v4 = "0.0.0.0:7890".parse().unwrap();
+    let v6 = "[::]:7890".parse().unwrap();
+    for address in ["[::1]:7890", "[2001:db8::7]:7890"] {
+        assert!(!self_target(address.parse().unwrap(), v4, &local), "{address}");
+    }
+    for address in ["127.0.0.1:7890", "192.0.2.7:7890", "[::ffff:127.0.0.1]:7890"] {
+        let target = address.parse().unwrap();
+        assert!(!self_target(target, v6, &local), "{address}");
+        assert!(self_target(target, v4, &local), "{address}");
+    }
+    for address in ["[::1]:7890", "[2001:db8::7]:7890"] {
+        assert!(self_target(address.parse().unwrap(), v6, &local), "{address}");
+    }
+    for address in ["192.0.2.8:7890", "[2001:db8::8]:7890", "127.0.0.1:7891"] {
+        let target = address.parse().unwrap();
+        assert!(!self_target(target, v4, &local));
+        assert!(!self_target(target, v6, &local));
+    }
+}
+
 async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(3), future)
         .await

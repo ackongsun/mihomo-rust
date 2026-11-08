@@ -19,6 +19,7 @@ pub(crate) struct TransparentUdpServer {
     socket: TransparentUdpSocket,
     address: SocketAddr,
     local_ips: Vec<IpAddr>,
+    self_targets: Arc<[SocketAddr]>,
 }
 
 impl TransparentUdpServer {
@@ -30,11 +31,21 @@ impl TransparentUdpServer {
             socket,
             address,
             local_ips,
+            self_targets: Arc::from([]),
         })
     }
 
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
+    }
+
+    pub(crate) fn set_self_targets(&mut self, targets: Arc<[SocketAddr]>) {
+        self.self_targets = targets;
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn guarded_targets(&self) -> &[SocketAddr] {
+        &self.self_targets
     }
 
     pub(crate) async fn serve(
@@ -59,7 +70,7 @@ impl TransparentUdpServer {
                 }
                 received = self.socket.recv(&mut buffer) => match received {
                     Ok(metadata) => {
-                        if !self_target(self.address, metadata.destination, &self.local_ips) {
+                        if !guarded_target(self.address, metadata.destination, &self.local_ips, &self.self_targets) {
                             table.dispatch(metadata.source, metadata.destination, &buffer[..metadata.length]);
                         }
                     }
@@ -73,14 +84,28 @@ impl TransparentUdpServer {
     }
 }
 
+pub(crate) fn guarded_target(
+    listener: SocketAddr,
+    destination: SocketAddr,
+    local_ips: &[IpAddr],
+    targets: &[SocketAddr],
+) -> bool {
+    self_target(listener, destination, local_ips)
+        || targets
+            .iter()
+            .any(|listen| self_target(*listen, destination, local_ips))
+}
+
 fn self_target(listener: SocketAddr, destination: SocketAddr, local_ips: &[IpAddr]) -> bool {
-    if listener.port() != destination.port() {
+    let listener = canonical(listener);
+    let destination = canonical(destination);
+    if listener.port() != destination.port() || listener.is_ipv4() != destination.is_ipv4() {
         return false;
     }
     if listener.ip().is_unspecified() {
-        destination.ip().is_loopback() || local_ips.contains(&destination.ip().to_canonical())
+        destination.ip().is_loopback() || local_ips.contains(&destination.ip())
     } else {
-        canonical(listener) == canonical(destination)
+        listener == destination
     }
 }
 

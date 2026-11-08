@@ -81,11 +81,13 @@ where
 
 pub(crate) fn self_target(target: SocketAddr, listen: SocketAddr, local_ips: &[IpAddr]) -> bool {
     let ip = target.ip().to_canonical();
+    let listen_ip = listen.ip().to_canonical();
     target.port() == listen.port()
-        && if listen.ip().is_unspecified() {
+        && ip.is_ipv4() == listen_ip.is_ipv4()
+        && if listen_ip.is_unspecified() {
             ip.is_loopback() || local_ips.contains(&ip)
         } else {
-            ip == listen.ip().to_canonical()
+            ip == listen_ip
         }
 }
 

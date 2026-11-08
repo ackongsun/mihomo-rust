@@ -60,6 +60,45 @@ pub fn local_ip_addresses() -> io::Result<Vec<IpAddr>> {
     }
 }
 
+/// Canonical bound endpoints for startup self-target protection.
+///
+/// On Linux, an IPv6 wildcard with `IPV6_V6ONLY` disabled additionally reports
+/// its IPv4 wildcard coverage. Other platforms report only the canonical local
+/// address, without inferring dual-stack coverage or requiring transparent I/O.
+pub fn tcp_listener_addresses(listener: &tokio::net::TcpListener) -> io::Result<Vec<SocketAddr>> {
+    let address = listener.local_addr()?;
+    #[cfg(target_os = "linux")]
+    {
+        linux::listener_addresses(address, || socket2::SockRef::from(listener).only_v6())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(vec![canonical_listener_address(address)])
+    }
+}
+
+/// Canonical UDP listener coverage, with Linux-only dual-stack expansion.
+/// Each socket is inspected independently; a TCP socket's flags do not describe
+/// a UDP socket bound to the same address and port.
+pub fn udp_listener_addresses(socket: &tokio::net::UdpSocket) -> io::Result<Vec<SocketAddr>> {
+    let address = socket.local_addr()?;
+    #[cfg(target_os = "linux")]
+    {
+        linux::listener_addresses(address, || socket2::SockRef::from(socket).only_v6())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(vec![canonical_listener_address(address)])
+    }
+}
+
+fn canonical_listener_address(address: SocketAddr) -> SocketAddr {
+    match address.ip().to_canonical() {
+        IpAddr::V4(ip) => SocketAddr::new(ip.into(), address.port()),
+        IpAddr::V6(_) => address,
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn bounded_local_addresses(addresses: impl IntoIterator<Item = IpAddr>) -> io::Result<Vec<IpAddr>> {
     let mut result = Vec::new();
@@ -80,19 +119,22 @@ fn bounded_local_addresses(addresses: impl IntoIterator<Item = IpAddr>) -> io::R
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{bind_tproxy_tcp, bind_tproxy_udp_reply, TransparentUdpSocket};
+pub use linux::{
+    bind_redir_tcp, bind_tproxy_tcp, bind_tproxy_udp_reply, redir_original_destination,
+    TransparentUdpSocket,
+};
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use nix::libc;
     use nix::sys::socket::{recvmsg, sockopt, ControlMessageOwned, MsgFlags, SockaddrStorage};
-    use socket2::{Domain, Protocol, Socket, Type};
+    use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
     use std::io::IoSliceMut;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
     use std::os::fd::AsRawFd;
     use tokio::io::Interest;
-    use tokio::net::{TcpListener, UdpSocket};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
     // Room for two original-destination messages, including the larger IPv6
     // form, so duplicates can be rejected. Further metadata is bounded by CTRUNC.
@@ -108,6 +150,22 @@ mod linux {
 
     fn invalid_data(message: &'static str) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, message)
+    }
+
+    pub(super) fn listener_addresses(
+        address: SocketAddr,
+        only_v6: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<Vec<SocketAddr>> {
+        let mut addresses = vec![canonical_listener_address(address)];
+        // A specific or mapped IPv6 bind never covers arbitrary IPv4 targets.
+        // Query the option only when the native IPv6 wildcard needs it.
+        if address.is_ipv6() && address.ip().is_unspecified() && !only_v6()? {
+            addresses.push(SocketAddr::new(
+                Ipv4Addr::UNSPECIFIED.into(),
+                address.port(),
+            ));
+        }
+        Ok(addresses)
     }
 
     fn valid_endpoint(address: SocketAddr) -> bool {
@@ -150,6 +208,53 @@ mod linux {
         socket.bind(&address.into())?;
         socket.listen(1024)?;
         TcpListener::from_std(socket.into())
+    }
+
+    /// Bind ordinary TCP for REDIRECT. Conntrack lookup on accepted streams
+    /// supplies the target; the listener does not require IP_TRANSPARENT.
+    pub fn bind_redir_tcp(address: SocketAddr) -> io::Result<TcpListener> {
+        let socket = Socket::new(
+            Domain::for_address(address),
+            Type::STREAM,
+            Some(Protocol::TCP),
+        )?;
+        socket.set_nonblocking(true)?;
+        socket.set_reuse_address(true)?;
+        if address.is_ipv6() {
+            socket.set_only_v6(true)?;
+        }
+        socket.bind(&address.into())?;
+        socket.listen(1024)?;
+        TcpListener::from_std(socket.into())
+    }
+
+    /// Recover a conntrack target while retaining Tokio's socket ownership.
+    /// A plain connection may report the listener tuple; callers must apply
+    /// their local-listener guard before routing the recovered target.
+    pub fn redir_original_destination(stream: &TcpStream) -> io::Result<SocketAddr> {
+        let local = stream.local_addr()?;
+        let socket = SockRef::from(stream);
+        let original = if local.ip().to_canonical().is_ipv4() {
+            socket.original_dst_v4()
+        } else {
+            socket.original_dst_v6()
+        };
+        decode_redir_destination(local, original)
+    }
+
+    pub(super) fn decode_redir_destination(
+        local: SocketAddr,
+        original: io::Result<SockAddr>,
+    ) -> io::Result<SocketAddr> {
+        let destination = original?
+            .as_socket()
+            .ok_or_else(|| invalid_data("invalid REDIRECT original destination family"))?;
+        if destination.is_ipv6() != local.ip().to_canonical().is_ipv6()
+            || !valid_endpoint(destination)
+        {
+            return Err(invalid_data("invalid REDIRECT original destination"));
+        }
+        Ok(destination)
     }
 
     /// Bind an **unconnected** transparent UDP reply socket to the original
@@ -331,6 +436,16 @@ fn unsupported() -> io::Error {
 
 #[cfg(not(target_os = "linux"))]
 pub fn bind_tproxy_tcp(_: SocketAddr) -> io::Result<tokio::net::TcpListener> {
+    Err(unsupported())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn bind_redir_tcp(_: SocketAddr) -> io::Result<tokio::net::TcpListener> {
+    Err(unsupported())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn redir_original_destination(_: &tokio::net::TcpStream) -> io::Result<SocketAddr> {
     Err(unsupported())
 }
 

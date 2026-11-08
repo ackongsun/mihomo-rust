@@ -20,22 +20,29 @@ SPEC.loader.exec_module(subject)
 
 
 def run_owned_shell(script, environment):
-    # The tested spawn stays unchanged; this owner waits for its background
-    # child so both successful and failed tests finish without orphaning it.
+    # The session leader remains alive while its EXIT trap stops its own group
+    # and reaps the direct child, including failures before the PID handoff.
     owned = '''fixture_child=
-stop_fixture() {
+fixture_claimed=0
+finish_fixture() {
+ fixture_status=$?
+ trap - EXIT
+ trap '' TERM INT
+ if test "$fixture_claimed" = 0; then fixture_child=${!:-}; fi
+ kill -TERM -- "-$$" 2>/dev/null || :
  if test -n "$fixture_child"; then
-  kill -TERM "$fixture_child" 2>/dev/null || :
   wait "$fixture_child" 2>/dev/null || :
- else
-  wait 2>/dev/null || :
  fi
- exit 143
+ exit "$fixture_status"
 }
-trap stop_fixture TERM INT
+trap finish_fixture EXIT
+trap 'exit 143' TERM INT
 ''' + script + '''
 fixture_child=$!
-wait "$fixture_child"
+fixture_claimed=1
+if wait "$fixture_child"; then fixture_status=0; else fixture_status=$?; fi
+fixture_child=
+exit "$fixture_status"
 '''
     process = subprocess.Popen(["/bin/sh", "-s"], text=True, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -57,6 +64,22 @@ wait "$fixture_child"
                 except ProcessLookupError:
                     pass
                 process.communicate()
+
+
+def shell_diagnostics(result, child_log):
+    def escaped(value):
+        raw = value.encode("utf-8", errors="backslashreplace") if isinstance(value, str) else value
+        return repr((raw or b"")[:4096])
+
+    try:
+        with child_log.open("rb") as stream:
+            child = escaped(stream.read(4096))
+    except FileNotFoundError:
+        child = "<missing>"
+    except OSError as error:
+        child = "<unreadable> " + escaped(str(error))
+    return (f"returncode={result.returncode} stdout={escaped(result.stdout)} "
+            f"stderr={escaped(result.stderr)} child.log={child}")
 
 
 class IsolationContractTests(unittest.TestCase):
@@ -89,10 +112,73 @@ fi
             arguments = [sys.executable, "-c", code, "literal $(id); 'quoted value'"]
             script = subject.spawn_script("mh-tpx-12345678-r", 41, 42, arguments, str(root / "child.log"))
             result = run_owned_shell(mocks + script, dict(os.environ))
-            self.assertEqual(result.returncode, 0)
-            self.assertTrue(result.stdout.strip().isdecimal())
-            self.assertTrue(recorded.exists(), (root / "child.log").read_text())
+            diagnostic = shell_diagnostics(result, root / "child.log")
+            self.assertEqual(result.returncode, 0, diagnostic)
+            self.assertTrue(result.stdout.strip().isdecimal(), diagnostic)
+            self.assertTrue(recorded.exists(), diagnostic)
             self.assertEqual(json.loads(recorded.read_text()), arguments)
+
+    def test_shell_early_exit_reaps_started_background_child_and_preserves_status(self):
+        for ending, status in [("false", 1), ("exit 7", 7), ("exit 0", 0)]:
+            with self.subTest(ending=ending), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                ready, release, pidfile = root / "ready", root / "release", root / "child.pid"
+                os.mkfifo(ready)
+                os.mkfifo(release)
+                code = ("import os, pathlib\n"
+                        f"release = os.open({str(release)!r}, os.O_RDWR)\n"
+                        f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))\n"
+                        "print('ready', flush=True)\n"
+                        "os.read(release, 1)\n")
+                command = shlex.join([sys.executable, "-c", code])
+                script = (f"set -eu\n{command} >{shlex.quote(str(ready))} 2>/dev/null </dev/null &\n"
+                          f"IFS= read -r ready <{shlex.quote(str(ready))}\n"
+                          "test \"$ready\" = ready\n"
+                          "printf 'outer-out\\n'; printf 'outer-error\\n' >&2\n"
+                          f"{ending}\n")
+                try:
+                    result = run_owned_shell(script, dict(os.environ))
+                    self.assertEqual(result.returncode, status)
+                    self.assertEqual(result.stdout, "outer-out\n")
+                    self.assertEqual(result.stderr, "outer-error\n")
+                    pid = int(pidfile.read_text())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                finally:
+                    # Red tests release only this synthetic child's own FIFO;
+                    # they never signal a possibly reused PID or process group.
+                    try:
+                        descriptor = os.open(release, os.O_WRONLY | os.O_NONBLOCK)
+                    except OSError:
+                        pass
+                    else:
+                        try:
+                            os.write(descriptor, b"x")
+                        finally:
+                            os.close(descriptor)
+
+    def test_shell_child_nonzero_status_and_stderr_are_preserved(self):
+        code = "import sys; print('child-error', file=sys.stderr); sys.exit(9)"
+        script = shlex.join([sys.executable, "-c", code]) + " &\n"
+        result = run_owned_shell(script, dict(os.environ))
+        self.assertEqual(result.returncode, 9)
+        self.assertEqual(result.stderr, "child-error\n")
+
+    def test_shell_failure_diagnostics_escape_and_bound_each_channel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            child_log = Path(directory) / "child.log"
+            child_log.write_bytes(b"\x00\xff" + b"c" * 4094 + b"child-tail")
+            result = subprocess.CompletedProcess([], 1,
+                                                 "\x00\n" + "o" * 4094 + "stdout-tail",
+                                                 "\r\x1b" + "e" * 4094 + "stderr-tail")
+            diagnostic = shell_diagnostics(result, child_log)
+            for escaped in [r"\x00", r"\n", r"\r", r"\x1b", r"\xff"]:
+                self.assertIn(escaped, diagnostic)
+            for tail in ["child-tail", "stdout-tail", "stderr-tail", "\x00", "\r", "\x1b"]:
+                self.assertNotIn(tail, diagnostic)
+            self.assertIn("returncode=1", diagnostic)
+            child_log.unlink()
+            self.assertIn("child.log=<missing>", shell_diagnostics(result, child_log))
 
     def test_failed_shell_deadline_terminates_and_reaps_its_background_child(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -101,8 +187,9 @@ fi
                     f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))\n"
                     "signal.pause()\n")
             script = shlex.join([sys.executable, "-c", code]) + " </dev/null >/dev/null 2>&1 &\n"
-            with self.assertRaises(subprocess.TimeoutExpired):
+            with self.assertRaises(subprocess.TimeoutExpired) as failure:
                 run_owned_shell(script, dict(os.environ))
+            self.assertEqual(failure.exception.timeout, 3)
             pid = int(pidfile.read_text())
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)

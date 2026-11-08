@@ -296,10 +296,8 @@ impl Config {
                 ))
             }
         }
-        if self.general.redir_port.is_some_and(|port| port != 0) {
-            return Err(ConfigError::Unsupported(
-                "redir-port is not yet supported".into(),
-            ));
+        if self.general.redir_port.is_some_and(|port| port != 0) && !cfg!(target_os = "linux") {
+            return Err(ConfigError::Unsupported("redir-port requires Linux".into()));
         }
         if self.general.tproxy_port.is_some_and(|port| port != 0) && !cfg!(target_os = "linux") {
             return Err(ConfigError::Unsupported(
@@ -596,16 +594,28 @@ mod tests {
     #[test]
     fn unsupported_runtime_modes_and_transparent_ports_are_explicit() {
         assert!(matches!(
-            config_from("redir-port: 7890").validate(),
-            Err(ConfigError::Unsupported(_))
-        ));
-        assert!(matches!(
             config_from("mode: nonsense").validate(),
             Err(ConfigError::Validation { .. })
         ));
         assert!(config_from("redir-port: 0\ntproxy-port: 0")
             .validate()
             .is_ok());
+    }
+
+    #[test]
+    fn redir_ports_are_disabled_at_zero_and_otherwise_require_linux() {
+        for port in [None, Some(0), Some(1), Some(u16::MAX)] {
+            let mut config = Config::default();
+            config.general.redir_port = port;
+            let result = config.validate();
+            if port.is_none_or(|port| port == 0) || cfg!(target_os = "linux") {
+                assert!(result.is_ok());
+            } else {
+                let error = result.unwrap_err();
+                assert!(matches!(error, ConfigError::Unsupported(_)));
+                assert_eq!(error.to_string(), "redir-port requires Linux");
+            }
+        }
     }
 
     #[test]

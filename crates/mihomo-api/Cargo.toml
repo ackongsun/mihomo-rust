@@ -32,3 +32,6 @@ tokio = { workspace = true, features = ["test-util"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+socket2.workspace = true

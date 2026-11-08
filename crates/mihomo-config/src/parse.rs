@@ -128,4 +128,27 @@ mod tests {
         assert!(parse_config_str("hosts: {}").is_ok());
         assert!(parse_config_str("{}").is_ok());
     }
+
+    #[test]
+    fn redir_port_yaml_retains_u16_types_and_linux_gate() {
+        for value in ["0", "1", "65535"] {
+            let result = parse_config_str(&format!("redir-port: {value}"));
+            if value == "0" || cfg!(target_os = "linux") {
+                assert_eq!(
+                    result.unwrap().general.redir_port,
+                    Some(value.parse().unwrap())
+                );
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "redir-port requires Linux");
+            }
+        }
+        for value in ["-1", "65536", "true", "[]", "{}", "'7892'", "7892.0"] {
+            let error = parse_config_str(&format!("redir-port: {value}")).unwrap_err();
+            assert!(matches!(error, ConfigError::Yaml(_)));
+            assert!(error
+                .to_string()
+                .contains("invalid configuration option types"));
+        }
+        assert_eq!(parse_config_str("{}").unwrap().general.redir_port, None);
+    }
 }

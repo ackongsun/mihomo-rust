@@ -6,7 +6,9 @@
 
 ## 当前状态（2026-11-08）
 
-已验提交 `dd7f932` 合并基本TUN与Reality惰性兼容选项，**1036项Rust门禁、172项Python设施、ASan/TSan各583项**通过。固定产物12工具分项回归1752共同严格/59Rust策略/4Go控制面观察通过，初轮Go UDP超时仍未归因。miwifi私有namespace完整TUN矩阵与MTU1280边界退出0，范围限loopback UID拓扑下DIRECT/SOCKS、`stack: mixed`基本用户态TUN；尚无LAN/veth、生产Nikki接管、实际加密节点或长稳结论。当前REDIR开发改动不在已验提交或工件范围内，仍不计支持。最终范围、完整SHA、统计及历史失败见末节。
+本批 Linux REDIR TCP＋同端口透明UDP已接线并通过最终私有内核矩阵：**88次功能尝试、76共同严格/13Rust策略/6Go观察**，另**2项Rust地址族回归**；全部身份清理及宿主网络指纹不变通过。最终473项冻结输入的门禁**1057项Rust、207项Python、十包ASan/TSan各604项**通过，Linux库493项与独立probe12项通过，固定主机产物普通12个Go工具1752严格/59Rust策略/4Go控制面观察通过。musl主程序8,701,592B，SHA256 `bfa2052618c0a5617958036e9028c8dad94e7b458ae5af51b5302486f5dd85ba`。UDP NAT-only的4项是supported=false诊断；生产Nikki/LAN/真实加密节点/长稳仍未验。最终证据及历史失败见末节。
+
+前一已验提交 `dd7f932` 合并基本TUN与Reality惰性兼容选项，**1036项Rust门禁、172项Python设施、ASan/TSan各583项**通过。固定产物12工具分项回归1752共同严格/59Rust策略/4Go控制面观察通过，初轮Go UDP超时仍未归因。miwifi私有namespace完整TUN矩阵与MTU1280边界退出0，范围限loopback UID拓扑下DIRECT/SOCKS、`stack: mixed`基本用户态TUN；尚无LAN/veth、生产Nikki接管、实际加密节点或长稳结论。该TUN/Reality旧产物不包含本批REDIR改动，两批证据分开记录。最终范围、完整SHA、统计及历史失败见末节。
 
 前一controller阶段的基础控制 REST、手动选择/持久化、rule/direct/global 和真实 HTTP/HTTPS HEAD 探测已接线。该阶段 **940 项 Rust 门禁、68 项 Python 设施**通过；主机/musl Release、Linux严格clippy、八包 ASan/TSan 各 **476 项**通过。固定产物 Go 验证为旧11工具1512共同严格/47Rust策略及控制接口176共同严格/12Rust策略/4Go策略观察，共 **1688共同严格、59Rust策略、4Go观察**；Go自身组集合顺序设施失败与修后结果分别保留。miwifi 私有实例 **8组短测通过**，真实3次HEAD、正常退出与同端口重启恢复选择，已清理；无生产Nikki切换，不能据此称UI/WS/重载或完整Nikki兼容。
 
@@ -16,16 +18,17 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 已验dd7f932共1036项测试、172项Python设施、ASan/TSan各583项；主机/musl Release与Linux严格clippy通过，不包含当前REDIR开发改动 |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 本批1057项Rust、207项Python、十包ASan/TSan各604项；主机/musl Release与Linux严格clippy通过，设备分项另列 |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 12 项测试；容量检查、紧凑、复用，source_port/with_source_addr |
-| config | Go 顶层 port/socks-port/mixed-port/tproxy-port、tun、controller、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 已验59项配置测试；TUN仅Linux基本子集，三mode大小写规范化、secret/CORS与profile；4MiB文档上限及集合容量，旧general嵌套拒绝；非空provider/UI等明确拒绝，其他未建模顶层仍有容忍范围 |
+| config | Go 顶层 port/socks-port/mixed-port/tproxy-port/redir-port、tun、controller、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 本批61项配置测试；TUN仅Linux基本子集，三mode大小写规范化、secret/CORS与profile；4MiB文档上限及集合容量，旧general嵌套拒绝；非空provider/UI等明确拒绝，其他未建模顶层仍有容忍范围 |
 | config | DNS/profile 子集 | 🟡 主机全量回归通过 | normal/fake-ip、普通 IP 上游/角色、IPv6 真实解析选项、filter、store-fake-ip；Vec<String> 严格拒绝数值/bool，未支持选项明确拒绝 |
-| app | 启动全部必需 listener、编译完整快照、-t/-v、信号关闭 | 🟡 主机全量回归通过 | 已验115项app库＋1项main＋6项进程＋3项controller集成；必需资源失败回滚已绑端口，TUN/显式入口共享配额；-t不绑定/读缓存，-v不读配置 |
+| app | 启动全部必需 listener、编译完整快照、-t/-v、信号关闭 | 🟡 主机全量回归通过 | 本批主机122项app库＋1项main＋6项进程＋3项controller集成，Linux app库136项另验；必需资源失败回滚已绑端口，TUN/显式入口共享配额；-t不绑定/读缓存，-v不读配置 |
 | 日志 | tracing 异步滚动文件 | 🟡 已接线 | 队列 1024 行，最多 7 个日文件，日志级别支持 Go 常用值；隔离诊断仅输出索引和固定原因；无逐连接失败日志 |
 | inbound | mixed、HTTP CONNECT、SOCKS4/4a/5 TCP | 🟡 主机全量回归通过 | 77 项值握手测试，另有运行时端到端测试；纯 HTTP/SOCKS 端口拒绝异类协议；成功应答时机/BND/HTTP 版本已对齐下述固定 Go 契约 |
 | inbound | HTTP absolute-form forward、keep-alive、101 Upgrade | 🟡 本地真实 Go 互通通过 | Hyper 流式 body、chunked/trailers、Host 选路、认证缓存及取消；不支持 https 绝对 URL；资源策略差异单独记录 |
 | inbound | SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 已接入 mixed/SOCKS 认证、规则/select → DIRECT/REJECT/SOCKS5/经典 SS/VMess/XUDP；双栈/域名/空报文；32 关联、60 秒空闲、客户端及上游源过滤 |
-| inbound | Linux TPROXY TCP＋UDP，同端口原始目标入口 | 🟡 设备隔离内核路径与Go对照通过 | 前批设备平台11及启动6项、loopback-uid/NAT矩阵76共同严格＋2Rust策略＋2Go观察通过；非LAN/veth/Nikki或加密透明验收；TUN单独列示，REDIR开发未验收 |
+| inbound | Linux TPROXY TCP＋UDP，同端口原始目标入口 | 🟡 设备隔离内核路径与Go对照通过 | 前批设备平台11及启动6项、loopback-uid/NAT矩阵76共同严格＋2Rust策略＋2Go观察通过；非LAN/veth/Nikki或加密透明验收；TUN与本批REDIR单独列示 |
+| inbound | Linux REDIR TCP＋同端口透明UDP | 🟡 私有内核路径与Go对照通过 | 双栈TCP NAT REDIRECT＋UDP TPROXY，76共同严格/13Rust策略/6Go观察，另2项地址族回归；原始目标失败不回退，必需绑定原子回滚；UDP NAT REDIRECT未支持；非LAN/veth/Nikki/真实加密节点或长稳验收 |
 | inbound | Linux TUN基本TCP/UDP、DNS劫持、本地ICMP echo | 🟡 私有内核矩阵与Go对照通过 | dd7f932/2af694…，loopback UID下DIRECT/SOCKS、stack:mixed；MTU9000完整224次尝试/168共同严格，MTU1280边界48次/16共同严格；Rust过MTU回包已验，Go未验；非生产/LAN接管、自动路由、设备分片重叠或IPv6扩展头验收 |
 | auth | 用户名/口令、HTTP Basic | 🟡 已接入 TCP/UDP 会话 | 21 项测试及运行时认证用例；Debug 隐藏配置凭据，错误不回显认证项 |
 | outbound | 注册表、普通 SOCKS5/HTTP CONNECT、TunnelStream | 🟡 主机全量回归通过 | 60 项测试；凭据/自定义 HTTP headers、早到下行重放、错误码；mTLS/pin/未知协议/额外语义固定原因隔离，选中失败而不直连 |
@@ -36,7 +39,7 @@
 | outbound | VLESS TCP/TLS、Reality、Vision、XUDP | 🟡 本地真实 Go 互通通过 | VLESS 30组、Reality 12组独立测试；固定Chrome120/Firefox120，Reality惰性ALPN列表/PQ布尔字段不改变profile或添加PQ；普通PKI TLS13+Vision已接线；Vision+WS、实际PQ/Auto/133仍未支持，互通及历史失败见阶段记录 |
 | transport/outbound | VMess/VLESS WS、WSS 与 early-data | 🟡 本地真实 Go 互通通过 | 无 flow 的 VLESS/VMess TCP 与 UDP/XUDP；HTTP/1 ALPN、Host/SNI、partial ED、stream framing；原生/本地适配设施与独立策略分列，下文有验收边界 |
 | outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
-| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 已验95项Mac库测试及设施example，非Linux透明bind拒绝；Linux透明socket/cmsg与TUN基本路径另有私有设备证据；含DNS完整消息/资源/角色解析、WS、普通Vision TLS13、部分写入/背压/半关闭与停机清理；当前REDIR开发不在已验范围 |
+| transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 本批98项主机库测试、119项Linux库及独立probe12项，非Linux透明bind拒绝；Linux透明socket/cmsg与TUN基本路径另有私有设备证据；含DNS完整消息/资源/角色解析、WS、普通Vision TLS13、部分写入/背压/半关闭与停机清理；REDIR本批私有内核范围另列 |
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、GEOIP/LAN、no-resolve | 🟡 已接入 TCP/UDP | 41 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、手动select、隐式GLOBAL、能力过滤 | 🟡 已接入 TCP/UDP | 25项测试；保留256用户组/16384用户边额度，GLOBAL另有有界槽/边；组初选/原子切换接入API，自动组选项仍拒绝 |
@@ -44,12 +47,12 @@
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机全量回归通过 | Hickory 0.26.3；每角色 16 查询/5 秒/64 结果/cache0；显式 main/proxy/direct，跨角色 16 个网络尝试 |
 | geodata | 本地 MMDB GEOIP、LAN、GeoIP2/sing/Meta | 🟡 本地真实 Go 互通通过 | 18 组资源/格式测试；TCP/UDP 接线；64MiB 原始文件、每解码 65536 步/1MiB payload、256 Meta 标签；非全库预校验 |
-| DNS/Fake-IP | 普通 UDP/TCP 服务、IPv4 合成/反查/filter/持久化 | 🟡 本地Go与隔离设备路径通过 | 已验DNS包35项及core/app接线；Go DNS190/190、旧设备TCP持久化短测；dd7f932私有TUN矩阵已验双栈TCP/UDP劫持；1000条/512KiB快照/5秒单writer；IPv6 Fake-IP、普通cache、加密DNS及生产DNS接管仍未实现或验收 |
+| DNS/Fake-IP | 普通 UDP/TCP 服务、IPv4 合成/反查/filter/持久化 | 🟡 本地Go与隔离设备路径通过 | 本批DNS包主机36项/Linux40项及core/app接线；Go DNS190/190、旧设备TCP持久化短测；dd7f932私有TUN矩阵已验双栈TCP/UDP劫持；1000条/512KiB快照/5秒单writer；IPv6 Fake-IP、普通cache、加密DNS及生产DNS接管仍未实现或验收 |
 | storage | 手动选择持久化 | 🟡 本地Go与设备重启短测通过 | 默认store-selected=true，当前仅controller启用时初始化；独立512KiB/257记录缓存，5秒合并与正常停机保存；失败不回滚live选择，非Go bbolt兼容 |
-| 控制面 | 认证/CORS、查询、手动切换、mode、指定节点/组HEAD | 🟡 本地Go与设备基础短测通过 | 32项API单测；真实强制节点路径与verified HTTPS，历史/取消/并发有界；设备为HTTP合成路径，UI/WS/遥测/重载/通用storage仍501 |
+| 控制面 | 认证/CORS、查询、手动切换、mode、指定节点/组HEAD | 🟡 本地Go与设备基础短测通过 | 本批33项主机/37项Linux API库测试；真实强制节点路径与verified HTTPS，历史/取消/并发有界；设备为HTTP合成路径，UI/WS/遥测/重载/通用storage仍501 |
 | provider/geo/自动组 | provider、GeoSite/GeoIP.dat、MRS、url-test/fallback/load-balance | ⬜ 未实现 | 非空provider配置严格拒绝；空provider查询不代表已实现下载或动态成员，主动组测速不代表自动选择 |
-| 其他加密代理/入口 | SS2022/Trojan、REDIR | ⬜ 未计支持 | SS2022/Trojan未实现；REDIR仅当前工作区开发改动，尚未验收，不属于已验dd7f932产物；TPROXY与TUN基本子集及其设备边界分别列示 |
-| OpenWrt | aarch64 musl构建与隔离设备基本运行 | 🟡 构建及私有内核矩阵通过 | miwifi旧HTTP/SOCKS/CONNECT/GEOIP、TCP DNS/Fake-IP持久化及TPROXY短测保留；dd7f932/2af694…通过loopback UID的TUN完整/MTU1280矩阵，含双栈基本TCP/UDP与DNS劫持；旧54平台/3启动专项另属原阶段；LAN/veth/Nikki、生产IPv6/DNS接管、设备TLS/真实加密节点/真实数据库及负载长稳未验收 |
+| 其他加密代理 | SS2022/Trojan | ⬜ 未实现 | SS2022/Trojan仍未实现；REDIR、TPROXY与TUN基本子集及其设备边界分别列示 |
+| OpenWrt | aarch64 musl构建与隔离设备基本运行 | 🟡 构建及私有内核矩阵通过 | 本批bfa205…/a6b153…完成REDIR私有内核矩阵、地址族回归及清理；miwifi旧HTTP/SOCKS/CONNECT/GEOIP、TCP DNS/Fake-IP持久化及TPROXY短测保留；dd7f932/2af694…通过loopback UID的TUN完整/MTU1280矩阵，含双栈基本TCP/UDP与DNS劫持；旧54平台/3启动专项另属原阶段；LAN/veth/Nikki、生产IPv6/DNS接管、设备TLS/真实加密节点/真实数据库及负载长稳未验收 |
 
 ## 固定 Go 基线与已知差异
 
@@ -345,3 +348,49 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - 完整矩阵的8192B回包小于MTU9000，不能单凭该轮证明过MTU回包。MTU1280边界中Rust `over_mtu_replies_verified=true`，Go为false：固定Go的IPv6 raw fragment沿已记录的内核bypass路径交付，不计为Go用户态重组/分片回包覆盖。分片重叠、IPv6扩展头的设备路径仍未验证；已有单元测试证据与设备证据分开，不把它们合称设备全分片支持。
 - 本次只证明私有namespace、loopback UID拓扑下，DIRECT/SOCKS出站与 `stack: mixed` 用户态基本TUN的双栈TCP/UDP、DNS劫持、基本分片回包、本地echo及设备生命周期路径。上节各次失败和未明原因继续保留，后续成功不关闭旧失败根因。固定指纹范围以外的Auto/133/PQ、实际节点互通、LAN/veth、Nikki服务切换、生产加密透明路径、负载长稳及自动路由仍未验收或未支持。
 - 已验工件封存清单为 `target/accepted-dd7f932/artifacts.json`，包含上述native `ef3cbcc…`、musl `2af694…` 及探测/计时工具的大小、完整SHA与不可变副本路径。当前主工作区的REDIR开发改动不在该验收提交或工件范围内，不能依据此节称REDIR已支持；旧54项平台与3项启动专项仍归其原阶段。
+
+
+## REDIR 初轮开发验证（2026-11-08，历史验收过程）
+
+本批在主目录实现 Linux `redir-port` TCP 原始目标恢复与同端口透明 UDP；配置、必需监听回滚和预算见 ARCHITECTURE.md。以下仅记录初轮冻结源码的证据，不能替代最终源码和产物验收。固定 Go 仍为 `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`。初轮输入及产物已另存 `target/redir-initial-checkpoint/`，后续不得将新二进制归到这些旧结果。
+
+- `./build.sh check` **1049项通过**，含fmt与严格clippy；Linux workspace/all-targets严格clippy通过。Release、aarch64 musl及十包ASan/TSan各**596项**通过，见 `target/redir-core-check.log`、`target/redir-core-linux-clippy.log`、`target/redir-stages-initial.json`。Python设施完整**198项通过**，见 `target/redir-python-complete-initial.log`。
+- miwifi私有实例Linux平台库测试 app132/config61/transport114合计**307项通过**，probe另**10项通过**，两者均完成身份清理与宿主网络不变检查；这是平台单测，不是实际REDIRECT内核矩阵。记录 `target/redir-linux-units-initial.log` 与 `target/redir-probe-linux-tests.log`。
+- 同一初轮主机Release的12个本地Go工具整轮均退出0，共**1752共同严格、59Rust策略、4Go控制面观察**，见 `target/redir-native-matrix.json`。controller的16项策略含12Rust/4Go，不能全部计入Rust；这些普通协议回归不能代替新入口的设备流量验证，也不解释旧Go Reality UDP超时或VMess历史失败。
+- 初轮主机Release **8,691,520B**、SHA256 `3002df7ff14faf9cc2dce7b35970151a7f2b58f04ffc88b37b954b8250cce181`；aarch64 musl **8,701,904B**、SHA256 `1a1600d0199948b35250ae3794f331df7b035fd8934d4d2059466de8400a5430`。musl程序及probe已核ELF64/AArch64、无INTERP/NEEDED，见 `target/redir-elf-check-initial.json`。这些是初轮工件，后续地址族修复需另记新hash与验证。
+- Linux红测确实捕获UDP自目标集合误纳入TCP-only listener：快照期望3个UDP endpoint而实际有7个TCP endpoint；修正后原断言及完整307项通过，原红/绿材料保留在 `target/redir-snapshot-{red,green}-*`。一次性驱动随后在结果后处理误读panic输出和filtered数量，原始退出码与stdout/stderr已单独核实并补sidecar，不掩盖原失败。
+- 设施曾存在后台子进程启动后父shell提前退出而遗留子进程的问题：测试先红后修 `tools/test_tproxy_client.py` 自有进程组清理及有界转义诊断，原3秒/1秒期限与退出状态保留，定向12项及完整198项通过。该独立缺陷不解释原138项组合中的偶发rc1；该次及历史进程超时原因仍未确定。
+- TERM验收必须核同一进程身份并实际成功发TERM，记录 `signal_sent=true`，在原5秒内消失且probe无应用字节；不能把通用stop对已退出进程的早退计成TERM成功。protocol-prefix probe用两条真实连接核81B原样回显及TAIL，tcp-wait-close原窗口仍5000ms。主机自建probe夹具曾继承nonblocking模式，修正夹具socket模式后的10项通过，与产品及probe时限无关。
+- 初轮审查另发现wildcard自目标判断未区分地址族，会让IPv4-only listener误拦合法同端口IPv6服务；此问题尚待成组回归与修复。实际双栈socket的V6ONLY语义必须按socket确认，不能靠改变监听模式或宽松自环策略绕过。现有runtime失败分支测试不能证明成功原目标转发；实际正向路径须依据设备server-first/protocol-prefix/来源及origin ledger。共享配额底层测试和接线审查通过，初轮runtime测试没有跨所有入口耗尽256/32的覆盖。
+
+初轮固定产物的私有内核矩阵已退出0：**88次功能尝试、76共同严格、13Rust策略、6Go观察**（Rust策略含5项启动回滚、2项TERM及6项独立UDP行为），847.87秒。TCP经双栈NAT REDIRECT、UDP经同端口TPROXY，结合counter与完整origin ledger验证DIRECT/SOCKS实际路径；两条TERM均确认已发信号且无应用字节，身份释放0.849/0.643秒。`target/redir-device-all-initial.log`及`target/redir-device-stages-initial.json`保留完整过程，最终清理通过，宿主网络SHA256 `6454ef8fa0496ccbff355527908c71eec0cd7532c53925d10ff2257327407a65`不变。
+
+独立UDP NAT-only诊断143.14秒、4项观察，Go/Rust两族均为`reply-missing`、origin0报文、redirect counter各+1，**supported=false**；没有转用TPROXY获得该诊断结果。`target/redir-device-udp-nat-initial.log`记录独立观察及完整清理，宿主网络不变。不能将诊断脚本退出0解释成UDP NAT转发支持。
+
+初轮仍有上述跨地址族误拦截，不能以原矩阵覆盖未测边界或新产物。随后以封存旧产物对TCP/UDP各做一次独立同端口IPv6回归，两项均复现：client REDIRECT/TPROXY counter增加、outbound地址DNAT为0、origin只有ready记录，候选/源端身份仍有效，完整清理通过，见`target/redir-family-device-{tcp,udp}-red.log`。新源码修复及其最终平台/内核验收须另记。LAN/veth、生产Nikki接管、实际加密节点、完整订阅、负载长稳和自动路由不在本轮已验范围内。
+
+### REDIR 地址族修复与后续验证（历史过程，最终结果见下节）
+
+- 两项主机红测先复现 IPv4 wildcard 对本地 IPv6 同端口误拦截；修复后按 canonical 地址族匹配，并只为实际 dual-stack IPv6 wildcard 添加 IPv4 alias。DNS TCP/UDP 独立读取实际socket；仅透明入口启用时收集覆盖，不改变普通监听策略。记录`target/redir-family-guards-red.log`。
+- 修复后的主机门禁**1055项通过**，Linux严格clippy、Release/musl通过；完整Python设施**207项通过**，见`target/redir-family-final-{check,linux-clippy,python}.log`。当前主机产物SHA256 `5745833cb81db6b5f17181d126649d482119f550dcb1b999612c2de8ecbe32fc`、8,691,520B；musl产物SHA256 `bfa2052618c0a5617958036e9028c8dad94e7b458ae5af51b5302486f5dd85ba`、**8,701,592B**，ELF64/AArch64无INTERP/NEEDED，见`target/redir-family-artifacts.json`。同一新主机产物12个普通Go工具整轮退出0，**1752共同严格/59Rust策略/4Go控制面观察**，记录`target/redir-family-native-matrix.json`。
+- Linux平台首次五包运行 app136/API37/config61/DNS40通过，transport117/119；失败来自新增测试把绑定前requested V6ONLY当成绑定后实际值。修正为查询helper调用前后实际flag一致，并保留native wildcard requested值、全部7种实际socket场景及收发/原3秒断言。修后完整五包 **493项通过**（136+37+61+40+119），无ignored/filtered，库存匹配、完整清理与宿主网络不变通过，见`target/redir-family-final-linux-units.log`；原失败在`target/redir-family-linux-units-1794107745334458000/`保留，没有更改产品socket策略。
+- 新musl产物的两项实际内核回归通过：IPv4-only mixed/DNS wildcard与同端口IPv6目标共存，TCP经REDIRECT、UDP经TPROXY；IPv6 origin绑定另一个地址但端口不变，root仅地址DNAT，严格原目标/来源、1B TCP server-first或8192B UDP、单次请求/hash、owned监听与各路径counter均验。两项是独立Rust回归，不计Go共同严格。使用已封存的probe `a4b15c…`，见`target/redir-family-device-green.log`，整轮退出0、完整清理且宿主网络指纹不变；与旧产物两次红测构成实际设备回归对照。
+- family设施审查发现合法的specific UDP回复socket会被后置检查误当IPv6 DNS监听：先加正常/异常身份与状态测试，再仅在后置检查允许一条精确、candidate-owned、未连接的原目标回复socket，前置仍严格；保留foreign/connected/wildcard/重复拒绝与稳定监听快照。红/绿设施记录`target/redir-family-specific-reply-{red,green}.log`，不改功能来源、ledger、计数或5秒期限。
+- 一轮十包ASan/TSan各**602项通过**，见`target/redir-family-{asan,tsan}.log`。随后因Linux测试设施修正而集中复验时，ASan在关闭probe的reset分支失败，不能称最后一次SAN整轮通过。原失败`target/redir-family-final-asan.log`保留；独立800样本诊断捕获macOS reset后SO_RCVTIMEO返回EINVAL、随后read可返回ConnectionReset，记录`target/redir-close-reset-diagnostic.{rs,log}`。关闭probe仍需在原截止与零应用字节契约下修复、复验并重建，最终完整REDIR矩阵尚待新probe执行。
+
+- 关闭probe随后新增两组测试先复现已成熟reset后的配置错误、WouldBlock后过早失败（12项中10通过/2失败），见`target/redir-close-probe-red.log`；改为一次非阻塞设置、按原绝对deadline读EOF/reset，pending时最多短睡1ms，不重发请求、任何应用字节仍拒绝，原50ms与5秒不变。最终固定输入473项的集中门禁**1057项**、十包ASan/TSan各**604项**通过，Linux严格clippy与Release/cross通过；新probe的ELF64/AArch64静态产物537,800B、SHA256 `a6b153a842ac2bd7abf9abe43616a24639688bd911f06ff7773ed7fcff7fecd7`，Linux设备probe **12项**通过并完整清理，见`target/redir-probe-fixed-{stages.json,linux-probe-tests.log,artifacts.json}`。两个主程序hash和大小保持上段一致，普通Go12工具结果仍对应同一主程序。原ASan失败和诊断继续保留；使用最终新probe的完整all/UDP NAT/family设备验证正在串行执行，尚不能归为最终整批设备通过。
+
+
+## REDIR 最终冻结产物验收（2026-11-08）
+
+本节对应473项冻结输入、主程序`bfa205…`与最终probe`a6b153…`，没有用旧probe的成功替代最后一轮。13个集中阶段全部退出0；完整报告`target/redir-final-acceptance.json`，逐阶段记录`target/redir-probe-fixed-stages.json`，源码/产物清单及完整拷贝在`target/redir-probe-fixed-{inputs.json,artifacts.json,checkpoint/}`。
+
+- 主机fmt/严格clippy与Rust测试**1057项**、Python设施**207项**、十包ASan/TSan各**604项**通过；Linux全workspace/all-targets严格clippy、主机/musl Release、probe与harness构建通过。Linux库**493项**与probe **12项**为独立平台测试，均库存匹配、零ignored/filtered并清理，不能与功能矩阵混为唯一设备用例数。
+- 最终设备`all` **678.77秒退出0**：Go/Rust×DIRECT/SOCKS×双栈，共**88次功能尝试、76共同严格、13Rust策略、6Go观察**。13项Rust策略含矩阵6项、启动回滚5项、TERM2项；88不包含这7项生命周期。原始目标、严格来源、完整payload/hash/count、原始HTTP/SOCKS前缀直通与各路径counter通过。两条TERM均实际发信号、无应用字节、原5秒内身份释放（0.591/0.661秒）；最终私有namespace/进程/文件清理通过。
+- 最终`udp-nat` **115.44秒退出0**，4项Go/Rust双栈诊断仍为reply-missing、origin0报文、redirect counter各+1，**supported=false**。这是有界观察与清理成功，不是UDP NAT REDIRECT转发支持；该诊断未改用TPROXY。
+- 最终新probe的`family` **78.28秒退出0**：2项独立Rust内核回归，IPv4-only mixed/DNS与同端口IPv6目标共存，保留TCP REDIRECT/UDP TPROXY、root仅地址DNAT、准确来源及完整ledger；不计Go共同严格。三轮最终清理均通过，宿主网络SHA256均为`6454ef8fa0496ccbff355527908c71eec0cd7532c53925d10ff2257327407a65`。记录`target/redir-probe-fixed-device-{all,udp-nat,family}.log`。
+- 固定新主机主程序的12个普通Go工具整轮1752共同严格/59Rust策略/4Go控制面观察通过；末次probe修复未改变主程序hash，记录`target/redir-family-native-matrix.json`。controller的16项策略仍分为12Rust/4Go；历史Go Reality UDP、VMess及进程偶发失败不因本轮绿色而归因或关闭。
+- 主机主程序 **8,691,520B**、SHA256 `5745833cb81db6b5f17181d126649d482119f550dcb1b999612c2de8ecbe32fc`；aarch64 musl主程序 **8,701,592B**、SHA256 `bfa2052618c0a5617958036e9028c8dad94e7b458ae5af51b5302486f5dd85ba`；probe **537,800B**、SHA256 `a6b153a842ac2bd7abf9abe43616a24639688bd911f06ff7773ed7fcff7fecd7`。musl两者ELF64/AArch64无INTERP/NEEDED。probe设备12项使用的是独立test harness `d37009a2…`，不将CLI probe的hash附到harness结果。
+- Rust启动样本DIRECT **4672KiB/4threads**、SOCKS **4652KiB/4threads**，不是峰值或负载指标。双入口双栈透明UDP载荷预算18.25MiB按需分配，不是RSS或全进程上限。范围仅私有loopback UID拓扑下合成DIRECT/SOCKS；未切换生产Nikki/服务/防火墙/路由、未刷新订阅或连接真实节点，LAN/veth、生产IPv6/DNS接管、实际加密透明协议、自动路由与负载长稳仍未验收或未支持。
+
+上述初轮错误、真实旧产物红测、测试设施修正及800样本probe诊断继续保留。共享配额的底层测试与接线审查通过，但本批没有跨所有入口耗尽256/32的设备负载测试。5份订阅仍有现有高级DNS、自动组、RULE-SET/MRS、进程规则及UI/重载/Nikki生命周期等缺口，不能据本节称完整配置或生产替换已完成。

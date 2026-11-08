@@ -86,7 +86,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 - 顶层 `tproxy-port` 同时启用 TCP/UDP，不仅放开配置字段或只实现 TCP。app 先绑定同地址同端口的一对 socket，再启动任何服务；UDP 绑定失败释放已绑定 TCP，后续必需资源失败回收之前的监听。`allow-lan: false` 固定 `127.0.0.1`；允许 LAN 且 `bind-address: "*"` 时分别建立 IPv4 与 IPv6/v6only 监听，显式 IP 只绑定一族。wildcard 仅对 `EAFNOSUPPORT`/`EPROTONOSUPPORT` 降为可用族，全部不可用或权限/地址冲突/选项失败仍终止启动。非 Linux 的真实 bind 固定返回 `Unsupported`；`-t` 保持纯配置编译，不证明平台或权限可用。
 - 复用 `socket2 0.6.5` 的 socket/透明选项和 `nix 0.30.1` 的 safe `recvmsg`、control-message 与接口地址枚举；仅 Linux 加入这两个直接依赖，nix 禁默认特性，只开 net/socket/uio。它们使用 MIT/Apache-2.0（socket2）和 MIT（nix）许可，复用 libc/系统调用，不另建运行时、线程或 C 网络库。选择成熟的 syscall 封装避免项目内手写 unsafe ancillary 解析；本批没有新增业务 `unsafe`，生态内部FFI的Linux条件代码已通过cross/clippy和设备namespace平台测试；Mac门禁及主机SAN仍不能代替真实TPROXY内核路径。
-- TCP 使用 TPROXY 已接受 socket 的 `local_addr`/getsockname 原始目标，来源使用 `peer_addr`。处理分支先于 mixed 首字节探测，不读取 HTTP/SOCKS/认证前缀、不插入代理成功应答；`authentication` 仍用于显式代理入口。原始来源 IP/端口进入 `FlowMetadata` 后复用 core 的 Fake-IP、规则/select 和出站，10 秒建立期限、60 秒可取消 REJECT-DROP、背压与半关闭沿用现有中继。redir 的 SO_ORIGINAL_DST 路径与 TUN 未实现。
+- TCP 使用 TPROXY 已接受 socket 的 `local_addr`/getsockname 原始目标，来源使用 `peer_addr`。处理分支先于 mixed 首字节探测，不读取 HTTP/SOCKS/认证前缀、不插入代理成功应答；`authentication` 仍用于显式代理入口。原始来源 IP/端口进入 `FlowMetadata` 后复用 core 的 Fake-IP、规则/select 和出站，10 秒建立期限、60 秒可取消 REJECT-DROP、背压与半关闭沿用现有中继。该TPROXY批次当时尚未实现redir的SO_ORIGINAL_DST与TUN；后续两批分别记录。
 - UDP 用 `tokio::net::UdpSocket::from_std` 接管socket2 socket，通过 `async_io(READABLE, ...)` 调用 safe nix recvmsg；需要恰好一条同族 original-destination cmsg。缺失/重复/错误地址族、非零 IPv6 scope/flowinfo、mapped IPv6、MSG_TRUNC/MSG_CTRUNC 及无效来源/目标拒绝，不以本地监听地址补全缺失目标。控制消息存储固定大小并保证头对齐，载荷在有限堆缓冲；坏包可继续读取，socket/就绪失败回到服务调用方。
 - 启动读取有界、去重 canonical 的本地 IP 集合（最多256）；TCP/UDP 对指向自身监听的流量拒绝，防直接访问透明监听后重新拨号自身。wildcard 只拦同端口的回环/已知本地 IP；显式绑定只拦该 endpoint，不误封远端同端口。来源与原始目标的完整 SocketAddr 是 UDP flow key；原始目标含 Fake-IP 时先由 core 恢复，未知映射/策略拒绝不会创建回复 socket或回退 DIRECT。
 - 普通与透明 TCP 共用全局 256 连接额度；SOCKS UDP 与透明 UDP 共用全局 32 关联/流额度。透明每流一个任务、容量1的 mpsc，串行选路/发送，满额/满队列立即丢弃；成功上行或来源授权且成功交付的下行刷新60秒，坏包不续期，取消排空自有任务并释放额度。每数据报重评路由，route/真实目标改变时先丢旧通道再建立新通道，不复用旧身份或部分帧。
@@ -102,6 +102,16 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 另一次设备矩阵失败来自origin夹具假设HELD先于RELEASE跨flow到达，实测只先到RELEASE20B；改有限两槽按任意顺序收齐后分别按原peer回复。没有增加sleep、请求、ACK或retry，不放宽原5秒/业务断言；新增3个Rust设施测试覆盖双序、重复/未知载荷和原窗口。失败/修后证据见兼容记录，未改产品源码。
 - 两批各6进程、3种输出策略的受控启动诊断均以预期exit1在约4–113ms结束（TLS stderr143B、MMDB127B），原ASan process harness另一次6/6在0.30s通过，未捕到挂起栈，不能据此归因pipe或线程。process测试只在原超时失败分支kill+wait后保留前4096B stderr并escape_debug及状态，未改3秒predicate/断言或产品实现。最终Release/cross重建退出0且hash/体积与已验产物完全相同；详细证据见兼容记录。
 - 应用不安装/修改生产防火墙、策略路由或 Nikki 服务。本批没有宣称 IPv4/IPv6 完整劫持、Nikki 可直接替换或路由器负载/长稳验收。
+
+## Linux REDIR TCP 与同端口透明 UDP（2026-11-08）
+
+- `redir-port` 为非零时仅 Linux 接纳，0 保持关闭；配置检查不绑定 socket 或读取 conntrack。TCP 使用普通非阻塞 socket，不设置 `IP_TRANSPARENT`，通过现有 `socket2 0.6.5` 的借用 `SockRef::original_dst_v4/v6` 恢复目标。按 accepted local 的 canonical 地址族选择 getter，保留原始系统错误并严格检查目标族、端口和地址；失败不回退本地监听地址。没有新增生产依赖、业务 unsafe、运行时或每连接 OS 线程。
+- TCP 在 peek/代理认证前直接进入共享透明中继，保留来源 IP/端口、Fake-IP 和规则选择。按照固定 Go `ReCreateRedir`，同一配置端口还创建透明 UDP listener，复用现有 cmsg、FlowTable、来源验证与回复路径；独立 `redir_udp_addrs` 不改变 `tproxy_udp_addrs` 的含义。TCP REDIRECT 的 conntrack 与 UDP 的 original-destination cmsg 是两条不同路径，同端口 UDP TPROXY 可用不能推出 UDP NAT REDIRECT 可用。
+- 继续共享全局 TCP256、SOCKS/透明 UDP32 配额。所有族与必需服务先绑定后启动，REDIR UDP 失败须释放先前 TCP，后续 DNS/controller 失败同样回滚。Go 对 REDIR UDP 创建失败只警告并保留 TCP，Rust 以必需监听的原子启动失败传播，这是明确策略差异。
+- TCP 自目标集合含实际 TCP listener，UDP 集合只含实际 UDP listener（REDIR/TPROXY/DNS），不能因相同 IP/端口存在 TCP-only mixed/controller 而误拒绝正常 UDP。wildcard 按 canonical 地址族匹配；仅原生 IPv6 wildcard 且实 socket `V6ONLY=false` 时添加 IPv4 wildcard 别名，specific/mapped 地址不扩大覆盖。DNS TCP/UDP 分别查询真实 socket，controller 只贡献 TCP；查询失败传播且仅透明入口启用时执行，不改变普通服务的绑定策略。权限、选项或地址占用错误不伪装成地址族缺失。
+- 地址族测试继续复用现有 socket2，仅为 DNS/API 的 Linux 测试添加同版本 dev-dependency，以私有构造分别强制 TCP/UDP 相反的 V6ONLY 值；没有新增生态包或生产依赖。测试按绑定后的实际选项验证查询不改变 socket，不把绑定前设置的值视为所有 Linux 绑定完成后的值。
+- 每个透明 UDP listener 最多64个65536B载荷缓冲和1个读缓冲，流读缓冲仍全局最多32个。仅一个入口的双栈为 `(2×65+32)×65536B=10.125MiB`；REDIR 与 TPROXY 都启用双栈时最多4个 listener，为 **292×65536B=18.25MiB**。缓冲按需分配并循环使用，这些数字不含协议/TLS、内核、其他服务或 TUN，也不是 RSS 或全进程内存上限。
+- 验证分开记录主机门禁、Linux 平台单测、真实 TCP NAT/同端口 UDP TPROXY 内核矩阵、启动回滚与 TERM。最终473输入的1057项Rust/207项Python及ASan/TSan各604项通过；设备完整矩阵76共同严格/13Rust策略/6Go观察，另2项地址族回归通过并清理。设备只在私有namespace使用合成DIRECT/SOCKS端点，范围和完整结果见`COMPATIBILITY.md`；LAN/veth、生产 Nikki、实际加密节点与负载长稳均须独立验收。
 
 ## 常规 TLS 传输选型（2026-11-07）
 
@@ -223,7 +233,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 | trpc_cpp | Fiber Reactor 运行时 / HTTP 控制面 / 日志 | `tokio` + `axum`/`tower-http`/`hyper` + `tracing` | Tokio 与 Hyper HTTP/1 数据面已接入；REST/主动探测已验子集，WS 事件未接入 |
 | openssl（+reality_hook.patch） | TLS、加密、Reality/uTLS | `rustls` + `tokio-rustls` + `ring`；Reality 单独定制包 | 常规 TLS 已接入；Reality 为独立包与受限指纹，验收范围见兼容记录 |
 | blake3 | SS2022 密钥派生 | `blake3` | 未接入 |
-| Linux socket/recvmsg | TPROXY 与原始目标控制消息 | `socket2 0.6.5` + `nix 0.30.1` | Linux safe API、cross/clippy、设备平台11项及loopback-uid矩阵80项通过；LAN/veth待验 |
+| Linux socket/recvmsg | TPROXY、REDIR与原始目标 | `socket2 0.6.5` + `nix 0.30.1` | 既有safe API；TPROXY旧11/80项及REDIR本批私有内核对照通过，具体范围见兼容记录；LAN/veth/Nikki待验 |
 | cares | 异步 DNS 解析 | `hickory-resolver` + `mihomo-dns` | 普通 UDP/TCP/IPv4 Fake-IP 主机门禁与 Go DNS 通过；设备 TCP 短测通过，UDP DNS 待验，普通 cache/加密 DNS 待实现 |
 | maxminddb | GeoIP MMDB | `maxminddb 0.29` + `mihomo-geodata`，隔离 vendor 解码预算补丁 | 本地 GeoIP2/sing/Meta 库及 GEOIP 规则已接线；GeoSite/MRS/GeoIP.dat 待实现 |
 | miniz / zlib | 压缩、ZIP（provider/geo 下载） | `flate2`（+ `zip` 如需） | 未接入 |
@@ -240,11 +250,11 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 |---|---|---|---|
 | `common` | FlowMetadata、有界缓冲、通用类型 | `mihomo-common` | ✅ 首批已实现+测试 |
 | `config` | YAML schema、默认值、语义校验、快照构建 | `mihomo-config` | 🟡 子集已实现+测试 |
-| `app` | 进程入口、启动/关闭编排 | `mihomo`（bin + lib） | 🟡 TCP 监听、TCP-owned SOCKS5 UDP、Linux TPROXY TCP/UDP、TUN及统一快照/认证/选路/停机已接线，私有loopback-uid路径已验，LAN/Nikki待验 |
-| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | 🟡 TCP 切片已实现+测试（双向中继 `copy_bidirectional` 半关闭传播+字节计数、目标感知拨号（IP 直连/域名 resolver、禁 port 0）、有界并发 accept 循环（满额即关、handler panic 隔离））；常规 TLS 已接入；SOCKS5 DIRECT/代理 UDP 在 app/core 组装；Linux TPROXY socket边界已接线；TUN由独立crate承接，redir开发中未计支持 |
+| `app` | 进程入口、启动/关闭编排 | `mihomo`（bin + lib） | 🟡 TCP 监听、TCP-owned SOCKS5 UDP、Linux TPROXY/REDIR TCP/UDP、TUN及统一快照/认证/选路/停机已接线，私有loopback-uid路径已验，LAN/Nikki待验 |
+| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | 🟡 TCP 切片已实现+测试（双向中继 `copy_bidirectional` 半关闭传播+字节计数、目标感知拨号（IP 直连/域名 resolver、禁 port 0）、有界并发 accept 循环（满额即关、handler panic 隔离））；常规 TLS 已接入；SOCKS5 DIRECT/代理 UDP 在 app/core 组装；Linux TPROXY/REDIR socket边界已接线并验私有内核路径；TUN由独立crate承接，生产接管待验 |
 | `transport`（TUN） | IP 包、TCP 状态机、有界收发与分片 | `mihomo-tun` | 🟡 复用 smoltcp/etherparse，app复用TCP中继、UDP FlowTable与DNS wire；私有设备MTU9000/1280基本路径通过，生产接管未验 |
 | `transport`（记录 TLS） | 精确 TLS 记录、认证握手、Vision 双向 raw 交接 | `mihomo-tls` | 🟡 普通 PKI Vision 与 Reality 共用有界引擎；认证策略由 transport/Reality 配置，TLS 验证保留 rustls；未新增运行时 |
-| `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 + SOCKS4/4a + HTTP CONNECT 服务端握手、mixed 首字节协议分类已实现+测试（认证复用 `mihomo-auth`、wire 解析复用 `mihomo-protocol`、HTTP 解析用 `httparse`，值语义增量状态机；8 KiB/64 头上限、authority 先于认证校验、407/403/200 认证状态对齐 cpp）；运行时 HTTP forward/CONNECT 由 Hyper 接管，Linux TPROXY在app/transport直接接入原始流，无代理握手；TUN在app/mihomo-tun从包层进入，redir开发中未计支持 |
+| `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 + SOCKS4/4a + HTTP CONNECT 服务端握手、mixed 首字节协议分类已实现+测试（认证复用 `mihomo-auth`、wire 解析复用 `mihomo-protocol`、HTTP 解析用 `httparse`，值语义增量状态机；8 KiB/64 头上限、authority 先于认证校验、407/403/200 认证状态对齐 cpp）；运行时 HTTP forward/CONNECT 由 Hyper 接管，Linux TPROXY/REDIR在app/transport直接接入原始流，无代理握手；TUN在app/mihomo-tun从包层进入，三者私有验收范围单列 |
 | `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表、普通 SOCKS5/HTTP CONNECT 异步握手与 TunnelStream 已受测；TCP 工厂、UDP 计划及 SOCKS5 BND 初始化在 core 统一装配，普通 HTTP/SOCKS5 TLS 已接入；经典 SS AEAD TCP/UDP 已接入；其他代理 packet/加密代理待接入 |
 | `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（仅 200 成功）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，经典 SS 由独立适配 crate 承接；其余协议（SS2022/VMess/VLESS/Trojan）待接入 |
 | `outbound`（SS 适配） | 经典 AEAD TCP、UDP 密码边界与重放 | `mihomo-shadowsocks` | 🟡 复用成熟生态三种 cipher，TCP 首写与 UDP checked 解析边界独立测试；AEAD2022/插件待接入 |
@@ -267,7 +277,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 1. 配置模型、`FlowMetadata`、运行时快照与差分测试框架。**（进行中：首个 mixed/HTTP CONNECT/SOCKS4/5 → 规则/select → DIRECT/普通 SOCKS5/HTTP 的 TCP 运行时已接线；基础模块和本地端到端测试已集中回归）**
 2. OpenWrt 必需入口：mixed、redir、TPROXY、TUN，补齐 TCP/UDP 和认证。
 3. 常用出站：SOCKS5、HTTP、Shadowsocks、VMess、VLESS、Trojan，并建立协议互操作测试。
-4. 根据 miwifi 已下载订阅，在当前 REST/手动选择持久化/主动探测已验子集上继续补 UDP TUN、加密 DNS/策略、provider 动态成员、自动组、MRS/RULE-SET 与进程规则。TPROXY 已验私有 loopback-uid 内核路径，LAN/Nikki 仍需单独验收；gRPC/H2 因实际订阅未使用而后排。
+4. 根据 miwifi 已下载订阅，在当前 REST/手动选择持久化/主动探测已验子集上继续补 UI/重载与Nikki集成、实际DNS/IPv6接管、加密 DNS/策略、provider 动态成员、自动组、MRS/RULE-SET 与进程规则。TPROXY/REDIR与基本TUN已验各自私有loopback-uid路径，LAN/Nikki仍需单独验收；gRPC/H2 因实际订阅未使用而后排。
 5. 补齐控制面的热更新、连接跟踪、外部 UI、日志/流量 WebSocket 与 Nikki 服务集成。
 6. 长尾协议、server listener；在目标路由器执行 RSS、吞吐、延迟和长稳测试。
 

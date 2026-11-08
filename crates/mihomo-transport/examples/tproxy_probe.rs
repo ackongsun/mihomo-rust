@@ -17,6 +17,11 @@ const TAIL: &[u8] = b"tproxy-after-half-close\n";
 const UNKNOWN: &[u8] = b"unknown-fake-never-origin";
 const HELD: &[u8] = b"delayed-first-alias";
 const RELEASE: &[u8] = b"release-second-alias";
+const CLOSE_MARKER: &[u8] = b"redir-cancellation-marker";
+const PROTOCOL_PREFIXES: [&[u8]; 2] = [
+    b"GET http://127.0.0.1:1/raw HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n",
+    b"\x05\x01\x00\x05\x01\x00\x01\x7f\x00\x00\x01\x00\x01raw-prefix",
+];
 
 struct Options {
     mode: String,
@@ -91,7 +96,8 @@ fn hash(bytes: &[u8]) -> u64 {
 fn evidence(event: &str, source: SocketAddr, bytes: &[u8]) {
     println!(
         "{{\"event\":\"{event}\",\"source\":\"{}\",\"source_port\":{},\"bytes\":{},\"hash\":\"{:016x}\",\"unknown\":{}}}",
-        source.ip(), source.port(),
+        source.ip(),
+        source.port(),
         bytes.len(),
         hash(bytes),
         bytes == UNKNOWN
@@ -300,7 +306,7 @@ fn udp_origin(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                continue
+                continue;
             }
             Err(_) => return Err("UDP origin receive failed"),
         };
@@ -367,7 +373,7 @@ fn dns_origin(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                continue
+                continue;
             }
             Err(_) => return Err("DNS origin receive failed"),
         };
@@ -426,8 +432,8 @@ fn receive(socket: &UdpSocket, target: SocketAddr, expected: &[u8]) -> Result<()
     Ok(())
 }
 
-fn tcp_client(target: SocketAddr, length: usize, timeout: Duration) -> Result<()> {
-    let mut socket =
+fn tcp_socket(target: SocketAddr, timeout: Duration) -> Result<TcpStream> {
+    let socket =
         TcpStream::connect_timeout(&target, timeout).map_err(|_| "client TCP connect failed")?;
     socket
         .set_read_timeout(Some(timeout))
@@ -435,7 +441,28 @@ fn tcp_client(target: SocketAddr, length: usize, timeout: Duration) -> Result<()
     socket
         .set_write_timeout(Some(timeout))
         .map_err(|_| "client TCP write timeout failed")?;
-    // The greeting must arrive before any client application byte is sent.
+    Ok(socket)
+}
+
+fn tcp_client(target: SocketAddr, length: usize, timeout: Duration) -> Result<()> {
+    let payload: Vec<_> = (0..length).map(|index| (index % 251) as u8).collect();
+    tcp_payload_client(target, &payload, timeout, false)
+}
+
+fn tcp_payload_client(
+    target: SocketAddr,
+    payload: &[u8],
+    timeout: Duration,
+    send_before_greeting: bool,
+) -> Result<()> {
+    let mut socket = tcp_socket(target, timeout)?;
+    if send_before_greeting {
+        socket
+            .write_all(payload)
+            .map_err(|_| "client TCP prefix send failed")?;
+    }
+    // Ordinary cases wait for server-first data; prefix cases send first to
+    // expose accidental HTTP/SOCKS detection on the transparent data path.
     let mut greeting = vec![0; GREETING.len()];
     socket
         .read_exact(&mut greeting)
@@ -443,10 +470,11 @@ fn tcp_client(target: SocketAddr, length: usize, timeout: Duration) -> Result<()
     if greeting != GREETING {
         return Err("server-first greeting mismatch");
     }
-    let payload: Vec<_> = (0..length).map(|index| (index % 251) as u8).collect();
-    socket
-        .write_all(&payload)
-        .map_err(|_| "client TCP body send failed")?;
+    if !send_before_greeting {
+        socket
+            .write_all(payload)
+            .map_err(|_| "client TCP body send failed")?;
+    }
     socket
         .shutdown(std::net::Shutdown::Write)
         .map_err(|_| "client TCP half-close failed")?;
@@ -456,12 +484,50 @@ fn tcp_client(target: SocketAddr, length: usize, timeout: Duration) -> Result<()
         .read_to_end(&mut reply)
         .map_err(|_| "client TCP body reply failed")?;
     if reply.len() != payload.len() + TAIL.len()
-        || !reply.starts_with(&payload)
+        || !reply.starts_with(payload)
         || !reply.ends_with(TAIL)
     {
         return Err("client TCP half-close echo mismatch");
     }
     Ok(())
+}
+
+fn wait_tcp_close(socket: &mut TcpStream, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    // A peer reset can make SO_RCVTIMEO fail before read gets to report the
+    // reset. Nonblocking reads retain the same absolute observation deadline.
+    socket
+        .set_nonblocking(true)
+        .map_err(|_| "cannot configure close probe read")?;
+    let mut byte = [0];
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or("client TCP did not close before its deadline")?;
+        match socket.read(&mut byte) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err("close probe received application bytes"),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+            Err(_) => return Err("close probe TCP read failed"),
+        }
+    }
 }
 
 fn skip_name(bytes: &[u8], mut at: usize) -> Result<usize> {
@@ -628,6 +694,36 @@ fn client(options: &Options) -> Result<()> {
             tcp_client(tcp, 1024, timeout)?;
             (1024, 1)
         }
+        "tcp-protocol-prefix" => {
+            for payload in PROTOCOL_PREFIXES {
+                tcp_payload_client(tcp, payload, timeout, true)?;
+            }
+            (
+                PROTOCOL_PREFIXES.iter().map(|payload| payload.len()).sum(),
+                2,
+            )
+        }
+        "tcp-wait-close" => {
+            let mut socket = tcp_socket(tcp, timeout)?;
+            socket
+                .write_all(CLOSE_MARKER)
+                .map_err(|_| "close probe request write failed")?;
+            socket
+                .shutdown(std::net::Shutdown::Write)
+                .map_err(|_| "close probe half-close failed")?;
+            let source = socket
+                .local_addr()
+                .map_err(|_| "close probe source missing")?;
+            println!(
+                "{{\"status\":\"ready\",\"case\":\"tcp-wait-close\",\"family\":\"{family}\",\"source\":\"{source}\",\"destination\":\"{tcp}\",\"sent_bytes\":{}}}",
+                CLOSE_MARKER.len()
+            );
+            std::io::stdout()
+                .flush()
+                .map_err(|_| "close probe readiness flush failed")?;
+            wait_tcp_close(&mut socket, timeout)?;
+            (0, 1)
+        }
         "udp-empty" | "udp-large" => {
             let socket = udp_client(target, timeout)?;
             let payload = vec![
@@ -727,7 +823,9 @@ fn client(options: &Options) -> Result<()> {
                 return Err("fake alias reply crossed namespaces");
             }
             let status = if correct { "passed" } else { "observed" };
-            println!("{{\"status\":\"{status}\",\"case\":\"fake-alias\",\"family\":\"ipv4\",\"packets\":2,\"first_source\":\"{first_source}\",\"second_source\":\"{second_source}\"}}");
+            println!(
+                "{{\"status\":\"{status}\",\"case\":\"fake-alias\",\"family\":\"ipv4\",\"packets\":2,\"first_source\":\"{first_source}\",\"second_source\":\"{second_source}\"}}"
+            );
             return Ok(());
         }
         "unknown-fake-udp" if family == "ipv4" => {
@@ -757,7 +855,9 @@ fn client(options: &Options) -> Result<()> {
                             | std::io::ErrorKind::ConnectionAborted
                     ) =>
                 {
-                    println!("{{\"status\":\"passed\",\"case\":\"unknown-fake-tcp\",\"family\":\"ipv4\",\"bytes\":0,\"packets\":1}}");
+                    println!(
+                        "{{\"status\":\"passed\",\"case\":\"unknown-fake-tcp\",\"family\":\"ipv4\",\"bytes\":0,\"packets\":1}}"
+                    );
                     return Ok(());
                 }
                 Err(_) => return Err("unknown fake TCP handshake failed"),
@@ -793,7 +893,9 @@ fn client(options: &Options) -> Result<()> {
         }
         _ => return Err("unsupported client case"),
     };
-    println!("{{\"status\":\"passed\",\"case\":\"{case}\",\"family\":\"{family}\",\"bytes\":{size},\"packets\":{packets}}}");
+    println!(
+        "{{\"status\":\"passed\",\"case\":\"{case}\",\"family\":\"{family}\",\"bytes\":{size},\"packets\":{packets}}}"
+    );
     Ok(())
 }
 
@@ -883,6 +985,200 @@ fn main() {
     if let Err(reason) = run() {
         println!("{{\"status\":\"failed\",\"reason\":\"{reason}\"}}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod redir_client_tests {
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(3);
+    const PREFIXES: [&[u8]; 2] = [
+        b"GET http://127.0.0.1:1/raw HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n",
+        b"\x05\x01\x00\x05\x01\x00\x01\x7f\x00\x00\x01\x00\x01raw-prefix",
+    ];
+
+    fn configure(socket: &TcpStream) {
+        // BSD accept can inherit the listener's nonblocking flag.
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        socket.set_write_timeout(Some(WAIT)).unwrap();
+    }
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().unwrap().0;
+        configure(&client);
+        configure(&server);
+        (client, server)
+    }
+
+    fn accept(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => return socket,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "fixture TCP accept timed out");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("fixture TCP accept failed: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn protocol_prefixes_are_sent_before_greeting_and_echoed_without_changes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for expected in PREFIXES {
+                let mut socket = accept(&listener);
+                configure(&socket);
+                let mut request = vec![0; expected.len()];
+                socket.read_exact(&mut request).unwrap();
+                assert_eq!(request, expected);
+                socket.write_all(GREETING).unwrap();
+                let mut byte = [0];
+                assert_eq!(socket.read(&mut byte).unwrap(), 0);
+                socket.write_all(expected).unwrap();
+                socket.write_all(TAIL).unwrap();
+                socket.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+        });
+        for payload in PREFIXES {
+            tcp_payload_client(address, payload, WAIT, true).unwrap();
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ordinary_tcp_client_still_waits_for_server_first() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut socket = accept(&listener);
+            configure(&socket);
+            socket
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let mut byte = [0];
+            assert!(
+                matches!(socket.read(&mut byte), Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+            );
+            configure(&socket);
+            socket.write_all(GREETING).unwrap();
+            let mut request = Vec::new();
+            socket.read_to_end(&mut request).unwrap();
+            assert_eq!(request, b"server-first-marker");
+            socket.write_all(&request).unwrap();
+            socket.write_all(TAIL).unwrap();
+        });
+        tcp_payload_client(address, b"server-first-marker", WAIT, false).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn waiting_for_close_accepts_fin_and_reset_without_application_data() {
+        let (mut client, server) = pair();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        wait_tcp_close(&mut client, WAIT).unwrap();
+        drop(server);
+
+        let (mut client, server) = pair();
+        client.write_all(b"queued-but-unread").unwrap();
+        let mut byte = [0];
+        assert_eq!(server.peek(&mut byte).unwrap(), 1);
+        // Closing with unread request bytes produces a reset on supported
+        // hosts; either reset or clean EOF is acceptable to this cancellation probe.
+        drop(server);
+        wait_tcp_close(&mut client, WAIT).unwrap();
+    }
+
+    #[test]
+    fn waiting_for_close_rejects_even_one_application_byte() {
+        let (mut client, mut server) = pair();
+        server.write_all(b"x").unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(wait_tcp_close(&mut client, WAIT).is_err());
+    }
+
+    #[test]
+    fn waiting_for_close_reads_confirmation_after_peer_reset_was_observed() {
+        let (mut client, server) = pair();
+        client.write_all(b"queued-but-unread").unwrap();
+        assert_eq!(server.peek(&mut [0]).unwrap(), 1);
+        drop(server);
+        client.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match client.peek(&mut [0]) {
+                Ok(0) => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    break;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "fixture peer close was not observed"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                other => panic!("unexpected fixture close observation: {other:?}"),
+            }
+        }
+        // peek consumes no application bytes, but whether it clears a pending
+        // socket error is OS-specific. The helper must still read and confirm
+        // EOF/reset after the connection has already reached its closed state.
+        wait_tcp_close(&mut client, WAIT).unwrap();
+    }
+
+    #[test]
+    fn waiting_for_close_polls_pending_reads_and_rejects_late_application_bytes() {
+        for send_byte in [false, true] {
+            let (mut client, mut server) = pair();
+            client.set_nonblocking(true).unwrap();
+            assert!(
+                matches!(client.read(&mut [0]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+            );
+            let peer = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                if send_byte {
+                    server.write_all(b"x").unwrap();
+                }
+                server.shutdown(std::net::Shutdown::Write).unwrap();
+            });
+            let result = wait_tcp_close(&mut client, WAIT);
+            peer.join().unwrap();
+            if send_byte {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "close probe received application bytes"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_for_close_rejects_an_open_peer_at_the_original_deadline() {
+        let (mut client, _server) = pair();
+        let started = Instant::now();
+        assert!(wait_tcp_close(&mut client, Duration::from_millis(50)).is_err());
+        assert!(started.elapsed() < WAIT);
     }
 }
 

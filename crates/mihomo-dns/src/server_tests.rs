@@ -16,6 +16,130 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("local DNS fixture must finish within three seconds")
 }
 
+mod listener_address_tests {
+    use super::*;
+    use mihomo_transport::transparent::{tcp_listener_addresses, udp_listener_addresses};
+
+    fn with_sockets(tcp: TcpListener, udp: UdpSocket) -> DnsServer {
+        DnsServer {
+            tcp,
+            udp,
+            runtime: runtime(),
+            work: Arc::new(Semaphore::new(REQUESTS)),
+            clients: Arc::new(Semaphore::new(TCP_CLIENTS)),
+        }
+    }
+
+    fn assert_addresses(server: &DnsServer, tcp: Vec<SocketAddr>, udp: Vec<SocketAddr>) {
+        assert_eq!(
+            server.tcp_listener_addresses().unwrap(),
+            tcp_listener_addresses(&server.tcp).unwrap()
+        );
+        assert_eq!(
+            server.udp_listener_addresses().unwrap(),
+            udp_listener_addresses(&server.udp).unwrap()
+        );
+        let mut actual_tcp = server.tcp_listener_addresses().unwrap();
+        let mut actual_udp = server.udp_listener_addresses().unwrap();
+        let (mut tcp, mut udp) = (tcp, udp);
+        actual_tcp.sort_unstable();
+        actual_udp.sort_unstable();
+        tcp.sort_unstable();
+        udp.sort_unstable();
+        assert_eq!(actual_tcp, tcp);
+        assert_eq!(actual_udp, udp);
+    }
+
+    #[tokio::test]
+    async fn ordinary_ipv4_dns_sockets_report_both_protocols_on_every_platform() {
+        let (tcp, udp) = reserve_both_protocols().await;
+        let address = udp.local_addr().unwrap();
+        let server = with_sockets(tcp, udp);
+        assert_eq!(server.local_addr().unwrap(), address);
+        assert_addresses(&server, vec![address], vec![address]);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_server(ip: std::net::IpAddr, tcp_only_v6: bool, udp_only_v6: bool) -> DnsServer {
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        for _ in 0..32 {
+            let udp = Socket::new(
+                Domain::for_address(SocketAddr::new(ip, 0)),
+                Type::DGRAM,
+                Some(Protocol::UDP),
+            )
+            .unwrap();
+            udp.set_nonblocking(true).unwrap();
+            if ip.is_ipv6() {
+                udp.set_only_v6(udp_only_v6).unwrap();
+            }
+            udp.bind(&SocketAddr::new(ip, 0).into()).unwrap();
+            let address = udp.local_addr().unwrap().as_socket().unwrap();
+            let tcp = Socket::new(
+                Domain::for_address(address),
+                Type::STREAM,
+                Some(Protocol::TCP),
+            )
+            .unwrap();
+            tcp.set_nonblocking(true).unwrap();
+            if ip.is_ipv6() {
+                tcp.set_only_v6(tcp_only_v6).unwrap();
+            }
+            match tcp.bind(&address.into()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("DNS fixture TCP bind at {address}: {error}"),
+            }
+            tcp.listen(1).unwrap();
+            return with_sockets(
+                TcpListener::from_std(tcp.into()).unwrap(),
+                UdpSocket::from_std(udp.into()).unwrap(),
+            );
+        }
+        panic!("DNS dual-protocol fixture allocation exhausted");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dns_tcp_v6only_does_not_hide_the_udp_dualstack_listener() {
+        let server = linux_server(std::net::Ipv6Addr::UNSPECIFIED.into(), true, false);
+        let address = server.local_addr().unwrap();
+        let ipv4 = SocketAddr::from(([0, 0, 0, 0], address.port()));
+        assert_addresses(&server, vec![address], vec![address, ipv4]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dns_udp_v6only_does_not_hide_the_tcp_dualstack_listener() {
+        let server = linux_server(std::net::Ipv6Addr::UNSPECIFIED.into(), false, true);
+        let address = server.local_addr().unwrap();
+        let ipv4 = SocketAddr::from(([0, 0, 0, 0], address.port()));
+        assert_addresses(&server, vec![address, ipv4], vec![address]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dns_specific_ipv6_address_never_expands_to_ipv4_wildcard() {
+        let server = linux_server(std::net::Ipv6Addr::LOCALHOST.into(), false, false);
+        let address = server.local_addr().unwrap();
+        assert_addresses(&server, vec![address], vec![address]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dns_ipv4_wildcard_and_specific_addresses_remain_one_endpoint() {
+        for ip in [
+            std::net::Ipv4Addr::UNSPECIFIED,
+            std::net::Ipv4Addr::LOCALHOST,
+        ] {
+            let server = linux_server(ip.into(), false, false);
+            let address = server.local_addr().unwrap();
+            assert_addresses(&server, vec![address], vec![address]);
+        }
+    }
+}
+
 async fn reserve_both_protocols() -> (TcpListener, UdpSocket) {
     bounded(async {
         let mut last_collision = None;

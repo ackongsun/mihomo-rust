@@ -53,6 +53,10 @@ impl ApiServer {
         self.listener.local_addr()
     }
 
+    pub fn tcp_listener_addresses(&self) -> io::Result<Vec<SocketAddr>> {
+        mihomo_transport::transparent::tcp_listener_addresses(&self.listener)
+    }
+
     /// Ordinary connections have a 30-second absolute lifetime; authenticated
     /// health requests may extend that to 35 seconds. All active connections
     /// are aborted and joined when shutdown or a required accept failure occurs.
@@ -102,3 +106,7 @@ impl ApiServer {
         .await
     }
 }
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;
