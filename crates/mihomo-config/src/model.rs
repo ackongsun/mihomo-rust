@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer};
 
@@ -169,6 +170,13 @@ pub struct General {
     pub redir_port: Option<u16>,
     pub tproxy_port: Option<u16>,
     pub log_level: Option<String>,
+    /// Log file path, resolved against the run directory when relative.
+    #[serde(deserialize_with = "crate::logging::deserialize_log_file")]
+    pub log_file: Option<String>,
+    /// Maximum bytes per log file; 64 KiB..=1 MiB, default 1 MiB.
+    pub log_max_size: Option<u64>,
+    /// Rotated files retained beside the active file; 0..=32, default 2.
+    pub log_max_backups: Option<usize>,
     pub allow_lan: bool,
     pub bind_address: String,
     pub mode: String,
@@ -185,6 +193,9 @@ impl Default for General {
             redir_port: None,
             tproxy_port: None,
             log_level: None,
+            log_file: None,
+            log_max_size: None,
+            log_max_backups: None,
             allow_lan: false,
             bind_address: "*".into(),
             mode: "rule".into(),
@@ -286,10 +297,16 @@ impl ProxyNode {
 }
 
 impl Config {
+    /// Resolve the configured log path or default to `<dir>/mihomo.log`.
+    pub fn resolved_log_file(&self, dir: &Path) -> PathBuf {
+        crate::logging::resolve_log_file(self.general.log_file.as_deref(), dir)
+    }
+
     /// Validate the modeled subset before runtime compilation.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.controller.cors.validate()?;
         self.controller.ui.validate()?;
+        self.general.validate_logging()?;
         match self.general.mode.as_str() {
             "rule" | "direct" | "global" => {}
             _ => {

@@ -237,3 +237,192 @@ fn geoip_database_paths_follow_run_directory_and_bad_metadata_is_rejected() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("initializing GEOIP resources"));
     assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 2);
 }
+
+// Keep ownership until wait succeeds, including when an assertion panics.
+struct LogProcess(std::process::Child);
+
+impl LogProcess {
+    fn start(directory: &RunDirectory) -> Self {
+        use std::process::Stdio;
+        Self(
+            Command::new(env!("CARGO_BIN_EXE_mihomo"))
+                .arg("-d")
+                .arg(&directory.0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn wait(&mut self) -> std::process::ExitStatus {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            if std::time::Instant::now() >= deadline {
+                self.fail("log process did not exit");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn output(&mut self) -> (String, String) {
+        use std::io::Read;
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        self.0
+            .stdout
+            .take()
+            .unwrap()
+            .take(4096)
+            .read_to_string(&mut stdout)
+            .unwrap();
+        self.0
+            .stderr
+            .take()
+            .unwrap()
+            .take(4096)
+            .read_to_string(&mut stderr)
+            .unwrap();
+        (stdout, stderr)
+    }
+
+    fn fail(&mut self, reason: &str) -> ! {
+        let killed = self.0.kill();
+        let status = self.0.wait();
+        let (stdout, stderr) = self.output();
+        panic!("{reason}; kill={killed:?}; status={status:?}; stdout(first 4096 bytes)={:?}; stderr(first 4096 bytes)={:?}", stdout.escape_debug().to_string(), stderr.escape_debug().to_string());
+    }
+}
+
+impl Drop for LogProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn logging_test_mode_validates_without_touching_the_log_path() {
+    let directory =
+        RunDirectory::new("log-file: logs/core.log\nlog-max-size: 65536\nlog-max-backups: 0");
+    assert!(directory.test_config().status.success());
+    assert!(!directory.0.join("logs").exists());
+    for invalid in [
+        "log-max-size: 65535",
+        "log-max-backups: 33",
+        "log-file: [private-log-secret]",
+    ] {
+        std::fs::write(directory.0.join("config.yaml"), invalid).unwrap();
+        let result = directory.test_config();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("private-log-secret"));
+    }
+    assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+}
+
+#[test]
+fn logging_paths_and_term_shutdown_flush_are_wired_in_the_real_process() {
+    for file in [None, Some("logs/core.log"), Some("absolute")] {
+        let directory = RunDirectory::new("rules: ['MATCH,DIRECT']");
+        let path = match file {
+            None => directory.0.join("mihomo.log"),
+            Some("absolute") => directory.0.join("absolute.log"),
+            Some(path) => directory.0.join(path),
+        };
+        if let Some(file) = file {
+            let configured = if file == "absolute" {
+                path.to_str().unwrap()
+            } else {
+                file
+            };
+            std::fs::write(
+                directory.0.join("config.yaml"),
+                format!("log-file: {configured}\nrules: ['MATCH,DIRECT']"),
+            )
+            .unwrap();
+        }
+        let mut child = LogProcess::start(&directory);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let log = std::fs::read_to_string(&path).unwrap_or_default();
+            if log.contains("mihomo proxy runtime started") {
+                break;
+            }
+            if child.0.try_wait().unwrap().is_some() {
+                child.fail("process exited before logging startup");
+            }
+            if std::time::Instant::now() >= deadline {
+                child.fail("startup log was not written");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(Command::new("kill")
+            .args(["-TERM", &child.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        if !child.wait().success() {
+            child.fail("log process failed during TERM shutdown");
+        }
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("mihomo shutting down"));
+        assert_eq!(child.output(), (String::new(), String::new()));
+    }
+}
+
+#[test]
+fn logging_open_failure_is_a_redacted_startup_error() {
+    let directory = RunDirectory::new("log-file: private-log-path/core.log");
+    std::fs::write(directory.0.join("private-log-path"), b"not a directory").unwrap();
+    let mut child = LogProcess::start(&directory);
+    assert_eq!(child.wait().code(), Some(1));
+    let (stdout, stderr) = child.output();
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("initializing logging"));
+    assert!(!stderr.contains("private-log-path"));
+}
+
+#[test]
+fn logging_existing_file_rolls_using_the_configured_size_and_backup_count() {
+    let directory = RunDirectory::new("log-max-size: 65536\nlog-max-backups: 1");
+    std::fs::write(directory.0.join("mihomo.log"), vec![b'x'; 65536]).unwrap();
+    let mut child = LogProcess::start(&directory);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if std::fs::read_to_string(directory.0.join("mihomo.log"))
+            .unwrap_or_default()
+            .contains("mihomo proxy runtime started")
+        {
+            break;
+        }
+        if child.0.try_wait().unwrap().is_some() || std::time::Instant::now() >= deadline {
+            child.fail("size rotation did not publish the startup record");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(Command::new("kill")
+        .args(["-TERM", &child.0.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    if !child.wait().success() {
+        child.fail("log process failed after size rotation");
+    }
+    assert_eq!(child.output(), (String::new(), String::new()));
+    assert_eq!(
+        std::fs::read(directory.0.join("mihomo.log.1")).unwrap(),
+        vec![b'x'; 65536]
+    );
+    assert!(
+        std::fs::metadata(directory.0.join("mihomo.log"))
+            .unwrap()
+            .len()
+            <= 65536
+    );
+    assert!(!directory.0.join("mihomo.log.2").exists());
+}
