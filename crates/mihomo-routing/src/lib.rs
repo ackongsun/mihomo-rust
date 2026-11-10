@@ -14,8 +14,10 @@
 //! per-edge probe state; flow-aware load balancing preserves nested identities.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 mod automatic;
 use automatic::AutomaticState;
@@ -109,6 +111,15 @@ pub struct RouteTable {
     /// Group kind per slot; `None` for leaves.
     kinds: Vec<Option<GroupKind>>,
     automatic: Vec<Option<Mutex<AutomaticState>>>,
+    /// Reverse edges keep failure propagation linear in the bounded graph.
+    parents: Vec<Vec<RouteId>>,
+    failures: Vec<Mutex<FailureWindow>>,
+}
+
+#[derive(Debug, Default)]
+struct FailureWindow {
+    started: Option<Instant>,
+    count: u8,
 }
 
 impl RouteTable {
@@ -284,12 +295,23 @@ impl RouteTable {
                     .map(|_| Mutex::new(AutomaticState::new(choices.len())))
             })
             .collect();
+        let mut parents = vec![Vec::new(); names.len()];
+        for (parent, choices) in members.iter().enumerate() {
+            for &child in choices {
+                parents[child as usize].push(parent as RouteId);
+            }
+        }
+        let failures = (0..names.len())
+            .map(|_| Mutex::new(FailureWindow::default()))
+            .collect();
         Ok(Self {
             names,
             members,
             selected,
             kinds,
             automatic,
+            parents,
+            failures,
         })
     }
 
@@ -452,23 +474,153 @@ impl RouteTable {
     /// Only the direct member edges of this group can acquire probe state.
     /// Unknown is distinct from failed: unprobed members remain usable.
     pub fn record_probe(&self, group: &str, member: &str, delay_ms: Option<u32>) -> bool {
+        self.record_probe_with_refresh(group, member, delay_ms).0
+    }
+
+    /// Return (accepted measurement, newly requested ancestor refresh).
+    pub fn record_probe_with_refresh(
+        &self,
+        group: &str,
+        member: &str,
+        delay_ms: Option<u32>,
+    ) -> (bool, bool) {
         let Some(route) = self.lookup(group) else {
-            return false;
+            return (false, false);
         };
         let Some(state) = &self.automatic[route as usize] else {
-            return false;
+            return (false, false);
         };
         let Some(index) = self.members[route as usize]
             .iter()
             .position(|&member_id| self.names[member_id as usize] == member)
+        else {
+            return (false, false);
+        };
+        let recovered = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(index, delay_ms);
+        (true, recovered && self.request_ancestor_refresh(route))
+    }
+
+    pub fn configure_automatic_health(&self, group: &str, max_age: Duration) -> bool {
+        let Some(state) = self
+            .lookup(group)
+            .and_then(|route| self.automatic[route as usize].as_ref())
         else {
             return false;
         };
         state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(index, delay_ms);
+            .max_age = max_age.max(Duration::from_secs(30));
         true
+    }
+
+    pub fn group_probe_stale(&self, group: &str) -> bool {
+        self.lookup(group)
+            .and_then(|route| self.automatic[route as usize].as_ref())
+            .is_some_and(|state| {
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stale()
+            })
+    }
+
+    pub fn group_last_probe_age(&self, group: &str) -> Option<Duration> {
+        self.lookup(group)
+            .and_then(|route| self.automatic[route as usize].as_ref())
+            .and_then(|state| {
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .last_probe_age()
+            })
+    }
+
+    /// Coalesced bits, at most one request per automatic group. Returning a
+    /// request clears its bit while retaining its 30-second cooldown. A request
+    /// received within that cooldown remains pending for the scheduler's next tick.
+    pub fn take_group_probe_requests(&self) -> Vec<String> {
+        self.automatic
+            .iter()
+            .enumerate()
+            .filter_map(|(index, state)| {
+                state
+                    .as_ref()
+                    .filter(|state| {
+                        state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take_refresh()
+                    })
+                    .map(|_| self.names[index].clone())
+            })
+            .collect()
+    }
+
+    /// Ordinary failures request a fresh measurement, never declare a node
+    /// dead: a remote destination failure does not prove proxy unavailability.
+    pub fn report_outbound_failure(&self, leaf: RouteId, kind: io::ErrorKind) -> bool {
+        if !matches!(
+            kind,
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+        ) {
+            return false;
+        }
+        let Some(window) = self.failures.get(leaf as usize) else {
+            return false;
+        };
+        if !self.members[leaf as usize].is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let trigger = {
+            let mut window = window
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if window
+                .started
+                .is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(30))
+            {
+                window.started = Some(now);
+                window.count = 0;
+            }
+            window.count = window.count.saturating_add(1);
+            kind == io::ErrorKind::ConnectionRefused || window.count >= 5
+        };
+        trigger && self.request_ancestor_refresh(leaf)
+    }
+
+    fn request_ancestor_refresh(&self, child: RouteId) -> bool {
+        let mut visited = vec![false; self.names.len()];
+        let mut pending = vec![child];
+        visited[child as usize] = true;
+        let mut requested = false;
+        while let Some(child) = pending.pop() {
+            for &parent in &self.parents[child as usize] {
+                if std::mem::replace(&mut visited[parent as usize], true) {
+                    continue;
+                }
+                if let Some(state) = &self.automatic[parent as usize] {
+                    requested |= state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .request_refresh();
+                }
+                pending.push(parent);
+            }
+        }
+        requested
     }
 
     fn resolve_with_key(
@@ -534,6 +686,8 @@ impl RouteTable {
     }
 }
 
+#[cfg(test)]
+mod health_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

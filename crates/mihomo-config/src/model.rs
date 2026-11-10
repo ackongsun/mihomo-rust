@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer};
 pub use crate::dns::Dns;
 use crate::dns::Profile;
 use crate::error::ConfigError;
-use crate::{Controller, ControllerCors, LogConfig, Secret, Tun, UiOptions};
+use crate::{Controller, ControllerCors, LogConfig, RuntimeOptions, Secret, Tun, UiOptions};
 
 /// Modeled mihomo configuration. General options use the upstream top-level
 /// YAML layout; unrelated, unmodeled sections remain tolerated.
@@ -17,6 +17,7 @@ pub struct Config {
     pub controller: Controller,
     pub general: General,
     pub log: LogConfig,
+    pub runtime: RuntimeOptions,
     pub dns: Dns,
     pub tun: Tun,
     pub profile: Profile,
@@ -35,6 +36,8 @@ impl<'de> Deserialize<'de> for Config {
             general_options: General,
             #[serde(default, deserialize_with = "crate::logging::deserialize_log")]
             log: LogConfig,
+            #[serde(default, deserialize_with = "crate::runtime::deserialize_runtime")]
+            runtime: RuntimeOptions,
             // Legacy top-level fields are normalized into the same log config.
             #[serde(
                 default,
@@ -156,6 +159,7 @@ impl<'de> Deserialize<'de> for Config {
                 log_max_size: input.log.log_max_size.or(input.log_max_size),
                 log_max_backups: input.log.log_max_backups.or(input.log_max_backups),
             },
+            runtime: input.runtime,
             dns: input.dns,
             tun: input.tun,
             profile: input.profile,
@@ -173,6 +177,7 @@ impl fmt::Debug for Config {
             .field("controller", &self.controller)
             .field("general", &self.general)
             .field("log", &self.log)
+            .field("runtime", &self.runtime)
             .field("dns", &self.dns)
             .field("tun", &self.tun)
             .field("profile", &self.profile)
@@ -443,6 +448,7 @@ impl Config {
         self.controller.cors.validate()?;
         self.controller.ui.validate()?;
         self.log.validate()?;
+        self.runtime.validate()?;
         match self.general.mode.as_str() {
             "rule" | "direct" | "global" => {}
             _ => {

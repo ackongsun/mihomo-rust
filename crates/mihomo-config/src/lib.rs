@@ -17,6 +17,7 @@ pub mod error;
 mod logging;
 pub mod model;
 pub mod parse;
+mod runtime;
 mod tun;
 mod ui;
 
@@ -26,6 +27,7 @@ pub use error::ConfigError;
 pub use logging::LogConfig;
 pub use model::{Config, Dns, EnhancedMode, General, ProxyGroup, ProxyNode};
 pub use parse::{load_config_file, parse_config_str};
+pub use runtime::RuntimeOptions;
 pub use tun::{Tun, TunDnsHijack};
 pub use ui::UiOptions;
 

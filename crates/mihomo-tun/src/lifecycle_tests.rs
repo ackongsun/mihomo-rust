@@ -220,12 +220,30 @@ async fn tcp_streams_preserve_both_families_data_and_client_half_close() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn established_idle_and_write_half_close_do_not_impose_unconfigured_timeouts() {
+async fn healthy_idle_keepalive_acks_preserve_streams_and_write_half_close() {
     for v6 in [false, true] {
-        let mut harness = Harness::new(1500, Arc::new(Semaphore::new(1)));
+        let budget = Arc::new(Semaphore::new(1));
+        let mut harness = Harness::new(1500, budget.clone());
         let (mut connection, source, destination, server_seq) = handshake(&mut harness, v6).await;
-        tokio::time::advance(Duration::from_secs(121)).await;
-        tokio::task::yield_now().await;
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_secs(61)).await;
+            let probe = harness.packet().await;
+            let packet = transport(&probe);
+            assert!(!packet.rst() && !packet.fin() && !packet.syn());
+            assert_eq!(packet.seq_number().0 as u32, server_seq.wrapping_sub(1));
+            harness
+                .input
+                .send(tcp(source, destination, 1001, Some(server_seq), 0, &[]))
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1), connection.stream.aborted())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(budget.available_permits(), 0);
+        }
         bounded(connection.stream.shutdown()).await.unwrap();
         let fin = harness.packet().await;
         assert!(transport(&fin).fin());
@@ -266,6 +284,60 @@ async fn established_idle_and_write_half_close_do_not_impose_unconfigured_timeou
                 .is_err()
         );
         harness.finish().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_clients_expire_and_cancel_owners_even_with_unread_client_data() {
+    for v6 in [false, true] {
+        for unread in [false, true] {
+            let budget = Arc::new(Semaphore::new(1));
+            let mut harness = Harness::new(1500, budget.clone());
+            let (connection, source, destination, server_seq) = handshake(&mut harness, v6).await;
+            if unread {
+                harness
+                    .input
+                    .send(tcp(
+                        source,
+                        destination,
+                        1001,
+                        Some(server_seq),
+                        0,
+                        b"unread",
+                    ))
+                    .await
+                    .unwrap();
+                let acknowledgement = harness.packet().await;
+                assert_eq!(transport(&acknowledgement).ack_number().0 as u32, 1007);
+            }
+            let owner = tokio::spawn(async move {
+                connection.stream.aborted().await;
+                drop(connection);
+            });
+            tokio::time::advance(Duration::from_secs(61)).await;
+            let probe = harness.packet().await;
+            assert!(!transport(&probe).rst());
+            assert_eq!(budget.available_permits(), 0);
+            // The LAN peer vanished without FIN/RST and never ACKs the probe.
+            tokio::time::advance(Duration::from_secs(60)).await;
+            let reset = harness.packet().await;
+            assert!(transport(&reset).rst());
+            bounded(owner).await.unwrap();
+            bounded(async {
+                while budget.available_permits() != 1
+                    || !harness.shared.lock().unwrap().entries.is_empty()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            // The same tuple can be admitted again after its old owner exits.
+            let (connection, _, _, _) = handshake(&mut harness, v6).await;
+            assert_eq!(budget.available_permits(), 0);
+            drop(connection);
+            harness.finish().await;
+            assert_eq!(budget.available_permits(), 1);
+        }
     }
 }
 

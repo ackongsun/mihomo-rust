@@ -47,6 +47,7 @@ struct ConfigView {
     allow_lan: bool,
     bind_address: String,
     log_level: String,
+    runtime: mihomo_config::RuntimeOptions,
 }
 
 impl ApiState {
@@ -62,6 +63,7 @@ impl ApiState {
             snapshot,
             health,
             config: Arc::new(ConfigView {
+                runtime: config.runtime.clone(),
                 port: config.general.port.unwrap_or(0),
                 socks_port: config.general.socks_port.unwrap_or(0),
                 mixed_port: config.general.mixed_port.unwrap_or(0),

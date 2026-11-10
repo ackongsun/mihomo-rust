@@ -36,6 +36,16 @@ impl Serialize for Proxy<'_> {
             map.serialize_entry("all", &self.info.all)?;
             map.serialize_entry("now", &self.info.now)?;
         }
+        if let Some(stale) = self.info.health_stale {
+            map.serialize_entry("health-stale", &stale)?;
+            map.serialize_entry(
+                "last-probe-age-ms",
+                &self
+                    .info
+                    .last_probe_age
+                    .map(|age| age.as_millis().min(u128::from(u64::MAX)) as u64),
+            )?;
+        }
         if let Some(reason) = self.info.unsupported_reason {
             map.serialize_entry("unsupported", reason)?;
         }

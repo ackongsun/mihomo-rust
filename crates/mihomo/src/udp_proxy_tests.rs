@@ -650,3 +650,64 @@ async fn direct_downstream_success_renews_peer_lifetime_without_new_uploads() {
 async fn proxy_downstream_success_renews_peer_lifetime_without_new_uploads() {
     downstream_stream_refreshes_peer_trust(true).await;
 }
+
+#[tokio::test]
+async fn continuous_one_way_proxy_traffic_reopens_without_packet_replay() {
+    let mut proxy = FakeProxy::new().await;
+    let target = SocketAddr::from(([127, 0, 0, 2], 49501));
+    let yaml = configuration(&[("proxy", &proxy)], &["MATCH,proxy".into()]);
+    let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut control = None;
+    for (index, payload) in [b"first".as_slice(), b"second", b"third"]
+        .into_iter()
+        .enumerate()
+    {
+        if index != 0 {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::time::resume();
+        }
+        client
+            .send_to(
+                &packet(&Destination::Ip(target.ip()), target.port(), payload),
+                association.endpoint,
+            )
+            .await
+            .unwrap();
+        let (bytes, peer) = receive(&proxy.udp).await;
+        assert_envelope(&bytes, target, payload);
+        if index == 0 {
+            control = Some(proxy.control().await);
+        }
+        if index == 1 {
+            assert!(proxy.controls.try_recv().is_err());
+            proxy
+                .udp
+                .send_to(
+                    &packet(
+                        &Destination::Ip(target.ip()),
+                        target.port() + 1,
+                        b"wrong-source",
+                    ),
+                    peer,
+                )
+                .await
+                .unwrap();
+            no_packet(&client).await;
+        }
+        if index == 2 {
+            let _replacement = proxy.control().await;
+            assert_eq!(
+                tokio::time::timeout(WAIT, control.as_mut().unwrap().read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        }
+    }
+    assert!(!association.task.as_ref().unwrap().is_finished());
+    no_packet(&proxy.udp).await;
+    association.finish().await;
+}

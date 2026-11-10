@@ -45,7 +45,9 @@ pub async fn connect_destination(
             .map(|ip| SocketAddr::new(ip, port))
             .collect(),
     };
-    connect_addresses(addresses, TcpStream::connect).await
+    let stream = connect_addresses(addresses, TcpStream::connect).await?;
+    crate::tcp_liveness::configure(&stream)?;
+    Ok(stream)
 }
 
 /// Keep at most two temporary socket attempts alive. A pending first address

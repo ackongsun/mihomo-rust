@@ -14,8 +14,8 @@ use tokio::time::Instant;
 
 use crate::udp_channel::{UdpChannel, DATAGRAM_CAPACITY};
 
-const MAX_FLOWS: usize = 32;
-const MAX_PACKET_BUFFERS: usize = MAX_FLOWS * 2;
+const MAX_FLOWS: usize = 64;
+const MAX_PACKET_BUFFERS: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -47,13 +47,9 @@ struct Packet {
     _permit: OwnedSemaphorePermit,
 }
 
-// At most two packet buffers per admitted flow can be in flight (one active,
-// one inbox). Each listener has a finite 64-buffer recycle queue. When its
-// buffers are held, new packets drop immediately instead of awaiting their
-// owners. One listener adds at most 32 flow read buffers and one ingress buffer:
-// 97 * 65536 bytes. With IPv4+IPv6 listeners sharing 32 live-flow permits,
-// both recycle queues can retain 128 buffers; 32 flow reads + 2 ingress make
-// 162 * 65536 bytes (10.125 MiB), excluding bounded protocol internals.
+// Each flow has one active packet and one inbox slot, but all packets share a
+// fixed 64-buffer budget per listener. Raising the global flow budget does not
+// grow retained packet buffers. Read buffers are allocated only by live flows.
 // Steady-state packets reuse buffers; cancellation returns allocation permits.
 pub(crate) struct FlowTable<B> {
     snapshot: Arc<RuntimeSnapshot>,
@@ -131,11 +127,16 @@ where
         {
             self.flows.remove(&key);
         }
+        let Some(packet) = self.packet(payload) else {
+            return false;
+        };
         if !self.flows.contains_key(&key) {
             if self.flows.len() >= MAX_FLOWS {
+                let _ = self.recycle.try_send(packet);
                 return false;
             }
             let Ok(permit) = self.budget.clone().try_acquire_owned() else {
+                let _ = self.recycle.try_send(packet);
                 return false;
             };
             let (sender, receiver) = mpsc::channel(1);
@@ -151,9 +152,6 @@ where
             });
             self.flows.insert(key, FlowEntry { sender, generation });
         }
-        let Some(packet) = self.packet(payload) else {
-            return false;
-        };
         match self.flows[&key].sender.try_send(packet) {
             Ok(()) => true,
             Err(error) => {
@@ -222,6 +220,23 @@ fn target(route: UdpRoute) -> Option<SocketAddr> {
     }
 }
 
+fn report_failure(snapshot: &RuntimeSnapshot, route: UdpRoute, kind: io::ErrorKind) {
+    // Malformed/unsupported packets and local policy failures are not evidence
+    // that a proxy is unhealthy. Actual socket errors request bounded rechecks.
+    if matches!(
+        kind,
+        io::ErrorKind::InvalidData
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::Unsupported
+    ) {
+        return;
+    }
+    if let Some(route) = route.proxy_route_id() {
+        snapshot.report_outbound_failure(route, kind);
+    }
+}
+
 async fn receive_channel(
     channel: &mut Option<(UdpRoute, UdpChannel)>,
     buffer: &mut [u8],
@@ -249,6 +264,7 @@ async fn run_flow<B, S>(
     )
     .with_source_addr(key.source);
     let mut channel: Option<(UdpRoute, UdpChannel)> = None;
+    let mut last_response = Instant::now();
     let mut reply: Option<S> = None;
     let mut buffer = vec![0; DATAGRAM_CAPACITY];
     let mut deadline = Instant::now() + IDLE_TIMEOUT;
@@ -275,24 +291,38 @@ async fn run_flow<B, S>(
                         if channel
                             .as_ref()
                             .is_none_or(|(previous, _)| *previous != route)
+                            || last_response.elapsed() >= IDLE_TIMEOUT
                         {
                             // Release old framing/socket state before setup; a
                             // group or real-address change cannot reuse it.
                             channel = None;
-                            let opened = tokio::time::timeout(
+                            let opened = match tokio::time::timeout(
                                 SETUP_TIMEOUT,
                                 UdpChannel::open(&snapshot, route),
                             )
-                            .await??;
+                            .await
+                            {
+                                Ok(Ok(opened)) => opened,
+                                Ok(Err(error)) => {
+                                    report_failure(&snapshot, route, error.kind());
+                                    return Err(error);
+                                }
+                                Err(_) => {
+                                    report_failure(&snapshot, route, io::ErrorKind::TimedOut);
+                                    return Err(io::ErrorKind::TimedOut.into());
+                                }
+                            };
                             channel = Some((route, opened));
+                            last_response = Instant::now();
                         }
-                        if !channel
+                        let encoded = channel
                             .as_mut()
                             .expect("initialized UDP channel")
                             .1
                             .send(destination, &mut packet.buffer, 0..packet.length)
-                            .await?
-                        {
+                            .await
+                            .inspect_err(|error| report_failure(&snapshot, route, error.kind()))?;
+                        if !encoded {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "transparent UDP packet cannot be encoded",
@@ -308,7 +338,12 @@ async fn run_flow<B, S>(
                     sent.map(|()| true)
                 }
                 Event::Packet(None) => Err(io::ErrorKind::UnexpectedEof.into()),
-                Event::Reply(Err(error)) => Err(error),
+                Event::Reply(Err(error)) => {
+                    if let Some((route, _)) = &channel {
+                        report_failure(&snapshot, *route, error.kind());
+                    }
+                    Err(error)
+                }
                 Event::Reply(Ok(length)) => {
                     if length >= DATAGRAM_CAPACITY {
                         return Ok(false);
@@ -327,6 +362,7 @@ async fn run_flow<B, S>(
                     };
                     let payload = &buffer[payload];
                     reply.send(key.destination, key.source, payload).await?;
+                    last_response = Instant::now();
                     Ok(true)
                 }
             }

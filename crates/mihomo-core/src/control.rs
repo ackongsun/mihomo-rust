@@ -2,6 +2,7 @@
 //! request budgets and health-probe lifetimes belong to the controller.
 use std::io;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use mihomo_common::{FlowMetadata, Network};
 use mihomo_outbound::{
@@ -39,6 +40,8 @@ pub struct ProxyInfo<'a> {
     pub all: Vec<&'a str>,
     pub now: Option<&'a str>,
     pub unsupported_reason: Option<&'static str>,
+    pub last_probe_age: Option<Duration>,
+    pub health_stale: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -134,6 +137,12 @@ impl RuntimeSnapshot {
             all,
             now: selected.map(|member| self.routes.names()[member as usize].as_str()),
             unsupported_reason,
+            last_probe_age: self.routes.group_last_probe_age(name),
+            health_stale: self
+                .routes
+                .group_kind(route)
+                .filter(|kind| *kind != GroupKind::Select)
+                .map(|_| self.routes.group_probe_stale(name)),
         })
     }
 

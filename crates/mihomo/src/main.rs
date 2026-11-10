@@ -95,6 +95,10 @@ async fn run() -> Result<ExitCode> {
         rules = config.rules.len(),
         listeners = listener_count,
         dns_listening,
+        tcp_max_connections = config.runtime.tcp_max_connections,
+        udp_max_connections = config.runtime.udp_max_connections,
+        health_check_concurrency = config.runtime.health_check_concurrency,
+        health_check_interval = ?config.runtime.health_check_interval,
         "mihomo proxy runtime started"
     );
     for proxy in server.unsupported_proxies() {

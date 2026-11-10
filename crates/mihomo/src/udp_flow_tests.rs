@@ -230,36 +230,36 @@ async fn reply_socket_failure_never_falls_back_to_an_unrelated_source() {
 }
 
 #[tokio::test]
-async fn thirty_two_flows_recycle_bounded_packets_and_admit_again_after_shutdown() {
+async fn sixty_four_flows_recycle_bounded_packets_and_admit_again_after_shutdown() {
     let state = snapshot("rules: ['MATCH,DIRECT']");
-    let budget = Arc::new(Semaphore::new(32));
+    let budget = Arc::new(Semaphore::new(64));
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = origin.local_addr().unwrap();
     let mut clients = Vec::new();
-    for _ in 0..33 {
+    for _ in 0..65 {
         clients.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     }
     let mut table = FlowTable::new(state.clone(), budget.clone(), local_reply);
     for round in 0..4_u8 {
-        for (index, client) in clients[..32].iter().enumerate() {
+        for (index, client) in clients[..64].iter().enumerate() {
             let payload = [round, index as u8];
             assert!(table.dispatch(client.local_addr().unwrap(), destination, &payload));
         }
-        assert!(!table.dispatch(clients[32].local_addr().unwrap(), destination, b"no"));
+        assert!(!table.dispatch(clients[64].local_addr().unwrap(), destination, b"no"));
         let mut seen = std::collections::HashSet::new();
-        for _ in 0..32 {
+        for _ in 0..64 {
             let (payload, _) = receive(&origin).await;
             assert_eq!(payload[0], round);
             assert!(seen.insert(payload[1]));
         }
-        assert_eq!(seen.len(), 32);
-        assert_eq!(table.flows.len(), 32);
-        assert_eq!(table.packet_budget.available_permits(), 32);
+        assert_eq!(seen.len(), 64);
+        assert_eq!(table.flows.len(), 64);
+        assert_eq!(table.packet_budget.available_permits(), 0);
     }
     table.stop().await;
-    assert_eq!(budget.available_permits(), 32);
+    assert_eq!(budget.available_permits(), 64);
     assert_eq!(table.packet_budget.available_permits(), MAX_PACKET_BUFFERS);
-    assert!(table.dispatch(clients[32].local_addr().unwrap(), destination, b"ok"));
+    assert!(table.dispatch(clients[64].local_addr().unwrap(), destination, b"ok"));
     assert_eq!(receive(&origin).await.0, b"ok");
     table.stop().await;
     state.shutdown_resolver().await;
@@ -601,5 +601,116 @@ async fn memory_sink_preserves_original_tuple_and_cancellation_releases_backpres
     assert_eq!(budget.available_permits(), 1);
     assert_eq!(table.packet_budget.available_permits(), MAX_PACKET_BUFFERS);
     assert!(table.jobs.is_empty());
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn exhausted_packet_budget_does_not_admit_an_empty_flow() {
+    let state = snapshot("rules: ['MATCH,DIRECT']");
+    let budget = Arc::new(Semaphore::new(64));
+    let mut table = FlowTable::new(state.clone(), budget.clone(), local_reply);
+    let held = table
+        .packet_budget
+        .clone()
+        .acquire_many_owned(64)
+        .await
+        .unwrap();
+    assert!(!table.dispatch(
+        "127.0.0.1:12345".parse().unwrap(),
+        "127.0.0.1:12346".parse().unwrap(),
+        b"drop"
+    ));
+    assert!(table.flows.is_empty());
+    assert!(table.jobs.is_empty());
+    assert_eq!(budget.available_permits(), 64);
+    drop(held);
+    table.stop().await;
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn continuous_one_way_flow_reopens_channel_without_replaying_payloads() {
+    let state = snapshot("rules: ['MATCH,DIRECT']");
+    let budget = Arc::new(Semaphore::new(64));
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = client.local_addr().unwrap();
+    let destination = origin.local_addr().unwrap();
+    let mut table = FlowTable::new(state.clone(), budget.clone(), local_reply);
+    assert!(table.dispatch(source, destination, b"first"));
+    let (bytes, first) = receive(&origin).await;
+    assert_eq!(bytes, b"first");
+    for payload in [b"second".as_slice(), b"third"] {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        assert!(table.dispatch(source, destination, payload));
+        let (bytes, peer) = receive(&origin).await;
+        assert_eq!(bytes, payload);
+        if payload == b"second" {
+            assert_eq!(peer, first);
+        } else {
+            assert_ne!(
+                peer, first,
+                "one-way sends must not retain a channel forever"
+            );
+            origin.send_to(b"recovered", peer).await.unwrap();
+            assert_eq!(receive(&client).await.0, b"recovered");
+        }
+    }
+    assert_eq!(table.flows.len(), 1);
+    assert!(
+        matches!(origin.try_recv(&mut [0; 32]), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+    );
+    table.stop().await;
+    assert_eq!(budget.available_permits(), 64);
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn authorized_downstream_activity_keeps_a_live_channel_past_its_open_age() {
+    let state = snapshot("rules: ['MATCH,DIRECT']");
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = client.local_addr().unwrap();
+    let destination = origin.local_addr().unwrap();
+    let mut table = FlowTable::new(state.clone(), Arc::new(Semaphore::new(64)), local_reply);
+    assert!(table.dispatch(source, destination, b"initial"));
+    let (_, first) = receive(&origin).await;
+    for _ in 0..2 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(50)).await;
+        tokio::time::resume();
+        origin.send_to(b"alive", first).await.unwrap();
+        assert_eq!(receive(&client).await.0, b"alive");
+    }
+    assert!(table.dispatch(source, destination, b"continued"));
+    let (bytes, peer) = receive(&origin).await;
+    assert_eq!(bytes, b"continued");
+    assert_eq!(
+        peer, first,
+        "authorized replies should preserve the healthy channel"
+    );
+    table.stop().await;
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn refused_udp_proxy_setup_requests_automatic_group_recheck() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let state = snapshot(&format!(
+        "proxies: [{{name: local, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}]\nproxy-groups: [{{name: auto, type: url-test, proxies: [local]}}]\nrules: ['MATCH,auto']"
+    ));
+    let mut table = FlowTable::new(state.clone(), Arc::new(Semaphore::new(64)), local_reply);
+    assert!(table.dispatch(
+        "127.0.0.1:12345".parse().unwrap(),
+        "127.0.0.1:12346".parse().unwrap(),
+        b"one"
+    ));
+    finished(&mut table).await;
+    assert_eq!(state.take_group_probe_requests(), ["auto"]);
+    table.stop().await;
     state.shutdown_resolver().await;
 }

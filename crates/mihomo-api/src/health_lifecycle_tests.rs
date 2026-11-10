@@ -33,6 +33,7 @@ fn api(groups: &[(&str, &[&str])]) -> ApiState {
         snapshot,
         health,
         config: Arc::new(crate::ConfigView {
+            runtime: config.runtime.clone(),
             port: 0,
             socks_port: 0,
             mixed_port: 0,

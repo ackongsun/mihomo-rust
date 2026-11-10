@@ -1724,3 +1724,16 @@ async fn transparent_target_snapshot_preserves_actual_ipv6_socket_coverage() {
         );
     }
 }
+
+#[tokio::test]
+async fn configured_runtime_budgets_reach_shared_admission() {
+    let config = parse_config_str(
+        "runtime: {tcp-max-connections: 7, udp-max-connections: 3, health-check-concurrency: 2}",
+    )
+    .unwrap();
+    let server = ProxyServer::bind(&config).await.unwrap();
+    assert_eq!(server.tcp_budget.available_permits(), 7);
+    assert_eq!(server.udp_budget.available_permits(), 3);
+    assert_eq!(server.snapshot.health_probe_concurrency(), 2);
+    server.serve(async {}).await.unwrap();
+}

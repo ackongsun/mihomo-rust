@@ -268,9 +268,17 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 日志：保留 `tracing` + `tracing-subscriber` + `tracing-appender`，后者提供 1024 条 lossy 有界队列和单一后台 writer。直接接入 `file-rotate =0.8.0` 的 `FileRotate<AppendCount>`，使用 `ContentLimit::Bytes` 和 `Compression::None`，不自行实现队列、格式器、轮转或健康状态机。默认 `<运行目录>/mihomo.log`、1 MiB、两个数字备份（`.log.1`、`.log.2`）。`log` 段统一承载日志级别、路径、切分大小和备份数量，编译到 `Config.log`；兼容旧顶层同名选项，嵌套非 null 字段逐项优先。`log.log-file` 相对路径按运行目录解析，合并后路径为空/null 使用默认，路径最多 4096 字节并拒绝控制字符；`log.log-max-size` 为 64 KiB..1 MiB，`log.log-max-backups` 为 0..32，零备份由库直接处理。正常 I/O 下按字节切分，记录/UTF-8 可跨文件；同名旧数字备份在轮转时按当前数量清理，不迁移旧日文件，不协调多进程或外部 logrotate。
 - 滚动库选型：`file-rotate` 为 MIT 许可、纯 Rust，依赖 `chrono`、`flate2`；禁用实际压缩，无额外运行时或后台线程。它原生支持字节切分及零备份，避免维护自定义轮转适配。`tracing-appender` 内置轮转仅按时间；`rolling-file` 零备份语义不符且自动轮转失败会继续追加；`flexi_logger` 也采用大小阈值及失败回退；`log4rs 1.4.0` 固定窗口失败分支会向 stdout 输出路径，均未采用。`file-rotate` 构造器会吞文件打开错误并对部分目录操作 panic，因此接入前以标准文件 API 验证目录可读、活动文件可打开以及数字备份路径未被非文件占用，错误固定脱敏；预检不防本地并发篡改文件系统。`-t` 不读写日志文件，普通日志初始化失败阻止启动。
 - 日志故障边界：运行期 I/O 错误沿用上游行为，可能丢日志，部分写后计数不保证准确；本批不承诺故障恢复、自动停机或异常 I/O 后的严格大小上限。队列按条数有界，不宣称格式化内存或全进程内存有严格字节上限；正常退出由 guard 请求上游有限时排空，卡死存储不承诺完整排空。本批验证范围见兼容记录。
-- Linux 透明入口：`socket2` + `nix` safe socket/recvmsg，与 Tokio UdpSocket/async_io 配合；Linux-only 依赖，理由和验收边界见 TPROXY 节。
+- Linux 透明入口：`socket2` + `nix` safe socket/recvmsg，与 Tokio UdpSocket/async_io 配合；`nix` 仅 Linux，`socket2` 同时用于跨平台 TCP 内核保活。理由和验收边界见 TPROXY 节。
 - TLS：常规 TLS 用纯 Rust 的 `rustls`（利于 musl 交叉编译与内存安全）；VLESS Reality/uTLS 指纹在 `crates/` 下单独建包定制（对齐 cpp 的 OpenSSL `reality_hook.patch` 思路），本阶段实现的边界见上文。
 - 序列化：`serde` + `serde_yaml`（注意 `serde_yaml` 上游已标记 deprecated，仍广泛使用；若维护状态恶化，切换到 `serde_yml` 等后继 crate，属受测的兼容迁移）。
+
+## 长时间运行后的恢复与预算（2026-11-10）
+
+- `runtime` 原生段：`tcp-max-connections` 默认/最大 256（1..256），`udp-max-connections` 默认/最大 64（1..64），`health-check-concurrency` 默认/最大 8（1..8）。所有入口共享对应信号量；TUN TCP 的 TCB/任务额外受 256 上限约束。`health-check-interval` 可选 30..86400 秒，设置时覆盖自动组周期；缺省保留各组显式周期。`/configs` 公开有效预算，启动 INFO 记录预算。
+- 自动组每条边保留单调时间戳。超过有效周期两倍加探测超时的成功记录按 Unknown 排序，新鲜 Alive 优先，已知 Dead 必须经成功探测恢复。普通代理建连或流 IO 的 30 秒内五次网络失败（连接拒绝立即）请求祖先组复测，不直接将节点判死。请求按组以一个 pending 位合并、交付间隔至少 30 秒；冷却期的子组恢复请求保留到下次交付。显式测速及内部 DNS 不回灌失败，防止探测反馈循环。控制面组视图公开 `health-stale` 和最近一次探测年龄 `last-probe-age-ms`，不暴露地址或凭据。
+- 后台与控制面测速共享 Snapshot 的 Tokio 信号量。调度器按组串行轮次，合并相同成员、URL 和超时的在途探测，使用现有 `lru` crate 保留最多 512 个结果、5 秒跨组共享窗口；同组后续轮次必须重新测量。每 5 秒扫描空闲过期组，先取得全局额度再启动网络超时，容量等待不污染节点健康。取消时排空有限任务，无新增线程或运行时。
+- UDP 成功发送不再无限延长同一通道的寿命。持续 60 秒无授权回复，在下一包前重建；不重放已发送包、不因无回复将节点判死。SOCKS 每关联四槽通道应用相同规则，保留来源核验。每监听器包缓冲预算固定 64，先取得缓冲再准入流；加大全局流额度不会同比加大回收池。四透明监听器加 64 全局流的载荷缓冲上界估算为 `(4×(64+1)+64)×65536 = 20.25 MiB`，不包括协议/TUN状态、分配器和其他资源，不是进程 RSS 上界。
+- 复用 `socket2` 设置 TCP keepalive：空闲 60 秒、间隔 15 秒、支持平台四次重试；Linux 额外设置 90 秒 `TCP_USER_TIMEOUT`。保活探测正常获 ACK 的长连接可持续空闲；不设置应用层固定空闲断开时间。TUN 入站复用 smoltcp 的 60 秒保活、120 秒无有效入站响应超时；定时关闭触发既有 owner 取消和额度回收，包括存在未读数据的情况。正常 FIN/ACK、TIME-WAIT 和写半关闭保持原生命周期。内核出口保活不能单独验证已离开 Wi-Fi 的 LAN 客户端。
 
 ## 第三方依赖映射（cpp → Rust）
 

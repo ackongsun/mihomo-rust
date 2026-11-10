@@ -8,7 +8,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::AtomicU8;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mihomo_common::{Destination, FlowMetadata, Network};
 use mihomo_config::{Config, ConfigError, ProxyNode};
@@ -34,6 +34,8 @@ mod dns;
 mod dns_respect_tests;
 mod dns_routing;
 mod geoip;
+#[cfg(test)]
+mod health_feedback_tests;
 mod process;
 #[cfg(test)]
 mod redir_host_tests;
@@ -108,8 +110,11 @@ pub struct RuntimeSnapshot {
     rules: RuleSet,
     rule_routes: Vec<RouteId>,
     registry: OutboundRegistry,
-    routes: RouteTable,
+    routes: Arc<RouteTable>,
     automatic_groups: Vec<AutomaticGroupPlan>,
+    group_probe_notify: Arc<tokio::sync::Notify>,
+    health_check_concurrency: usize,
+    health_probe_budget: Arc<tokio::sync::Semaphore>,
     adapters: Vec<TcpAdapter>,
     unsupported: Vec<UnsupportedProxy>,
     mode: AtomicU8,
@@ -209,11 +214,11 @@ impl RuntimeSnapshot {
                 route_members: Vec::new(),
             })
             .collect();
-        let routes = RouteTable::new_with_global(
+        let routes = Arc::new(RouteTable::new_with_global(
             groups,
             registry.names().to_vec(),
             RouteNameLayout::CompleteNamespace,
-        )?;
+        )?);
         let automatic_groups = Self::compile_automatic_groups(config, &routes)?;
         let rule_routes = rules
             .targets()
@@ -229,6 +234,11 @@ impl RuntimeSnapshot {
             registry,
             routes,
             automatic_groups,
+            group_probe_notify: Arc::new(tokio::sync::Notify::new()),
+            health_check_concurrency: config.runtime.health_check_concurrency,
+            health_probe_budget: Arc::new(tokio::sync::Semaphore::new(
+                config.runtime.health_check_concurrency,
+            )),
             adapters,
             unsupported,
             mode: AtomicU8::new(match config.general.mode.to_ascii_lowercase().as_str() {
@@ -506,7 +516,72 @@ impl RuntimeSnapshot {
             ));
         }
         let (route, resolved_ip) = self.tcp_decision_prepared(flow).await?;
-        self.connect_tcp_leaf(flow, route, resolved_ip).await
+        self.connect_tcp_leaf_observed(flow, route, resolved_ip)
+            .await
+    }
+
+    /// Bound rule/DNS evaluation and tunnel setup together. Only timeouts
+    /// after selection of an actual leaf contribute to health feedback.
+    pub async fn connect_tcp_with_deadline(
+        &self,
+        flow: &FlowMetadata,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<TunnelStream> {
+        let mut selected = None;
+        let operation = async {
+            let restored = self.restore_fake_destination(flow)?;
+            let flow = restored.as_ref();
+            if flow.destination_port == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "destination port is zero",
+                ));
+            }
+            let (route, resolved_ip) = self.tcp_decision_prepared(flow).await?;
+            selected = Some(route);
+            self.connect_tcp_leaf_observed(flow, route, resolved_ip)
+                .await
+        };
+        match tokio::time::timeout_at(deadline, operation).await {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(route) = selected {
+                    self.report_outbound_failure(route, io::ErrorKind::TimedOut);
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TCP connection deadline exceeded",
+                ))
+            }
+        }
+    }
+
+    async fn connect_tcp_leaf_observed(
+        &self,
+        flow: &FlowMetadata,
+        route: RouteId,
+        resolved_ip: Option<IpAddr>,
+    ) -> io::Result<TunnelStream> {
+        match self.connect_tcp_leaf(flow, route, resolved_ip).await {
+            Ok(stream) => {
+                let routes = Arc::clone(&self.routes);
+                let notify = Arc::clone(&self.group_probe_notify);
+                Ok(stream.with_error_callback(move |kind| {
+                    if routes.report_outbound_failure(route, kind) {
+                        notify.notify_one();
+                    }
+                }))
+            }
+            Err(error) => {
+                if !error
+                    .get_ref()
+                    .is_some_and(|source| source.is::<PolicyRejection>())
+                {
+                    self.report_outbound_failure(route, error.kind());
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn connect_tcp_leaf(

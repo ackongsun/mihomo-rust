@@ -14,6 +14,7 @@ mod dns_provider;
 pub mod proxy_stream;
 pub mod stream_relay;
 pub mod tcp_dial;
+mod tcp_liveness;
 pub mod tcp_server;
 pub mod tls;
 pub mod transparent;

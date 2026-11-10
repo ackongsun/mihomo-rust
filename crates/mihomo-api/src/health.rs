@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::{timeout_at, Instant},
 };
 
@@ -50,7 +50,8 @@ impl HealthProbeUrl {
 }
 
 /// Shared HEAD probe implementation for controller requests and automatic
-/// proxy groups. Callers own concurrency, scheduling and health state.
+/// proxy groups. Both share the snapshot probe budget; callers own scheduling
+/// and health state.
 pub struct HealthProbe {
     snapshot: Arc<RuntimeSnapshot>,
     tls: TlsClient,
@@ -80,6 +81,31 @@ impl HealthProbe {
                 "health check timed out",
             ));
         }
+        let _permit = timeout_at(
+            deadline,
+            self.snapshot.health_probe_budget().acquire_owned(),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "health check timed out"))?
+        .map_err(|_| io::Error::other("health probe budget closed"))?;
+        self.check_with_permit(name, url, deadline, _permit).await
+    }
+
+    /// Run an admitted probe. Schedulers reserve shared capacity before starting
+    /// the network deadline, so local contention cannot mark a node dead.
+    pub async fn check_with_permit(
+        &self,
+        name: &str,
+        url: &HealthProbeUrl,
+        deadline: Instant,
+        _permit: OwnedSemaphorePermit,
+    ) -> io::Result<Duration> {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "health check timed out",
+            ));
+        }
         let start = Instant::now();
         timeout_at(
             deadline,
@@ -94,7 +120,7 @@ impl HealthProbe {
 pub(crate) struct HealthState {
     snapshot: Arc<RuntimeSnapshot>,
     tls: TlsClient,
-    budget: Semaphore,
+    budget: Arc<Semaphore>,
     groups: Semaphore,
     histories: Mutex<HistoryStore>,
 }
@@ -140,9 +166,9 @@ impl HealthState {
 
     fn with_tls(snapshot: Arc<RuntimeSnapshot>, tls: TlsClient) -> Self {
         Self {
+            budget: snapshot.health_probe_budget(),
             snapshot,
             tls,
-            budget: Semaphore::new(MAX_PROBES),
             groups: Semaphore::new(2),
             histories: Mutex::new(HistoryStore::default()),
         }

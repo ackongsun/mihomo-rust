@@ -207,8 +207,9 @@ async fn relay_upgrade(upgrade: Upgrade, snapshot: &RuntimeSnapshot) -> io::Resu
                 .await?
                 .map_err(io::Error::other)?;
             // As in the initial CONNECT path, 200 precedes route establishment.
-            let upstream = match tokio::time::timeout(SETUP_TIMEOUT, snapshot.connect_tcp(&flow))
-                .await?
+            let upstream = match snapshot
+                .connect_tcp_with_deadline(&flow, tokio::time::Instant::now() + SETUP_TIMEOUT)
+                .await
             {
                 Ok(upstream) => upstream,
                 Err(error) if mihomo_core::is_reject_drop(&error) => {
@@ -524,9 +525,22 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
             .insert(CONNECTION, HeaderValue::from_static("close"));
     }
     let request = request.map(|body| streaming_body(body, named));
+    let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
+    let permit = match tokio::time::timeout_at(deadline, budget.acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        _ => return error_response(StatusCode::BAD_GATEWAY, version),
+    };
+    // Let the core own its deadline so a cancelled outer timeout cannot hide
+    // the actual outbound failure from automatic-group health feedback.
+    let upstream = match snapshot.connect_tcp_with_deadline(&flow, deadline).await {
+        Ok(upstream) => upstream,
+        Err(error) if mihomo_core::is_reject_drop(&error) => {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            return error_response(StatusCode::BAD_GATEWAY, version);
+        }
+        Err(_) => return error_response(StatusCode::BAD_GATEWAY, version),
+    };
     let setup = async {
-        let permit = budget.acquire_owned().await.map_err(io::Error::other)?;
-        let upstream = snapshot.connect_tcp(&flow).await?;
         let mut builder = hyper::client::conn::http1::Builder::new();
         builder.max_buf_size(HEADER_LIMIT).max_headers(HEADER_COUNT);
         let (sender, connection) = builder
@@ -545,15 +559,8 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
         let handle = started.await.map_err(io::Error::other)?;
         Ok::<_, io::Error>((sender, handle))
     };
-    let (mut sender, handle) = match tokio::time::timeout(SETUP_TIMEOUT, setup).await {
+    let (mut sender, handle) = match tokio::time::timeout_at(deadline, setup).await {
         Ok(Ok(opened)) => opened,
-        Ok(Err(error)) if mihomo_core::is_reject_drop(&error) => {
-            // Go's ordinary HTTP client waits for the rejecting tunnel's
-            // delayed EOF before producing 502. This delay is outside the
-            // connection setup deadline and cancelled with the client.
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            return error_response(StatusCode::BAD_GATEWAY, version);
-        }
         _ => return error_response(StatusCode::BAD_GATEWAY, version),
     };
     // A response head may arrive only after an arbitrarily long streaming

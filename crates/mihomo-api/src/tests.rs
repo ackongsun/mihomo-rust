@@ -40,7 +40,7 @@ const AUTH: &[(&str, &str)] = &[("authorization", "Bearer synthetic-controller-o
 
 #[tokio::test]
 async fn configs_reports_effective_nested_log_level() {
-    let (snapshot, config) = fixture("log-level: debug\nlog: {log-level: warning}");
+    let (snapshot, config) = fixture("log-level: debug\nlog: {log-level: warning}\nruntime: {tcp-max-connections: 128, udp-max-connections: 48, health-check-concurrency: 4, health-check-interval: 300}");
     let (status, _, body) = request(
         app(snapshot, &config),
         Method::GET,
@@ -54,6 +54,11 @@ async fn configs_reports_effective_nested_log_level() {
         serde_json::from_slice::<Value>(&body).unwrap()["log-level"],
         "warning"
     );
+    let view: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(view["runtime"]["tcp-max-connections"], 128);
+    assert_eq!(view["runtime"]["udp-max-connections"], 48);
+    assert_eq!(view["runtime"]["health-check-concurrency"], 4);
+    assert_eq!(view["runtime"]["health-check-interval"], 300);
 }
 
 #[tokio::test]
@@ -931,4 +936,27 @@ async fn maximal_long_member_edges_stop_at_the_response_budget_and_release_outpu
         assert!(bytes.len() < 256);
         assert_eq!(budget.available_permits(), OUTPUT_BUDGET);
     }
+}
+
+#[tokio::test]
+async fn automatic_group_view_reports_health_freshness() {
+    let config = parse_config_str("proxy-groups: [{name: auto, type: url-test, proxies: [DIRECT], url: 'http://127.0.0.1:9/health'}]").unwrap();
+    let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
+    let app = app(snapshot.clone(), &config);
+    let (_, _, body) = request(
+        app.clone(),
+        Method::GET,
+        "/proxies/auto",
+        Body::empty(),
+        &[],
+    )
+    .await;
+    let view: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(view["health-stale"], true);
+    assert!(view["last-probe-age-ms"].is_null());
+    snapshot.record_group_probe("auto", "DIRECT", Some(std::time::Duration::from_millis(10)));
+    let (_, _, body) = request(app, Method::GET, "/proxies/auto", Body::empty(), &[]).await;
+    let view: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(view["health-stale"], false);
+    assert!(view["last-probe-age-ms"].as_u64().is_some());
 }

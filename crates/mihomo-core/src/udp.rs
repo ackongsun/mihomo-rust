@@ -24,6 +24,19 @@ pub enum UdpRoute {
     Vless { route: RouteId, target: SocketAddr },
 }
 
+impl UdpRoute {
+    /// The actual proxy leaf; DIRECT and policy drops have no health feedback.
+    pub fn proxy_route_id(self) -> Option<RouteId> {
+        match self {
+            Self::Drop | Self::Direct(_) => None,
+            Self::Socks5 { route, .. }
+            | Self::Shadowsocks { route, .. }
+            | Self::Vmess { route, .. }
+            | Self::Vless { route, .. } => Some(route),
+        }
+    }
+}
+
 /// One initialized SOCKS5 UDP relay and its TCP lifetime owner. Dropping this
 /// value closes both sockets; no background task is created by initialization.
 #[derive(Debug)]

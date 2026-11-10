@@ -131,6 +131,7 @@ impl PeerHistory {
 struct Upstream {
     socket: UdpSocket,
     buffer: Vec<u8>,
+    last_response: Instant,
 }
 
 impl Upstream {
@@ -139,6 +140,7 @@ impl Upstream {
         Ok(Self {
             socket,
             buffer: vec![0; DATAGRAM_CAPACITY],
+            last_response: Instant::now(),
         })
     }
 }
@@ -158,6 +160,8 @@ struct ProxyChannel {
     buffer: Vec<u8>,
     peers: PeerHistory,
     last_activity: Instant,
+    last_response: Instant,
+    health_route: Option<u16>,
 }
 
 #[derive(Clone, Copy)]
@@ -171,7 +175,7 @@ enum ProxyKind {
 
 enum ProxyRead {
     Datagram(usize),
-    Closed,
+    Closed(io::ErrorKind),
 }
 
 async fn receive_proxy(channel: &mut Option<ProxyChannel>) -> ProxyRead {
@@ -181,7 +185,7 @@ async fn receive_proxy(channel: &mut Option<ProxyChannel>) -> ProxyRead {
     let received = channel.proxy.recv(&mut channel.buffer).await;
     match received {
         Ok(length) => ProxyRead::Datagram(length),
-        Err(_) => ProxyRead::Closed,
+        Err(error) => ProxyRead::Closed(error.kind()),
     }
 }
 
@@ -229,7 +233,7 @@ impl Relay {
             .proxies
             .iter()
             .flatten()
-            .map(|channel| channel.last_activity + IDLE_TIMEOUT)
+            .map(|channel| channel.last_activity.min(channel.last_response) + IDLE_TIMEOUT)
             .min();
         // Four fixed slots keep all control/UDP sockets polled without
         // per-channel watcher tasks or an unbounded collection of futures.
@@ -246,8 +250,10 @@ impl Relay {
         };
         match packet {
             Packet::Client(Ok((length, source))) => self.send_upstream(length, source).await,
-            Packet::Proxy(index, ProxyRead::Closed) => {
-                self.proxies[index] = None;
+            Packet::Proxy(index, ProxyRead::Closed(kind)) => {
+                if let Some(channel) = self.proxies[index].take() {
+                    self.report_proxy_failure(channel.health_route, kind);
+                }
                 false
             }
             Packet::Proxy(index, ProxyRead::Datagram(length)) => {
@@ -257,7 +263,8 @@ impl Relay {
                 let now = Instant::now();
                 for channel in &mut self.proxies {
                     if channel.as_ref().is_some_and(|channel| {
-                        now.duration_since(channel.last_activity) >= IDLE_TIMEOUT
+                        now.duration_since(channel.last_activity.min(channel.last_response))
+                            >= IDLE_TIMEOUT
                     }) {
                         *channel = None;
                     }
@@ -299,6 +306,7 @@ impl Relay {
                     .ok()
                     == Some(total);
                 if forwarded {
+                    upstream.last_response = Instant::now();
                     self.peers.record_alias(source, response_source);
                 }
                 forwarded
@@ -306,6 +314,21 @@ impl Relay {
             // Invalid packets and ordinary UDP failures do not end an
             // association or refresh its idle deadline.
             _ => false,
+        }
+    }
+
+    fn report_proxy_failure(&self, route: Option<u16>, kind: io::ErrorKind) {
+        if matches!(
+            kind,
+            io::ErrorKind::InvalidData
+                | io::ErrorKind::InvalidInput
+                | io::ErrorKind::PermissionDenied
+                | io::ErrorKind::Unsupported
+        ) {
+            return;
+        }
+        if let Some(route) = route {
+            self.snapshot.report_outbound_failure(route, kind);
         }
     }
 
@@ -408,6 +431,12 @@ impl Relay {
         } else {
             (&mut self.ipv6, IpAddr::V6(Ipv6Addr::UNSPECIFIED))
         };
+        if upstream
+            .as_ref()
+            .is_some_and(|upstream| upstream.last_response.elapsed() >= IDLE_TIMEOUT)
+        {
+            *upstream = None;
+        }
         if upstream.is_none() {
             let Ok(socket) = Upstream::bind(bind_ip).await else {
                 return false;
@@ -437,6 +466,15 @@ impl Relay {
         // CommandUDP VMess tunnels authenticate one destination in their
         // header. A different target must never reuse that byte stream.
         let cache_target = matches!(kind, ProxyKind::Vmess | ProxyKind::Direct).then_some(target);
+        for channel in &mut self.proxies {
+            if channel
+                .as_ref()
+                .is_some_and(|channel| channel.last_response.elapsed() >= IDLE_TIMEOUT)
+            {
+                *channel = None;
+            }
+        }
+        let health_route = (!matches!(kind, ProxyKind::Direct)).then_some(route);
         let cached = self.proxies.iter().position(|channel| {
             channel.as_ref().is_some_and(|channel| {
                 channel.route == route
@@ -464,19 +502,28 @@ impl Relay {
                 // Release the evicted channel before opening a new one, so
                 // setup cannot exceed the per-association socket budget.
                 self.proxies[index] = None;
-                let Ok(Ok(proxy)) = tokio::time::timeout(PROXY_SETUP_TIMEOUT, async {
-                    let route = match kind {
-                        ProxyKind::Direct => UdpRoute::Direct(target),
-                        ProxyKind::Socks5 => UdpRoute::Socks5 { route, target },
-                        ProxyKind::Shadowsocks => UdpRoute::Shadowsocks { route, target },
-                        ProxyKind::Vmess => UdpRoute::Vmess { route, target },
-                        ProxyKind::Vless => UdpRoute::Vless { route, target },
-                    };
-                    UdpChannel::open(&self.snapshot, route).await
-                })
+                let selected = match kind {
+                    ProxyKind::Direct => UdpRoute::Direct(target),
+                    ProxyKind::Socks5 => UdpRoute::Socks5 { route, target },
+                    ProxyKind::Shadowsocks => UdpRoute::Shadowsocks { route, target },
+                    ProxyKind::Vmess => UdpRoute::Vmess { route, target },
+                    ProxyKind::Vless => UdpRoute::Vless { route, target },
+                };
+                let proxy = match tokio::time::timeout(
+                    PROXY_SETUP_TIMEOUT,
+                    UdpChannel::open(&self.snapshot, selected),
+                )
                 .await
-                else {
-                    return false;
+                {
+                    Ok(Ok(proxy)) => proxy,
+                    Ok(Err(error)) => {
+                        self.report_proxy_failure(health_route, error.kind());
+                        return false;
+                    }
+                    Err(_) => {
+                        self.report_proxy_failure(health_route, io::ErrorKind::TimedOut);
+                        return false;
+                    }
                 };
                 self.proxies[index] = Some(ProxyChannel {
                     route,
@@ -486,6 +533,8 @@ impl Relay {
                     buffer: vec![0; DATAGRAM_CAPACITY],
                     peers: PeerHistory::new(),
                     last_activity: Instant::now(),
+                    last_response: Instant::now(),
+                    health_route,
                 });
                 index
             }
@@ -500,7 +549,8 @@ impl Relay {
         {
             Ok(true) => {}
             Ok(false) => return false,
-            Err(_) => {
+            Err(error) => {
+                self.report_proxy_failure(health_route, error.kind());
                 // Failed framed writes poison the whole channel. Encoding
                 // rejection above leaves a healthy channel available.
                 self.proxies[index] = None;
@@ -554,6 +604,7 @@ impl Relay {
             return false;
         }
         channel.last_activity = Instant::now();
+        channel.last_response = Instant::now();
         channel.peers.record_alias(source, response_source);
         true
     }

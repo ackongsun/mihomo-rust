@@ -10,7 +10,7 @@ use ipnet::IpNet;
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{CongestionControl, Socket, SocketBuffer, State};
-use smoltcp::time::Instant as SmolInstant;
+use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{
     HardwareAddress, IpAddress, IpCidr, IpProtocol, TcpPacket, UdpPacket, UdpRepr,
 };
@@ -485,6 +485,10 @@ impl Stack {
         socket.set_ack_delay(None);
         socket.set_nagle_enabled(false);
         socket.set_congestion_control(CongestionControl::Cubic);
+        // The LAN peer may disappear without FIN/RST while its upstream proxy
+        // remains healthy. Valid keepalive ACKs preserve healthy idle tunnels.
+        socket.set_keep_alive(Some(SmolDuration::from_secs(60)));
+        socket.set_timeout(Some(SmolDuration::from_secs(120)));
         socket
             .listen(key.destination)
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -628,25 +632,35 @@ impl Stack {
         Ok(earliest)
     }
 
-    fn retire(&self) -> io::Result<()> {
+    fn retire(&self, previous: &[(FlowKey, State)]) -> io::Result<()> {
         let mut shared = self
             .shared
             .lock()
             .map_err(|_| io::Error::other("TUN socket state poisoned"))?;
-        let finished: Vec<_> = shared
-            .entries
-            .iter()
-            .filter_map(|(key, entry)| {
-                let socket = shared.sockets.get::<Socket>(entry.handle);
-                (socket.state() == State::Closed
-                    && socket.remote_endpoint().is_none()
-                    && (entry.abandoned || socket.recv_queue() == 0))
-                    .then_some((*key, entry.handle))
-            })
-            .collect();
-        for (key, handle) in finished {
-            shared.entries.remove(&key);
-            shared.sockets.remove(handle);
+        for &(key, before) in previous {
+            let Some(entry) = shared.entries.get(&key) else {
+                continue;
+            };
+            let handle = entry.handle;
+            let socket = shared.sockets.get::<Socket>(handle);
+            // Only an egress timer can move a live socket to CLOSED here.
+            // Orderly FIN/ACK transitions happen during ingress; normal
+            // TIME-WAIT retirement must not cancel an already completed relay.
+            let timed_out = socket.state() == State::Closed
+                && !matches!(before, State::Closed | State::TimeWait);
+            let finished = socket.state() == State::Closed
+                && socket.remote_endpoint().is_none()
+                && (entry.abandoned || timed_out || socket.recv_queue() == 0);
+            if timed_out {
+                let entry = shared.entries.get_mut(&key).expect("live TCP entry");
+                entry.abandoned = true;
+                entry.closing.get_or_insert(Instant::now());
+                entry.abort.send_replace(true);
+            }
+            if finished {
+                shared.entries.remove(&key);
+                shared.sockets.remove(handle);
+            }
         }
         Ok(())
     }
@@ -663,6 +677,7 @@ impl Stack {
         let mut normalized = vec![0; MAX_PACKET];
         let mut udp: Option<PendingUdp> = None;
         let mut identification = self.seed as u32;
+        let mut tcp_states = Vec::with_capacity(MAX_TCP);
         let start = Instant::now();
         let mut outgoing_open = true;
         tokio::pin!(shutdown);
@@ -706,10 +721,14 @@ impl Stack {
                     buffers: &mut buffers,
                     mtu: self.options.mtu,
                 };
+                tcp_states.clear();
+                tcp_states.extend(shared.entries.iter().map(|(key, entry)| {
+                    (*key, shared.sockets.get::<Socket>(entry.handle).state())
+                }));
                 interface.poll_egress(timestamp, &mut packet_device, &mut shared.sockets);
                 interface.poll_delay(timestamp, &shared.sockets)
             };
-            self.retire()?;
+            self.retire(&tcp_states)?;
             self.publish()?;
             // A pending TCP transmit may report an immediate deadline while
             // the finite output ring is full. Wait for actual device readiness

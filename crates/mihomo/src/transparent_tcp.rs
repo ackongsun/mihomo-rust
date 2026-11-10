@@ -64,16 +64,19 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let flow = transparent_flow(source, target)?;
-    let upstream = match tokio::time::timeout(CONNECT_TIMEOUT, snapshot.connect_tcp(&flow)).await {
-        Ok(Ok(upstream)) => upstream,
-        Ok(Err(error)) if mihomo_core::is_reject_drop(&error) => {
+    let upstream = match snapshot
+        .connect_tcp_with_deadline(&flow, tokio::time::Instant::now() + CONNECT_TIMEOUT)
+        .await
+    {
+        Ok(upstream) => upstream,
+        Err(error) if mihomo_core::is_reject_drop(&error) => {
             // Retain the shared accept permit until this DROP finishes or the
             // owning listener aborts its handlers during shutdown.
             tokio::time::sleep(REJECT_DROP_DELAY).await;
             return Ok(());
         }
         // There is no proxy-protocol acknowledgement on a transparent stream.
-        Ok(Err(_)) | Err(_) => return Ok(()),
+        Err(_) => return Ok(()),
     };
     mihomo_transport::relay_bidirectional(socket, upstream).await?;
     Ok(())

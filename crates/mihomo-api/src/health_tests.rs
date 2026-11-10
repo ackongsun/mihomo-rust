@@ -284,3 +284,62 @@ async fn cancelling_an_incomplete_probe_drops_the_underlying_tunnel() {
     );
     state.snapshot.shutdown_resolver().await;
 }
+
+#[tokio::test]
+async fn controller_and_automatic_probes_share_snapshot_budget() {
+    let config = parse_config_str("runtime: {health-check-concurrency: 2}").unwrap();
+    let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
+    snapshot.initialize_resolver().unwrap();
+    let controller = HealthState::with_tls(
+        snapshot.clone(),
+        TlsClient::from_roots(rustls::RootCertStore::empty()).unwrap(),
+    );
+    assert!(Arc::ptr_eq(
+        &controller.budget,
+        &snapshot.health_probe_budget()
+    ));
+    let held = controller
+        .budget
+        .clone()
+        .acquire_many_owned(2)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = HealthProbeUrl::parse(&format!("http://{}/health", listener.local_addr().unwrap()))
+        .unwrap();
+    let probe = HealthProbe::new(snapshot, false).unwrap();
+    assert_eq!(
+        probe
+            .check("DIRECT", &url, Instant::now() + Duration::from_millis(20))
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
+    drop(held);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut head = [0; 1024];
+        let mut length = 0;
+        while !head[..length].ends_with(b"\r\n\r\n") {
+            let read = stream.read(&mut head[length..]).await.unwrap();
+            assert!(read > 0);
+            length += read;
+        }
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    probe
+        .check("DIRECT", &url, Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!(controller.budget.available_permits(), 2);
+}

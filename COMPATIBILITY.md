@@ -475,3 +475,18 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - `target/fingerprint-fallback-check.log`：完整 `./build.sh check` 的fmt、严格Clippy及 **1258项Rust测试全部通过**。本地TLS用例验证正常收发、未受信证书及错误SNI仍失败；Reality降级用例检查真实ClientHello，并验证有效认证、错误HMAC/CertificateVerify仍严格拒绝。ARM64 musl构建及两个测试程序构建通过；miwifi私有目录中core三项、Reality十四项共 **17项通过**，记录 `target/fingerprint-fallback-device-tests.log`，测试程序已清理，没有手工测试真实代理节点。
 - 发布产物SHA256为 `56212f67b7edead8ed71469078f98a3e85edd392464e9575a3df57b5b05da47f`。初次部署在安装前因overlay预留空间不足退出；一个未使用旧Rust版本经本机备份及SHA校验后移出设备。后续曾出现健康检查回退失败，记录 `target/fingerprint-fallback-first-worker.log`；再次执行的旧版部署脚本返回success/done（`target/fingerprint-fallback-deploy-retry.log`），但随后观察到设备链接改为 `mihomo-rust`、运行中原哈希文件被删除，故不据此认定最终安装状态稳定或真实节点可达。设备最新旧版本告警与源代码验证结果分开记录。
 - 同批暂存的部署脚本改动新增ARM64 ELF校验、准备阶段诊断、临时回滚副本和损坏链接备份恢复。提交前通过bash/sh语法检查；这些新脚本未重新执行设备部署验收，不将上述旧脚本运行结果作为新脚本通过的证据。
+
+## 2026-11-11：长时间运行恢复与路由器预算
+
+针对“离家后回来变慢、重启恢复”的恢复能力缺口：现场所选 URLTest/Fallback 原周期为 86400/7200 秒，数据面失败没有请求复测，测量没有时间戳；TUN 入站无保活，已消失客户端的旧连接可能持续占用额度。现场只采集到重启后的资源状态，不能认定已经复现或唯一定位此前慢速的根因。
+
+本批增加单调时间戳/过期排序、故障请求复测、子组恢复传播、冷却期 pending 保留、旧在途探测后追加新测量；显式测速及内部 DNS 不回灌失败，策略拒绝不触发复测。后台/控制面共享测速预算，重复请求跨组合并，缓存不得替代同组下一轮或恢复后的新测量。TCP 内核保活和 TUN 原生保活回收消失的对端；UDP 60 秒无授权回复后重建通道，保留一向流量语义、不重放旧包。原协议帧/认证和 DNS 选路语义未调整。
+
+- 最终 `./build.sh check`：fmt、clippy `-D warnings`、workspace **1292 项通过**。主机全量 Release、ARM64 musl Release 均成功。
+- ARM64 静态 ELF 无 INTERP/NEEDED，**9,716,200 B**，SHA256 `8d6cb156f31205e7f6ee60894fcaa6d91fa5ee5c8757c4afc27ce685951a700a`。
+- miwifi 本地合成回归 **86 项通过**：TUN lifecycle 18、core health feedback 4、Linux socket liveness 1、自动组 scheduler 11、透明 UDP flow 16、SOCKS UDP relay 36。包含健康空闲 ACK、IPv4/IPv6 失联及未读数据回收、半关闭、共享额度等待、旧在途结果不能吞重检、64 流固定包预算、黑洞通道重建和来源验证。测试仅使用合成配置/本地端点，没有手工探测真实代理节点；私有设备测试目录和进程已清理。
+- 部署脚本返回 `success/done`，另独立核对 canonical link、`/proc/PID/exe` 和完整 SHA 一致；实际运行 `/usr/libexec/mihomo-rust-8d6cb156f312`，旧 `/usr/libexec/mihomo-rust` 保留。Nikki running、代理端口、TUN 均确认；API 证实 TCP 256、UDP 流/关联 64、全局测速并发 8、自动组覆盖周期 300 秒生效。两个 39 成员自动组首轮完成、均有可用选择且 health-stale=false。随后复核仍为同一 PID、同一 executable/完整 SHA，日志只有一次启动记录、没有 ERROR 记录。
+- Nikki 仅更新持久 mixin 的原生 `runtime` 段和 `log.log-level: info`，剔除这两处后的数据摘要一致；日志仍为 `/var/log/nikki/core.log`、1 MiB/两个备份，`clear_at_stop=0`。配置及 UCI 的设备侧私有备份保留，未提交真实配置/凭据。
+- 部署后单次观察：RSS 21,984 KiB、5 线程、MemAvailable 74,280 KiB。这不是负载峰值或与旧版的性能基准；本批未重跑 sanitizer/Go 互通，长时间实际回家场景的恢复效果仍需后续观察。
+
+证据位于 `target/runtime-recovery-{check-final,release-final,cross-final,deploy}.log`、`target/runtime-recovery-artifact.json` 和 `target/runtime-recovery-device/`。中间验证曾因新测试使用尚未支持的 DST-PORT 规则失败，已改用现有 DOMAIN 规则；另一夹具将虚拟时钟与真实 loopback IO 混用，修为完成模拟等待后恢复时钟，原网络超时和断言保持不变。设备 app harness 首次构建因本机磁盘不足失败，清理可重建的增量缓存后重建通过；设备缺少 timeout 命令的预检失败未计作测试通过，后续使用宿主期限和进程身份校验清理完成上述 86 项。

@@ -2,6 +2,13 @@
 
 核对时间：2026-11-08。最新已验阶段：普通DNS fallback（musl产物`980959…`）；本地UI、REDIR及TUN/Reality功能基线单列保留；原始逐文件审计基线：`ab54ebf`。以下首节记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
 
+
+## 2026-11-11：恢复优化已部署
+
+实际运行核心为 `mihomo-rust-8d6cb156f312`（9,716,200 B）；软链接、进程 executable、完整 SHA 独立一致，旧核心保留。Nikki/TUN/代理监听已确认。持久 mixin 使用原生 `runtime` 段：TCP 256、UDP 流/关联 64、测速全局并发 8、自动组统一 300 秒；订阅更新不会恢复原来的 86400/7200 秒周期。两个 39 成员自动组首轮完成且有可用选择。
+
+本批补齐故障触发复测、健康过期、重复测速合并、UDP 无响应通道重建及 TUN/TCP 失联回收。日志改为 info 并保留停机日志，路径仍 `/var/log/nikki/core.log`，每文件最多 1 MiB、两个备份。主机门禁 1292、设备本地合成回归 86 项通过；不据此宣称此前慢速唯一根因已复现或已完成长时间现网验收。完整边界、SHA 与证据见 COMPATIBILITY.md 对应日期节。
+
 ## 普通DNS fallback验收（2026-11-08）
 
 普通literal-IP UDP/TCP fallback、GeoIP/CIDR/domain过滤、lazy-query以及服务/内部角色已接线。1189项Rust、300项Python、十二包ASan/TSan各795项、主机Go/Rust64组严格对照通过；原DNS190/GeoIP122/TCP80严格回归通过。miwifi私有loopback环境五条CLI路径各一次UDP、TCP、DIRECT健康请求，两项缺库启动策略以及Linux库497项通过，清理与宿主网络检查通过。主程序9,097,088B（约8.68MiB）；完整范围见COMPATIBILITY.md末节。

@@ -17,8 +17,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
+#[cfg(test)]
 const MAX_CONNECTIONS: usize = 256;
-const MAX_UDP_ASSOCIATIONS: usize = 32;
+#[cfg(test)]
+const MAX_UDP_ASSOCIATIONS: usize = 64;
 const HANDSHAKE_CAPACITY: usize = 8192;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,9 +39,9 @@ enum ListenerKind {
 ///
 /// All required listeners are bound before construction succeeds. Dropping a
 /// serving future cancels its listeners and connection tasks. A global budget
-/// admits at most 256 active connections, with 8 KiB handshake buffers and
+/// defaults to 256 active connections, with 8 KiB handshake buffers and
 /// Tokio's bounded relay buffers. HTTP framing and streaming use Hyper.
-/// SOCKS5 UDP has an additional global budget of 32 TCP-owned associations.
+/// SOCKS5 UDP shares a configurable global budget, defaulting to 64 associations.
 pub struct ProxyServer {
     listeners: Vec<(TcpListener, ListenerKind)>,
     snapshot: Arc<RuntimeSnapshot>,
@@ -104,8 +106,8 @@ impl ProxyServer {
         };
         let selected_persistence =
             config.controller.address.is_some() && config.profile.store_selected;
-        let tcp_budget = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        let udp_budget = Arc::new(Semaphore::new(MAX_UDP_ASSOCIATIONS));
+        let tcp_budget = Arc::new(Semaphore::new(config.runtime.tcp_max_connections));
+        let udp_budget = Arc::new(Semaphore::new(config.runtime.udp_max_connections));
         let dns_work = Arc::new(Semaphore::new(32));
         let dns_clients = Arc::new(Semaphore::new(16));
         let tun = if config.tun.enable {
@@ -688,14 +690,9 @@ async fn handle_connection(
     let flow =
         FlowMetadata::new(Network::Tcp, request.destination, request.port).with_source_addr(source);
     // Bound DNS, TCP establishment and proxy negotiation as one operation.
-    let upstream = tokio::time::timeout(CONNECT_TIMEOUT, snapshot.connect_tcp(&flow))
-        .await
-        .unwrap_or_else(|_| {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "outbound setup timed out",
-            ))
-        });
+    let upstream = snapshot
+        .connect_tcp_with_deadline(&flow, tokio::time::Instant::now() + CONNECT_TIMEOUT)
+        .await;
     let mut upstream = match upstream {
         Ok(upstream) => upstream,
         Err(error) if mihomo_core::is_reject_drop(&error) => {

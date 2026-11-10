@@ -83,6 +83,9 @@ where
             Ok(permit) => permit,
             Err(_) => continue,
         };
+        if crate::tcp_liveness::configure(&stream).is_err() {
+            continue;
+        }
         let handler = handler.clone();
         handlers.spawn(async move {
             let _permit = permit;

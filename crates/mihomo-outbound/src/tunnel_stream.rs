@@ -5,6 +5,7 @@
 //! them before the socket; a dial that hands back a stream replays them the
 //! same way, so early tunnel payload is never lost.
 
+use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -16,11 +17,20 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 ///
 /// Reads serve [`prefix`](Self::prefix) first and fall through to the socket
 /// once it is exhausted; writes go straight to the socket.
-#[derive(Debug)]
 pub struct TunnelStream {
     inner: ProxyStream,
     prefix: Vec<u8>,
     prefix_offset: usize,
+    on_error: Option<Box<dyn FnOnce(io::ErrorKind) + Send + Sync>>,
+}
+
+impl fmt::Debug for TunnelStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TunnelStream")
+            .field("inner", &self.inner)
+            .field("prefix_remaining", &self.prefix_remaining())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TunnelStream {
@@ -35,6 +45,7 @@ impl TunnelStream {
             inner: inner.into(),
             prefix,
             prefix_offset: 0,
+            on_error: None,
         }
     }
 
@@ -46,6 +57,25 @@ impl TunnelStream {
     /// Number of prefix bytes not yet delivered to readers.
     pub fn prefix_remaining(&self) -> usize {
         self.prefix.len() - self.prefix_offset
+    }
+
+    /// Report the first actual stream I/O failure. EOF and successful
+    /// half-close do not report an error, and no background task is added.
+    pub fn with_error_callback(
+        mut self,
+        on_error: impl FnOnce(io::ErrorKind) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_error = Some(Box::new(on_error));
+        self
+    }
+
+    fn report_error<T>(&mut self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if let Poll::Ready(Err(error)) = &result {
+            if let Some(on_error) = self.on_error.take() {
+                on_error(error.kind());
+            }
+        }
+        result
     }
 }
 
@@ -63,7 +93,8 @@ impl AsyncRead for TunnelStream {
             this.prefix_offset += take;
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        this.report_error(result)
     }
 }
 
@@ -73,23 +104,100 @@ impl AsyncWrite for TunnelStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.report_error(result)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_flush(cx);
+        this.report_error(result)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_shutdown(cx);
+        this.report_error(result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    struct FailedIo;
+    impl AsyncRead for FailedIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+    impl AsyncWrite for FailedIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_prefix_survives_and_stream_failure_reports_only_once() {
+        let endpoint = "127.0.0.1:1".parse().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&count);
+        let mut stream = TunnelStream::new(
+            ProxyStream::with_codec(FailedIo, endpoint, endpoint),
+            b"hello".to_vec(),
+        )
+        .with_error_callback(move |kind| {
+            assert_eq!(kind, io::ErrorKind::ConnectionReset);
+            observed.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut buffer = [0; 5];
+        stream.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(&buffer, b"hello");
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            stream.read(&mut buffer).await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert!(stream.write_all(b"payload").await.is_err());
+        assert!(stream.flush().await.is_err());
+        assert!(stream.shutdown().await.is_err());
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn eof_and_half_close_do_not_report_failure() {
+        let (local, remote) = tokio::io::duplex(32);
+        let endpoint = "127.0.0.1:1".parse().unwrap();
+        let mut stream = TunnelStream::new(
+            ProxyStream::with_codec(local, endpoint, endpoint),
+            Vec::new(),
+        )
+        .with_error_callback(|_| panic!("ordinary EOF or half-close is not a failure"));
+        stream.shutdown().await.unwrap();
+        drop(remote);
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn prefix_is_served_before_socket_bytes() {
