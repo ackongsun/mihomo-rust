@@ -7,7 +7,7 @@ use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use mihomo_config::{valid_policy_domain, NameserverPolicy};
-use mihomo_transport::dns_exchange::{DnsEndpoint, DnsPolicy};
+use mihomo_transport::dns_exchange::{DnsEndpoint, DnsPolicy, DnsPolicySelection};
 
 const MAX_ENTRIES: usize = 256;
 const MAX_KEY_BYTES: usize = 1024;
@@ -21,11 +21,17 @@ const ARC_HEADER_BYTES: usize = 2 * size_of::<usize>();
 /// Implemented by the core registry using host-only, no-resolve metadata.
 /// A query pins one registry generation across every rule-set policy block.
 pub trait PolicyRuleSets: Send + Sync {
+    fn generation(&self) -> u64 {
+        0
+    }
     fn validate(&self, names: &[String]) -> io::Result<()>;
     fn pin(&self, domain: &str, initial: bool) -> io::Result<Box<dyn PinnedPolicyRuleSets>>;
 }
 
 pub trait PinnedPolicyRuleSets: Send {
+    fn generation(&self) -> u64 {
+        0
+    }
     fn matches(&self, names: &[String]) -> bool;
 }
 
@@ -279,6 +285,20 @@ impl Pattern {
 
 impl DnsPolicy for CompiledPolicy {
     fn select(&self, domain: &str) -> io::Result<Option<Arc<[DnsEndpoint]>>> {
+        Ok(self.select_for_cache(domain)?.endpoints)
+    }
+
+    fn generation(&self) -> u64 {
+        if self.has_rule_sets() {
+            self.backend
+                .as_ref()
+                .map_or(0, |backend| backend.generation())
+        } else {
+            0
+        }
+    }
+
+    fn select_for_cache(&self, domain: &str) -> io::Result<DnsPolicySelection> {
         if domain.len() > MAX_KEY_BYTES || domain.split('.').count() > MAX_LABELS {
             return Err(invalid());
         }
@@ -286,6 +306,7 @@ impl DnsPolicy for CompiledPolicy {
         let labels: Vec<_> = normalized.rsplit('.').collect();
         let plain_valid = !domain.starts_with('.') && valid_policy_domain(domain);
         let mut pinned = None;
+        let mut generation = 0;
         for block in &self.compiled.blocks {
             let endpoints = match block {
                 Block::Domains(patterns) => {
@@ -304,7 +325,9 @@ impl DnsPolicy for CompiledPolicy {
                     if pinned.is_none() {
                         // Construction requires a backend for every RuleSets block.
                         let backend = self.backend.as_ref().ok_or_else(invalid)?;
-                        pinned = Some(backend.pin(domain, self.initial)?);
+                        let snapshot = backend.pin(domain, self.initial)?;
+                        generation = snapshot.generation();
+                        pinned = Some(snapshot);
                     }
                     pinned
                         .as_ref()
@@ -313,10 +336,16 @@ impl DnsPolicy for CompiledPolicy {
                 }
             };
             if let Some(endpoints) = endpoints.filter(|endpoints| !endpoints.is_empty()) {
-                return Ok(Some(Arc::clone(endpoints)));
+                return Ok(DnsPolicySelection {
+                    endpoints: Some(Arc::clone(endpoints)),
+                    generation,
+                });
             }
         }
-        Ok(None)
+        Ok(DnsPolicySelection {
+            endpoints: None,
+            generation,
+        })
     }
 }
 

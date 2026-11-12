@@ -10,7 +10,8 @@ use hickory_resolver::proto::rr::{RData, Record, RecordType};
 use hickory_resolver::Hosts;
 use mihomo_config::{Dns, EnhancedMode, FakeIpFilterMode, Profile};
 use mihomo_transport::dns_exchange::{
-    DnsBudget, DnsClient, DnsClientOptions, DnsDialer, DnsEndpoint, DnsFallback, DnsPolicy,
+    DnsBudget, DnsCacheBudget, DnsCacheOptions, DnsClient, DnsClientOptions, DnsDialer,
+    DnsEndpoint, DnsFallback, DnsPolicy,
 };
 use mihomo_transport::AddressResolver;
 use tokio::sync::watch;
@@ -162,8 +163,11 @@ impl DnsRuntime {
         } else {
             None
         };
-        let fallback_active = fallback_filter.is_some();
         let budget = Arc::new(DnsBudget::new());
+        let cache = DnsCacheOptions {
+            capacity: config.cache_capacity(),
+            budget: Arc::new(DnsCacheBudget::new()),
+        };
         let endpoints = |list: &[String]| {
             list.iter()
                 .map(|text| DnsEndpoint::parse(text))
@@ -173,9 +177,15 @@ impl DnsRuntime {
         let bootstrap = if config.default_nameserver.is_empty() {
             None
         } else {
-            let client = Arc::new(DnsClient::new(
+            let client = Arc::new(DnsClient::with_options(
                 endpoints(&config.default_nameserver)?,
+                None,
                 budget.clone(),
+                None,
+                DnsClientOptions {
+                    cache: Some(cache.clone()),
+                    ..Default::default()
+                },
             )?);
             let mut resolver = AddressResolver::from_dns_client_with_hosts(
                 client.clone(),
@@ -204,6 +214,7 @@ impl DnsRuntime {
             bootstrap: bootstrap.as_ref().map(|(_, resolver)| resolver.clone()),
             tls: tls.clone(),
             policy: selected,
+            cache: Some(cache.clone()),
         };
         let main_policy = (!policy.is_empty()).then(|| policy.clone() as Arc<dyn DnsPolicy>);
         let main_endpoints = endpoints(&config.nameserver)?;
@@ -248,13 +259,6 @@ impl DnsRuntime {
             } else {
                 main.clone()
             }
-        } else if !config.respect_rules
-            && !fallback_active
-            && policy.is_empty()
-            && proxy_policy.is_empty()
-            && config.proxy_server_nameserver == config.nameserver
-        {
-            main.clone()
         } else {
             let selected = if proxy_policy.is_empty() {
                 None
@@ -272,19 +276,8 @@ impl DnsRuntime {
             )?)
         };
         let follows_policy = config.direct_nameserver_follow_policy && !policy.is_empty();
-        let direct = if config.direct_nameserver.is_empty()
-            || !config.respect_rules
-                && !fallback_active
-                && config.direct_nameserver == config.nameserver
-                && (policy.is_empty() || follows_policy)
-        {
+        let direct = if config.direct_nameserver.is_empty() {
             main.clone()
-        } else if !follows_policy
-            && proxy_policy.is_empty()
-            && !config.proxy_server_nameserver.is_empty()
-            && config.direct_nameserver == config.proxy_server_nameserver
-        {
-            proxy.clone()
         } else {
             Arc::new(DnsClient::with_options(
                 endpoints(&config.direct_nameserver)?,

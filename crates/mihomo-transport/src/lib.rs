@@ -9,6 +9,7 @@
 //! mechanics.
 
 pub mod address_resolver;
+mod dns_cache;
 mod dns_endpoint;
 pub mod dns_exchange;
 mod dns_provider;

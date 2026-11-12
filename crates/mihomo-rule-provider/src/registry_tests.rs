@@ -17,6 +17,44 @@ fn time(seconds: u64) -> SystemTime {
 }
 
 #[test]
+fn publication_generation_changes_only_with_committed_catalogs() {
+    let (mut writer, reader) = RegistryWriter::new(1, RegistryLimits::default()).unwrap();
+    let initial = reader.pin();
+    let first = initial.generation();
+    assert!(first > 0);
+    assert_eq!(reader.generation(), first);
+    assert!(writer.mark_ready().is_err());
+    assert!(writer
+        .prepare_update(1, classical(&["DOMAIN,bad.test"]), time(1))
+        .is_err());
+    {
+        let _aborted = writer
+            .prepare_update(0, classical(&["DOMAIN,aborted.test"]), time(1))
+            .unwrap();
+        assert_eq!(reader.generation(), first);
+    }
+    assert_eq!(reader.generation(), first);
+    writer
+        .prepare_update(0, classical(&["DOMAIN,old.test"]), time(2))
+        .unwrap()
+        .commit();
+    let seeded = reader.pin();
+    assert_eq!(seeded.generation(), first + 1);
+    assert_eq!(initial.generation(), first);
+    writer.mark_ready().unwrap();
+    let ready = reader.pin_serving().unwrap();
+    assert_eq!(ready.generation(), seeded.generation() + 1);
+    writer.mark_ready().unwrap();
+    assert_eq!(reader.generation(), ready.generation());
+    writer
+        .prepare_update(0, classical(&["DOMAIN,new.test"]), time(3))
+        .unwrap()
+        .commit();
+    assert_eq!(reader.generation(), ready.generation() + 1);
+    assert_eq!(ready.generation(), first + 2);
+}
+
+#[test]
 fn empty_catalog_is_ready_and_factory_rejects_invalid_limits_and_counts() {
     let (_writer, reader) = RegistryWriter::new(0, RegistryLimits::default()).unwrap();
     let catalog = reader.pin_serving().unwrap();

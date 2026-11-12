@@ -2,7 +2,9 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
-最新 DNS 批次接入 HTTPS DoH（HTTP/1、HTTP/2）、显式独立引导、域名/RULE-SET 上游策略及 proxy/direct 角色策略。1482项Rust、338项Python、七包ASan/TSan各848项通过；主机Go/Rust DoH 10组、策略16组共同严格对照通过，miwifi私有namespace 133项库测试及11项CLI功能检查通过。ARM64静态主程序 **11,205,496B（约10.69MiB）**。普通DNS缓存/stale、GeoSite、DoT/DoQ、完整Nikki/LAN接管与长稳仍待迁移；本批未切换现用核心。差异、原始失败及验收边界见[兼容记录](COMPATIBILITY.md)。
+最新普通 DNS 缓存批次支持有界LRU、正负TTL、stale刷新及并发miss合并，并修复规则发布后新查询加入旧解析的问题。1508项Rust、351项Python、七包ASan/TSan各874项通过；主机缓存Go/Rust16组共同严格及基础TCP176项回归通过，miwifi私有namespace168项库测试、11项CLI功能检查通过。ARM64静态主程序 **11,311,416B（约10.79MiB）**。ARC当前回退LRU，差异与旧失败保留于[兼容记录](COMPATIBILITY.md)；本批未切换现用Nikki，生产接管与负载长稳继续单列。
+
+前一 DNS 批次接入 HTTPS DoH（HTTP/1、HTTP/2）、显式独立引导、域名/RULE-SET 上游策略及 proxy/direct 角色策略。1482项Rust、338项Python、七包ASan/TSan各848项通过；主机Go/Rust DoH 10组、策略16组共同严格对照通过，miwifi私有namespace 133项库测试及11项CLI功能检查通过。ARM64静态主程序 **11,205,496B（约10.69MiB）**。普通DNS缓存/stale、GeoSite、DoT/DoQ、完整Nikki/LAN接管与长稳仍待迁移；本批未切换现用核心。差异、原始失败及验收边界见[兼容记录](COMPATIBILITY.md)。
 
 前一规则资源批次接入 `rule-providers`／`RULE-SET`：支持 inline/file/http、YAML/text/MRS、初载与手动/定时更新，失败保留旧规则、缓存和更新时间。1435项Rust、312项Python、六包ASan/TSan各669项通过；主机Go/Rust规则集TCP 34组、UDP 12组共同严格对照及miwifi私有namespace 79项通过。ARM64 musl主程序 **10,215,904B（约9.74MiB）**。proxy-provider、GeoSite、完整Nikki/LAN接管与负载长稳仍待后续验收，范围及历史失败见[兼容记录](COMPATIBILITY.md)。
 
@@ -206,9 +208,15 @@ GEOIP 规则使用 `GEOIP,CN,DIRECT`，可追加 `,no-resolve` 禁止该规则�
 
 非 LAN GEOIP 规则需在 `-d` 运行目录放置最多 64 MiB 的本地 `Country.mmdb`、`geoip.db` 或 `geoip.metadb`：文件名大小写不敏感，多个文件按实际名称词典序选择。正常启动在绑定监听前加载一次，缺失或无效元数据使启动失败；`-t` 仍只校验配置，不读取数据库。加载不代表逐条记录校验，遇到坏记录时匹配报错、连接/数据报失败，不转成未命中或直连；不自动下载。`geodata-mode: true`、GeoIP.dat 和 GeoSite 仍未接入；规则资源及 MRS 支持见上文。
 
-DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal`、`fake-ip` 和 `redir-host`。上游支持 UDP/TCP 的 IP 字面量及 HTTPS DoH，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`、`https://dns.example.org/dns-query`。DoH 使用 GET，支持验证证书的 HTTP/1 与 HTTP/2；不提供公共 DNS 回退。HTTPS 域名必须配置独立的 `default-nameserver`（仅字面 IP UDP/TCP），不沿用主策略、hosts 或 Fake-IP；同一次端点尝试共享引导成功/失败结果，新查询仍可重试。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通 DNS 应答缓存当前固定为 0，不等同于 Go 的缓存/stale 行为。DoT/DoQ、HTTP/3、URL 原 query/userinfo 和 GeoSite 策略仍拒绝。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
+DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal`、`fake-ip` 和 `redir-host`。上游支持 UDP/TCP 的 IP 字面量及 HTTPS DoH，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`、`https://dns.example.org/dns-query`。DoH 使用 GET，支持验证证书的 HTTP/1 与 HTTP/2；不提供公共 DNS 回退。HTTPS 域名必须配置独立的 `default-nameserver`（仅字面 IP UDP/TCP），不沿用主策略、hosts 或 Fake-IP；同一次端点尝试共享引导成功/失败结果，新查询仍可重试。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通应答默认启用有界 LRU 缓存，支持正答、带普通 RR 的负答和 stale 刷新；容量与行为见下文。DoT/DoQ、HTTP/3、URL 原 query/userinfo 和 GeoSite 策略仍拒绝。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
 
 `nameserver-policy` 支持按 YAML 顺序的域名和 `rule-set:` 选择，接受标量或列表上游；精确域名、整标签 `*`、前导 `.` 和 `+.` 按块内分支优先级匹配。选中的非空组替换主上游及 fallback，失败不会转回主组。规则资源仅支持 domain/classical，查询期间固定同一代。`proxy-server-nameserver-policy` 只作用于显式代理域名解析角色；显式 `direct-nameserver` 默认不跟随主策略，`direct-nameserver-follow-policy: true` 才启用。省略 proxy/direct 列表时继承主解析器。详细顺序、空组和预算见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+`dns.cache-max-size` 是每个解析角色的条目上限，默认及 `0` 均为4096，可设1..65536；`0` 不关闭缓存。所有角色共用8 MiB保留存储预算，达到预算时按LRU淘汰或仅返回本次结果；这不包含在途请求、解码、TLS和调用方持有的应答，也不是进程RSS上限。`cache-algorithm` 默认 `lru`；`arc` 当前安全回退到同一LRU实现，不宣称实现ARC淘汰。缓存不写盘，显式main/proxy/direct/default角色分别保存，省略角色沿已有继承语义。
+
+缓存按 Answer/Authority/Additional 中普通RR头部的最短TTL到期（SOA使用头TTL，不读取MINIMUM）；新鲜命中按section最短TTL对齐剩余时间，过期命中返回TTL=1并安排五秒期限内的受监督刷新，失败仍保留旧条目至LRU淘汰。零TTL、无普通RR、普通上游错误及精确小写 `_acme-challenge.` TXT不留存。刷新与miss沿用16个owned工作额度，最多32个不同key的在途合并；调用者取消不释放仍在执行的任务，raw leader取消会唤醒等待者。缓存命中可在刷新额度用尽时继续回答，停机取消并排空刷新。
+
+key包含原query wire（仅清零ID）及实际规则资源代号，隔离RD/CD、DO、EDNS选项/UDP大小、class、type和大小写；响应OPT不缓存，服务按当前请求重新生成。规则资源发布后新同名查询立即使用新代，旧查询保留原选择；地址层也轮换Hickory池，避免加入旧代singleflight。固定Go仅按Question缓存且不会因provider发布清除新鲜旧答，这些明确差异见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
 `dns.enhanced-mode: redir-host` 返回真实 DNS 地址，并从面向客户端的 IN A/AAAA/CNAME 应答中记录 A/AAAA 地址到原查询域名的映射；CNAME 仍使用原始别名。映射复用有界 LRU，最多 4096 项，域名最多 253 字节；每条地址按记录 TTL 过期，最短 1 秒，查询映射不延长有效期。命中后同时保留域名与真实 IP：域名规则可匹配，IP 规则、DIRECT 和 UDP 使用原地址，TCP 代理握手携带恢复出的域名；未命中时继续按原 IP 处理。内部解析器不写入该映射，规则驱动的 DNS 上游连接及显式 IP 测速也不读取映射。此模式不分配 Fake-IP，也不持久化映射。
 
@@ -218,7 +226,7 @@ DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `name
 
 Fake-IP 本批仅合成 IPv4 A，默认范围 `198.18.0.1/16`，从 `.4` 顺序分配；命中合成策略的 AAAA/HTTPS/SVCB 返回空应答，其余类型及被过滤域名走真实上游。`fake-ip-filter` 支持精确域名、单标签 `*`、前导 `.` 和 `+.`，模式为 blacklist/whitelist；rule/geosite/rule-set 过滤尚未实现。池最多 1000 条且不超过网段可用地址数，正反查刷新同一 LRU，DNS TTL 不使映射过期。DNS 响应与 TCP/UDP 路由共享同一池，路由先恢复域名再匹配规则/发送；整个配置 CIDR 内的未知地址均拒绝，不能回退 DIRECT。
 
-`profile.store-fake-ip: true` 将同一有界池保存到运行目录的 `fake-ip-cache`，文件限 512 KiB；启动严格加载并验证写入，缺失文件可新建，坏缓存或 IO 失败阻止启动。唯一 writer 每 5 秒合并变化，使用同目录临时文件、同步和原子替换，正常停止服务后最终保存；不逐请求写盘。`-t` 不读取 hosts/缓存或验证写权限。持久化格式为 Rust 本项目版本化快照，不读取 Go 的 bbolt 缓存文件；选择持久化见当前 controller 批次，IPv6 Fake-IP及完整 DNS 缓存仍待实现。
+`profile.store-fake-ip: true` 将同一有界池保存到运行目录的 `fake-ip-cache`，文件限 512 KiB；启动严格加载并验证写入，缺失文件可新建，坏缓存或 IO 失败阻止启动。唯一 writer 每 5 秒合并变化，使用同目录临时文件、同步和原子替换，正常停止服务后最终保存；不逐请求写盘。`-t` 不读取 hosts/缓存或验证写权限。持久化格式为 Rust 本项目版本化快照，不读取 Go 的 bbolt 缓存文件；选择持久化见当前 controller 批次，IPv6 Fake-IP及其他未列的 DNS 缓存能力仍待实现。
 
 日志统一放在 `config.yaml` 的 `log` 配置段：
 

@@ -62,11 +62,9 @@ fn unsupported_options_identify_only_fixed_recognized_keys() {
     assert!(matches!(&error, ConfigError::Unsupported(message)
         if message.contains("dns.nameserver-policy")));
     assert!(!error.to_string().contains("private-sentinel"));
-    let error = parse_config_str(&config(
-        "cache-algorithm: private-sentinel, prefer-h3: true",
-    ))
-    .unwrap_err();
-    assert!(error.to_string().contains("dns.cache-algorithm"));
+    let error =
+        parse_config_str(&config("ipv6-timeout: private-sentinel, prefer-h3: true")).unwrap_err();
+    assert!(error.to_string().contains("dns.ipv6-timeout"));
     assert!(error.to_string().contains("dns.prefer-h3"));
     assert!(!error.to_string().contains("private-sentinel"));
     let error = parse_config_str(&config("private-unknown-key: private-sentinel")).unwrap_err();

@@ -5,6 +5,7 @@
 //! network attempts across all roles sharing a DnsBudget. Up to eight upstream
 //! attempts per group are polled inside the parent job, without spawned child tasks.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::io;
@@ -34,6 +35,8 @@ const MAX_DISCARDS: usize = 16;
 const MAX_FALLBACK_DOMAIN_KEY_BYTES: usize = 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 
+use crate::dns_cache::{CacheKey, DnsCache, RefreshGuard};
+pub use crate::dns_cache::{DnsCacheBudget, DnsCacheOptions};
 pub use crate::dns_endpoint::{DnsEndpoint, DnsProtocol, DohEndpoint};
 
 /// A pre-resolved endpoint retains its hostname only for rule matching and TLS.
@@ -91,8 +94,31 @@ impl DnsBootstrap<'_> {
 
 /// Selection runs for service and internal address queries alike. A selected
 /// nonempty group replaces main/fallback; an error must never fail open.
+pub struct DnsPolicySelection {
+    pub endpoints: Option<Arc<[DnsEndpoint]>>,
+    pub generation: u64,
+}
+
 pub trait DnsPolicy: Send + Sync {
     fn select(&self, domain: &str) -> io::Result<Option<Arc<[DnsEndpoint]>>>;
+    fn select_for_cache(&self, domain: &str) -> io::Result<DnsPolicySelection> {
+        let generation = self.generation();
+        let endpoints = self.select(domain)?;
+        if generation != self.generation() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "DNS policy changed during selection",
+            ));
+        }
+        Ok(DnsPolicySelection {
+            endpoints,
+            generation,
+        })
+    }
+    /// Changes to dynamically selected upstreams must advance this identity.
+    fn generation(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Clone, Default)]
@@ -100,6 +126,7 @@ pub struct DnsClientOptions {
     pub bootstrap: Option<Arc<crate::AddressResolver>>,
     pub tls: Option<Arc<crate::TlsClient>>,
     pub policy: Option<Arc<dyn DnsPolicy>>,
+    pub cache: Option<DnsCacheOptions>,
 }
 
 /// Caller-owned, cancellable DNS transport operations. No additional runtime
@@ -201,7 +228,43 @@ struct State {
     budget: Arc<DnsBudget>,
     dialer: Option<Arc<dyn DnsDialer>>,
     options: DnsClientOptions,
+    cache: Option<Arc<DnsCache>>,
+    inflight: std::sync::Mutex<HashMap<CacheKey, Arc<Pending>>>,
     stop: watch::Sender<bool>,
+}
+
+struct QueryPlan {
+    selected: Option<Arc<[DnsEndpoint]>>,
+    key: Option<CacheKey>,
+}
+
+type SharedReply = Result<Box<[u8]>, io::ErrorKind>;
+struct Pending {
+    reply: watch::Sender<Option<Arc<SharedReply>>>,
+}
+struct PendingGuard {
+    state: Arc<State>,
+    key: CacheKey,
+    pending: Arc<Pending>,
+}
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let mut inflight = self
+            .state
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inflight
+            .get(&self.key)
+            .is_some_and(|pending| Arc::ptr_eq(pending, &self.pending))
+        {
+            inflight.remove(&self.key);
+        }
+    }
+}
+enum PendingAdmission {
+    Leader(PendingGuard),
+    Follower(watch::Receiver<Option<Arc<SharedReply>>>),
 }
 
 pub struct DnsClient {
@@ -218,6 +281,13 @@ impl fmt::Debug for DnsClient {
     }
 }
 impl DnsClient {
+    pub(crate) fn policy_generation(&self) -> u64 {
+        self.state
+            .options
+            .policy
+            .as_ref()
+            .map_or(0, |policy| policy.generation())
+    }
     pub fn new(endpoints: Vec<DnsEndpoint>, budget: Arc<DnsBudget>) -> io::Result<Self> {
         Self::configured(endpoints, None, budget, None)
     }
@@ -282,6 +352,11 @@ impl DnsClient {
                 ));
             }
         }
+        let cache = options
+            .cache
+            .as_ref()
+            .map(|cache| DnsCache::new(cache.capacity, cache.budget.clone()))
+            .transpose()?;
         let (stop, _) = watch::channel(false);
         Ok(Self {
             state: Arc::new(State {
@@ -290,6 +365,8 @@ impl DnsClient {
                 budget,
                 dialer,
                 options,
+                cache,
+                inflight: std::sync::Mutex::new(HashMap::new()),
                 stop,
             }),
             admission: Arc::new(Semaphore::new(MAX_WORK)),
@@ -297,19 +374,34 @@ impl DnsClient {
         })
     }
 
-    /// Admit without an unbounded queue. Cancellation of this caller does not
-    /// release its job/attempt permits; the owned job finishes or times out.
+    /// Misses and refreshes share bounded owned jobs. Cache hits complete
+    /// synchronously; refresh saturation cannot prevent an available answer.
+    /// Cancelling a caller does not release its owned job/attempt permits.
     pub async fn exchange(&self, request: Message) -> io::Result<Message> {
         if self.admission.is_closed() {
             return Err(closed());
         }
         validate_request(&request)?;
+        let deadline = Instant::now() + DEADLINE;
+        let plan = self.plan(&request)?;
+        if let Some(hit) = self
+            .state
+            .cache
+            .as_ref()
+            .zip(plan.key.as_ref())
+            .and_then(|(cache, key)| cache.lookup(key, &request))
+        {
+            if let Some(refresh) = hit.refresh {
+                self.refresh_if_admitted(request, plan, refresh, deadline)
+                    .await?;
+            }
+            return Ok(hit.message);
+        }
         let permit = self
             .admission
             .clone()
             .try_acquire_owned()
             .map_err(admission_error)?;
-        let deadline = Instant::now() + DEADLINE;
         let (sender, receiver) = oneshot::channel();
         {
             let mut jobs = self.jobs.lock().await;
@@ -320,7 +412,7 @@ impl DnsClient {
             let state = self.state.clone();
             jobs.spawn(async move {
                 let _permit = permit;
-                let result = exchange_owned(state, request, deadline).await;
+                let result = exchange_shared(state, request, plan, deadline).await;
                 let _ = sender.send(result);
             });
         }
@@ -331,13 +423,102 @@ impl DnsClient {
     /// No extra job is spawned, and only actual socket attempts take the shared
     /// network permit. Cancelling that address job drops sockets immediately.
     pub(crate) async fn exchange_in_current_task(&self, request: Message) -> io::Result<Message> {
+        if self.admission.is_closed() {
+            return Err(closed());
+        }
         validate_request(&request)?;
-        exchange_owned(self.state.clone(), request, Instant::now() + DEADLINE).await
+        let deadline = Instant::now() + DEADLINE;
+        let plan = self.plan(&request)?;
+        if let Some(hit) = self
+            .state
+            .cache
+            .as_ref()
+            .zip(plan.key.as_ref())
+            .and_then(|(cache, key)| cache.lookup(key, &request))
+        {
+            if let Some(refresh) = hit.refresh {
+                self.refresh_if_admitted(request, plan, refresh, deadline)
+                    .await?;
+            }
+            return Ok(hit.message);
+        }
+        exchange_shared(self.state.clone(), request, plan, deadline).await
+    }
+
+    fn plan(&self, request: &Message) -> io::Result<QueryPlan> {
+        let selection = match &self.state.options.policy {
+            Some(policy) => {
+                policy.select_for_cache(&fallback_domain(request.queries[0].name())?)?
+            }
+            None => DnsPolicySelection {
+                endpoints: None,
+                generation: 0,
+            },
+        };
+        if selection
+            .endpoints
+            .as_ref()
+            .is_some_and(|group| group.len() > MAX_ENDPOINTS)
+        {
+            return Err(invalid_input("DNS policy endpoint count exceeds its bound"));
+        }
+        Ok(QueryPlan {
+            selected: selection.endpoints.filter(|group| !group.is_empty()),
+            key: if self.state.cache.is_some() {
+                CacheKey::new(request, selection.generation)?
+            } else {
+                None
+            },
+        })
+    }
+
+    async fn refresh(
+        &self,
+        request: Message,
+        plan: QueryPlan,
+        permit: OwnedSemaphorePermit,
+        refresh: RefreshGuard,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let mut jobs = self.jobs.lock().await;
+        while jobs.try_join_next().is_some() {}
+        if self.admission.is_closed() {
+            return Err(closed());
+        }
+        let state = self.state.clone();
+        jobs.spawn(async move {
+            let (_permit, _refresh) = (permit, refresh);
+            // Refresh failures retain stale data; there is no unowned retry.
+            let _ = exchange_shared(state, request, plan, deadline).await;
+        });
+        Ok(())
+    }
+
+    async fn refresh_if_admitted(
+        &self,
+        request: Message,
+        plan: QueryPlan,
+        refresh: RefreshGuard,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        match self.admission.clone().try_acquire_owned() {
+            Ok(permit) => self.refresh(request, plan, permit, refresh, deadline).await,
+            Err(TryAcquireError::Closed) => Err(closed()),
+            Err(TryAcquireError::NoPermits) => Ok(()),
+        }
     }
 
     pub async fn shutdown(&self) {
         self.admission.close();
         self.state.stop.send_replace(true);
+        *self
+            .state
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = HashMap::new();
+        if let Some(cache) = &self.state.cache {
+            cache.clear();
+        }
         self.jobs.lock().await.shutdown().await;
     }
 }
@@ -345,13 +526,111 @@ impl Drop for DnsClient {
     fn drop(&mut self) {
         self.admission.close();
         self.state.stop.send_replace(true);
+        *self
+            .state
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = HashMap::new();
+        if let Some(cache) = &self.state.cache {
+            cache.clear();
+        }
         // JoinSet drops/aborts jobs; none of them retains an Arc<DnsClient>.
+    }
+}
+
+async fn exchange_shared(
+    state: Arc<State>,
+    request: Message,
+    plan: QueryPlan,
+    deadline: Instant,
+) -> io::Result<Message> {
+    let Some(key) = plan.key.clone() else {
+        return exchange_owned(state, request, plan, deadline).await;
+    };
+    let admission = {
+        let mut inflight = state
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state.stop.borrow() {
+            return Err(closed());
+        }
+        if let Some(pending) = inflight.get(&key) {
+            PendingAdmission::Follower(pending.reply.subscribe())
+        } else {
+            // A caller can queue behind jobs.lock after observing a miss while
+            // a raw address job finishes and removes its leader in between.
+            if let Some(hit) = state
+                .cache
+                .as_ref()
+                .and_then(|cache| cache.lookup(&key, &request))
+            {
+                if !hit.stale {
+                    return Ok(hit.message);
+                }
+            }
+            // Service jobs and raw address jobs each admit at most sixteen.
+            if inflight.len() >= MAX_WORK * 2 {
+                return Err(admission_error(TryAcquireError::NoPermits));
+            }
+            let (reply, _) = watch::channel(None);
+            let pending = Arc::new(Pending { reply });
+            inflight.insert(key.clone(), pending.clone());
+            PendingAdmission::Leader(PendingGuard {
+                state: state.clone(),
+                key,
+                pending,
+            })
+        }
+    };
+    match admission {
+        PendingAdmission::Leader(guard) => {
+            let result = exchange_owned(state, request, plan, deadline).await;
+            let reply = match &result {
+                Ok(message) => message
+                    .to_vec()
+                    .ok()
+                    .filter(|wire| wire.len() <= MAX_DNS_MESSAGE_BYTES)
+                    .map(Vec::into_boxed_slice)
+                    .ok_or(io::ErrorKind::InvalidData),
+                Err(error) => Err(error.kind()),
+            };
+            guard.pending.reply.send_replace(Some(Arc::new(reply)));
+            result
+        }
+        PendingAdmission::Follower(mut receiver) => {
+            let mut stop = state.stop.subscribe();
+            if *stop.borrow() {
+                return Err(closed());
+            }
+            let wait = async {
+                loop {
+                    if let Some(reply) = receiver.borrow_and_update().clone() {
+                        return match &*reply {
+                            Ok(wire) => decode_message(wire).map(|mut message| {
+                                message.metadata.id = request.id;
+                                message.queries = request.queries.clone();
+                                message
+                            }),
+                            Err(kind) => Err(io::Error::new(*kind, "shared DNS query failed")),
+                        };
+                    }
+                    receiver.changed().await.map_err(|_| closed())?;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = stop.changed() => Err(closed()),
+                result = tokio::time::timeout_at(deadline, wait) => result.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "DNS query deadline exceeded"))),
+            }
+        }
     }
 }
 
 async fn exchange_owned(
     state: Arc<State>,
     request: Message,
+    plan: QueryPlan,
     deadline: Instant,
 ) -> io::Result<Message> {
     let mut stop = state.stop.subscribe();
@@ -359,20 +638,14 @@ async fn exchange_owned(
         return Err(closed());
     }
     let exchanges = async {
-        if let Some(policy) = &state.options.policy {
-            let domain = fallback_domain(request.queries[0].name())?;
-            if let Some(endpoints) = policy.select(&domain)?.filter(|group| !group.is_empty()) {
-                if endpoints.len() > MAX_ENDPOINTS {
-                    return Err(invalid_input("DNS policy endpoint count exceeds its bound"));
-                }
-                return exchange_group(
-                    admit(&endpoints, &state.budget, state.dialer.is_some()),
-                    &request,
-                    state.dialer.as_deref(),
-                    &state.options,
-                )
-                .await;
-            }
+        if let Some(endpoints) = &plan.selected {
+            return exchange_group(
+                admit(endpoints, &state.budget, state.dialer.is_some()),
+                &request,
+                state.dialer.as_deref(),
+                &state.options,
+            )
+            .await;
         }
         let fallback = state.fallback.as_ref().filter(|_| is_ip_request(&request));
         let Some(fallback) = fallback else {
@@ -475,11 +748,15 @@ async fn exchange_owned(
         })
         .await
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         _ = stop.changed() => Err(closed()),
         result = tokio::time::timeout_at(deadline, exchanges) => result.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "DNS query deadline exceeded"))),
+    };
+    if let (Ok(message), Some(cache), Some(key)) = (&result, &state.cache, plan.key) {
+        cache.insert(key, message);
     }
+    result
 }
 
 struct AdmittedAttempt {
@@ -966,3 +1243,7 @@ mod dialer_tests;
 #[cfg(test)]
 #[path = "dns_policy_exchange_tests.rs"]
 mod policy_tests;
+
+#[cfg(test)]
+#[path = "dns_cache_exchange_tests.rs"]
+mod cache_tests;

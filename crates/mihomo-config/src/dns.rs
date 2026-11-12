@@ -23,6 +23,10 @@ where
 pub struct Dns {
     pub enable: bool,
     pub respect_rules: bool,
+    #[serde(deserialize_with = "deserialize_cache_algorithm")]
+    pub cache_algorithm: String,
+    #[serde(deserialize_with = "deserialize_cache_max_size")]
+    pub cache_max_size: usize,
     pub listen: String,
     pub enhanced_mode: Option<String>,
     pub ipv6: bool,
@@ -59,6 +63,8 @@ impl Default for Dns {
         Self {
             enable: false,
             respect_rules: false,
+            cache_algorithm: "lru".into(),
+            cache_max_size: 0,
             listen: String::new(),
             enhanced_mode: None,
             ipv6: false,
@@ -95,6 +101,8 @@ impl fmt::Debug for Dns {
             .debug_struct("Dns")
             .field("enable", &self.enable)
             .field("respect_rules", &self.respect_rules)
+            .field("cache_algorithm_bytes", &self.cache_algorithm.len())
+            .field("cache_max_size", &self.cache_max_size)
             .field("ipv6", &self.ipv6)
             .field("nameserver_count", &self.nameserver.len())
             .field(
@@ -118,6 +126,47 @@ impl fmt::Debug for Dns {
             .field("filter_count", &self.fake_ip_filter.len())
             .finish_non_exhaustive()
     }
+}
+
+const DEFAULT_CACHE_CAPACITY: usize = 4096;
+const MAX_CACHE_CAPACITY: usize = 65536;
+const MAX_CACHE_ALGORITHM_BYTES: usize = 64;
+
+fn deserialize_cache_algorithm<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    struct AlgorithmVisitor;
+    impl<'de> Visitor<'de> for AlgorithmVisitor {
+        type Value = String;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a bounded DNS cache algorithm string or null")
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<String, E> {
+            Ok("lru".into())
+        }
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<String, E> {
+            if value.len() > MAX_CACHE_ALGORITHM_BYTES {
+                return Err(E::custom("DNS cache algorithm exceeds its byte bound"));
+            }
+            Ok(value.to_owned())
+        }
+    }
+    deserializer
+        .deserialize_any(AlgorithmVisitor)
+        .map_err(|_| de::Error::custom("invalid DNS cache algorithm type or byte bound"))
+}
+
+fn deserialize_cache_max_size<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<usize, D::Error> {
+    let size = usize::deserialize(deserializer)
+        .map_err(|_| de::Error::custom("DNS cache size must be a bounded nonnegative integer"))?;
+    if size > MAX_CACHE_CAPACITY {
+        return Err(de::Error::custom(
+            "DNS cache size exceeds its capacity bound",
+        ));
+    }
+    Ok(size)
 }
 
 const MAX_POLICY_ENTRIES: usize = 256;
@@ -773,6 +822,15 @@ pub enum FakeIpFilterMode {
 }
 
 impl Dns {
+    /// Zero selects the bounded default; it does not disable ordinary caching.
+    pub fn cache_capacity(&self) -> usize {
+        if self.cache_max_size == 0 {
+            DEFAULT_CACHE_CAPACITY
+        } else {
+            self.cache_max_size
+        }
+    }
+
     fn validate_fallback_resources(&self) -> Result<(), ConfigError> {
         let mut budget = FallbackBudget {
             bytes: self.fallback_filter.resource_bytes()?,
@@ -863,6 +921,18 @@ impl Dns {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.cache_algorithm.len() > MAX_CACHE_ALGORITHM_BYTES {
+            return Err(ConfigError::validation(
+                "dns.cache-algorithm",
+                "cache algorithm exceeds its byte bound",
+            ));
+        }
+        if self.cache_max_size > MAX_CACHE_CAPACITY {
+            return Err(ConfigError::validation(
+                "dns.cache-max-size",
+                "cache size exceeds its capacity bound",
+            ));
+        }
         self.validate_fallback_resources()?;
         self.nameserver_policy.validate_resources()?;
         self.proxy_server_nameserver_policy.validate_resources()?;
@@ -1067,8 +1137,6 @@ fn known_option_name(key: &str) -> Option<&'static str> {
         "prefer-h3" => Some("dns.prefer-h3"),
         "listen-routing-mark" => Some("dns.listen-routing-mark"),
         "fake-ip-range6" => Some("dns.fake-ip-range6"),
-        "cache-algorithm" => Some("dns.cache-algorithm"),
-        "cache-max-size" => Some("dns.cache-max-size"),
         "ipv6-timeout" => Some("dns.ipv6-timeout"),
         _ => None,
     }
@@ -1121,3 +1189,7 @@ mod respect_rules_config_tests;
 #[cfg(test)]
 #[path = "dns_advanced_tests.rs"]
 mod dns_advanced_tests;
+
+#[cfg(test)]
+#[path = "dns_cache_config_tests.rs"]
+mod dns_cache_config_tests;

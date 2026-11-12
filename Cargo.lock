@@ -1932,6 +1932,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "lru",
  "mihomo-common",
  "mihomo-shadowsocks",
  "mihomo-tls",

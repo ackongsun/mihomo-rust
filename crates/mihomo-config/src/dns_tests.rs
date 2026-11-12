@@ -198,7 +198,7 @@ fn unsupported_effective_dns_options_are_fixed_errors_and_defaults_are_harmless(
         ", proxy-server-nameserver-policy: {'geosite:private': [127.0.0.1]}",
         ", respect-rules: true",
         ", fake-ip-range6: 'fd00::/64'",
-        ", cache-algorithm: arc",
+        ", ipv6-timeout: 100",
         ", private-unknown-key: secret",
     ] {
         let error = enabled(options).unwrap_err();
@@ -220,10 +220,10 @@ fn unsupported_dns_options_name_recognized_keys_and_keep_unknown_ones_silent() {
         assert!(message.contains("dns.prefer-h3"), "{message}");
         assert!(!message.contains("private-token"), "{message}");
     }
-    let message = diagnostic(", cache-algorithm: arc, prefer-h3: true");
-    assert!(message.contains("dns.cache-algorithm"), "{message}");
+    let message = diagnostic(", ipv6-timeout: private-value, prefer-h3: true");
+    assert!(message.contains("dns.ipv6-timeout"), "{message}");
     assert!(message.contains("dns.prefer-h3"), "{message}");
-    assert!(!message.contains("arc"), "{message}");
+    assert!(!message.contains("private-value"), "{message}");
     for options in [
         ", private-unknown-key: secret",
         ", unknown-key: private-value",

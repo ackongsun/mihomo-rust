@@ -200,55 +200,66 @@ async fn rule_set_policy_updates_change_service_and_resolver_without_migrating_p
                 "DOMAIN,member.policy.test",
             ),
         ] {
-            let main = Peer::start(MAIN_IP, None).await;
-            let mut selected = Peer::start(POLICY_IP, Some(2)).await;
-            let mut config = configuration(main.address, name, &[initial]);
-            config.dns.nameserver_policy = policy("p", selected.address);
-            let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
-            snapshot.initialize_dns_with_router(Path::new(".")).unwrap();
-            let runtime = snapshot.dns_runtime().unwrap().unwrap().clone();
-            let mut writer = snapshot.take_rule_provider_writer().unwrap();
-            assert_addresses(
-                runtime.route_resolver().lookup_ip(MEMBER).await.unwrap(),
-                POLICY_IP,
-            );
+            for pending_address in [false, true] {
+                let main = Peer::start(MAIN_IP, None).await;
+                let mut selected = Peer::start(POLICY_IP, Some(1)).await;
+                let mut config = configuration(main.address, name, &[initial]);
+                config.dns.nameserver_policy = policy("p", selected.address);
+                let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
+                snapshot.initialize_dns_with_router(Path::new(".")).unwrap();
+                let runtime = snapshot.dns_runtime().unwrap().unwrap().clone();
+                let mut writer = snapshot.take_rule_provider_writer().unwrap();
+                let mut queries = JoinSet::new();
+                let pending_runtime = runtime.clone();
+                queries.spawn(async move {
+                    if pending_address {
+                        assert_addresses(
+                            pending_runtime
+                                .route_resolver()
+                                .lookup_ip(MEMBER)
+                                .await
+                                .unwrap(),
+                            POLICY_IP,
+                        );
+                    } else {
+                        assert_answer(pending_runtime.answer(request()).await.unwrap(), POLICY_IP);
+                    }
+                });
+                let release = selected.gate().await;
+                let empty = compile_inline(behavior, &[], &Limits::default()).unwrap();
+                writer
+                    .prepare_update(0, empty, SystemTime::now())
+                    .unwrap()
+                    .commit();
+                // New same-name service AND address requests must finish before
+                // releasing the old generation, rather than joining its future.
+                assert_answer(runtime.answer(request()).await.unwrap(), MAIN_IP);
+                assert_addresses(
+                    runtime.route_resolver().lookup_ip(MEMBER).await.unwrap(),
+                    MAIN_IP,
+                );
+                release.send(()).unwrap();
+                queries.join_next().await.unwrap().unwrap();
 
-            let mut queries = JoinSet::new();
-            let pending_runtime = runtime.clone();
-            queries.spawn(async move { pending_runtime.answer(request()).await });
-            let release = selected.gate().await;
-            let empty = compile_inline(behavior, &[], &Limits::default()).unwrap();
-            writer
-                .prepare_update(0, empty, SystemTime::now())
-                .unwrap()
-                .commit();
-            release.send(()).unwrap();
-            assert_answer(
-                queries.join_next().await.unwrap().unwrap().unwrap(),
-                POLICY_IP,
-            );
-            assert_answer(runtime.answer(request()).await.unwrap(), MAIN_IP);
-            assert_addresses(
-                runtime.route_resolver().lookup_ip(MEMBER).await.unwrap(),
-                MAIN_IP,
-            );
-
-            let restored =
-                compile_inline(behavior, &[initial.to_owned()], &Limits::default()).unwrap();
-            writer
-                .prepare_update(0, restored, SystemTime::now())
-                .unwrap()
-                .commit();
-            assert_addresses(
-                runtime.route_resolver().lookup_ip(MEMBER).await.unwrap(),
-                POLICY_IP,
-            );
-            assert_answer(runtime.answer(request()).await.unwrap(), POLICY_IP);
-            snapshot.shutdown_resolver().await;
-            selected.assert_queries(&[MEMBER, MEMBER, MEMBER, MEMBER]);
-            main.assert_queries(&[MEMBER, MEMBER]);
-            selected.stop().await;
-            main.stop().await;
+                let restored =
+                    compile_inline(behavior, &[initial.to_owned()], &Limits::default()).unwrap();
+                writer
+                    .prepare_update(0, restored, SystemTime::now())
+                    .unwrap()
+                    .commit();
+                assert_addresses(
+                    runtime.route_resolver().lookup_ip(MEMBER).await.unwrap(),
+                    POLICY_IP,
+                );
+                assert_answer(runtime.answer(request()).await.unwrap(), POLICY_IP);
+                snapshot.shutdown_resolver().await;
+                // Each published generation gets its own answer; within a
+                // generation the service and address paths share that answer.
+                selected.assert_queries(&[MEMBER, MEMBER]);
+                main.assert_queries(&[MEMBER]);
+                selected.stop().await;
+                main.stop().await;
+            }
         }
     })
     .await;

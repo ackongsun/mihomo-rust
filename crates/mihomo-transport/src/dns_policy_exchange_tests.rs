@@ -303,3 +303,26 @@ async fn bootstrap_success_is_shared_and_bound_to_its_admitted_hostname() {
     task.abort();
     let _ = task.await;
 }
+
+#[test]
+fn a_custom_policy_cannot_tag_old_endpoints_with_a_new_generation() {
+    struct Changing(std::sync::atomic::AtomicU64);
+    impl DnsPolicy for Changing {
+        fn generation(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn select(&self, _: &str) -> io::Result<Option<Arc<[DnsEndpoint]>>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+    let policy = Changing(std::sync::atomic::AtomicU64::new(1));
+    assert_eq!(
+        policy
+            .select_for_cache("changing.test")
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+}

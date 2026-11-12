@@ -95,6 +95,7 @@ impl Version {
 }
 
 pub struct Catalog {
+    generation: u64,
     ready: bool,
     versions: Box<[Option<Arc<Version>>]>,
     needs_process: bool,
@@ -104,6 +105,11 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// Monotonic publication identity within this registry; no pin is needed
+    /// in a DNS cache key to keep this value valid.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
     pub fn len(&self) -> usize {
         self.versions.len()
     }
@@ -151,6 +157,14 @@ pub struct RegistryReader {
 }
 
 impl RegistryReader {
+    /// Read the publication identity without retaining a provider generation.
+    pub fn generation(&self) -> u64 {
+        self.shared
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
     /// Bootstrap users may inspect seeded providers before all slots exist.
     pub fn pin(&self) -> Arc<Catalog> {
         self.shared.pin()
@@ -307,6 +321,10 @@ fn allocate_catalog(
     previous: Option<&Catalog>,
     replacement: Option<(usize, &Arc<Version>)>,
 ) -> Result<Arc<Catalog>> {
+    let generation = previous
+        .map_or(0, |catalog| catalog.generation)
+        .checked_add(1)
+        .ok_or(Error::Limit("provider publication generation"))?;
     let permit = budget.reserve(catalog_bytes(count)?)?;
     let mut versions = Vec::new();
     versions
@@ -328,6 +346,7 @@ fn allocate_catalog(
         .flatten()
         .any(|version| version.data.needs_geoip());
     Ok(Arc::new(Catalog {
+        generation,
         ready,
         versions: versions.into_boxed_slice(),
         needs_process,

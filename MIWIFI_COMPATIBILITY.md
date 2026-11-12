@@ -4,6 +4,14 @@
 
 
 
+## 2026-11-13：普通DNS缓存与代际刷新私有验收
+
+默认启用现有Rust LRU生态的正负缓存、TTL老化、过期TTL1应答与owned刷新，以及有界并发miss合并。`cache-max-size: 0`与省略均为每role4096条、最大65536；跨roles8MiB保留预算不是RSS上限，`cache-algorithm: arc`当前按LRU降级。显式role缓存独立；query flags/EDNS及资源代号隔离，规则发布后的同名新请求不再加入旧Hickory future或使用旧代缓存。此行为与Go新鲜缓存先于policy且不随provider更新失效的差异明确分列。
+
+门禁1508项Rust、351项Python、七包ASan/TSan各874项通过；主机缓存16组共同严格、10项独立策略与6项差异通过记录；普通TCP176项、DNS190项及其他相关回归通过，历史Go-only失败不因本轮通过而删除。miwifi私有namespace168项库测试通过；H1/H2各两次HTTP/SOCKS内部访问仅一次DoH GET，错误CA无GET/源站请求，11项CLI检查与精确清理通过。设备CLI没有向DNS service listener发包；service/address共享和stale/取消由目标机库测试及主机端到端分别证明。
+
+新ARM64静态产物 **11,311,416B（约10.79MiB）**、SHA `b4a94674c3cb53692ae4007d774097bf60d6646d3a2190e0dbbe022288a2760c`；生产核心、配置及宿主网络未改，未重新审计5份订阅或探测真实节点。普通缓存/stale不再是当前实现缺口；真正ARC、GeoSite、DoT/DoQ、proxy-provider、配置重载、Nikki/LAN/IPv6接管及负载长稳仍待迁移/验收，历史各批表保持原时点含义。
+
 ## 2026-11-13：DNS HTTPS、独立引导与上游策略私有验收
 
 已接入 HTTPS DoH（HTTP/1、HTTP/2）、显式 `default-nameserver` 字面 UDP/TCP 独立根、`nameserver-policy` 的域名和 domain/classical `rule-set:` 选择、代理域名独立策略及 direct 跟随开关。域名 HTTPS 上游必须有显式根，证书验证失败不降为明文/DIRECT；main policy 命中后失败不转回 main/fallback。上个规则资源批次也已接通 RULE-SET、inline/file/http、YAML/text/MRS，历史表中的这两类实现缺口不再代表当前状态。

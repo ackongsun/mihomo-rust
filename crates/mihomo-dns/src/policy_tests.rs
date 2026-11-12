@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Mutex;
 
 fn policy(entries: &[(&str, &[&str])]) -> NameserverPolicy {
@@ -30,6 +31,8 @@ struct Backend {
     pinned: Arc<Mutex<Vec<(String, bool)>>>,
     checked: Arc<Mutex<Vec<Vec<String>>>>,
     ready: bool,
+    generation: AtomicU64,
+    publish_on_pin: bool,
 }
 
 impl Backend {
@@ -43,9 +46,13 @@ impl Backend {
 
 struct Pinned {
     checked: Arc<Mutex<Vec<Vec<String>>>>,
+    generation: u64,
 }
 
 impl PinnedPolicyRuleSets for Pinned {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
     fn matches(&self, names: &[String]) -> bool {
         self.checked.lock().unwrap().push(names.to_vec());
         names.iter().any(|name| name == "Match" || name == " Match")
@@ -53,6 +60,9 @@ impl PinnedPolicyRuleSets for Pinned {
 }
 
 impl PolicyRuleSets for Backend {
+    fn generation(&self) -> u64 {
+        self.generation.load(AtomicOrdering::Acquire)
+    }
     fn validate(&self, names: &[String]) -> io::Result<()> {
         self.validated.lock().unwrap().push(names.to_vec());
         if names.iter().any(|name| name == "missing") {
@@ -72,10 +82,88 @@ impl PolicyRuleSets for Backend {
                 "policy not ready",
             ));
         }
+        let generation = if self.publish_on_pin {
+            self.generation.fetch_add(1, AtomicOrdering::AcqRel)
+        } else {
+            self.generation()
+        };
         Ok(Box::new(Pinned {
             checked: Arc::clone(&self.checked),
+            generation,
         }))
     }
+}
+
+#[test]
+fn cache_selection_uses_the_actual_lazy_pin_generation_even_after_a_miss() {
+    let backend = Backend::ready();
+    backend.generation.store(41, AtomicOrdering::Release);
+    let compiled = CompiledPolicy::new(
+        &policy(&[
+            ("early.test", &["192.0.2.1"]),
+            ("rule-set:Miss", &["192.0.2.2"]),
+            ("late.test", &["192.0.2.3"]),
+            ("rule-set:Match", &["192.0.2.4"]),
+        ]),
+        Some(backend.clone()),
+    )
+    .unwrap();
+    assert_eq!(compiled.generation(), 41);
+    assert_eq!(
+        compiled.select_for_cache("early.test").unwrap().generation,
+        0
+    );
+    assert!(backend.pinned.lock().unwrap().is_empty());
+    let late = compiled.select_for_cache("late.test").unwrap();
+    assert_eq!(late.generation, 41);
+    assert_eq!(
+        late.endpoints.unwrap()[0],
+        DnsEndpoint::parse("192.0.2.3").unwrap()
+    );
+    assert_eq!(backend.pinned.lock().unwrap().len(), 1);
+    backend.generation.store(42, AtomicOrdering::Release);
+    let matched = compiled.select_for_cache("dynamic.test").unwrap();
+    assert_eq!(matched.generation, 42);
+    assert_eq!(
+        matched.endpoints.unwrap()[0],
+        DnsEndpoint::parse("192.0.2.4").unwrap()
+    );
+    assert_eq!(
+        backend.pinned.lock().unwrap().len(),
+        2,
+        "all rule-set blocks share one pin per query"
+    );
+    let unmatched =
+        CompiledPolicy::new(&policy(&[("rule-set:Miss", &["192.0.2.1"])]), Some(backend))
+            .unwrap()
+            .select_for_cache("unmatched.test")
+            .unwrap();
+    assert_eq!(unmatched.generation, 42);
+    assert!(unmatched.endpoints.is_none());
+
+    let advancing = Arc::new(Backend {
+        ready: true,
+        generation: AtomicU64::new(51),
+        publish_on_pin: true,
+        ..Backend::default()
+    });
+    let compiled = CompiledPolicy::new(
+        &policy(&[("rule-set:Match", &["192.0.2.1"])]),
+        Some(advancing),
+    )
+    .unwrap();
+    assert_eq!(
+        compiled
+            .select_for_cache("snapshot.test")
+            .unwrap()
+            .generation,
+        51
+    );
+    assert_eq!(
+        compiled.generation(),
+        52,
+        "selection must not reread the live generation after pinning"
+    );
 }
 
 #[test]

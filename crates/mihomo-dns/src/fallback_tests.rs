@@ -962,10 +962,10 @@ async fn fallback_explicit_equal_roles_are_plain_while_empty_roles_inherit_main_
             assert_eq!(runtime.direct_overrides_main(), explicit_direct);
             if explicit_proxy && explicit_direct {
                 assert!(
-                    Arc::ptr_eq(&runtime.proxy, &runtime.direct),
-                    "equal explicit roles may share only their plain client"
+                    !Arc::ptr_eq(&runtime.proxy, &runtime.direct),
+                    "explicit roles must retain independent DNS caches"
                 );
-                assert!(Arc::ptr_eq(
+                assert!(!Arc::ptr_eq(
                     &runtime.proxy_resolver,
                     &runtime.direct_resolver
                 ));

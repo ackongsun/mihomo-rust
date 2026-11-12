@@ -29,6 +29,9 @@ impl DnsRuleSetBackend {
     }
 }
 impl PolicyRuleSets for DnsRuleSetBackend {
+    fn generation(&self) -> u64 {
+        self.reader.generation()
+    }
     fn validate(&self, names: &[String]) -> io::Result<()> {
         for name in names {
             match self.names.get(name) {
@@ -68,6 +71,9 @@ struct Pinned {
     flow: FlowMetadata,
 }
 impl PinnedPolicyRuleSets for Pinned {
+    fn generation(&self) -> u64 {
+        self.catalog.generation()
+    }
     fn matches(&self, names: &[String]) -> bool {
         names.iter().any(|name| {
             self.names.get(name).is_some_and(|(index, _)| {

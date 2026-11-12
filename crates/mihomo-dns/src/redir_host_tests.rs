@@ -177,6 +177,7 @@ async fn service_answers_learn_real_addresses_but_internal_resolvers_do_not() {
         for resolver in [runtime.route_resolver(), runtime.proxy_resolver(), runtime.direct_resolver()] {
             assert_eq!(resolver.lookup_ip("internal.test").await.unwrap(), vec![ip]);
         }
+        assert_eq!(count.load(Ordering::Relaxed), 1, "omitted roles inherit the same cached client");
         assert_eq!(runtime.mapped_host(ip), None);
         let request = query("Alias.test.", RecordType::A);
         let answer = runtime.answer(request.clone()).await.unwrap();
@@ -184,7 +185,12 @@ async fn service_answers_learn_real_addresses_but_internal_resolvers_do_not() {
         assert_eq!(runtime.mapped_host(ip).as_deref(), Some("Alias.test"));
         runtime.proxy_resolver().lookup_ip("node.test").await.unwrap();
         assert_eq!(runtime.mapped_host(ip).as_deref(), Some("Alias.test"));
-        assert_eq!(count.load(Ordering::Relaxed), 5);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        let mut cached_request = query("internal.test.", RecordType::A);
+        cached_request.metadata.recursion_desired = true;
+        runtime.answer(cached_request).await.unwrap();
+        assert_eq!(runtime.mapped_host(ip).as_deref(), Some("internal.test"));
+        assert_eq!(count.load(Ordering::Relaxed), 3, "service learns mappings even from a cached internal answer");
         runtime.shutdown().await;
     }).await.expect("bounded local DNS mapping fixture");
 }

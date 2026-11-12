@@ -22,6 +22,10 @@ use tokio::task::JoinSet;
 use crate::dns_exchange::DnsClient;
 use crate::dns_provider::DnsConnectionProvider;
 
+#[cfg(test)]
+#[path = "address_resolver_generation_tests.rs"]
+mod generation_tests;
+
 const MAXIMUM_LOOKUPS: usize = 16;
 const MAXIMUM_ADDRESSES: usize = 64;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -32,9 +36,62 @@ const MAXIMUM_SEARCH_DOMAINS: usize = 6;
 /// shutdown. Cloning an Arc to this value does not create another DNS pool.
 pub struct AddressResolver {
     budget: Arc<Semaphore>,
-    resolver: Mutex<Option<Resolver<DnsConnectionProvider>>>,
+    resolver: Mutex<Option<ResolverSlot>>,
     jobs: AsyncMutex<JoinSet<()>>,
     forbidden_fake_ipv4: Option<Ipv4Net>,
+}
+
+struct ResolverSlot {
+    resolver: Resolver<DnsConnectionProvider>,
+    raw: Option<RawPool>,
+}
+
+struct RawPool {
+    client: Arc<DnsClient>,
+    config: ResolverConfig,
+    options: ResolverOpts,
+    hosts: Arc<Hosts>,
+    generation: u64,
+}
+
+impl ResolverSlot {
+    fn current(&mut self) -> io::Result<Resolver<DnsConnectionProvider>> {
+        if let Some(raw) = &mut self.raw {
+            let generation = raw.client.policy_generation();
+            if raw.generation != generation {
+                // Hickory's active-request singleflight is pool-local even
+                // with cache_size=0. Old owned jobs retain their pool clones;
+                // new jobs cannot join those old-policy futures.
+                self.resolver = build_resolver(
+                    raw.config.clone(),
+                    raw.options.clone(),
+                    raw.hosts.clone(),
+                    DnsConnectionProvider::raw(raw.client.clone()),
+                )?;
+                raw.generation = generation;
+            }
+        }
+        Ok(self.resolver.clone())
+    }
+}
+
+fn build_resolver(
+    config: ResolverConfig,
+    options: ResolverOpts,
+    hosts: Arc<Hosts>,
+    provider: DnsConnectionProvider,
+) -> io::Result<Resolver<DnsConnectionProvider>> {
+    let mut resolver = Resolver::builder_with_config(config, provider)
+        .with_options(options)
+        .build()
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot initialize DNS resolver",
+            )
+        })?;
+    resolver.set_hosts(hosts);
+    Ok(resolver)
 }
 
 impl fmt::Debug for AddressResolver {
@@ -163,19 +220,20 @@ impl AddressResolver {
         // Load hosts explicitly above rather than using Hickory's built-in
         // best-effort loader, which intentionally suppresses file errors.
         options.use_hosts_file = ResolveHosts::Never;
-        let mut resolver = Resolver::builder_with_config(config, provider)
-            .with_options(options)
-            .build()
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cannot initialize DNS resolver",
-                )
-            })?;
-        resolver.set_hosts(hosts);
+        let raw = match &provider {
+            DnsConnectionProvider::Raw { client, .. } => Some(RawPool {
+                client: client.clone(),
+                config: config.clone(),
+                options: options.clone(),
+                hosts: hosts.clone(),
+                generation: client.policy_generation(),
+            }),
+            DnsConnectionProvider::Native(_) => None,
+        };
+        let resolver = build_resolver(config, options, hosts, provider)?;
         Ok(Self {
             budget: Arc::new(Semaphore::new(MAXIMUM_LOOKUPS)),
-            resolver: Mutex::new(Some(resolver)),
+            resolver: Mutex::new(Some(ResolverSlot { resolver, raw })),
             jobs: AsyncMutex::new(JoinSet::new()),
             forbidden_fake_ipv4: None,
         })
@@ -233,9 +291,9 @@ impl AddressResolver {
                 .resolver
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .cloned()
-                .ok_or_else(closed)?;
+                .as_mut()
+                .ok_or_else(closed)?
+                .current()?;
             let hostname = host.to_owned();
             let forbidden = self.forbidden_fake_ipv4;
             let deadline = tokio::time::Instant::now() + LOOKUP_TIMEOUT;
@@ -411,7 +469,7 @@ mod tests {
     fn nameserver_options_disable_edns_and_bound_multiplexed_requests() {
         let resolver = AddressResolver::from_nameserver("127.0.0.1:53".parse().unwrap()).unwrap();
         let pool = resolver.resolver.lock().unwrap();
-        let options = pool.as_ref().unwrap().options();
+        let options = pool.as_ref().unwrap().resolver.options();
         assert!(!options.edns0);
         assert_eq!(options.max_active_requests, MAXIMUM_LOOKUPS);
         assert_eq!(options.cache_size, 0);
