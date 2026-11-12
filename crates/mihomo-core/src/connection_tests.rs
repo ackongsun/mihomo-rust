@@ -187,6 +187,60 @@ fn info() -> ConnectionInfo {
     }
 }
 
+#[test]
+fn traffic_totals_and_memory_cache_do_not_acquire_the_entry_lock() {
+    let registry = Arc::new(ConnectionRegistry::new());
+    let guard = registry.register(info()).unwrap();
+    guard.record_upload(17);
+    guard.record_download(23);
+    let entries = registry.state.lock().unwrap();
+    let owned = registry.clone();
+    let (sent, received) = std::sync::mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        owned.set_memory_usage(3 * 1024 * 1024);
+        sent.send((owned.traffic_totals(), owned.memory_usage()))
+            .unwrap();
+    });
+    let observed = received.recv_timeout(Duration::from_secs(1));
+    drop(entries);
+    reader.join().unwrap();
+    assert_eq!(observed.unwrap(), ((17, 23), 3 * 1024 * 1024));
+}
+
+#[test]
+fn traffic_totals_survive_owners_without_copying_or_resetting_snapshots() {
+    let registry = Arc::new(ConnectionRegistry::new());
+    let guard = registry.register(info()).unwrap();
+    guard.record_upload(7);
+    guard.record_download(11);
+    assert!(registry.snapshot_limited(1).is_err());
+    for _ in 0..8 {
+        assert_eq!(registry.traffic_totals(), (7, 11));
+    }
+    drop(guard);
+    assert!(registry.snapshot().connections.is_empty());
+    assert_eq!(registry.traffic_totals(), (7, 11));
+    let later = registry.register(info()).unwrap();
+    later.record_upload(2);
+    later.record_download(3);
+    assert_eq!(registry.traffic_totals(), (9, 14));
+}
+
+#[test]
+fn memory_cache_updates_public_snapshots_without_observation_storage() {
+    let registry = ConnectionRegistry::new();
+    let retained = registry.budget.used.load(Ordering::Acquire);
+    assert_eq!(registry.memory_usage(), 0);
+    assert_eq!(registry.snapshot().memory, 0);
+    for bytes in [1024, 17 * 1024 * 1024, u64::MAX] {
+        registry.set_memory_usage(bytes);
+        assert_eq!(registry.memory_usage(), bytes);
+        assert_eq!(registry.snapshot().memory, bytes);
+        assert_eq!(registry.traffic_totals(), (0, 0));
+        assert_eq!(registry.budget.used.load(Ordering::Acquire), retained);
+    }
+}
+
 #[tokio::test]
 async fn close_is_sticky_repeatable_and_only_the_last_guard_removes_the_entry() {
     let registry = Arc::new(ConnectionRegistry::new());

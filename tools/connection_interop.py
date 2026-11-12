@@ -259,10 +259,13 @@ def require_metadata(entry, stream, mixed, protocol, target, *, host="127.0.0.1"
 
 def empty_case(name, binary):
     with candidate(name, binary) as (api, _):
-        expected = {"downloadTotal": 0, "uploadTotal": 0, "connections": None, "memory": 0}
-        require(snapshot(api) == expected, "new candidate snapshot is not empty")
-        require(snapshot(api, "/connections/") == expected, "collection slash changed snapshot")
-        require(snapshot(api, "/connections?interval=invalid") == expected, "ordinary interval was interpreted")
+        expected = {"downloadTotal": 0, "uploadTotal": 0, "connections": None}
+        for path in ["/connections", "/connections/", "/connections?interval=invalid"]:
+            value = snapshot(api, path)
+            require({key: value[key] for key in expected} == expected,
+                    "new candidate has connections/totals or interpreted an ordinary interval")
+            # validate_snapshot already checks RSS is an unsigned byte count.
+            # A running sampler may update it before this observation.
 
 
 def authorization_case(name, binary):
@@ -355,8 +358,8 @@ def failed_dial_case(name, binary):
 def websocket_policy(name, binary):
     with candidate(name, binary) as (api, _):
         response = request(api, "GET", "/connections", headers={"Upgrade": "websocket"})
-        expect_status(response, 501)
-        require("connections" not in response.json(), "unsupported WebSocket was disguised as a snapshot")
+        expect_status(response, 400)
+        require("connections" not in response.json(), "invalid WebSocket handshake was disguised as a snapshot")
 
 
 def drop_close_policy(name, binary):
@@ -395,7 +398,7 @@ def main():
     for name, binary in [("go", args.go_binary), ("rust", args.rust_binary)]:
         for case, check in cases:
             common.case(name + "/" + case, lambda check=check: check(name, binary))
-    for case, check in [("websocket-explicit-501", websocket_policy), ("drop-close-cancels-delay", drop_close_policy)]:
+    for case, check in [("websocket-invalid-handshake-400", websocket_policy), ("drop-close-cancels-delay", drop_close_policy)]:
         policy.case("rust-policy/" + case, lambda check=check: check("rust", args.rust_binary))
     emit("SUMMARY", planned_common_groups=len(cases), strict_passed=common.passed, strict_failed=common.failed,
          rust_policy_passed=policy.passed, rust_policy_failed=policy.failed)

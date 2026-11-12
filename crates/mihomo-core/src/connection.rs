@@ -246,6 +246,7 @@ pub struct ConnectionRegistry {
     state: Mutex<RegistryState>,
     budget: Arc<Budget>,
     totals: Arc<Totals>,
+    memory: AtomicU64,
 }
 #[derive(Default)]
 struct RegistryState {
@@ -265,7 +266,26 @@ impl ConnectionRegistry {
                 used: AtomicUsize::new(BASE_BYTES),
             }),
             totals: Arc::new(Totals::default()),
+            memory: AtomicU64::new(0),
         }
+    }
+
+    /// Read cumulative application bytes without copying or locking entries.
+    /// Reads do not consume the counters, including after owners disappear.
+    pub fn traffic_totals(&self) -> (u64, u64) {
+        (
+            self.totals.upload.load(Ordering::Relaxed),
+            self.totals.download.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Cache the most recent successful process RSS sample, in bytes.
+    pub fn set_memory_usage(&self, bytes: u64) {
+        self.memory.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn memory_usage(&self) -> u64 {
+        self.memory.load(Ordering::Relaxed)
     }
 
     fn register(self: &Arc<Self>, info: ConnectionInfo) -> io::Result<ConnectionGuard> {
@@ -447,7 +467,7 @@ impl ConnectionRegistry {
             connections,
             upload_total: self.totals.upload.load(Ordering::Relaxed),
             download_total: self.totals.download.load(Ordering::Relaxed),
-            memory: 0,
+            memory: self.memory_usage(),
         })
     }
 

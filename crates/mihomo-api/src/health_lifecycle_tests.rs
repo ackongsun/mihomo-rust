@@ -30,6 +30,9 @@ fn api(groups: &[(&str, &[&str])]) -> ApiState {
         TlsClient::from_roots(rustls::RootCertStore::empty()).unwrap(),
     ));
     ApiState {
+        statistics: Arc::new(
+            crate::statistics::Statistics::new(snapshot.connections().clone()).unwrap(),
+        ),
         snapshot,
         health,
         config: Arc::new(crate::ConfigView {

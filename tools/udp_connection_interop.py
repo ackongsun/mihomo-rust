@@ -97,7 +97,8 @@ def wait_absent(api, identity):
 
 def before_first_case(name, binary, _go):
     with candidate(name, binary) as (api, mixed), Association(mixed):
-        require(snapshot(api) == {"connections": None, "downloadTotal": 0, "uploadTotal": 0, "memory": 0},
+        value = snapshot(api)
+        require(value["connections"] is None and value["downloadTotal"] == 0 and value["uploadTotal"] == 0,
                 "UDP control handshake created a data connection or counters")
 
 

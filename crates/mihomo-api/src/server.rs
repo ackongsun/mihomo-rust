@@ -12,10 +12,13 @@ use mihomo_config::Config;
 use mihomo_core::RuntimeSnapshot;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tower::ServiceExt;
 
 use crate::router::{router, HealthConnection};
+use crate::streaming::StreamConnection;
+use crate::write_timeout::WriteTimeoutIo;
 use crate::{ApiState, PreparedUi};
 
 const MAX_CONNECTIONS: usize = 32;
@@ -59,17 +62,29 @@ impl ApiServer {
     }
 
     /// Ordinary connections have a 30-second absolute lifetime; authenticated
-    /// health and provider-update requests may extend that to 35 seconds. All
+    /// health and provider-update requests may extend that to 35 seconds.
+    /// Authenticated streams keep their owner until close or shutdown. All
     /// active connections are aborted and joined on shutdown or accept failure.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let ui = self.state.ui.clone();
         let stopping_ui = ui.clone();
+        let mut sampler = JoinSet::new();
+        sampler.spawn(self.state.statistics.clone().run());
+        let mut sampling_error = None;
         let app = router(self.state);
         let result = mihomo_transport::serve_with_shutdown(
             self.listener,
             Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-            async move {
-                shutdown.await;
+            async {
+                tokio::select! {
+                    _ = shutdown => {}
+                    completed = sampler.join_next() => {
+                        sampling_error = Some(match completed {
+                            Some(Ok(Err(error))) => error,
+                            _ => io::Error::other("controller statistics sampler stopped"),
+                        });
+                    }
+                }
                 stopping_ui.stop();
             },
             move |socket| {
@@ -77,11 +92,14 @@ impl ApiServer {
                 async move {
                     let health = Arc::new(AtomicBool::new(false));
                     let service_health = health.clone();
+                    let streaming = StreamConnection::default();
+                    let service_streaming = streaming.clone();
                     let service =
                         service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
                             request
                                 .extensions_mut()
                                 .insert(HealthConnection(service_health.clone()));
+                            request.extensions_mut().insert(service_streaming.clone());
                             app.clone().oneshot(request)
                         });
                     let mut builder = http1::Builder::new();
@@ -92,29 +110,49 @@ impl ApiServer {
                         .half_close(true)
                         .timer(TokioTimer::new())
                         .header_read_timeout(Duration::from_secs(5));
-                    let connection = builder.serve_connection(TokioIo::new(socket), service);
+                    let connection = builder
+                        .serve_connection(TokioIo::new(WriteTimeoutIo::new(socket)), service)
+                        .with_upgrades();
                     tokio::pin!(connection);
                     let started = Instant::now();
                     if tokio::time::timeout_at(started + Duration::from_secs(30), &mut connection)
                         .await
                         .is_err()
-                        && health.load(Ordering::Acquire)
                     {
-                        let _ = tokio::time::timeout_at(
-                            started + Duration::from_secs(35),
-                            &mut connection,
-                        )
-                        .await;
+                        if streaming.active() {
+                            let _ = (&mut connection).await;
+                        } else if health.load(Ordering::Acquire) {
+                            let _ = tokio::time::timeout_at(
+                                started + Duration::from_secs(35),
+                                &mut connection,
+                            )
+                            .await;
+                        }
+                    }
+                    if let Some(upgrade) = streaming.take_upgrade() {
+                        // Keep the accepted handler and its permit alive for
+                        // the upgraded protocol; shutdown aborts and joins it.
+                        upgrade.run().await;
                     }
                 }
             },
         )
         .await;
+        sampler.shutdown().await;
         let cleanup = ui.shutdown().await;
-        result.and(cleanup)
+        result
+            .and(match sampling_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            })
+            .and(cleanup)
     }
 }
 
 #[cfg(test)]
 #[path = "server_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "streaming_tests.rs"]
+mod streaming_tests;

@@ -85,8 +85,8 @@ pub(crate) fn router(state: ApiState) -> Router {
         .route("/providers/rules/", get(rule_providers))
         .route("/providers/rules/{name}", axum::routing::put(update_rule_provider))
         .route("/providers/rules/{name}/", axum::routing::put(update_rule_provider))
-        .route("/traffic", get(unsupported))
-        .route("/memory", get(unsupported))
+        .route("/traffic", get(crate::streaming::traffic))
+        .route("/memory", get(crate::streaming::memory))
         .route("/logs", get(unsupported))
         .route("/connections", get(crate::connections::snapshot).delete(crate::connections::close_all))
         .route("/connections/", get(crate::connections::snapshot).delete(crate::connections::close_all))
@@ -173,7 +173,7 @@ async fn ordinary_options(
 
 struct OutputOwner {
     bytes: Bytes,
-    _permit: OwnedSemaphorePermit,
+    _permit: Arc<OwnedSemaphorePermit>,
 }
 impl AsRef<[u8]> for OutputOwner {
     fn as_ref(&self) -> &[u8] {
@@ -181,7 +181,7 @@ impl AsRef<[u8]> for OutputOwner {
     }
 }
 
-async fn boundary(State(state): State<ApiState>, request: Request, next: Next) -> Response {
+async fn boundary(State(state): State<ApiState>, mut request: Request, next: Next) -> Response {
     // Go resolves unmatched methods before entering route authentication.
     if request.method() == Method::OPTIONS {
         return if request.extensions().get::<MatchedPath>().is_some() {
@@ -189,6 +189,21 @@ async fn boundary(State(state): State<ApiState>, request: Request, next: Next) -
         } else {
             close(error(StatusCode::NOT_FOUND, "Resource not found"))
         };
+    }
+    // axum automatically maps HEAD to GET; Go's routes do not. A HEAD must
+    // neither start a stream nor construct an under-reserved snapshot.
+    if request.method() == Method::HEAD
+        && request
+            .extensions()
+            .get::<MatchedPath>()
+            .is_some_and(|path| {
+                matches!(
+                    path.as_str(),
+                    "/connections" | "/connections/" | "/traffic" | "/memory"
+                )
+            })
+    {
+        return close(error(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed"));
     }
     if !auth::authorized(request.headers(), request.uri(), &state.secret) {
         return close(error(StatusCode::UNAUTHORIZED, "Unauthorized"));
@@ -208,7 +223,10 @@ async fn boundary(State(state): State<ApiState>, request: Request, next: Next) -
     // A connections view retains a bounded copy of live metadata while the
     // bounded serializer constructs its output. Charge both under the same
     // global budget; never build an uncharged JSON Value tree.
-    let reservation = if request.method() == Method::GET
+    let stream_reservation = crate::streaming::reservation(&request);
+    let reservation = if let Some(reservation) = stream_reservation {
+        reservation
+    } else if request.method() == Method::GET
         && request
             .extensions()
             .get::<MatchedPath>()
@@ -218,16 +236,38 @@ async fn boundary(State(state): State<ApiState>, request: Request, next: Next) -
     } else {
         response_limit
     };
-    let Ok(permit) = state
+    // Leave a control-response slot while a persistent snapshot subscriber
+    // holds its reservation. Borrow the headroom atomically, then release it.
+    let headroom = if stream_reservation == Some(crate::streaming::CONNECTIONS_RESERVATION) {
+        RESPONSE_LIMIT
+    } else {
+        0
+    };
+    let Ok(mut permit) = state
         .output_budget
         .clone()
-        .try_acquire_many_owned(reservation as u32)
+        .try_acquire_many_owned((reservation + headroom) as u32)
     else {
         return close(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Controller output capacity exceeded",
         ));
     };
+    if headroom != 0 {
+        drop(
+            permit
+                .split(headroom)
+                .expect("reserved controller headroom"),
+        );
+    }
+    let permit = Arc::new(permit);
+    if stream_reservation.is_some() {
+        request
+            .extensions_mut()
+            .insert(crate::streaming::StreamPermit {
+                _permit: permit.clone(),
+            });
+    }
     let health = request
         .extensions()
         .get::<MatchedPath>()
@@ -280,6 +320,15 @@ async fn boundary(State(state): State<ApiState>, request: Request, next: Next) -
         Ok(response) => response,
         Err(_) => close(error(StatusCode::REQUEST_TIMEOUT, "Timeout")),
     };
+    // Only our authenticated, budget-owning handlers set this marker. Hyper
+    // polls their bounded frames directly rather than collecting an endless body.
+    if response
+        .extensions()
+        .get::<crate::streaming::StreamingResponse>()
+        .is_some()
+    {
+        return response;
+    }
     let (parts, body) = response.into_parts();
     match to_bytes(body, response_limit).await {
         Ok(bytes) => Response::from_parts(
@@ -325,23 +374,28 @@ pub(crate) fn json(value: Value) -> Response {
 }
 
 pub(crate) fn json_serialized(value: &impl Serialize, limit: usize) -> Response {
-    let mut writer = LimitedWriter {
-        bytes: Vec::with_capacity(4096),
-        limit,
-    };
-    let (status, bytes) = if serde_json::to_writer(&mut writer, value).is_ok() {
-        (StatusCode::OK, writer.bytes)
-    } else {
-        (
+    let (status, bytes) = match serialized_json(value, limit) {
+        Ok(bytes) => (StatusCode::OK, bytes),
+        Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             b"{\"message\":\"Controller response capacity exceeded\"}".to_vec(),
-        )
+        ),
     };
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(bytes))
         .expect("fixed controller response headers")
+}
+
+pub(crate) fn serialized_json(value: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
+    let mut writer = LimitedWriter {
+        bytes: Vec::with_capacity(4096.min(limit)),
+        limit,
+    };
+    serde_json::to_writer(&mut writer, value)
+        .map_err(|_| io::Error::other("controller response capacity exceeded"))?;
+    Ok(writer.bytes)
 }
 
 pub(crate) fn error(status: StatusCode, message: &str) -> Response {

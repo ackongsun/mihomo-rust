@@ -1662,6 +1662,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "memory-stats"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c73f5c649995a115e1a0220b35e4df0a1294500477f97a91d0660fb5abeb574a"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "mihomo"
 version = "0.1.0"
 dependencies = [
@@ -1715,6 +1725,7 @@ dependencies = [
  "httparse",
  "hyper",
  "hyper-util",
+ "memory-stats",
  "mihomo-common",
  "mihomo-config",
  "mihomo-core",
@@ -1729,6 +1740,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tower",
  "tower-http",
  "url",
@@ -3208,6 +3220,18 @@ dependencies = [
  "socket2",
  "tokio",
  "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "tokio-tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite",
 ]
 
 [[package]]

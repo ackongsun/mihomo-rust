@@ -2,7 +2,9 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
-UDP连接跟踪批次已接入SOCKS、透明UDP与TUN：按实际客户端源IP/端口聚合，跨目标累计应用字节，保留首包的元数据、规则和路由链；API删除后保留SOCKS控制连接与UDP端点，后续报文建立新UUID。1562项Rust、377项Python通过，九包ASan/TSan各1030项通过；Go/Rust连接对照与相关回归合计479项严格检查通过，miwifi私有namespace101项库测试及4项CLI检查通过。ARM64静态主程序 **11,500,136B（约10.97MiB）**，边界与历史失败见[兼容记录](COMPATIBILITY.md)；本批未切换生产Nikki。内部DNS/资源连接、WebSocket及traffic/memory流仍未接线。
+控制面周期流批次已接线：`/connections` WebSocket立即推送快照并按`interval`更新，`/traffic`与`/memory`支持HTTP逐行JSON及WebSocket。流量采用共享一秒采样窗口与实时累计，内存来自真实进程RSS；连接升级后仍由原owner持有并受预算和关闭监督。1588项Rust、387项Python、九包ASan/TSan各1056项通过；Go/Rust对照与相关回归495项严格检查通过，miwifi私有namespace52项库测试及7项CLI检查通过。ARM64静态主程序 **11,690,448B（约11.15MiB）**，边界与历史失败见[兼容记录](COMPATIBILITY.md)；未切换生产Nikki。日志事件流、配置重载及内部DNS/资源连接展示仍未接入。
+
+前一UDP连接跟踪批次已接入SOCKS、透明UDP与TUN：按实际客户端源IP/端口聚合，跨目标累计应用字节，保留首包的元数据、规则和路由链；API删除后保留SOCKS控制连接与UDP端点，后续报文建立新UUID。1562项Rust、377项Python通过，九包ASan/TSan各1030项通过；Go/Rust连接对照与相关回归合计479项严格检查通过，miwifi私有namespace101项库测试及4项CLI检查通过。ARM64静态主程序 **11,500,136B（约10.97MiB）**，边界与历史失败见[兼容记录](COMPATIBILITY.md)；该批未切换生产Nikki；其时WebSocket及traffic/memory流尚未接线，本批周期流合同与验收另列。
 
 前一TCP连接批次支持REST快照、实际路由链、应用字节计数与主动关闭，覆盖SOCKS、HTTP/CONNECT/101及透明TCP/TUN共用路径。1536项Rust、371项Python通过；主机Go/Rust连接10组共同严格对照通过，miwifi私有namespace90项库测试及4项CLI检查通过。该批ARM64静态主程序 **11,445,944B（约10.92MiB）**，验收边界与历史失败见[兼容记录](COMPATIBILITY.md)；该批未切换现用Nikki。
 
@@ -20,7 +22,7 @@ UDP连接跟踪批次已接入SOCKS、透明UDP与TUN：按实际客户端源IP/
 
 Linux REDIR 本批已完成 TCP REDIRECT 原始目标恢复与同端口 UDP TPROXY：私有 namespace 双栈 DIRECT/SOCKS 矩阵88次功能尝试、76共同严格/13Rust策略/6Go观察（Rust项含另5项启动及2项TERM），另2项地址族回归通过，三轮身份清理及宿主网络不变检查通过。1057项Rust门禁、207项Python设施、十包ASan/TSan各604项、Linux库493项及独立probe12项通过；普通12工具Go回归1752严格/59Rust策略/4Go观察通过。ARM64 musl主程序 **8,701,592B（约8.70MB）**。UDP NAT REDIRECT仍不支持，LAN/veth、生产Nikki接管、实际加密节点和负载长稳仍待验，详见[兼容记录](COMPATIBILITY.md)。
 
-controller 批次支持认证/CORS、HTTP REST 查询、手动选择、rule/direct/global、选择持久化及真实 HTTP/HTTPS HEAD 延迟探测。该批940项Rust门禁、68项Python设施、八包ASan/TSan各476项通过；miwifi私有实例8组短测/精确3次HEAD/重启恢复通过并清理。本地UI由最新批次接入；遥测/WebSocket、配置重载和完整Nikki对接仍缺，未切换现用服务。
+controller 批次支持认证/CORS、HTTP REST 查询、手动选择、rule/direct/global、选择持久化及真实 HTTP/HTTPS HEAD 延迟探测。该批940项Rust门禁、68项Python设施、八包ASan/TSan各476项通过；miwifi私有实例8组短测/精确3次HEAD/重启恢复通过并清理。本地UI和周期流由后续批次接入；该批时遥测/WebSocket尚未实现，配置重载和完整Nikki对接仍缺，未切换现用服务。
 
 Linux TUN 的已验提交 `dd7f932` 已通过私有 namespace 的完整矩阵与MTU1280边界：完整矩阵224次功能尝试、168项共同严格，边界48次尝试、16项共同严格；Rust过MTU回包已验，两轮身份清理及宿主网络指纹不变通过。范围限loopback UID拓扑下DIRECT/SOCKS出站、`stack: mixed`用户态基本TUN，不能据此称LAN/veth、Nikki接管、生产加密真实节点或负载长稳已验。历史失败和旧54项平台/3项启动证据继续分开保留，见[兼容记录](COMPATIBILITY.md)。
 
@@ -34,7 +36,7 @@ Linux TUN 的已验提交 `dd7f932` 已通过私有 namespace 的完整矩阵与
 
 - **运行时**：`tokio`（多线程异步调度器）
 - **HTTP 数据面**：`hyper` + `hyper-util` + `http-body-util`（HTTP/1）
-- **控制面**：`axum` + `tower-http` + 既有 `hyper`（HTTP REST 已验子集；WebSocket 事件未接入）
+- **控制面**：`axum` + `tower-http` + 既有 `hyper`（HTTP REST）；`tokio-tungstenite`（周期流，集中验收中）；日志事件与重载仍未实现
 - **日志**：`tracing` + `tracing-subscriber` + `tracing-appender`，复用 `rolling-file` 按大小轮转
 - **TLS**：`rustls` + `tokio-rustls`（常规代理传输）；`mihomo-tls` 保留精确 TLS 记录供 VLESS Vision 交接原始流，Reality 独立定制 ClientHello 与认证，均保留 rustls 验证引擎
 - **DNS**：`hickory-resolver`/Hickory wire 类型（共享有界地址解析、普通 UDP/TCP DNS 服务）；`hyper`/`h2`/`rustls`（DoH）；`lru`（Fake-IP 双向映射）

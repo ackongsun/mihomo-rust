@@ -394,9 +394,7 @@ def run_auth(checks, policies, candidate):
         checks.case(candidate.name + "/auth/unauthorized-mutation/" + method, unauthorized_mutation)
     def valid_websocket():
         value = request(port, "GET", "/traffic?" + urlencode({"token": TOKEN}), headers=websocket_headers(), authorization=False)
-        expect_status(value, 101 if candidate.name == "go" else 501)
-        if candidate.name != "go":
-            require(isinstance(value.json().get("message"), str), "unsupported WebSocket response is not explicit JSON")
+        expect_status(value, 101)
     policies.case(candidate.name + "/ws-token-valid-telemetry-boundary", valid_websocket)
     def cors():
         response = expect_status(request(port, "GET", "/version", headers={"Origin": ORIGIN}), 200)
@@ -606,7 +604,7 @@ def run_policies(policies, candidate):
         return
     for method, path, body in [("PUT", "/configs", {"payload": "mixed-port: 0"}),
                                ("POST", "/upgrade/ui", None),
-                               ("GET", "/traffic", None), ("GET", "/memory", None), ("GET", "/logs", None)]:
+                               ("GET", "/logs", None)]:
         def unsupported(method=method, path=path, body=body):
             response = expect_status(request(candidate.api, method, path, body=body), 501)
             require(isinstance(response.json().get("message"), str), "unsupported operation lacks a fixed reason")

@@ -1,8 +1,7 @@
-//! Client connection snapshots and owner-directed cancellation. Streaming events
-//! remain explicit unsupported surfaces until their lifecycle is connected.
+//! Client connection snapshots and owner-directed cancellation.
 
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mihomo_core::{ConnectionInfo, ConnectionSnapshot};
 use serde::ser::{SerializeMap, SerializeSeq};
@@ -11,12 +10,9 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::{router, ApiState, RESPONSE_LIMIT};
 
-pub(crate) async fn snapshot(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if headers
-        .get(header::UPGRADE)
-        .is_some_and(|value| value == "websocket")
-    {
-        return router::error(StatusCode::NOT_IMPLEMENTED, "Not implemented");
+pub(crate) async fn snapshot(State(state): State<ApiState>, request: Request) -> Response {
+    if crate::streaming::is_websocket(&request) {
+        return crate::streaming::open(state, request, crate::streaming::Kind::Connections);
     }
     match state
         .snapshot
@@ -29,6 +25,14 @@ pub(crate) async fn snapshot(State(state): State<ApiState>, headers: HeaderMap) 
             "Controller response capacity exceeded",
         ),
     }
+}
+
+pub(crate) fn snapshot_bytes(state: &ApiState, limit: usize) -> std::io::Result<Vec<u8>> {
+    let snapshot = state
+        .snapshot
+        .connections()
+        .snapshot_limited(RESPONSE_LIMIT / 2)?;
+    router::serialized_json(&Snapshot(&snapshot), limit)
 }
 
 pub(crate) async fn close_one(State(state): State<ApiState>, Path(id): Path<String>) -> Response {

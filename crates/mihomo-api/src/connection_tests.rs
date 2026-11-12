@@ -94,7 +94,7 @@ async fn connection_reads_and_closes_require_bearer_authorization() {
 }
 
 #[tokio::test]
-async fn websocket_connections_remain_explicitly_unsupported_after_authentication() {
+async fn incomplete_websocket_handshake_is_rejected_after_query_authentication() {
     let app = app();
     let uri = format!("/connections?token={TOKEN}");
     let (status, body) = request(
@@ -107,7 +107,7 @@ async fn websocket_connections_remain_explicitly_unsupported_after_authenticatio
         ],
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let error: Value = serde_json::from_slice(&body).unwrap();
     assert!(error.get("message").is_some());
     assert!(error.get("connections").is_none());

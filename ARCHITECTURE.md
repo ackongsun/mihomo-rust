@@ -63,8 +63,8 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - `mihomo-api` 依赖 core 的最小公共视图、原子选择/mode 更新和指定节点连接接口，不让 core 依赖控制面。组 `now` 是直接成员，UDP 能力沿选中链计算；规则、普通转发与 probe 共用同一运行时快照。rule/direct/global 在配置和 PATCH 中大小写规范化，单次路由读取一次 mode；隐式 `GLOBAL` 为 DIRECT、REJECT、配置节点、原始配置组的有序手动组，用户自定义 GLOBAL 组保留。新增隐式组使用独立容量，仍允许 256 个用户组。
 - 复用 `axum 0.8`、`tower-http 0.6`、`tower 0.5`，均为 MIT 许可，兼容项目 GPL；默认特性关闭，分别只开 HTTP/1/Tokio/matched-path、CORS 和 util。服务复用既有 Hyper 1、hyper-util Tokio IO/计时器和 http-body-util，避免自建 HTTP 解析/路由与第二运行时；不启用 axum WS、HTTP/2，不引入 reqwest。主动 HTTPS 探测沿用现有 rustls 信任和隧道接口，时间戳由 `time` 输出 RFC3339。本批musl/Linux严格clippy与设备私有HTTP基础短测通过；最终主机8,322,160B、musl8,300,168B。设备API实例单样本6336KiB/5threads/12fds，不代表峰值、吞吐或长稳，详见兼容记录。
 - controller 独立绑定配置的 literal IP/端口，所有必需监听及资源初始化失败向启动方传播，已绑定端口通过所有权回滚。`secret` 使用脱敏 Debug 和固定解析错误；HTTP 使用精确 Bearer，普通 query token 无效；仅准确 WebSocket Upgrade 的非空 token 优先校验，不由 Bearer 覆盖错误 token。CORS 位于认证之外，默认 `*` 与允许私有网络，预检允许 Content-Type/Authorization 及 GET/POST/PUT/PATCH/DELETE，max-age 300。认证、错误和公共视图不回显凭据。
-- REST 接入根/version、proxy map/单项、单数 group 列表/单项、规则/config 视图、手动 PUT 与 mode PATCH；rule-provider 库存与更新见下述规则资源合同，proxy-provider 列表仍为空。非空 proxy-provider、TLS/Unix/pipe controller 等有效未实现配置仍严格拒绝。未知资源 404、方法 405、非法输入 400；已知未实现操作 501。selector 的未知/重复字段或 trailing JSON 严格拒绝，作为与 Go 宽松解码的策略差异；PATCH 整批先校验，unsupported 有效修改不部分发布，`mode:null` 为成功 no-op。本地 UI 见后节；连接/流量/内存/日志事件、reload/restart/upgrade/storage 仍未实现，不返回伪造 204。
-- controller 独立最多 32 个 HTTP 连接；头（含请求行/trailers）限 8 KiB/64 字段，decoded body 累计限 64 KiB。header/body 分别 5 秒，普通 handler 5 秒、health/provider-update handler 31 秒；普通连接绝对寿命 30 秒，health/provider-update 连接 35 秒。停机取消并回收连接任务，不为每连接创建 OS 线程。
+- REST 接入根/version、proxy map/单项、单数 group 列表/单项、规则/config 视图、手动 PUT 与 mode PATCH；rule-provider 库存与更新见下述规则资源合同，proxy-provider 列表仍为空。非空 proxy-provider、TLS/Unix/pipe controller 等有效未实现配置仍严格拒绝。未知资源 404、方法 405、非法输入 400；已知未实现操作 501。selector 的未知/重复字段或 trailing JSON 严格拒绝，作为与 Go 宽松解码的策略差异；PATCH 整批先校验，unsupported 有效修改不部分发布，`mode:null` 为成功 no-op。本地 UI、客户端连接REST及周期流见后节；该初始controller批次未实现这些后续能力，日志事件、reload/restart/upgrade/storage仍不返回伪造成功。
+- controller 独立最多 32 个 HTTP 连接；头（含请求行/trailers）限 8 KiB/64 字段，decoded body 累计限 64 KiB。header/body 分别 5 秒，普通 handler 5 秒、health/provider-update handler 31 秒；普通连接绝对寿命 30 秒，health/provider-update 连接 35 秒；后续周期流仅对有效stream延长owner寿命，详见周期流节。停机取消并回收连接任务，不为每连接创建 OS 线程。
 - 普通响应限 1 MiB，规则响应限 4 MiB，全局输出预算 8 MiB。公共大集合以借用视图和 Serde 有界 writer 流式序列化，避免先建立完整 JSON DOM；在构造响应前取得预算，permit 随 Bytes owner 保留到最终发送或丢弃，不能在 Hyper 预取 body frame 时提前释放。预算不含共享配置、协议/TLS、内核内存，不等于 RSS；超额请求返回明确容量错误。
 - `/proxies/:name/delay` 和 `/group/:name/delay` 发送真实 HTTP HEAD，不跟随重定向；HTTPS 校验证书。`connect_tcp_via` 强制指定节点或组当前链，忽略普通 rules/mode且不改组选择；未知、隔离或拒绝路径不落回 DIRECT。node timeout 按 signed16、group 按 signed32 解析，重复 query 取首值；非正数立即 504，正值最多采用 30 秒。URL 最多 2048B、仅 HTTP/HTTPS，userinfo/fragment 拒绝属于 Rust 策略。probe 全局 8 并发、group admission 2，总截止内有界推进成员，不创建未跟踪后台工作。
 - 延迟历史每节点最多 10 条；额外 URL 状态每节点 LRU 4 项、全局 256 项。HTTP expected mismatch 保留 Go 的两层语义：有效响应仍可 200/delay、global alive/history 保留真实结果，但该 URL 的 alive 为 false、delay 为 0；超时/拨号失败记录失败，delay 0 不伪造成正延迟。组返回成功成员映射，全失败 504。该段描述既有REST主动探测；静态自动组在后续批次共享其协议实现。
@@ -214,7 +214,18 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - UUID复用锁定的`uuid 1.29.1`（只直接启用std，关闭默认特性）做UUIDv4构造和解析，随机字节沿用已有`getrandom 0.4`，熵错误向调用方传播，不增加随机运行时。core保留SystemTime，API沿用既有`time`格式化RFC3339；JSON由serde有界写出，不复制成无界Value树。
 - SOCKS4/5、HTTP CONNECT、普通HTTP/101以及透明TCP/TUN共用路径持有guard到实际转发结束。HTTP keepalive每请求独立追踪；driver、响应body与升级计划共享租约，既有连接JoinSet监督取消等待，慢读或等待响应头时无需依赖body再次被poll才响应关闭。元数据来自真实入站/恢复后flow和出站socket，端口为十进制字符串；未采集的GeoIP/ASN、进程路径等保持空值，不用协议输入冒充进程身份。
 - REST `GET /connections`输出Go字段，空列表为null；DELETE单条/全部和未知ID均204空body。快照复制先检查512KiB容量，输出最多1MiB，并在既有8MiB全局API输出预算中预留2MiB覆盖复制和序列化。超过预算返回503，不截断列表。API只发送关闭信号，实际任务退出和记录移除可稍晚于204。
-- 当前实现范围为TCP/UDP REST及其累计计数。内部DNS/资源连接展示、WebSocket、`/traffic`和`/memory`流仍未接线；快照memory保持未采样默认0，累计量只包含已追踪的客户端TCP/UDP，不将其描述为完整设备流量或RSS。主机、Go互通与OpenWrt验收证据分别记录在COMPATIBILITY.md。
+- 客户端TCP/UDP REST及其累计计数与后述周期流共用同一注册表。内部DNS/资源连接展示仍未接线，累计量不代表完整设备流量；memory初始为0，控制器运行后由唯一RSS采样器更新，未运行采样器时仍为未采样0。主机、Go互通与OpenWrt验收证据分别记录在COMPATIBILITY.md。
+
+## 控制面周期流与RSS采样（2026-11-13）
+
+- `GET /connections`普通HTTP仍返回单次快照并忽略`interval`；精确小写`Upgrade: websocket`请求在升级成功后立即发送首个text JSON快照，默认每1000ms更新，`interval`为毫秒。`/traffic`和`/memory`分别提供HTTP逐行JSON及WS text帧，首条都在订阅一秒后发送；每条JSON末尾换行计入输出上限。普通query token不启用认证，准确WS升级的非空query token仍优先于Bearer；既有CORS和普通方法合同保留。仅`/connections`、`/connections/`、`/traffic`、`/memory`的HEAD在认证前返回405，避免axum隐式执行GET而建立流或复制未足额保留的快照，不外推其他路由的方法策略。
+- 一个由ApiServer所有的采样任务每秒读取core的O(1)原子累计量并计算共享速率窗口，所有订阅者只读同一样本，不复制连接列表或各自差分。`up/down`为上一共享采样窗口的应用字节数，`upTotal/downTotal`在每帧读取实时累计；空闲窗口归零。采样器用watch保存一份当前样本，错过tick按Skip推进，不保留历史或为订阅者建立队列。
+- 复用`memory-stats =1.2.0`并只启用`always_use_statm`：Linux/OpenWrt读取固定大小`/proc/self/statm`并按页大小换算字节，Darwin使用Mach的resident_size，不引入sysinfo或进程列表扫描。绑定前验证RSS采集可用，失败传播；采样器运行错误由server监督取消回收并向调用方返回。`/memory`每个订阅的首条`inuse=0`，其后为真实RSS字节，`oslimit=0`；connections.memory是最近一次成功采样的缓存。Go在`Memory()`调用时惰性更新RSS，Rust由全局采样器每秒更新，即使没有memory订阅也可较早出现非零缓存；这是明确的Rust策略，不能要求两个独立进程的RSS数值相等。
+- 控制面text WS复用`tokio-tungstenite =0.30.0`，关闭默认特性且只开handshake，不增加TLS运行时，沿用已有`tungstenite 0.30`版本。未开启axum默认WS，避免引入另一版本及`on_upgrade`的脱离owner任务；也不把代理协议的客户端binary-byte WS codec改作控制服务器。Hyper启用owned upgrade，升级后的循环继续持有原controller连接permit；controller仍最多32连接，关闭、accept错误或serve取消均由原JoinSet监督回收。
+- 有效HTTP/WS stream可超过普通30秒连接寿命，普通请求30秒、health/provider-update35秒及原header/body/handler期限保留。HTTP流通过明确marker跳过有限响应的to_bytes收集；原socket包装限制连续写阻塞5秒，WS单次send/flush也限5秒。HTTP body和被Hyper持有的frame共享输出permit，不能提前释放容量；没有无限收集、每连接OS线程或额外每订阅者采样任务。
+- 全局输出预算仍为8MiB。traffic/memory每条保留16KiB；connections WS每条保留4MiB，覆盖512KiB元数据复制、最多1MiB含换行JSON、tungstenite扩容后近2MiB retained Vec与帧/读缓冲。snapshot WS准入原子借用5MiB再split释放1MiB余量，因而不能同时放入两条4MiB snapshot WS，控制响应不必因两条长流占满8MiB而必然失去容量。但其他有限响应、周期流和背压输出仍共用预算，不能据此保证所有组合下DELETE永不503；容量不足明确拒绝，不扩大预算或隐式排队。
+- WS接收frame和聚合message各限4KiB，读缓冲4KiB、写缓冲0并设置显式最大写缓存；Ping及时flush匹配Pong，Close/EOF/坏帧退出释放owner和预算。连接WS输出每次最多一份快照，JSON连同换行不超过1MiB；流量和内存输出各不超过1024B。非法、非正或溢出`interval`在101前返回400，避免Go先upgrade再处理坏间隔的ticker失败行为；这是有意的安全差异。
+- 当前接线限connections/traffic/memory周期流；日志事件、配置重载、内部DNS/资源连接展示仍未实现。新增资源边界和升级生命周期需按当前产物分开记录主机、Go互通及OpenWrt验收，不能用前一REST/UDP批次的绿色外推完整控制面或生产接管。
 
 ## HTTP 生态选型与兼容边界（2026-11-07）
 
@@ -313,7 +324,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 ## 运行时与技术栈选型（已定）
 
 - 异步运行时：`tokio`（多线程调度器）替代 tRPC Fiber Reactor。
-- 控制面：`axum`/`tower-http`/`tower` 复用既有 Hyper 1，HTTP REST 与主动 HEAD 已通过本批限定验收；WebSocket 事件未接入，资源和依赖评估见 controller 节。
+- 控制面：`axum`/`tower-http`/`tower` 复用既有 Hyper 1，HTTP REST与主动HEAD已有分批验收；控制面周期流复用tokio-tungstenite，RSS复用memory-stats，接线及当前验收边界见周期流节。
 - 日志：保留 `tracing` + `tracing-subscriber` + `tracing-appender`，后者提供 1024 条 lossy 有界队列和单一后台 writer。直接接入 `file-rotate =0.8.0` 的 `FileRotate<AppendCount>`，使用 `ContentLimit::Bytes` 和 `Compression::None`，不自行实现队列、格式器、轮转或健康状态机。默认 `<运行目录>/mihomo.log`、1 MiB、两个数字备份（`.log.1`、`.log.2`）。`log` 段统一承载日志级别、路径、切分大小和备份数量，编译到 `Config.log`；兼容旧顶层同名选项，嵌套非 null 字段逐项优先。`log.log-file` 相对路径按运行目录解析，合并后路径为空/null 使用默认，路径最多 4096 字节并拒绝控制字符；`log.log-max-size` 为 64 KiB..1 MiB，`log.log-max-backups` 为 0..32，零备份由库直接处理。正常 I/O 下按字节切分，记录/UTF-8 可跨文件；同名旧数字备份在轮转时按当前数量清理，不迁移旧日文件，不协调多进程或外部 logrotate。
 - 滚动库选型：`file-rotate` 为 MIT 许可、纯 Rust，依赖 `chrono`、`flate2`；禁用实际压缩，无额外运行时或后台线程。它原生支持字节切分及零备份，避免维护自定义轮转适配。`tracing-appender` 内置轮转仅按时间；`rolling-file` 零备份语义不符且自动轮转失败会继续追加；`flexi_logger` 也采用大小阈值及失败回退；`log4rs 1.4.0` 固定窗口失败分支会向 stdout 输出路径，均未采用。`file-rotate` 构造器会吞文件打开错误并对部分目录操作 panic，因此接入前以标准文件 API 验证目录可读、活动文件可打开以及数字备份路径未被非文件占用，错误固定脱敏；预检不防本地并发篡改文件系统。`-t` 不读写日志文件，普通日志初始化失败阻止启动。
 - 日志故障边界：运行期 I/O 错误沿用上游行为，可能丢日志，部分写后计数不保证准确；本批不承诺故障恢复、自动停机或异常 I/O 后的严格大小上限。队列按条数有界，不宣称格式化内存或全进程内存有严格字节上限；正常退出由 guard 请求上游有限时排空，卡死存储不承诺完整排空。本批验证范围见兼容记录。
@@ -365,7 +376,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | 🟡 有界组图、手动 select、静态 url-test/fallback/load-balance 与能力过滤已接线并定向受测；proxy-provider动态成员未接入 |
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` + transport 上游交换 | 🟡 普通 UDP/TCP、显式角色、IPv4 Fake-IP/filter/快照及 redir-host 已接线；DoH/字面根 bootstrap/有序 policy 与 RULE-SET 选择已接线；普通缓存采用有界存储、owned 刷新及代际隔离，DoT/DoQ、GeoSite 未实现，分平台证据见兼容记录 |
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-rule-provider` 内容/注册表；core 选路；app 文件/HTTP/调度 | 🟡 file/http/inline rule-provider、MRS、初载/刷新/原子缓存发布及控制 API 已接线；proxy-provider 动态成员待实现 |
-| `controller` | HTTP REST、认证/CORS、公共视图与选择 | `mihomo-api` | 🟡 REST/本地 UI 与规则资源库存/更新已接线；WS/遥测/重载待实现 |
+| `controller` | HTTP REST、认证/CORS、公共视图与选择 | `mihomo-api` | 🟡 REST/本地UI与规则资源库存/更新已接线；connections WS及traffic/memory周期流已接线待本批最终验收，日志事件/重载待实现 |
 | `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT/SOCKS5 UDP 决策与节点隔离已接线；客户端TCP/UDP连接REST跟踪已接线，内部DNS/资源连接及原子重载待接入 |
 | `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mihomo-sniff` | 🟡 TLS SNI + HTTP Host 已实现+测试（QUIC 待接入） |
 | `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geodata` | 🟡 有界只读 GeoIP2/sing/Meta MMDB 已接线；资源启动前加载、坏记录错误传播；GeoIP.dat/GeoSite/地理资源下载更新待实现；MRS 规则资源由 provider 承接 |
@@ -381,7 +392,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 2. OpenWrt 必需入口：mixed、redir、TPROXY、TUN，补齐 TCP/UDP 和认证。
 3. 常用出站：SOCKS5、HTTP、Shadowsocks、VMess、VLESS、Trojan，并建立协议互操作测试。
 4. 根据 miwifi 已下载订阅，在当前 REST/手动选择持久化/主动探测已验子集上继续补 UI/重载与Nikki集成、实际DNS/IPv6接管、DoH/策略的后续兼容范围与 DoT/DoQ、proxy-provider 动态成员、自动组/规则资源的后续兼容范围与其他进程规则。TPROXY/REDIR与基本TUN已验各自私有loopback-uid路径，LAN/Nikki仍需单独验收；gRPC/H2 代理传输因实际订阅未使用而后排。
-5. 补齐控制面的热更新、连接跟踪、外部 UI、日志/流量 WebSocket 与 Nikki 服务集成。
+5. 完成控制面周期流集中验收，继续热更新、内部连接展示、日志事件与Nikki服务集成；已有客户端连接跟踪和本地UI按分批边界保留。
 6. 长尾协议、server listener；在目标路由器执行 RSS、吞吐、延迟和长稳测试。
 
 ## 规则资源与 RULE-SET 运行时（2026-11-13）

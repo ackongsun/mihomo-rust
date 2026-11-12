@@ -705,3 +705,30 @@ SOCKS、透明UDP（TPROXY及redir的UDP分支）与TUN接入现有`GET /connect
 总记录：`target/udp-connections-final-acceptance.json`。分项证据：`target/udp-connections-{check-final,python-batch,release-final,cross-final,final-asan,final-tsan}.log`、`target/udp-connections-interop-final.{jsonl,stderr}`、`target/udp-connections-{tcp-connections,tcp,http,controller,udp}-regression.{jsonl,stderr}`、`target/udp-connections-final-{frozen-inputs,artifacts}.json`、`target/udp-connections-final-musl-test-{artifacts.jsonl,build.log}`和`target/udp-connections-device-final-{acceptance.log,summary.json}`。原始失败见`target/udp-connections-interop-red-complete.jsonl`、`target/udp-connections-targeted-second.log`及前述TCP诊断；所有验证只使用合成配置、临时端点。
 
 范围仍限客户端TCP/UDP REST和计数，memory未采样且为0。内部DNS/资源连接展示、connections WebSocket、traffic/memory及日志事件流仍未接线；未采集的GeoIP/ASN/进程路径等字段为空。主机、Go互通、musl构建和私有OpenWrt验证必须分开记录，不以旧TCP批次产物或历史绿色代表当前批次，不替代真实节点、LAN/IPv6/Nikki生产接管或负载长稳验收。
+
+
+## 2026-11-13：控制面周期流、共享流量窗口与真实RSS
+
+本批接线覆盖connections WebSocket、traffic HTTP/WS与memory HTTP/WS，复用既有TCP/UDP连接注册表和应用字节累计。普通HTTP `/connections`仍为一次快照并忽略interval；WS升级后立即首发，默认每1000ms更新，interval单位毫秒。traffic和memory均在订阅一秒后首发、以后每秒输出，HTTP为逐行JSON，WS为text帧，编码器换行包含在预算内。
+
+- traffic字段为`up/down/upTotal/downTotal`；唯一owned采样器每秒全局差分一次，订阅者读共享速率及实时累计，不消费临时计数、不各自差分，也不为统计复制连接列表。闲时速率归零，保留已完成连接累计，范围仍限客户端TCP/UDP，不含内部DNS/资源或全部设备流量。
+- memory字段为`inuse/oslimit`；每个订阅首条inuse为0，随后输出真实进程RSS字节，oslimit为0。memory-stats1.2.0的always_use_statm在Linux/OpenWrt读固定statm并按页大小换算，Darwin使用Mach resident_size；绑定前验证可采集，运行时采样错误由server监督回收并传播。connections.memory读取最近一次成功采样缓存。Rust全局采样器即使没有memory订阅也每秒更新，Go则在Memory()调用时更新；该更及时缓存为明确Rust策略，不把两个进程的RSS绝对数值相等当作共同合同。
+- 控制text WS采用tokio-tungstenite0.30.0，只启用handshake、关闭默认TLS，复用已有tungstenite0.30；未开启axum会脱离原owner的默认on_upgrade任务，也未将现有代理binary-byte WS codec改作控制面。升级循环、HTTP流和采样器保持明确所有权，controller的32连接permit及JoinSet在升级后继续有效；shutdown、accept错误和取消须释放socket、计时器、buffer及预算。
+- 全局8MiB输出预算保持不变：traffic/memory每条16KiB；connections WS每条4MiB，包含512KiB元数据复制、最多1MiB含换行输出和tungstenite扩容后近2MiB保留Vec。snapshot WS原子借5MiB准入，再split释放1MiB余量，因此最多一条持久snapshot WS；这避免两条快照流独占预算，但其他普通响应、规则视图和背压流仍可占满预算，DELETE不获得无条件永不503的保证。
+- HTTP流在认证与请求body期限后免除有限响应to_bytes收集，permit随body和Hyper持有frame保留；socket连续写阻塞5秒、WS发送/flush5秒后退出。有效流可超过30秒，普通请求30秒和health/provider-update35秒期限不扩大。WS frame/message输入各4KiB，读缓冲4KiB、写缓存有显式上限；Ping/Close按协议处理，不保留消息历史或引入无界队列。
+- 认证与query token优先级、精确小写Upgrade及CORS保留；只对`/connections`、`/connections/`、`/traffic`、`/memory`的HEAD在认证前405，阻止axum自动执行GET创建流和不足额保留的快照，不扩展其他方法规则。非法、非正及溢出interval在101前400；Go在升级后处理坏间隔的行为单列差异，不向Go发送会导致其ticker panic的非正测试。
+
+验证设施新增`tools/streaming_interop.py`与10项合成自测，复用原生Go post-up/controller就绪屏障，功能请求和报文不重试。独立Go8组基线通过；最终新Release的Go/Rust两端16项严格检查、2项Rust策略通过，覆盖认证、首发与周期、真实TCP5B+UDP11B、共享样本和HTTP/WS RSS缓存。最终`./build.sh check`的fmt、严格clippy及workspace **1588项Rust通过**（API101/core206），完整Python **387项通过**。
+
+workspace Release、ARM64 musl Release及设备库harness构建通过。主机主程序 **11,715,232B**，SHA256 `c3a6283d9fc065a43f59b32218425ab8432ecc22fb82ad7ec9351f94de4c500b`；ARM64静态主程序 **11,690,448B（约11.15MiB）**，SHA256 `3782ab016cf51fd0cc6347d8501c164ce437e3779ca60f8bc479050532b39814`，无INTERP/NEEDED。固定源码和两份独立产物保存在`target/accepted-streaming-3782ab016cf5/`。
+
+- 新周期流16项严格/2项Rust策略通过，TCP连接20项严格/2项策略、UDP连接16项严格/2项策略、普通TCP176、HTTP30、controller176项严格/14项策略及普通UDP61项严格回归通过，合计 **495项严格检查**。traffic/memory不再列为未实现策略，新增真实流验收替代原501断言；HTTP的3项差异、UDP7项观察/6项差异及TCP1项相同观察继续单列。
+- 新Release主机真实时钟三流同时运行32.188秒：connections WS、traffic HTTP、memory WS各收32份样本。九包config/dns/rule-provider/transport/routing/outbound/core/api/app的ASan、TSan各 **1056项通过**，nightly重建std、RUSTFLAGS/RUSTDOCFLAGS一致，无新增忽略或豁免；不代表第三方C/汇编全插桩、全workspace或设备sanitizer已覆盖。
+- miwifi私有namespace **52项库测试通过**：app真实TCP/UDP API2、core connection14、API streaming14/protocol3/write-timeout1/statistics5/connection7/server平台与原期限6。另有 **7项实际CLI检查**：配置校验、3项连接查询/删除、正RSS缓存与内核单位对照、traffic与memory HTTP流。traffic持续32.7秒输出32份样本；memory两份从0转为真实RSS。最小合成实例缓存8,159,232B，独立内核VmRSS为8,126,464B，验证来源和单位，不作负载峰值或生产内存结论。
+- 两轮临时文件、进程及namespace均精确清理，生产PID13785、原执行文件与宿主网络指纹不变。未重启或切换生产Nikki、读取真实订阅或连接真实节点。设备库测试覆盖真实WS socket；CLI流验收为HTTP，不冒充设备CLI WS/Go差分或完整LAN接管。
+
+原始失败保留：旧06853af UDP Release对新增流的8项Rust功能、2项策略全部失败，同次Go8组通过。首次集中编译的ApiState测试fixture字段和http Extensions接口接线遗漏已修。审查后按tungstenite Vec保留容量将snapshot WS收费由3MiB改为4MiB，补HEAD与准入余量测试，未扩大8MiB总预算或降低输出上限。首次设备脚本在52项库测试通过后，因本地变量覆盖probe响应元数据而出现KeyError('bytes')；保留失败及清理证据，只修临时脚本并续验CLI，使用同一冻结源码与产物，没有重跑已通过的库矩阵。
+
+总记录`target/streaming-final-acceptance.json`。分项证据：`target/streaming-{check-final,python-batch,release-final,cross-final,final-asan,final-tsan}.log`、`target/streaming-interop-final.{jsonl,stderr}`、`target/streaming-{tcp-connections,udp-connections,tcp,http,controller,udp}-regression.{jsonl,stderr}`、`target/streaming-real-time-{acceptance.log,summary.json}`、`target/streaming-final-{frozen-inputs,artifacts}.json`及`target/streaming-final-musl-test-{artifacts.jsonl,build.log}`。设备库记录为`target/streaming-device-first-{acceptance.log,summary.json}`，CLI续验为`target/streaming-device-cli-final-{acceptance.log,summary.json}`；前者保留局部成功与脚本失败，后者不伪报重跑库测试。红测为`target/streaming-old-udp-release-red.jsonl`。
+
+早期/定向记录为`target/streaming-python-first.log`、`target/streaming-go-baseline.{jsonl,stderr}`及`target/streaming-{targeted-first,targeted-second,api-reviewed,check-first}.log`，不代替最终产物验收。日志事件流、配置重载及内部DNS/资源连接展示仍未实现，不把本批称为完整控制面或生产Nikki替代。RSS跨平台、musl构建和私有设备验证须独立记录；未连接真实节点，不外推LAN/IPv6接管或负载长稳，历史TCP/UDP/VMess/Reality未归因失败继续保留。

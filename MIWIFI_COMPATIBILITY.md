@@ -1,8 +1,16 @@
 # miwifi 已下载订阅与 Rust 迁移缺口
 
-原文审计核对时间：2026-11-08。最新UDP连接跟踪接线与待验范围见2026-11-13首节；已验TCP连接REST、DNS HTTPS/策略及规则资源记录分别保留；本地UI、REDIR及TUN/Reality功能基线单列保留；原始逐文件审计基线：`ab54ebf`。以下首节记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
+原文审计核对时间：2026-11-08。最新控制面周期流接线与待验范围见2026-11-13首节；已验TCP连接REST、DNS HTTPS/策略及规则资源记录分别保留；本地UI、REDIR及TUN/Reality功能基线单列保留；原始逐文件审计基线：`ab54ebf`。以下首节记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
 
 
+
+## 2026-11-13：控制面周期流接线
+
+`/connections`新增WebSocket即时首快照及毫秒周期；`/traffic`和`/memory`提供HTTP逐行JSON与WS text帧，一秒后首发。客户端TCP/UDP应用字节采用全局共享速率与实时累计，内存由memory-stats从Linux/OpenWrt statm或Darwin Mach取得真实RSS字节；memory订阅首条为0，connections.memory按全局采样缓存更新。Rust比Go按memory请求惰性更新缓存更及时，RSS数值不作跨进程逐字相等对照。
+
+升级后仍持有原controller owner/permit，最多32连接；原8MiB输出预算不变，snapshot WS保留4MiB并原子借5MiB准入后释放1MiB余量，最多一条snapshot WS。其他响应组合仍可能耗尽共享预算而返回503，不能声称DELETE永不被限额。traffic/memory每条16KiB，WS输入frame/message各4KiB，阻塞写和WS发送5秒限期；普通30秒和health/provider-update35秒期限保留，有效流可持续超过30秒。
+
+最终1588项Rust、387项Python、九包ASan/TSan各1056项通过；新周期流两端16项严格/2项Rust策略及相关回归合计495项严格检查通过。ARM64静态产物11,690,448B（约11.15MiB），SHA256 `3782ab016cf51fd0cc6347d8501c164ce437e3779ca60f8bc479050532b39814`。miwifi私有namespace52项库测试、CLI另7项检查通过，含HTTP traffic真实32.7秒/32份样本及memory首0后真实RSS；缓存8,159,232B与独立内核VmRSS8,126,464B单位一致，非负载峰值。首次临时脚本在库测试后有本地变量覆盖错误，保留失败、只续验CLI；两轮均清理，生产PID13785及宿主网络不变。未切换Nikki、读取真实订阅、修改UCI或连接真实节点；日志事件、配置重载、内部DNS/资源连接展示、完整Nikki/LAN接管仍待后续迁移或验收。详细范围与历史失败见COMPATIBILITY.md。
 
 ## 2026-11-13：UDP连接跟踪接线
 

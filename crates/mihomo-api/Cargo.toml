@@ -26,6 +26,8 @@ form_urlencoded.workspace = true
 url.workspace = true
 futures-util.workspace = true
 httparse.workspace = true
+tokio-tungstenite.workspace = true
+memory-stats.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

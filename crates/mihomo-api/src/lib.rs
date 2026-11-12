@@ -14,8 +14,11 @@ mod connections;
 mod health;
 mod router;
 mod server;
+mod statistics;
+mod streaming;
 mod ui;
 mod views;
+mod write_timeout;
 
 pub use health::{HealthProbe, HealthProbeUrl};
 pub use server::ApiServer;
@@ -30,6 +33,7 @@ const OUTPUT_BUDGET: usize = 8 * RESPONSE_LIMIT;
 pub(crate) struct ApiState {
     pub(crate) snapshot: Arc<RuntimeSnapshot>,
     pub(crate) health: Arc<health::HealthState>,
+    pub(crate) statistics: Arc<statistics::Statistics>,
     config: Arc<ConfigView>,
     secret: Arc<[u8]>,
     cors: ControllerCors,
@@ -60,9 +64,11 @@ impl ApiState {
             )
         })?;
         let health = Arc::new(health::HealthState::new(snapshot.clone())?);
+        let statistics = Arc::new(statistics::Statistics::new(snapshot.connections().clone())?);
         Ok(Self {
             snapshot,
             health,
+            statistics,
             config: Arc::new(ConfigView {
                 runtime: config.runtime.clone(),
                 port: config.general.port.unwrap_or(0),
