@@ -273,6 +273,7 @@ finish() {
   fi
   [ "$temp_owned" -eq 0 ] || rm -f "$temporary"
   [ "$next_owned" -eq 0 ] || rm -f "$next"
+  rm -f "$work/lock/request"
   rmdir "$work/running" "$work/lock" 2>/dev/null || true
   exit "$result"
 }

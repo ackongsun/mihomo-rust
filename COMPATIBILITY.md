@@ -502,6 +502,10 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 
 验证：bash/sh语法及diff检查通过；临时SSH替身验证连续断线后重新确认成功、同SHA但不同任务身份返回未确认。OpenWrt私有临时假服务验证restart正常退出、exit7和缩短监督窗口后的挂起回收，生产核心PID不变；未添加常驻部署测试设施。最后对现用相同SHA执行真实deploy，返回success/done、四字段任务9878，核对核心PID/完整SHA不变，部署锁与运行标记释放；新`--status`/`--wait`均成功。未为验证故意切断实际网络或重启生产Nikki，不将此宣称为实网掉线切换验收。证据在`target/deploy-reconnect-{local-smoke,remote-smoke,same-artifact,after}.log`。这类shell变更未触发Rust全量构建/测试。
 
+后续补齐切换前的断线恢复：准备请求在锁内原子记录请求标识、旧SHA和inode，丢失回包后仅同请求可恢复；准备尚未发布身份时限时等待，不接管其他任务。失败SSH尝试的部分或完整输出被丢弃，避免污染重试回包。备份下载、核心和worker上传均在核对SHA、inode及preparing/upload状态后重试；准备/传输共用一个默认600秒窗口，切换后沿用独立600秒窗口。远端校验失败立即退出，SCP失败可在窗口内重传，worker及未启动任务的清理同时释放请求记录。
+
+补充验证：bash/sh语法、diff检查及**14项临时烟测通过**，包含提取实际PREPARE脚本并关闭回包管道、同请求恢复、不同请求/产物/运行状态拒绝、未完成身份发布等待、旧核心变化拒绝、完整本地编排多阶段断线及带回包的SSH失败、身份改变停止上传、校验失败不重试和重连期限终止。证据`target/deploy-interruption-smoke.log`。仅使用临时合成文件与SSH/SCP替身，未新增常驻测试文件，未连接或重启生产路由器；未重跑Rust全量门禁，也不代表实网切换已验收。
+
 ## 2026-11-13：NETWORK 与端口规则完整入口接线
 
 实现 `NETWORK`、`SRC-PORT`、`DST-PORT`、`IN-PORT`，支持纯匹配、TCP/UDP数据面、显式HTTP/SOCKS、透明入口、TUN和`GET /rules`展示。端口表达式编译为最多28个闭区间，支持`/`联合及倒序；热路径不分配、不解析、不触发DNS。修复SOCKS UDP仅带source IP而丢失实际发送方端口的问题，来源验证与端口锁定保持不变。Fake-IP/redir-host恢复保留三个端口身份，HTTP复用请求/CONNECT/101保留接受连接的身份。没有新增依赖或任务/队列，原有预算和半关闭生命周期保持。

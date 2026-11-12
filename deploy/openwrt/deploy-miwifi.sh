@@ -27,8 +27,9 @@ Usage: ./build.sh deploy [host] [binary]
 No implicit build. Host defaults to MIHOMO_ROUTER_HOST or miwifi.
 The default artifact is CARGO_TARGET_DIR (or repository target) followed by
 aarch64-unknown-linux-musl/release/mihomo.
-Switching services can briefly disconnect SSH. Deployment reconnects for up to
-600 seconds; MIHOMO_DEPLOY_WAIT_SECONDS sets 1..3600 seconds.
+Preparation and transfers retry after temporary network loss. Service switching
+also reconnects for up to 600 seconds; MIHOMO_DEPLOY_WAIT_SECONDS sets 1..3600
+seconds for each of these two stages.
 --wait resumes observation without uploading or switching the core.
 HELP
 }
@@ -213,6 +214,7 @@ readonly sha="$(hash_file "$artifact")"
 artifact_bytes=$(wc -c <"$artifact" | tr -d '[:space:]')
 [[ "$artifact_bytes" =~ $NUMBER_PATTERN && "$artifact_bytes" -gt 0 ]] || fail '二进制大小无效'
 readonly artifact_kib=$(((artifact_bytes + 1023) / 1024))
+readonly prepare_token="$$-$RANDOM-$RANDOM"
 # Deploying a host build (Mach-O) or a script bricks the router, so require a
 # Linux AArch64 ELF: magic 0x7f454c46 and e_machine 0xB7 (little-endian).
 elf_head="$(od -An -tx1 -N20 "$artifact" 2>/dev/null | tr -d ' \n')"
@@ -250,7 +252,7 @@ next="$work/status.local.$$"
 [ ! -e "$next" ] && [ ! -L "$next" ] || exit 1
 printf 'failed upload %s %s\n' "$1" "$2" >"$next"
 mv -f "$next" "$work/status"
-rm -f "$work/artifact" "$work/worker.sh"
+rm -f "$work/artifact" "$work/worker.sh" "$work/lock/request"
 rmdir "$work/lock"
 CLEANUP
   fi
@@ -306,7 +308,7 @@ LINKSTATE
 # keeps a real rollback target, mirroring manual recovery.
 repair_remote_link() {
   local reply backup sha12
-  reply=$(remote_link_state) || fail '无法确认设备链接状态'
+  reply=$(retry_transport '设备链接检查' 0 remote_link_state) || fail '无法确认设备链接状态'
   case "$reply" in
     busy) fail '设备有未结束的部署；请使用 deploy --wait 等待，不重复切换' ;;
     recovery) fail '设备保留着未确认恢复的任务；请先处理回滚现场' ;;
@@ -351,12 +353,17 @@ REPAIR
 }
 
 prepare_remote() {
-  ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$artifact_kib" <<'PREPARE'
+  ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$artifact_kib" "$prepare_token" <<'PREPARE'
 set -eu
 umask 077
+# Finish admission even if the client loses the reply. The same request can
+# recover its identity on reconnect; no service switch happens in this phase.
+trap '' HUP
 work=/tmp/mihomo-rust-deploy
 link=/usr/libexec/mihomo
 fail() { printf 'prepare: %s\n' "$1" >&2; exit 1; }
+case "$3" in ''|*[!0-9-]*) fail '准备请求身份无效' ;; esac
+[ "${#3}" -le 32 ] || fail '准备请求身份过长'
 [ "$(id -u)" = 0 ] && [ "$(uname -m)" = aarch64 ] || fail '需要 root 与 aarch64 设备'
 for tool in setsid sha256sum readlink df awk ls wc tr dd mkdir chmod rm rmdir mv ln cp head pidof curl netstat uci ip grep; do
   command -v "$tool" >/dev/null 2>&1 || fail "缺少设备工具：$tool"
@@ -372,6 +379,30 @@ if [ ! -e "$work" ] && [ ! -L "$work" ]; then mkdir -m 700 "$work"; fi
 [ -d "$work" ] && [ ! -L "$work" ] || fail '部署工作目录异常'
 metadata=$(LC_ALL=C ls -nd "$work")
 [ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ] || fail '部署工作目录权限异常'
+if [ -d "$work/lock" ] && [ ! -L "$work/lock" ]; then
+  # Only a request that already owns this lock may recover a lost prepare
+  # reply. SHA alone cannot distinguish concurrent deployments of one binary.
+  # The first admission may still be hashing the old core. Wait without
+  # adopting its lock until its complete request record has been published.
+  if [ ! -e "$work/lock/request" ] && [ ! -L "$work/lock/request" ]; then
+    exit 75
+  fi
+  [ -f "$work/lock/request" ] && [ ! -L "$work/lock/request" ] || fail '已有其他部署任务'
+  [ "$(wc -c <"$work/lock/request")" -le 128 ] || fail '准备记录异常'
+  IFS=' ' read -r request old_sha inode extra <"$work/lock/request"
+  [ "$request" = "$3" ] && [ -z "$extra" ] || fail '已有其他部署任务'
+  case "$old_sha" in ''|*[!0-9a-f]*) fail '准备记录异常' ;; esac
+  [ "${#old_sha}" -eq 64 ] || fail '准备记录异常'
+  [ "$(ls -id "$work/lock" | awk '{print $1}')" = "$inode" ] || fail '准备锁身份已改变'
+  [ ! -e "$work/running" ] && [ ! -L "$work/running" ] || fail '部署已启动'
+  [ -f "$work/status" ] && [ ! -L "$work/status" ] || fail '准备状态异常'
+  [ "$(wc -c <"$work/status")" -le 160 ] &&
+    [ "$(wc -l <"$work/status")" -eq 1 ] &&
+    [ "$(cat "$work/status")" = "preparing upload $1 $inode" ] || fail '部署状态已改变'
+  [ "$(sha256sum "$link" | awk '{print $1}')" = "$old_sha" ] || fail '旧核心已改变'
+  printf '%s %s\n' "$old_sha" "$inode"
+  exit 0
+fi
 if [ -e "$work/rollback.bin" ] || [ -L "$work/rollback.bin" ]; then
   fail '保留着未确认恢复的回滚副本；请先处理上次恢复状态'
 fi
@@ -394,7 +425,7 @@ mkdir "$work/lock" 2>/dev/null || {
   printf '%s\n' '已有 Rust 部署任务，请先查询 --status' >&2
   exit 1
 }
-trap 'rmdir "$work/lock" 2>/dev/null || true' 0
+trap 'rm -f "$work/lock/request" "$work/lock/request.next"; rmdir "$work/lock" 2>/dev/null || true' 0
 inode=$(ls -id "$work/lock" | awk '{print $1}')
 case "$inode" in ''|*[!0-9]*|0) fail '无法确定本次部署锁身份' ;; esac
 old_sha=$(sha256sum "$link" | awk '{print $1}')
@@ -405,32 +436,79 @@ next="$work/status.local.$$"
 printf 'preparing upload %s %s\n' "$1" "$inode" >"$next"
 mv -f "$next" "$work/status"
 : >"$work/job.log"
-printf '%s %s\n' "$old_sha" "$inode"
+printf '%s %s %s\n' "$3" "$old_sha" "$inode" >"$work/lock/request.next"
+mv -f "$work/lock/request.next" "$work/lock/request"
+# Persist ownership before writing to the SSH channel: a lost acknowledgement
+# must not release the lock under a recovering client.
 trap - 0
+printf '%s %s\n' "$old_sha" "$inode"
 PREPARE
 }
+
+# Retry only SSH transport errors for commands. A remote validation failure
+# remains a failure. Exit 75 means admission is still publishing its identity;
+# SCP also uses exit 1 for interrupted legacy transfers.
+transport_deadline=$((SECONDS + deployment_wait_seconds))
+retry_transport() {
+  local label=$1 transfer=$2 result reply
+  shift 2
+  while :; do
+    result=0
+    if [[ "$transfer" -eq 1 ]]; then
+      "$@" || result=$?
+    else
+      # An SSH failure can follow a partial or even complete reply. Never
+      # concatenate that failed attempt with the next successful identity.
+      reply=$("$@") || result=$?
+    fi
+    if [[ "$result" -eq 0 ]]; then
+      [[ "$transfer" -eq 1 ]] || printf '%s\n' "$reply"
+      return 0
+    fi
+    if [[ "$result" -ne 255 && "$result" -ne 75 && !( "$transfer" -eq 1 && "$result" -eq 1 ) ]]; then
+      return "$result"
+    fi
+    if [[ "$SECONDS" -ge "$transport_deadline" ]]; then
+      printf '%s 超过重连等待期限；尚未请求切换核心\n' "$label" >&2
+      return "$result"
+    fi
+    printf '%s 暂不可用，重连后继续原准备任务\n' "$label" >&2
+    sleep 2
+  done
+}
+
 repair_remote_link
-prepare_reply=$(prepare_remote) || fail '设备准备失败，未请求切换；可用 --status 查询'
+prepare_reply=$(retry_transport '设备准备' 0 prepare_remote) || fail '设备准备失败，未请求切换；可用 --status 查询'
 [[ "$prepare_reply" != *$'\n'* ]] || fail '设备准备响应无效'
 IFS=' ' read -r old_sha work_inode extra <<<"$prepare_reply"
 [[ "$old_sha" =~ $SHA_PATTERN && "$work_inode" =~ $INODE_PATTERN &&
    -z "${extra:-}" && "$prepare_reply" == "$old_sha $work_inode" ]] || fail '设备准备身份无效'
 prepared=1
 
+transfer_prepared() {
+  local result=0
+  query_status "$sha" "$work_inode" >/dev/null || result=$?
+  # Inaccessible status is retryable; terminal/changed state must never permit
+  # a write, even when the bytes being transferred are identical.
+  [[ "$result" -ne 3 ]] || return 255
+  [[ "$result" -eq 2 && "$status_state" == preparing && "$status_phase" == upload ]] || return 4
+  scp -O -q "${ssh_options[@]}" -- "$@"
+}
+
 readonly backup="$backup_dir/mihomo-router-${old_sha:0:12}"
 mkdir -p -- "$backup_dir"
 [[ -d "$backup_dir" && ! -L "$backup_dir" ]] || fail '备份目录异常'
 if [[ ! -e "$backup" && ! -L "$backup" ]]; then
   backup_temp=$(mktemp "$backup_dir/.mihomo-router.XXXXXX")
-  scp -O -q "${ssh_options[@]}" -- "$router:/usr/libexec/mihomo" "$backup_temp"
+  retry_transport '旧版备份下载' 1 transfer_prepared "$router:/usr/libexec/mihomo" "$backup_temp"
   [[ "$(hash_file "$backup_temp")" == "$old_sha" ]] || fail '下载备份校验失败'
   chmod 0755 "$backup_temp"
   mv -n -- "$backup_temp" "$backup"
 fi
 [[ -f "$backup" && ! -L "$backup" && "$(hash_file "$backup")" == "$old_sha" ]] || fail '已有备份异常，未覆盖'
 printf '已校验旧版备份：%s\n' "$backup"
-scp -O -q "${ssh_options[@]}" -- "$artifact" "$router:$REMOTE/artifact"
-scp -O -q "${ssh_options[@]}" -- "$WORKER" "$router:$REMOTE/worker.sh"
+retry_transport '核心上传' 1 transfer_prepared "$artifact" "$router:$REMOTE/artifact"
+retry_transport '部署脚本上传' 1 transfer_prepared "$WORKER" "$router:$REMOTE/worker.sh"
 
 launch_remote() {
   ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$old_sha" "$work_inode" <<'LAUNCH'
