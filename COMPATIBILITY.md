@@ -513,6 +513,10 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 
 本次验证：**20项编排/准备烟测及13项链接恢复烟测通过**，覆盖原请求重入、无token拒绝、非法token在SSH前拒绝、部分上传、修复回包丢失、发布互斥、其他健康核心不覆盖、目标内容冲突、私有路径校验和验证错误不重试。证据`target/deploy-recovery-current-smoke.log`、`target/deploy-repair-smoke.log`；bash/sh语法及diff检查通过。仅临时合成文件与传输替身，未新增常驻测试、未重启生产Nikki，也未重跑Rust全量门禁。
 
+普通核心和worker上传进一步改为每次独立暂存、完整SHA校验后原子发布。旧客户端返回传输失败不保证远端SCP已退出；原固定路径重传可被迟到写入破坏，现已通过保留旧文件描述符的合成复现确认，并验证新发布文件不受影响。重试循环在父shell保留前次attempt身份，迟到begin只回收更早目录，不会删除新上传；同token恢复按新上传前的只读ID快照清理旧partial，避免上次退出清理因持续断网未送达而占满空间。新部署锁内清理遗留后再检查空间，未启动任务取消也回收暂存。仅SCP失败1映射为可重试，SSH发布校验失败仍立即停止。
+
+本次**29项暂存/迟到写入及33项完整编排烟测通过**，涵盖核心与worker双SHA、部分上传拒绝、迟到begin不误删、准备/发布/快照回包丢失、身份变化阻止上传、同请求恢复回收旧partial、非法快照拒绝与发布校验失败不重试；证据`target/deploy-upload-isolation-smoke.log`、`target/deploy-staged-orchestration-smoke.log`。同组场景在dash执行远端逻辑也通过；bash/sh语法及diff检查通过。使用临时文件与SSH/SCP替身，未新增常驻脚本测试，未连接或重启生产Nikki；不代表真实网络切换验收，未触发Rust全量验证。
+
 ## 2026-11-13：NETWORK 与端口规则完整入口接线
 
 实现 `NETWORK`、`SRC-PORT`、`DST-PORT`、`IN-PORT`，支持纯匹配、TCP/UDP数据面、显式HTTP/SOCKS、透明入口、TUN和`GET /rules`展示。端口表达式编译为最多28个闭区间，支持`/`联合及倒序；热路径不分配、不解析、不触发DNS。修复SOCKS UDP仅带source IP而丢失实际发送方端口的问题，来源验证与端口锁定保持不变。Fake-IP/redir-host恢复保留三个端口身份，HTTP复用请求/CONNECT/101保留接受连接的身份。没有新增依赖或任务/队列，原有预算和半关闭生命周期保持。

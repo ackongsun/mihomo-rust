@@ -217,6 +217,8 @@ hash_file() {
 }
 readonly sha="$(hash_file "$artifact")"
 [[ "$sha" =~ $SHA_PATTERN ]] || fail '二进制校验失败'
+readonly worker_sha="$(hash_file "$WORKER")"
+[[ "$worker_sha" =~ $SHA_PATTERN ]] || fail '部署脚本校验失败'
 artifact_bytes=$(wc -c <"$artifact" | tr -d '[:space:]')
 [[ "$artifact_bytes" =~ $NUMBER_PATTERN && "$artifact_bytes" -gt 0 ]] || fail '二进制大小无效'
 readonly artifact_kib=$(((artifact_bytes + 1023) / 1024))
@@ -260,6 +262,13 @@ next="$work/status.local.$$"
 printf 'failed upload %s %s\n' "$1" "$2" >"$next"
 mv -f "$next" "$work/status"
 rm -f "$work/artifact" "$work/worker.sh" "$work/lock/request"
+for stage in "$work"/upload-*; do
+  [ -d "$stage" ] && [ ! -L "$stage" ] || continue
+  metadata=$(LC_ALL=C ls -nd "$stage")
+  [ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ] || continue
+  if [ -f "$stage/payload" ] && [ ! -L "$stage/payload" ]; then rm -f "$stage/payload"; fi
+  rmdir "$stage" 2>/dev/null || true
+done
 rmdir "$work/lock"
 CLEANUP
   fi
@@ -521,12 +530,6 @@ for name in artifact worker.sh status job.log job.pid; do
     [ -f "$work/$name" ] && [ ! -L "$work/$name" ] || fail "部署工作目录残留异常文件：$name"
   fi
 done
-available=$(df -k /tmp | awk 'NR == 2 {print $4}')
-case "$available" in ''|*[!0-9]*) fail '无法确认 /tmp 空间' ;; esac
-old_kib=0
-[ -f "$link" ] && old_kib=$(( ($(wc -c <"$link") + 1023) / 1024 ))
-case "$old_kib" in ''|*[!0-9]*) fail '无法确定旧二进制大小' ;; esac
-[ "$available" -ge "$(($2 + old_kib + 4096))" ] || fail '/tmp 空间不足以暂存新旧二进制'
 mkdir "$work/lock" 2>/dev/null || {
   printf '%s\n' '已有 Rust 部署任务，请先查询 --status' >&2
   exit 1
@@ -534,6 +537,25 @@ mkdir "$work/lock" 2>/dev/null || {
 trap 'rm -f "$work/lock/request" "$work/lock/request.next"; rmdir "$work/lock" 2>/dev/null || true' 0
 inode=$(ls -id "$work/lock" | awk '{print $1}')
 case "$inode" in ''|*[!0-9]*|0) fail '无法确定本次部署锁身份' ;; esac
+# Only fresh admission may collect all abandoned upload directories. Retries
+# retire their own preceding attempt, so late requests cannot delete new data.
+for stage in "$work"/upload-*; do
+  [ -e "$stage" ] || [ -L "$stage" ] || continue
+  [ -d "$stage" ] && [ ! -L "$stage" ] || fail '上传暂存目录异常'
+  metadata=$(LC_ALL=C ls -nd "$stage")
+  [ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ] || fail '上传暂存目录权限异常'
+  if [ -e "$stage/payload" ] || [ -L "$stage/payload" ]; then
+    [ -f "$stage/payload" ] && [ ! -L "$stage/payload" ] || fail '上传暂存文件异常'
+    rm -f "$stage/payload"
+  fi
+  rmdir "$stage" || fail '无法清理上传暂存目录'
+done
+available=$(df -k /tmp | awk 'NR == 2 {print $4}')
+case "$available" in ''|*[!0-9]*) fail '无法确认 /tmp 空间' ;; esac
+old_kib=0
+[ -f "$link" ] && old_kib=$(( ($(wc -c <"$link") + 1023) / 1024 ))
+case "$old_kib" in ''|*[!0-9]*) fail '无法确定旧二进制大小' ;; esac
+[ "$available" -ge "$(($2 + old_kib + 4096))" ] || fail '/tmp 空间不足以暂存新旧二进制'
 old_sha=$(sha256sum "$link" | awk '{print $1}')
 case "$old_sha" in ''|*[!0-9a-f]*) fail '无法读取当前二进制校验和' ;; esac
 [ "${#old_sha}" -eq 64 ] || fail '当前二进制校验和格式异常'
@@ -560,7 +582,9 @@ retry_transport() {
   shift 2
   while :; do
     result=0
-    if [[ "$transfer" -eq 1 ]]; then
+    # Mode 2 is a composite upload: retain its attempt ID in this shell, but
+    # let it distinguish SCP failures from remote validation failures itself.
+    if [[ "$transfer" -ne 0 ]]; then
       "$@" || result=$?
     else
       # An SSH failure can follow a partial or even complete reply. Never
@@ -568,7 +592,7 @@ retry_transport() {
       reply=$("$@") || result=$?
     fi
     if [[ "$result" -eq 0 ]]; then
-      [[ "$transfer" -eq 1 ]] || printf '%s\n' "$reply"
+      [[ "$transfer" -ne 0 ]] || printf '%s\n' "$reply"
       return 0
     fi
     if [[ "$result" -ne 255 && "$result" -ne 75 && !( "$transfer" -eq 1 && "$result" -eq 1 ) ]]; then
@@ -603,6 +627,124 @@ transfer_prepared() {
   scp -O -q "${ssh_options[@]}" -- "$@"
 }
 
+# A failed SCP client does not prove its remote sink has exited. Never let
+# retries write the published artifact or worker, even when bytes are equal.
+# A sentinel also keeps empty-array expansion compatible with macOS Bash 3.
+abandoned_upload_ids=(none)
+stage_prepared_upload() {
+  ssh "${ssh_options[@]}" -- "$router" sh -s -- \
+    "$1" "$sha" "$work_inode" "$2" "$3" "$4" "$5" "${abandoned_upload_ids[@]}" <<'UPLOAD'
+set -eu
+umask 077
+trap '' HUP
+work=/tmp/mihomo-rust-deploy
+action=$1
+expected="preparing upload $2 $3"
+lock_inode=$3
+name=$4
+upload_id=$5
+stage="$work/upload-$5"
+case "$action" in list|begin|publish) ;; *) exit 1 ;; esac
+case "$name" in artifact|worker.sh) ;; *) exit 1 ;; esac
+case "$5" in ''|*[!0-9-]*) exit 1 ;; esac
+[ "${#5}" -le 64 ] || exit 1
+case "$6" in ''|*[!0-9a-f]*) exit 1 ;; esac
+[ "${#6}" -eq 64 ] || exit 1
+case "$7" in none) ;; ''|*[!0-9-]*) exit 1 ;; esac
+[ "${#7}" -le 64 ] && [ "$7" != "$5" ] || exit 1
+[ "$(id -u)" = 0 ]
+[ -d "$work" ] && [ ! -L "$work" ] || exit 1
+metadata=$(LC_ALL=C ls -nd "$work")
+[ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ]
+check_preparing() {
+  [ -d "$work/lock" ] && [ ! -L "$work/lock" ] &&
+    [ "$(ls -id "$work/lock" | awk '{print $1}')" = "$lock_inode" ] &&
+    [ ! -e "$work/running" ] && [ ! -L "$work/running" ] &&
+    [ -f "$work/status" ] && [ ! -L "$work/status" ] &&
+    [ "$(wc -c <"$work/status")" -le 160 ] &&
+    [ "$(wc -l <"$work/status")" -eq 1 ] &&
+    [ "$(cat "$work/status")" = "$expected" ]
+}
+check_preparing || exit 1
+check_stage() {
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  metadata=$(LC_ALL=C ls -nd "$1")
+  [ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ]
+}
+if [ "$action" = list ]; then
+  count=0
+  for previous in "$work"/upload-*; do
+    [ -e "$previous" ] || [ -L "$previous" ] || continue
+    check_stage "$previous" || exit 1
+    candidate=${previous##*/upload-}
+    case "$candidate" in ''|*[!0-9-]*) exit 1 ;; esac
+    [ "${#candidate}" -le 64 ] || exit 1
+    count=$((count + 1))
+    [ "$count" -le 256 ] || exit 1
+    printf '%s\n' "$candidate"
+  done
+  exit 0
+fi
+if [ "$action" = begin ]; then
+  # Retire only this client's preceding attempt. A delayed begin must never
+  # delete a newer upload. Recovery also passes a fixed snapshot of abandoned
+  # IDs taken before any new upload, never a wildcard evaluated by late work.
+  shift 6
+  for retired do
+    [ "$retired" != none ] || continue
+    case "$retired" in ''|*[!0-9-]*) exit 1 ;; esac
+    [ "${#retired}" -le 64 ] && [ "$retired" != "$upload_id" ] || exit 1
+    previous="$work/upload-$retired"
+    [ -e "$previous" ] || [ -L "$previous" ] || continue
+    check_stage "$previous" || exit 1
+    if [ -e "$previous/payload" ] || [ -L "$previous/payload" ]; then
+      [ -f "$previous/payload" ] && [ ! -L "$previous/payload" ] || exit 1
+      rm -f "$previous/payload"
+    fi
+    rmdir "$previous" || exit 75
+  done
+  mkdir -m 700 "$stage"
+  exit 0
+fi
+check_stage "$stage" || exit 1
+[ -f "$stage/payload" ] && [ ! -L "$stage/payload" ] || exit 1
+[ "$(sha256sum "$stage/payload" | awk '{print $1}')" = "$6" ] || exit 1
+if [ -e "$work/$name" ] || [ -L "$work/$name" ]; then
+  [ -f "$work/$name" ] && [ ! -L "$work/$name" ] || exit 1
+fi
+# Hashing may take time. Recheck the transaction immediately before publish.
+check_preparing || exit 1
+mv -f "$stage/payload" "$work/$name"
+rmdir "$stage"
+UPLOAD
+}
+
+# A resumed request may have lost its exit cleanup while offline. Snapshot
+# existing IDs once: a delayed retry can then collect only preexisting paths.
+abandoned_reply=$(retry_transport '上传残留检查' 0 stage_prepared_upload list artifact 0 "$sha" none) ||
+  fail '无法确认上传残留，未请求切换'
+[[ "${#abandoned_reply}" -le 16640 ]] || fail '上传残留响应过大'
+if [[ -n "$abandoned_reply" ]]; then
+  while IFS= read -r abandoned_id; do
+    [[ "$abandoned_id" =~ ^[0-9-]{1,64}$ && "${#abandoned_upload_ids[@]}" -le 256 ]] ||
+      fail '上传残留身份无效'
+    abandoned_upload_ids+=("$abandoned_id")
+  done <<<"$abandoned_reply"
+fi
+
+last_upload_id=none
+upload_prepared() {
+  local source=$1 name=$2 expected_sha=$3
+  local upload_id="$prepare_token-$RANDOM-$RANDOM" previous_id=$last_upload_id result=0
+  last_upload_id=$upload_id
+  stage_prepared_upload begin "$name" "$upload_id" "$expected_sha" "$previous_id" || return $?
+  transfer_prepared "$source" "$router:$REMOTE/upload-$upload_id/payload" || result=$?
+  # Only SCP exit 1 is retryable here; a publish validation error stays fatal.
+  [[ "$result" -ne 1 ]] || return 255
+  [[ "$result" -eq 0 ]] || return "$result"
+  stage_prepared_upload publish "$name" "$upload_id" "$expected_sha" "$previous_id"
+}
+
 readonly backup="$backup_dir/mihomo-router-${old_sha:0:12}"
 mkdir -p -- "$backup_dir"
 [[ -d "$backup_dir" && ! -L "$backup_dir" ]] || fail '备份目录异常'
@@ -615,8 +757,8 @@ if [[ ! -e "$backup" && ! -L "$backup" ]]; then
 fi
 [[ -f "$backup" && ! -L "$backup" && "$(hash_file "$backup")" == "$old_sha" ]] || fail '已有备份异常，未覆盖'
 printf '已校验旧版备份：%s\n' "$backup"
-retry_transport '核心上传' 1 transfer_prepared "$artifact" "$router:$REMOTE/artifact"
-retry_transport '部署脚本上传' 1 transfer_prepared "$WORKER" "$router:$REMOTE/worker.sh"
+retry_transport '核心上传' 2 upload_prepared "$artifact" artifact "$sha"
+retry_transport '部署脚本上传' 2 upload_prepared "$WORKER" worker.sh "$worker_sha"
 
 launch_remote() {
   ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$old_sha" "$work_inode" <<'LAUNCH'
