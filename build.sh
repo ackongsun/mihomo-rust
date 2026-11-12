@@ -21,6 +21,7 @@ Commands:
   cross [target]  musl release build (default: aarch64-unknown-linux-musl)
   deploy [host] [binary]  deploy an existing ARM64 musl binary to Nikki
   deploy --status [host]  query the last deployment without changing services
+  deploy --wait [host]  reconnect and await the last deployment without switching
 EOF
 }
 

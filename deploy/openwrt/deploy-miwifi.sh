@@ -13,18 +13,23 @@ readonly PHASE_PATTERN='^[a-z-]{1,32}$'
 readonly NUMBER_PATTERN='^[0-9]+$'
 readonly INODE_PATTERN='^[1-9][0-9]*$'
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1
-  -o ServerAliveInterval=5 -o ServerAliveCountMax=2)
+  -o ServerAliveInterval=5 -o ServerAliveCountMax=2
+  -o ControlMaster=no -o ControlPath=none)
 
 fail() { printf 'mihomo deploy: %s\n' "$*" >&2; exit 1; }
 usage() {
   cat <<'HELP'
 Usage: ./build.sh deploy [host] [binary]
        ./build.sh deploy --status [host]
+       ./build.sh deploy --wait [host]
        ./build.sh deploy --help
 
 No implicit build. Host defaults to MIHOMO_ROUTER_HOST or miwifi.
 The default artifact is CARGO_TARGET_DIR (or repository target) followed by
 aarch64-unknown-linux-musl/release/mihomo.
+Switching services can briefly disconnect SSH. Deployment reconnects for up to
+600 seconds; MIHOMO_DEPLOY_WAIT_SECONDS sets 1..3600 seconds.
+--wait resumes observation without uploading or switching the core.
 HELP
 }
 
@@ -56,20 +61,38 @@ STATUS
 }
 
 status_sha=''
+status_state=''
+status_phase=''
+status_job=''
+last_status=''
 query_status() {
-  local reply state phase observed_sha extra expected="${1:-}"
+  local reply state phase observed_sha observed_job extra expected="${1:-}" expected_job="${2:-}"
   status_sha=''
-  reply=$(remote_status) || { printf '%s\n' '状态暂不可确认；远端任务可能仍在执行' >&2; return 3; }
+  status_state=''
+  status_phase=''
+  status_job=''
+  reply=$(remote_status 2>/dev/null) || return 3
   [[ "${#reply}" -le 159 && "$reply" != *$'\n'* ]] || return 3
-  IFS=' ' read -r state phase observed_sha extra <<<"$reply"
-  [[ -z "${extra:-}" && "$reply" == "$state $phase $observed_sha" &&
+  IFS=' ' read -r state phase observed_sha observed_job extra <<<"$reply"
+  [[ -z "${extra:-}" && "$reply" == "$state $phase $observed_sha${observed_job:+ $observed_job}" &&
      "$state" =~ $STATE_PATTERN &&
      "$phase" =~ $PHASE_PATTERN &&
-     ( "$observed_sha" == unknown || "$observed_sha" =~ $SHA_PATTERN ) ]] || return 3
+     ( "$observed_sha" == unknown || "$observed_sha" =~ $SHA_PATTERN ) &&
+     ( -z "$observed_job" || "$observed_job" =~ $INODE_PATTERN ) ]] || return 3
   status_sha=$observed_sha
-  printf 'state=%s phase=%s sha256=%s\n' "$state" "$phase" "$observed_sha"
-  if [[ -n "$expected" && "$observed_sha" != unknown && "$observed_sha" != "$expected" ]]; then
+  status_state=$state
+  status_phase=$phase
+  status_job=$observed_job
+  if [[ ( -n "$expected" && "$observed_sha" != unknown && "$observed_sha" != "$expected" ) ||
+        ( -n "$expected_job" && -n "$observed_job" && "$observed_job" != "$expected_job" ) ]]; then
+    return 4
+  fi
+  if [[ -n "$expected_job" && -z "$observed_job" && "$observed_sha" != unknown ]]; then
     return 3
+  fi
+  if [[ "$reply" != "$last_status" ]]; then
+    printf 'state=%s phase=%s sha256=%s%s\n' "$state" "$phase" "$observed_sha" "${observed_job:+ job=$observed_job}"
+    last_status=$reply
   fi
   case "$state" in
     success) [[ "$phase" == done && "$observed_sha" != unknown ]] || return 3; return 0 ;;
@@ -79,12 +102,63 @@ query_status() {
   esac
 }
 
+wait_for_result() {
+  local expected="${1:-}" allow_launch="${2:-0}" expected_job="${3:-}" result=2 disconnected=0
+  local deadline next_launch
+  deadline=$((SECONDS + deployment_wait_seconds))
+  next_launch=$((SECONDS + 5))
+  while :; do
+    result=0
+    query_status "$expected" "$expected_job" || result=$?
+    case "$result" in
+      0|1) return "$result" ;;
+      4)
+        printf '%s\n' '设备上已是另一部署任务；未将其结果当作本次结果，也未重复切换' >&2
+        return 3
+        ;;
+      3)
+        if [[ "$disconnected" -eq 0 ]]; then
+          printf '%s\n' '设备连接暂不可用，正在等待网络恢复；远端部署继续，不因 SSH 断开回滚' >&2
+          disconnected=1
+        fi
+        ;;
+      2)
+        if [[ "$disconnected" -eq 1 ]]; then
+          printf '%s\n' '设备连接已恢复，继续确认原部署任务'
+          disconnected=0
+        fi
+        if [[ -z "$expected" && "$status_sha" != unknown ]]; then
+          expected=$status_sha
+          expected_job=$status_job
+        fi
+        if [[ -z "$expected" && "$status_state" == unknown ]]; then
+          printf '%s\n' '当前没有可确认的部署任务' >&2
+          return 2
+        fi
+        # Retry only a confirmed, identical unstarted transaction. Unknown
+        # transport state never authorizes another upload or service switch.
+        if [[ "$allow_launch" -eq 1 && "$status_state" == preparing &&
+              "$status_phase" == upload && "$SECONDS" -ge "$next_launch" &&
+              "$SECONDS" -lt "$deadline" ]]; then
+          launch_remote >/dev/null 2>&1 || true
+          next_launch=$((SECONDS + 5))
+        fi
+        ;;
+    esac
+    if [[ "$SECONDS" -ge "$deadline" ]]; then
+      printf '等待 %s 秒后仍未确认结果；这不表示部署失败。恢复连接后执行：./build.sh deploy --wait %s\n' "$deployment_wait_seconds" "$router" >&2
+      return "$result"
+    fi
+    sleep 2
+  done
+}
+
 case "${1:-}" in
   --help|-h) [[ $# -eq 1 ]] || fail '用法：--help'; usage; exit 0 ;;
-  --status)
-    [[ $# -le 2 ]] || fail '用法：--status [主机]'
+  --status|--wait)
+    [[ $# -le 2 ]] || fail '用法：--status/--wait [主机]'
     router="${2:-${MIHOMO_ROUTER_HOST:-miwifi}}"
-    mode=status
+    mode="${1#--}"
     ;;
   *)
     [[ $# -le 2 && "${1:-}" != --* ]] || fail '用法：[主机] [二进制]'
@@ -96,6 +170,15 @@ esac
 if [[ "$mode" == status ]]; then
   result=0
   query_status || result=$?
+  [[ "$result" -ne 3 ]] || printf '%s\n' '状态暂不可确认；可使用 --wait 等待网络恢复' >&2
+  exit "$result"
+fi
+deployment_wait_seconds="${MIHOMO_DEPLOY_WAIT_SECONDS:-600}"
+[[ "$deployment_wait_seconds" =~ ^[1-9][0-9]{0,3}$ && "$deployment_wait_seconds" -le 3600 ]] ||
+  fail 'MIHOMO_DEPLOY_WAIT_SECONDS 必须为 1..3600 秒'
+if [[ "$mode" == wait ]]; then
+  result=0
+  wait_for_result || result=$?
   exit "$result"
 fi
 
@@ -154,18 +237,18 @@ work=/tmp/mihomo-rust-deploy
 [ -d "$work" ] && [ ! -L "$work" ] || exit 1
 metadata=$(LC_ALL=C ls -nd "$work")
 [ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ]
-[ "$(ls -id "$work" | awk '{print $1}')" = "$2" ]
 [ -d "$work/lock" ] && [ ! -L "$work/lock" ] || exit 1
+[ "$(ls -id "$work/lock" | awk '{print $1}')" = "$2" ]
 [ ! -e "$work/running" ] && [ ! -L "$work/running" ] || exit 0
 [ -f "$work/status" ] && [ ! -L "$work/status" ] || exit 1
-expected="preparing upload $1"
+expected="preparing upload $1 $2"
 size=$(LC_ALL=C ls -ln "$work/status" | awk '{print $5}')
 [ "$size" = "$((${#expected} + 1))" ]
 [ "$(wc -l <"$work/status" | tr -d '[:space:]')" = 1 ]
 [ "$(dd if="$work/status" bs=161 count=1 2>/dev/null)" = "$expected" ]
 next="$work/status.local.$$"
 [ ! -e "$next" ] && [ ! -L "$next" ] || exit 1
-printf 'failed upload %s\n' "$1" >"$next"
+printf 'failed upload %s %s\n' "$1" "$2" >"$next"
 mv -f "$next" "$work/status"
 rm -f "$work/artifact" "$work/worker.sh"
 rmdir "$work/lock"
@@ -197,6 +280,19 @@ remote_link_state() {
   ssh "${ssh_options[@]}" -- "$router" sh -s <<'LINKSTATE'
 set -eu
 link=/usr/libexec/mihomo
+work=/tmp/mihomo-rust-deploy
+if [ -e "$work/lock" ] || [ -L "$work/lock" ] ||
+    [ -e "$work/running" ] || [ -L "$work/running" ]; then
+  printf 'busy\n'
+  exit 0
+fi
+if [ -e "$work/rollback.bin" ] || [ -L "$work/rollback.bin" ]; then
+  printf 'recovery\n'
+  exit 0
+fi
+if [ -f "$work/status" ]; then
+  case "$(head -c 160 "$work/status")" in rollback-failed\ *) printf 'recovery\n'; exit 0 ;; esac
+fi
 if [ -L "$link" ] && [ -f "$link" ] && [ -x "$link" ]; then
   printf 'ok\n'
 else
@@ -211,7 +307,12 @@ LINKSTATE
 repair_remote_link() {
   local reply backup sha12
   reply=$(remote_link_state) || fail '无法确认设备链接状态'
-  [[ "$reply" == ok || "$reply" == broken ]] || fail '设备链接状态响应无效'
+  case "$reply" in
+    busy) fail '设备有未结束的部署；请使用 deploy --wait 等待，不重复切换' ;;
+    recovery) fail '设备保留着未确认恢复的任务；请先处理回滚现场' ;;
+    ok|broken) ;;
+    *) fail '设备链接状态响应无效' ;;
+  esac
   [[ "$reply" == ok ]] && return 0
   mkdir -p -- "$backup_dir"
   [[ -d "$backup_dir" && ! -L "$backup_dir" ]] || fail '备份目录异常'
@@ -271,8 +372,12 @@ if [ ! -e "$work" ] && [ ! -L "$work" ]; then mkdir -m 700 "$work"; fi
 [ -d "$work" ] && [ ! -L "$work" ] || fail '部署工作目录异常'
 metadata=$(LC_ALL=C ls -nd "$work")
 [ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ] || fail '部署工作目录权限异常'
-inode=$(ls -id "$work" | awk '{print $1}')
-case "$inode" in ''|*[!0-9]*|0) fail '无法确定部署工作目录身份' ;; esac
+if [ -e "$work/rollback.bin" ] || [ -L "$work/rollback.bin" ]; then
+  fail '保留着未确认恢复的回滚副本；请先处理上次恢复状态'
+fi
+if [ -f "$work/status" ]; then
+  case "$(head -c 160 "$work/status")" in rollback-failed\ *) fail '上次回滚尚未确认恢复，保留现场' ;; esac
+fi
 [ ! -e "$work/running" ] && [ ! -L "$work/running" ] || fail '部署任务仍在执行'
 for name in artifact worker.sh status job.log job.pid; do
   if [ -e "$work/$name" ] || [ -L "$work/$name" ]; then
@@ -290,12 +395,14 @@ mkdir "$work/lock" 2>/dev/null || {
   exit 1
 }
 trap 'rmdir "$work/lock" 2>/dev/null || true' 0
+inode=$(ls -id "$work/lock" | awk '{print $1}')
+case "$inode" in ''|*[!0-9]*|0) fail '无法确定本次部署锁身份' ;; esac
 old_sha=$(sha256sum "$link" | awk '{print $1}')
 case "$old_sha" in ''|*[!0-9a-f]*) fail '无法读取当前二进制校验和' ;; esac
 [ "${#old_sha}" -eq 64 ] || fail '当前二进制校验和格式异常'
 next="$work/status.local.$$"
 [ ! -e "$next" ] && [ ! -L "$next" ] || exit 1
-printf 'preparing upload %s\n' "$1" >"$next"
+printf 'preparing upload %s %s\n' "$1" "$inode" >"$next"
 mv -f "$next" "$work/status"
 : >"$work/job.log"
 printf '%s %s\n' "$old_sha" "$inode"
@@ -325,38 +432,50 @@ printf '已校验旧版备份：%s\n' "$backup"
 scp -O -q "${ssh_options[@]}" -- "$artifact" "$router:$REMOTE/artifact"
 scp -O -q "${ssh_options[@]}" -- "$WORKER" "$router:$REMOTE/worker.sh"
 
-launched=1
-printf '远端独立执行；后续查询：./build.sh deploy --status %s\n' "$router"
-if ! ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$old_sha" "$work_inode" <<'LAUNCH'
+launch_remote() {
+  ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$old_sha" "$work_inode" <<'LAUNCH'
 set -eu
 work=/tmp/mihomo-rust-deploy
 [ "$(id -u)" = 0 ]
 [ -d "$work" ] && [ ! -L "$work" ] || exit 1
 metadata=$(LC_ALL=C ls -nd "$work")
 [ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ]
-[ "$(ls -id "$work" | awk '{print $1}')" = "$3" ]
 [ -d "$work/lock" ] && [ ! -L "$work/lock" ] || exit 1
+[ "$(ls -id "$work/lock" | awk '{print $1}')" = "$3" ]
+candidate=$1
+[ -f "$work/status" ] && [ ! -L "$work/status" ] || exit 1
+[ "$(wc -c <"$work/status")" -le 160 ]
+[ "$(wc -l <"$work/status")" -eq 1 ]
+reply=$(dd if="$work/status" bs=161 count=1 2>/dev/null)
+if [ "$reply" != "preparing upload $candidate $3" ]; then
+  # An acknowledged worker owns this transaction, including its terminal
+  # state. Reconnecting must not launch another copy or truncate its log.
+  case "$reply" in
+    "running "*" $candidate $3"|"success done $candidate $3"|"failed "*" $candidate $3"|"rolled-back "*" $candidate $3"|"rollback-failed "*" $candidate $3") exit 0 ;;
+    *) exit 1 ;;
+  esac
+fi
+[ -d "$work/lock" ] && [ ! -L "$work/lock" ] || exit 1
+if [ -d "$work/running" ] && [ ! -L "$work/running" ]; then exit 0; fi
 [ ! -e "$work/running" ] && [ ! -L "$work/running" ] || exit 1
 for name in artifact worker.sh status job.log; do
   [ -f "$work/$name" ] && [ ! -L "$work/$name" ] || exit 1
 done
-expected="preparing upload $1"
+expected="preparing upload $1 $3"
 size=$(LC_ALL=C ls -ln "$work/status" | awk '{print $5}')
 [ "$size" = "$((${#expected} + 1))" ]
 [ "$(wc -l <"$work/status" | tr -d '[:space:]')" = 1 ]
 [ "$(dd if="$work/status" bs=161 count=1 2>/dev/null)" = "$expected" ]
-(trap '' HUP; exec setsid /bin/sh "$work/worker.sh" "$1" "$2") \
-  </dev/null >"$work/job.log" 2>&1 &
+(trap '' HUP; exec setsid /bin/sh "$work/worker.sh" "$1" "$2" "$3") \
+  </dev/null >>"$work/job.log" 2>&1 &
 LAUNCH
-then
-  printf '%s\n' '启动回包丢失，不能据此判断失败；不会重复请求部署' >&2
+}
+
+launched=1
+printf '远端独立执行；断网后可继续等待：./build.sh deploy --wait %s\n' "$router"
+if ! launch_remote; then
+  printf '%s\n' '启动回包丢失，正在重连确认原任务；不会重新上传或发起另一部署' >&2
 fi
-result=2
-for ((attempt = 0; attempt < 20; attempt++)); do
-  result=0
-  query_status "$sha" || result=$?
-  case "$result" in 0|1) exit "$result" ;; esac
-  if [[ "$attempt" -lt 19 ]]; then sleep 2; fi
-done
-printf '%s\n' '尚未确认结果；远端自行继续，请稍后使用 --status' >&2
+result=0
+wait_for_result "$sha" 1 "$work_inode" || result=$?
 exit "$result"

@@ -19,10 +19,16 @@ old_binary=''
 new_binary=''
 temporary=''
 next=''
+restart_pid=''
+restart_group=''
+recovery_failed=0
+finishing=0
 
-[ "$#" -eq 2 ] || exit 1
+[ "$#" -eq 3 ] || exit 1
 sha=$1
 old_sha=$2
+lock_inode=$3
+case "$lock_inode" in ''|*[!0-9]*|0) exit 1 ;; esac
 for value in "$sha" "$old_sha"; do
   [ "${#value}" -eq 64 ] || exit 1
   case "$value" in *[!0-9a-f]*) exit 1 ;; esac
@@ -35,17 +41,144 @@ metadata="$(LC_ALL=C ls -nd "$work")"
 [ -f "$work/status" ] && [ ! -L "$work/status" ] || exit 1
 [ "$(wc -c <"$work/status")" -le 160 ]
 [ "$(wc -l <"$work/status")" -eq 1 ]
-[ "$(cat "$work/status")" = "preparing upload $sha" ]
-mkdir "$work/running" 2>/dev/null || exit 1
-printf '%s\n' "$$" >"$work/job.pid"
-
+[ "$(cat "$work/status")" = "preparing upload $sha $lock_inode" ]
 digest() { sha256sum "$1" | awk '{print $1}'; }
 record() {
-  printf '%s %s %s\n' "$1" "$2" "$sha" >"$work/status.next" &&
+  printf '%s %s %s %s\n' "$1" "$2" "$sha" "$lock_inode" >"$work/status.next" &&
     mv -f "$work/status.next" "$work/status" || return 1
   printf 'state=%s phase=%s\n' "$1" "$2"
 }
 set_phase() { phase=$1; record running "$phase"; }
+
+# Keep the init script in an owned session until its result is collected.
+# procd starts the core in its own session; never signal a core PID by name.
+load_restart_group() {
+  [ -f "$work/restart.pid" ] && [ ! -L "$work/restart.pid" ] || return 1
+  [ "$(wc -c <"$work/restart.pid")" -le 24 ] || return 1
+  IFS= read -r restart_candidate <"$work/restart.pid" || return 1
+  case "$restart_candidate" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$restart_candidate" = "$restart_pid" ] || return 1
+  IFS= read -r restart_stat <"/proc/$restart_candidate/stat" || return 1
+  restart_fields=${restart_stat##*) }
+  set -- $restart_fields
+  [ "$#" -ge 4 ] && [ "$3" = "$restart_candidate" ] &&
+    [ "$4" = "$restart_candidate" ] || return 1
+  restart_group=$restart_candidate
+}
+restart_group_alive() {
+  # Ignore zombies: they cannot run another restart, and only their parent
+  # can reap them. Check both group and session before treating a task as ours.
+  for restart_stat_path in /proc/[0-9]*/stat; do
+    IFS= read -r restart_stat 2>/dev/null <"$restart_stat_path" || continue
+    restart_fields=${restart_stat##*) }
+    set -- $restart_fields
+    [ "$#" -ge 4 ] || continue
+    if [ "$3" = "$restart_group" ] && [ "$4" = "$restart_group" ]; then
+      case "$1" in Z|X) ;; *) return 0 ;; esac
+    fi
+  done
+  return 1
+}
+stop_restart() {
+  [ -n "$restart_pid" ] || return 0
+  restart_stop_attempt=0
+  while [ -z "$restart_group" ] && [ "$restart_stop_attempt" -lt 5 ]; do
+    load_restart_group && break
+    restart_stop_attempt=$((restart_stop_attempt + 1))
+    kill -0 "$restart_pid" 2>/dev/null || break
+    sleep 1
+  done
+  if [ -z "$restart_group" ]; then
+    # No service command runs before the supervisor publishes its identity.
+    # Without a verified session, do not risk signalling the worker's group.
+    kill -KILL "$restart_pid" 2>/dev/null || true
+    restart_stop_attempt=0
+    while kill -0 "$restart_pid" 2>/dev/null && [ "$restart_stop_attempt" -lt 5 ]; do
+      restart_stop_attempt=$((restart_stop_attempt + 1))
+      sleep 1
+    done
+    kill -0 "$restart_pid" 2>/dev/null && return 1
+    wait "$restart_pid" 2>/dev/null || true
+    restart_pid=''
+    return 1
+  fi
+  if restart_group_alive; then
+    kill -TERM -- "-$restart_group" 2>/dev/null || true
+    restart_stop_attempt=0
+    while restart_group_alive && [ "$restart_stop_attempt" -lt 5 ]; do
+      restart_stop_attempt=$((restart_stop_attempt + 1))
+      sleep 1
+    done
+    if restart_group_alive; then
+      kill -KILL -- "-$restart_group" 2>/dev/null || true
+      restart_stop_attempt=0
+      while restart_group_alive && [ "$restart_stop_attempt" -lt 5 ]; do
+        restart_stop_attempt=$((restart_stop_attempt + 1))
+        sleep 1
+      done
+    fi
+    restart_group_alive && return 1
+  fi
+  wait "$restart_pid" 2>/dev/null || true
+  restart_pid=''
+  restart_group=''
+}
+restore_restart_trap() {
+  if [ "$finishing" -eq 1 ]; then
+    trap '' INT TERM
+  else
+    trap 'exit 1' INT TERM
+  fi
+}
+restart_service() {
+  [ -z "$restart_pid" ] || return 1
+  rm -f "$work/restart.pid" "$work/restart.result" "$work/restart.result.next"
+  restart_interrupted=0
+  # Defer TERM across launch/PID capture so cleanup always knows its child.
+  trap 'restart_interrupted=1' INT TERM
+  setsid /bin/sh -c '
+    printf "%s\n" "$$" >"$2/restart.pid" || exit 1
+    "$1" restart </dev/null >/dev/null 2>&1 &
+    restart_child=$!
+    wait "$restart_child"
+    restart_code=$?
+    printf "%s\n" "$restart_code" >"$2/restart.result.next" &&
+      mv -f "$2/restart.result.next" "$2/restart.result" || exit 1
+    while :; do sleep 1; done
+  ' sh "$service" "$work" </dev/null >/dev/null 2>&1 &
+  restart_pid=$!
+  if [ "$restart_interrupted" -eq 1 ]; then
+    stop_restart || recovery_failed=1
+    restore_restart_trap
+    return 1
+  fi
+  restart_attempt=0
+  while [ "$restart_attempt" -lt 120 ]; do
+    [ "$restart_interrupted" -eq 0 ] || break
+    [ -n "$restart_group" ] || load_restart_group || true
+    if [ -n "$restart_group" ] && [ -f "$work/restart.result" ] &&
+        [ ! -L "$work/restart.result" ] &&
+        [ "$(wc -c <"$work/restart.result")" -le 4 ]; then
+      IFS= read -r restart_status <"$work/restart.result" || restart_status=invalid
+      case "$restart_status" in ''|*[!0-9]*) restart_status=1 ;; esac
+      [ "$restart_status" -le 255 ] || restart_status=1
+      if ! stop_restart; then
+        recovery_failed=1
+        restore_restart_trap
+        return 1
+      fi
+      restore_restart_trap
+      return "$restart_status"
+    fi
+    kill -0 "$restart_pid" 2>/dev/null || break
+    restart_attempt=$((restart_attempt + 1))
+    sleep 1
+  done
+  printf 'restart=timeout-or-supervisor-failure phase=%s\n' "$phase" >&2
+  stop_restart || recovery_failed=1
+  restore_restart_trap
+  return 1
+}
 
 # Lifecycle checks use only loopback and the installed Nikki layout. They do
 # not claim working WAN routes or successful upstream proxy authentication.
@@ -69,7 +202,7 @@ healthy() {
 wait_healthy() {
   stable=0
   attempt=0
-  while [ "$attempt" -lt 20 ]; do
+  while [ "$attempt" -lt 60 ]; do
     attempt=$((attempt + 1))
     if healthy "$1"; then stable=$((stable + 1)); else stable=0; fi
     [ "$stable" -lt 3 ] || return 0
@@ -103,16 +236,27 @@ rollback() {
   fi
   [ "$next_owned" -eq 0 ] || rm -f "$next" || return 1
   ln -s "$old_target" "$next" && mv -f "$next" "$link" || return 1
-  "$service" restart >/dev/null 2>&1 || return 1
+  restart_service || return 1
   wait_healthy "$old_binary" || return 1
   remove_failed_binary
 }
 finish() {
   result=$?
-  trap - 0 INT TERM
+  finishing=1
+  trap - 0
+  trap '' INT TERM
   set +e
-  if [ "$activated" -eq 1 ] && [ "$committed" -eq 0 ]; then
-    if rollback; then record rolled-back rollback; else record rollback-failed rollback; fi
+  stop_restart || recovery_failed=1
+  if [ "$recovery_failed" -eq 1 ]; then
+    record rollback-failed rollback
+    result=1
+  elif [ "$activated" -eq 1 ] && [ "$committed" -eq 0 ]; then
+    if [ "$recovery_failed" -eq 0 ] && rollback; then
+      record rolled-back rollback
+    else
+      recovery_failed=1
+      record rollback-failed rollback
+    fi
     result=1
   elif [ "$committed" -eq 1 ]; then
     record success done || result=1
@@ -121,17 +265,32 @@ finish() {
     [ -z "$old_binary" ] || remove_failed_binary
     result=1
   fi
-  rm -f "$work/artifact" "$work/version" "$work/status.next" "$work/rollback.bin"
+  rm -f "$work/artifact" "$work/version" "$work/status.next"
+  if [ "$recovery_failed" -eq 0 ]; then
+    rm -f "$work/rollback.bin" "$work/restart.pid" "$work/restart.result" "$work/restart.result.next"
+  else
+    printf 'recovery=retained phase=%s\n' "$phase" >&2
+  fi
   [ "$temp_owned" -eq 0 ] || rm -f "$temporary"
   [ "$next_owned" -eq 0 ] || rm -f "$next"
   rmdir "$work/running" "$work/lock" 2>/dev/null || true
   exit "$result"
 }
+[ "$(ls -id "$work/lock" | awk '{print $1}')" = "$lock_inode" ] || exit 1
+mkdir "$work/running" 2>/dev/null || exit 1
+# Admission can race the end of an older transaction. Claiming a marker is
+# insufficient until both the lock generation and initial status still match.
+if [ "$(ls -id "$work/lock" | awk '{print $1}')" != "$lock_inode" ] ||
+    [ "$(cat "$work/status")" != "preparing upload $sha $lock_inode" ]; then
+  rmdir "$work/running" 2>/dev/null || true
+  exit 1
+fi
 trap finish 0
 trap 'exit 1' INT TERM
+printf '%s\n' "$$" >"$work/job.pid"
 
 set_phase validate
-for dependency in sha256sum awk head readlink cp chmod ln mv pidof curl netstat uci ip wc df grep; do
+for dependency in setsid sha256sum awk head readlink cp chmod ln mv pidof curl netstat uci ip wc df grep sleep; do
   command -v "$dependency" >/dev/null
 done
 [ -x "$service" ] && [ -L "$link" ] && [ -f "$link" ] && [ -x "$link" ] || exit 1
@@ -161,7 +320,7 @@ if [ "$old_sha" = "$sha" ]; then
   set_phase health
   if ! healthy "$old_binary"; then
     set_phase restart
-    "$service" restart >/dev/null 2>&1 || true
+    restart_service
     set_phase health
   fi
   wait_healthy "$old_binary"
@@ -205,7 +364,7 @@ next_owned=1
 activated=1
 mv -f "$next" "$link"
 set_phase restart
-"$service" restart >/dev/null 2>&1
+restart_service
 set_phase health
 wait_healthy "$new_binary"
 committed=1

@@ -490,3 +490,14 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - 部署后单次观察：RSS 21,984 KiB、5 线程、MemAvailable 74,280 KiB。这不是负载峰值或与旧版的性能基准；本批未重跑 sanitizer/Go 互通，长时间实际回家场景的恢复效果仍需后续观察。
 
 证据位于 `target/runtime-recovery-{check-final,release-final,cross-final,deploy}.log`、`target/runtime-recovery-artifact.json` 和 `target/runtime-recovery-device/`。中间验证曾因新测试使用尚未支持的 DST-PORT 规则失败，已改用现有 DOMAIN 规则；另一夹具将虚拟时钟与真实 loopback IO 混用，修为完成模拟等待后恢复时钟，原网络超时和断言保持不变。设备 app harness 首次构建因本机磁盘不足失败，清理可重建的增量缓存后重建通过；设备缺少 timeout 命令的预检失败未计作测试通过，后续使用宿主期限和进程身份校验清理完成上述 86 项。
+
+## 2026-11-13：部署时网络切换与 SSH 恢复
+
+本批仅调整部署脚本、build帮助和使用说明，未改Rust运行时。原本地部署仅查询20轮、每轮间隔2秒；远端虽已脱离SSH，但Nikki restart没有期限，连接暂断或启动回包丢失后可能无法继续确认。
+
+- 部署现在默认等待约600秒，SSH暂断后重连，仅对确认仍为同一preparing/upload任务安全补发启动；不因连接不可见重复上传或切换。`deploy --wait [host]`只恢复等待、不要求本地产物；`MIHOMO_DEPLOY_WAIT_SECONDS`可设置1..3600秒，等待结束仍区分“未确认”和明确失败。
+- 新状态记录部署锁inode，完整SHA和任务身份共同约束等待/启动；兼容读取旧三字段状态。同SHA的其他任务不能冒充本次结果。worker领取运行标记后再次验证锁及初始状态，竞争失败者不清理其他事务，日志追加而非重放启动时截断。
+- 激活/回滚的Nikki restart使用独立session监督（约120轮），不依赖设备没有的timeout命令。超时先TERM/KILL并确认该init脚本组停止后再回滚；procd管理的核心不按名称被误杀。健康检查最多60轮、连续三轮通过；检查范围仍为本地服务生命周期，不据此宣称WAN或真实节点连通。
+- 回滚未确认恢复时保留rollback.bin和诊断，后续部署拒绝覆盖恢复现场；领取运行资格后的PID写入错误纳入清理。
+
+验证：bash/sh语法及diff检查通过；临时SSH替身验证连续断线后重新确认成功、同SHA但不同任务身份返回未确认。OpenWrt私有临时假服务验证restart正常退出、exit7和缩短监督窗口后的挂起回收，生产核心PID不变；未添加常驻部署测试设施。最后对现用相同SHA执行真实deploy，返回success/done、四字段任务9878，核对核心PID/完整SHA不变，部署锁与运行标记释放；新`--status`/`--wait`均成功。未为验证故意切断实际网络或重启生产Nikki，不将此宣称为实网掉线切换验收。证据在`target/deploy-reconnect-{local-smoke,remote-smoke,same-artifact,after}.log`。这类shell变更未触发Rust全量构建/测试。
