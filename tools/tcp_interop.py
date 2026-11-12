@@ -303,9 +303,10 @@ def configuration(
 
 
 class Candidate:
-    def __init__(self, name: str, binary: Path, port: int, config: str, *, environment: dict[str, str] | None = None):
+    def __init__(self, name: str, binary: Path, port: int, config: str, *, environment: dict[str, str] | None = None, go_ready: bool = False):
         self.name, self.binary, self.port, self.config = name, binary, port, config
         self.environment = environment or {}
+        self.go_ready = go_ready
 
     def __enter__(self) -> Candidate:
         self.directory = tempfile.TemporaryDirectory(prefix=f"mihomo-{self.name}-interop-")
@@ -320,9 +321,15 @@ class Candidate:
         }
         environment["NO_PROXY"] = "*"
         environment.update(self.environment)
+        command = [str(self.binary), "-d", str(directory)]
+        if self.go_ready:
+            # Go opens listeners before provider/profile initialization and
+            # tunnel.OnRunning. Its native hook runs after that entire phase.
+            # This fixed relative command uses only our private working dir.
+            command += ["-post-up", "printf ready > candidate.ready"]
         try:
             self.process = subprocess.Popen(
-                [str(self.binary), "-d", str(directory)],
+                command,
                 cwd=directory,
                 env=environment,
                 stdin=subprocess.DEVNULL,
@@ -334,10 +341,13 @@ class Candidate:
                 require(self.process.poll() is None, f"{self.name} exited before listening (code {self.process.returncode})")
                 try:
                     with socket.create_connection(("127.0.0.1", self.port), timeout=0.1):
-                        return self
+                        marker = directory / "candidate.ready"
+                        if not self.go_ready or (marker.is_file() and marker.read_bytes() == b"ready"):
+                            return self
                 except OSError:
-                    time.sleep(0.02)
-            raise AssertionError(f"{self.name} did not listen within {START_TIMEOUT:g}s")
+                    pass
+                time.sleep(0.02)
+            raise AssertionError(f"{self.name} did not become ready within {START_TIMEOUT:g}s")
         except BaseException:
             self.__exit__(None, None, None)
             raise
@@ -430,7 +440,7 @@ def self_checks(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) -
     for name, binary in binaries.items():
         for authenticated in (False, True):
             port = free_port()
-            with Candidate(name, binary, port, configuration(port, authenticated=authenticated)):
+            with Candidate(name, binary, port, configuration(port, authenticated=authenticated), go_ready=name == "go"):
                 for protocol in ("socks4", "socks5", "http"):
                     checks.case(
                         f"self/{name}/{protocol}/{'auth' if authenticated else 'open'}/early-half-close",
@@ -449,8 +459,8 @@ def chain_checks(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) 
             while frontend_port == backend_port:
                 frontend_port = free_port()
             with contextlib.ExitStack() as stack:
-                stack.enter_context(Candidate(backend_name, binaries[backend_name], backend_port, configuration(backend_port, authenticated=True)))
-                stack.enter_context(Candidate(frontend_name, binaries[frontend_name], frontend_port, configuration(frontend_port, rules=("MATCH,choice",), upstream=(protocol, backend_port))))
+                stack.enter_context(Candidate(backend_name, binaries[backend_name], backend_port, configuration(backend_port, authenticated=True), go_ready=backend_name == "go"))
+                stack.enter_context(Candidate(frontend_name, binaries[frontend_name], frontend_port, configuration(frontend_port, rules=("MATCH,choice",), upstream=(protocol, backend_port)), go_ready=frontend_name == "go"))
                 checks.case(
                     f"chain/{frontend_name}-to-{backend_name}/{protocol}/auth-select-domain-early-half-close",
                     lambda: exchange(frontend_port, "socks5", echo.port, host="localhost"),
@@ -473,7 +483,7 @@ def route_checks(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) 
         port = free_port()
         config = configuration(port, mode=mode, rules=rules)
         for name, binary in binaries.items():
-            with Candidate(name, binary, port, config):
+            with Candidate(name, binary, port, config, go_ready=name == "go"):
                 for host, expected in requests:
                     checks.case(f"routing/{scenario}/{name}/{host}", lambda h=host, e=expected: exchange(port, "socks5", echo.port, host=h, expected=e))
 
@@ -502,7 +512,7 @@ def network_port_checks(checks: Checks, binaries: dict[str, Path], echo: EchoEnd
         # listener, not the target echo port or the client's ephemeral port.
         config = configuration(port, rules=tuple(rule.format(inbound=port, other_inbound=port % 65535 + 1) for rule in rules))
         for name, binary in binaries.items():
-            with Candidate(name, binary, port, config):
+            with Candidate(name, binary, port, config, go_ready=name == "go"):
                 for protocol in ("socks4", "socks5", "http"):
                     checks.case(
                         f"routing-metadata/{scenario}/{name}/{protocol}",
@@ -534,7 +544,7 @@ def source_port_checks(checks: Checks, binaries: dict[str, Path], echo: EchoEndp
             port = free_port()
             config = configuration(port, rules=(f"SRC-PORT,{payload},{target}", f"MATCH,{fallback}"))
             for name, binary in binaries.items():
-                with Candidate(name, binary, port, config):
+                with Candidate(name, binary, port, config, go_ready=name == "go"):
                     for protocol in protocols:
                         checks.case(
                             f"routing-metadata/{scenario}/{name}/{protocol}",
@@ -571,7 +581,7 @@ def drop_and_shutdown(name: str, binary: Path, protocol: str, target_port: int) 
     port = free_port()
     stream = None
     try:
-        with Candidate(name, binary, port, configuration(port, rules=("MATCH,REJECT-DROP",))):
+        with Candidate(name, binary, port, configuration(port, rules=("MATCH,REJECT-DROP",)), go_ready=name == "go"):
             stream = connect(port)
             stream.settimeout(1.0)
             result = request_tunnel(stream, protocol, "127.0.0.1", target_port, b"", half_close=False)
@@ -624,20 +634,20 @@ def contract_checks(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoin
         target_port = failed_endpoint.getsockname()[1]
         for name, binary in binaries.items():
             port = free_port()
-            with Candidate(name, binary, port, configuration(port)):
+            with Candidate(name, binary, port, configuration(port), go_ready=name == "go"):
                 checks.case(f"contract/{name}/socks5/bound-is-inbound-listener", lambda: bound_address_reply(port, echo.port))
                 for protocol in ("socks5", "http"):
                     checks.case(f"contract/{name}/{protocol}/success-before-dial-failure", lambda p=protocol: failed_dial_reply(port, p, target_port))
     for name, binary in binaries.items():
         port = free_port()
-        with Candidate(name, binary, port, configuration(port, rules=("MATCH,REJECT",))):
+        with Candidate(name, binary, port, configuration(port, rules=("MATCH,REJECT",)), go_ready=name == "go"):
             for protocol in ("socks4", "socks5", "http"):
                 checks.case(f"contract/{name}/{protocol}/no-data-reject-success-then-eof", lambda p=protocol: no_data_reject(port, p, echo.port))
         for protocol in ("socks4", "socks5", "http"):
             checks.case(f"contract/{name}/{protocol}/idle-drop-delay-and-shutdown", lambda p=protocol: drop_and_shutdown(name, binary, p, echo.port))
         for authenticated in (False, True):
             port = free_port()
-            with Candidate(name, binary, port, configuration(port, authenticated=authenticated)):
+            with Candidate(name, binary, port, configuration(port, authenticated=authenticated), go_ready=name == "go"):
                 for version in ("1.0", "1.1"):
                     checks.case(f"contract/{name}/http-{version}/{'auth' if authenticated else 'open'}/success-version", lambda v=version: http_version_success(port, echo.port, v, authenticated))
                     if authenticated:
@@ -650,7 +660,7 @@ def observations(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) 
     rules = ("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", "MATCH,REJECT")
     for name, binary in binaries.items():
         port = free_port()
-        with Candidate(name, binary, port, configuration(port, rules=rules)):
+        with Candidate(name, binary, port, configuration(port, rules=rules), go_ready=name == "go"):
             result = exchange(port, "socks5", echo.port, host="localhost", expected=None)
             hosts[name] = {"delivered": result["delivered"]}
     checks.observe("no-resolve/localhost-built-in-hosts", hosts)

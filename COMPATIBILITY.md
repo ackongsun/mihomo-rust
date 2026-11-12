@@ -639,3 +639,13 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - 第一次主机工具错误使用DohCandidate构造参数，在已执行Go其他场景后抛TypeError；不是产品失败。仅/tmp先修正并运行完整16组；构建、sanitizer与回归终态后再发布两份Python constructor修正/真实签名自测，最后正式源码再次完整互通及全Python通过。与冻结清单逐文件比对，Rust/Cargo源码未变，仅这两份oracle文件改变，未为工具调用错误重复Rust全量构建。
 
 证据：`target/dns-cache-{first-check,targeted-first,targeted-second,transport-final-targeted,transport-singleflight-green,final-targeted,gate-first,gate-second,gate-final}.log`；`target/dns-cache-{refresh-budget,singleflight,index-pressure}-red.log`；`target/dns-cache-{python-first,python-final,python-verified-final,release-final,cross-final,musl-build-final,asan-final,tsan-final}.log`、`target/dns-cache-musl-final-artifacts.jsonl`及`target/dns-cache-frozen-{final,accepted}-inputs.json`；`target/dns-cache-host-{first,constructor-fixed,final}.log`、`target/dns-cache-{constructor-fixed,final}.json`及`target/dns-cache-host-*-final.log`/各回归JSON；`target/dns-cache-device-{lib,cli}-final.log`及summary JSON、`target/dns-cache-candidate-artifacts.json`与`target/dns-cache-acceptance-final.json`。仅合成配置、临时CA和loopback端点；没有重新读取真实订阅、修改生产配置/信任库、重启Nikki或切换核心，不替代LAN/IPv6生产接管、完整设备Go差分和长期负载验收。
+
+## 2026-11-13：TCP 验收候选的启动就绪屏障
+
+固定 Go `ac017cd` 在 `executor.ApplyConfig` 中先开放监听，随后初载 provider/profile、执行 GC，最后才 `tunnel.OnRunning`；窗口内 SOCKS4 已发送成功应答，tunnel 仍会关闭该连接。用本地 HTTP provider 的响应 gate 固定这个窗口，实际观察到90应答后 EOF；同一实例释放 gate 并完成原生 `post-up` 后，原300ms idle DROP断言通过。这证明旧夹具仅凭TCP connect判断就绪存在缺口，尚不能把历史每一项失败归因于该窗口。
+
+TCP工具现在对每个Go候选显式使用固定 `-post-up` 命令，在私有临时工作目录写入精确 `candidate.ready` 内容，并同时确认监听可连接。原15秒启动期限、协议/半关闭/早到数据断言、300ms DROP观察和5秒停机期限不变，功能请求不重试。7项成组测试先红（接口未实现导致6项失败），修后完整Python **358项通过**；真实Go gate检查验证provider初载被阻塞时夹具不返回，放行后仅发送一次功能请求并通过原DROP断言。首次机制复现的provider未明确DIRECT而没有到达本地gate，修正合成provider路由后复现成功，原失败日志保留。
+
+现有主机Release SHA256 `9a000ef4d057da4b324c9ed8b7de65c091ed61a3f6dbb65c3b0c5115b8310517` 与固定Go SHA256 `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e` 的完整TCP互通 **176项严格通过**，另1项hosts观察相同。Rust源码及产物未改，本批没有重复Rust构建、sanitizer或OpenWrt/生产服务切换；不据此关闭旧175通过/1项Go idle-drop失败及早期Go空流的逐例根因，也不扩大其他工具的就绪覆盖。
+
+证据：`target/tcp-startup-window-{repro,repro-direct}.log`、`target/tcp-startup-window-evidence.json`、`target/tcp-ready-barrier-{repro.log,evidence.json}`、`target/tcp-candidate-ready-red.log`、`target/tcp-ready-python-check.log`、`target/tcp-ready-interop.{jsonl,stderr}`。只使用合成配置及本地端点。

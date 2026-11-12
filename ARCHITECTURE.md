@@ -200,6 +200,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 固定 Go 的 loopback detector 仅按端口记录 DIRECT UDP socket，而 VMess/VLESS 的 UDP 元数据包含底层 TCP 源端口。同机 TCP/UDP 端口空间相互独立，偶合会让有效首包被误拒；这不是远端节点的正常拓扑。已用端口历史与强制 P/Q 对照闭环，不给 Rust 发送路径添加重试或延迟。
 - `tools/go_loopback.py` 以一个线程、最多 32 对连接、每方向 16 KiB 缓冲透明转发字节。连接 Go 前同时占用该 TCP 源端口的 wildcard UDP4 和可用的 UDP6/V6ONLY，生命周期随 TCP 对释放，已有占用最多 32 次本地重选；不重发协议请求，不修改 Go 二进制或关闭检测。Go close callback 先删除 detector 表项再关闭 UDP socket，所以成功占用同号 UDP 端口不会遇到残留表项窗口。
 - 工具的 `free_port` 同时探测 TCP/UDP4/UDP6，避免把 TCP 空闲而 UDP 已占用的端口交给 Go mixed listener。它仍是探测式分配，返回至 listener 启动存在一般 TOCTOU，完整端到端脚本顺序运行以减少相互争用。
+- TCP 工具对 Go 候选显式启用原生 `-post-up` 就绪屏障：固定命令仅在候选私有工作目录写入精确 marker，marker 与可连接监听都满足后才发送功能请求。Go 的监听早于 provider/profile 初载和 `tunnel.OnRunning`，仅 TCP connect 或 `/version` 不能证明数据面就绪。沿用原15秒启动期限及停止回收，不增加功能请求重试或修改协议断言；共享 Candidate 的其他工具仍须各自明确选择就绪方式。
 - UDP 客户端只交付该关联 BND 来源的数据。在原有总 deadline 内最多丢弃 16 个外来来源包，有限计数记录；错误来源不能伪装成合法回复，耗尽预算也不能假装已确认沉默。合法 BND 的 malformed 报文继续失败。设施自身分别受端口占用、半关闭、并发、reset、取消、来源过滤及预算测试保护。
 
 ## HTTP 生态选型与兼容边界（2026-11-07）
