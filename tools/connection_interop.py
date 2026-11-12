@@ -40,7 +40,7 @@ def unsigned(value):
     return type(value) is int and 0 <= value <= (1 << 64) - 1
 
 
-def validate_tracker(entry):
+def validate_tracker(entry, *, network="tcp"):
     require(isinstance(entry, dict) and set(entry) == TRACKER_FIELDS, "connection public fields differ")
     try:
         identity = uuid.UUID(entry["id"])
@@ -67,7 +67,8 @@ def validate_tracker(entry):
     require(isinstance(entry["rule"], str) and isinstance(entry["rulePayload"], str), "connection rule is not text")
     metadata = entry["metadata"]
     require(isinstance(metadata, dict) and set(metadata) == METADATA_FIELDS, "connection metadata fields differ")
-    require(metadata["network"] == "tcp", "TCP fixture contains a non-TCP connection")
+    require(metadata["network"] in (("tcp", "udp") if network is None else (network,)),
+            "connection network differs from the fixture")
     for field in ["sourceGeoIP", "destinationGeoIP"]:
         value = metadata[field]
         require(value is None or (isinstance(value, list) and all(isinstance(item, str) for item in value)),
@@ -86,7 +87,7 @@ def validate_tracker(entry):
     return entry
 
 
-def validate_snapshot(value):
+def validate_snapshot(value, *, network="tcp"):
     require(isinstance(value, dict) and set(value) == SNAPSHOT_FIELDS, "connection snapshot fields differ")
     require(all(unsigned(value[field]) for field in ["downloadTotal", "uploadTotal", "memory"]),
             "connection global counters are invalid")
@@ -94,7 +95,7 @@ def validate_snapshot(value):
     require(entries is None or (isinstance(entries, list) and 1 <= len(entries) <= MAX_CLIENTS),
             "empty connections must be null; live fixture collection exceeds its bound")
     for entry in entries or []:
-        validate_tracker(entry)
+        validate_tracker(entry, network=network)
     identities = [entry["id"] for entry in entries or []]
     require(len(set(identities)) == len(identities), "connection ids are not unique")
     return value
@@ -188,6 +189,12 @@ def candidate(name, binary, **options):
         mixed = free_port()
     require(api != mixed, "could not reserve distinct fixture ports")
     config = configuration(api, mixed, **options)
+    with configured_candidate(name, binary, api, mixed, config):
+        yield api, mixed
+
+
+@contextmanager
+def configured_candidate(name, binary, api, mixed, config):
     deadline = time.monotonic() + START_TIMEOUT
     with Candidate(name, binary, mixed, json.dumps(config), go_ready=name == "go") as owner:
         # The mixed listener and controller have separate startup lifecycles.

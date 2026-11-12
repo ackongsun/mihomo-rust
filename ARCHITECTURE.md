@@ -203,14 +203,18 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - TCP 工具对 Go 候选显式启用原生 `-post-up` 就绪屏障：固定命令仅在候选私有工作目录写入精确 marker，marker 与可连接监听都满足后才发送功能请求。Go 的监听早于 provider/profile 初载和 `tunnel.OnRunning`，仅 TCP connect 或 `/version` 不能证明数据面就绪。沿用原15秒启动期限及停止回收，不增加功能请求重试或修改协议断言；共享 Candidate 的其他工具仍须各自明确选择就绪方式。
 - UDP 客户端只交付该关联 BND 来源的数据。在原有总 deadline 内最多丢弃 16 个外来来源包，有限计数记录；错误来源不能伪装成合法回复，耗尽预算也不能假装已确认沉默。合法 BND 的 malformed 报文继续失败。设施自身分别受端口占用、半关闭、并发、reset、取消、来源过滤及预算测试保护。
 
-## TCP 连接快照与控制关闭
+## TCP/UDP 连接快照与控制关闭
 
-- core 的每份运行快照拥有一个连接注册表，最多8192条、保留预算8MiB。注册表保存元数据、原子字节计数和watch关闭信号，不保存socket或任务；实际入站owner持有guard，最后一个guard释放才移除记录。计数器的收费随最后一个meter释放，不能因列表移除而提前归还仍在使用的容量。DELETE只发送关闭信号，不提前伪造资源已释放；DELETE全部只作用于调用时的记录，后续仍能接受新连接。
+- core 的每份运行快照拥有一个连接注册表，最多8192条、保留预算8MiB。注册表保存元数据、原子字节计数和watch关闭信号，不保存socket或任务；实际入站owner持有guard，最后一个guard释放才移除记录。计数器的收费随最后一个meter或取消观察者释放，不能因列表移除而提前归还仍在使用的容量。DELETE只发送关闭信号，不提前伪造资源已释放；DELETE全部只作用于调用时的记录，后续仍能接受新连接。
 - TCP成功拨号后才登记，虚拟REJECT-DROP登记可取消等待；拨号失败不遗留记录。规则身份与leaf→inner→outer链来自同一次规则/组选择，展示不重新推进RR/sticky或重查DNS。协议握手结束后的meter按成功应用读写计字节，包含预读、部分写入、vectored write与半关闭尾回复；内部资源下载及健康探测保留不追踪的连接接口，主动关闭不作为节点I/O故障。
+- UDP按canonical客户端源IP/端口共享guard，IPv4-mapped来源先规范化；首包的恢复后目标、入站身份、规则和实际链保持固定，跨目标/通道累计计数。每个后续数据报仍沿原UDP接口重新选路，展示不追加或重新选择链。`UdpTrackingPlan`在DNS/进程查询前捕获已有来源租约，上游channel成功打开后消费计划登记；被取消的旧计划不能把旧包登记到新代。DROP不建立常驻UDP记录，发送/回复失败或坏包不累计载荷；有效空载荷可建立零字节记录。代理UDP的remoteDestination取实际leaf配置的server host，DIRECT保持空值，不为展示额外解析。
+- UDP来源索引与UUID条目共用同一mutex，索引只持`Weak<Lease>`且存储费用计入原8MiB预算。升级得到的Arc在锁外释放，避免最后一次Drop递归加锁；旧租约释放仅移除UUID仍匹配的来源索引，不能删除新代。`ConnectionCancellation`只保留watch/计数存储，不保活租约、socket或owner；残留观察者仍收费，不为跟踪增加常驻任务或OS线程。
+- SOCKS DELETE扇出清理该来源的IPv4/IPv6和既有四个代理通道、peer history及guard，但保留认证后的客户端来源锁、SOCKS控制TCP、UDP端点及原空闲截止。没有打开上游的临时借用guard在本轮处理后释放。透明/TUN仍按(source,destination)拥有有界flow和packet，来源共享取消信号覆盖DNS/setup、send和回复背压；dispatch同步识别旧代已取消，容量允许时首个新包可创建新代，不依赖旧owner先poll或退出。满额时仍等待原permit归还，不为立即重建突破flow/packet预算。
+- UDP计数在成功发送后按原应用payload上传、验证并成功交回客户端后按解码payload下载，不包含SOCKS/加密封装。SOCKS入站为Socks5/DEFAULT-SOCKS并保留控制连接已认证用户名；透明UDP（含redir的UDP分支）为TProxy/DEFAULT-TPROXY及真实绑定地址，TUN为Tun/DEFAULT-TUN。TCP与UDP共用注册表与累计量；关闭SOCKS控制连接仍由原association owner释放其通道和租约，API删除UDP不通过关闭控制连接实现。
 - UUID复用锁定的`uuid 1.29.1`（只直接启用std，关闭默认特性）做UUIDv4构造和解析，随机字节沿用已有`getrandom 0.4`，熵错误向调用方传播，不增加随机运行时。core保留SystemTime，API沿用既有`time`格式化RFC3339；JSON由serde有界写出，不复制成无界Value树。
 - SOCKS4/5、HTTP CONNECT、普通HTTP/101以及透明TCP/TUN共用路径持有guard到实际转发结束。HTTP keepalive每请求独立追踪；driver、响应body与升级计划共享租约，既有连接JoinSet监督取消等待，慢读或等待响应头时无需依赖body再次被poll才响应关闭。元数据来自真实入站/恢复后flow和出站socket，端口为十进制字符串；未采集的GeoIP/ASN、进程路径等保持空值，不用协议输入冒充进程身份。
 - REST `GET /connections`输出Go字段，空列表为null；DELETE单条/全部和未知ID均204空body。快照复制先检查512KiB容量，输出最多1MiB，并在既有8MiB全局API输出预算中预留2MiB覆盖复制和序列化。超过预算返回503，不截断列表。API只发送关闭信号，实际任务退出和记录移除可稍晚于204。
-- 本批范围是TCP REST及其累计计数。UDP跟踪、内部DNS连接展示、WebSocket、`/traffic`和`/memory`流仍未接线；快照memory保持未采样默认0，累计量只包含已追踪TCP，不将其描述为完整设备流量或RSS。主机、Go互通与OpenWrt验收证据分别记录在COMPATIBILITY.md。
+- 当前实现范围为TCP/UDP REST及其累计计数。内部DNS/资源连接展示、WebSocket、`/traffic`和`/memory`流仍未接线；快照memory保持未采样默认0，累计量只包含已追踪的客户端TCP/UDP，不将其描述为完整设备流量或RSS。主机、Go互通与OpenWrt验收证据分别记录在COMPATIBILITY.md。
 
 ## HTTP 生态选型与兼容边界（2026-11-07）
 
@@ -362,7 +366,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` + transport 上游交换 | 🟡 普通 UDP/TCP、显式角色、IPv4 Fake-IP/filter/快照及 redir-host 已接线；DoH/字面根 bootstrap/有序 policy 与 RULE-SET 选择已接线；普通缓存采用有界存储、owned 刷新及代际隔离，DoT/DoQ、GeoSite 未实现，分平台证据见兼容记录 |
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-rule-provider` 内容/注册表；core 选路；app 文件/HTTP/调度 | 🟡 file/http/inline rule-provider、MRS、初载/刷新/原子缓存发布及控制 API 已接线；proxy-provider 动态成员待实现 |
 | `controller` | HTTP REST、认证/CORS、公共视图与选择 | `mihomo-api` | 🟡 REST/本地 UI 与规则资源库存/更新已接线；WS/遥测/重载待实现 |
-| `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT/SOCKS5 UDP 决策与节点隔离已接线；连接跟踪/原子重载待接入 |
+| `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT/SOCKS5 UDP 决策与节点隔离已接线；客户端TCP/UDP连接REST跟踪已接线，内部DNS/资源连接及原子重载待接入 |
 | `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mihomo-sniff` | 🟡 TLS SNI + HTTP Host 已实现+测试（QUIC 待接入） |
 | `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geodata` | 🟡 有界只读 GeoIP2/sing/Meta MMDB 已接线；资源启动前加载、坏记录错误传播；GeoIP.dat/GeoSite/地理资源下载更新待实现；MRS 规则资源由 provider 承接 |
 | `storage`（bbolt） | Fake-IP/selected 持久化，Go cache.db 兼容 | Fake-IP 在 `mihomo-dns`；selected 在 `mihomo-core`/app writer | 🟡 Fake-IP 原子快照前批已验；独立 selected-cache 本批重启短测通过，Go bbolt 文件兼容未实现 |

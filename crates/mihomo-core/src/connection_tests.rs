@@ -91,6 +91,37 @@ async fn tracked_localhost_uses_hosts_dns_mode_for_the_actual_direct_socket() {
 }
 
 #[tokio::test]
+async fn tracked_udp_metadata_uses_final_direct_resolution_and_builtin_hosts() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let main = DnsPeer::start(std::net::Ipv4Addr::new(127, 0, 0, 2)).await;
+        let direct = DnsPeer::start(std::net::Ipv4Addr::LOCALHOST).await;
+        let config = parse_config_str(&format!(
+            "dns: {{enable: true, ipv6: false, nameserver: ['{}'], direct-nameserver: ['{}'], use-hosts: true, use-system-hosts: false}}\nrules: ['IP-CIDR,127.0.0.2/32,DIRECT', 'MATCH,DIRECT']", main.address, direct.address,
+        )).unwrap();
+        let snapshot = RuntimeSnapshot::from_config(&config).unwrap();
+        snapshot.initialize_dns(std::path::Path::new(".")).unwrap();
+        let flow = FlowMetadata::new(Network::Udp, Destination::Domain("direct-metadata.synthetic.test".into()), 5001).with_source_addr("127.0.0.1:23001".parse().unwrap());
+        let plan = snapshot.udp_route_tracked(&flow, ConnectionContext::new("Socks5", None)).await.unwrap();
+        assert_eq!(plan.route, crate::UdpRoute::Direct("127.0.0.1:5001".parse().unwrap()));
+        let guard = plan.register().unwrap();
+        let view = snapshot.connections().snapshot();
+        assert_eq!(view.connections[0].metadata.destination_ip, Some("127.0.0.1".parse().unwrap()));
+        assert_eq!(view.connections[0].rule_payload, "127.0.0.2/32");
+        assert!(view.connections[0].metadata.remote_destination.is_empty());
+        assert_eq!(main.queries.load(Ordering::Relaxed), 1);
+        assert_eq!(direct.queries.load(Ordering::Relaxed), 1);
+        drop(guard);
+        let localhost = FlowMetadata::new(Network::Udp, Destination::Domain("localhost".into()), 5002).with_source_addr("127.0.0.1:23002".parse().unwrap());
+        let guard = snapshot.udp_route_tracked(&localhost, ConnectionContext::new("Tun", None)).await.unwrap().register().unwrap();
+        assert_eq!(snapshot.connections().snapshot().connections[0].metadata.dns_mode, "hosts");
+        assert_eq!(main.queries.load(Ordering::Relaxed), 1);
+        assert_eq!(direct.queries.load(Ordering::Relaxed), 1);
+        drop(guard);
+        snapshot.shutdown_resolver().await;
+    }).await.expect("UDP direct metadata deadline");
+}
+
+#[tokio::test]
 async fn direct_metadata_uses_the_actual_socket_when_a_separate_resolver_overrides_rule_ip() {
     tokio::time::timeout(Duration::from_secs(3), async {
         for alias in [false, true] {
@@ -254,6 +285,31 @@ fn registry_rejects_entry_count_bytes_snapshot_copy_and_entropy_failures() {
         registry.register(info()).is_ok(),
         "failed registration must return all reservations"
     );
+}
+
+#[test]
+fn udp_cancellation_tokens_release_owners_without_returning_still_retained_storage() {
+    let registry = Arc::new(ConnectionRegistry::new());
+    let mut metadata = info();
+    metadata.metadata.network = "udp";
+    let source = "127.0.0.1:23001".parse().unwrap();
+    let guard = registry.register_udp(metadata, source).unwrap();
+    let token = guard.cancellation();
+    let token_clone = token.clone();
+    registry.close_all();
+    assert!(token.is_cancelled());
+    drop(guard);
+    assert!(registry.snapshot().connections.is_empty());
+    assert!(registry.budget.used.load(Ordering::Acquire) > BASE_BYTES);
+    assert!(registry
+        .snapshot_limited(128)
+        .unwrap()
+        .connections
+        .is_empty());
+    drop(token);
+    assert!(registry.budget.used.load(Ordering::Acquire) > BASE_BYTES);
+    drop(token_clone);
+    assert_eq!(registry.budget.used.load(Ordering::Acquire), BASE_BYTES);
 }
 
 #[test]
@@ -473,6 +529,18 @@ async fn live_meter_counts_prefix_partial_vectored_and_success_before_errors_wit
     assert_eq!(closed.memory, 0);
 }
 
+// These literal-only routing tests model the resolver prepared at startup.
+// Native system DNS discovery is unrelated to their one-second dial budget.
+fn initialize_literal_resolver(snapshot: &RuntimeSnapshot) {
+    snapshot
+        .resolver
+        .set(Ok(mihomo_transport::AddressResolver::from_nameserver(
+            "127.0.0.1:9".parse().unwrap(),
+        )
+        .unwrap()))
+        .unwrap();
+}
+
 #[tokio::test]
 async fn tracked_connection_captures_the_actual_nested_route_and_rule_once() {
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -482,6 +550,7 @@ async fn tracked_connection_captures_the_actual_nested_route_and_rule_once() {
             "proxy-groups: [{{name: outer, type: select, proxies: [inner]}}, {{name: inner, type: select, proxies: [DIRECT]}}]\nrules: ['DST-PORT,{},outer', 'MATCH,REJECT']", target.port()
         )).unwrap();
         let snapshot = RuntimeSnapshot::from_config(&config).unwrap();
+        initialize_literal_resolver(&snapshot);
         let flow = FlowMetadata::new(Network::Tcp, Destination::Ip(target.ip()), target.port()).with_process_name("trusted-process");
         for (mode, expected) in [
             (crate::RoutingMode::Rule, vec!["DIRECT", "inner", "outer"]),
@@ -513,6 +582,7 @@ async fn tracked_dial_registers_only_established_or_virtual_drop_and_keeps_untra
         let target = listener.local_addr().unwrap();
         let config = parse_config_str("rules: ['MATCH,DIRECT']").unwrap();
         let snapshot = RuntimeSnapshot::from_config(&config).unwrap();
+        initialize_literal_resolver(&snapshot);
         let flow = FlowMetadata::new(Network::Tcp, Destination::Ip(target.ip()), target.port());
         let deadline = || tokio::time::Instant::now() + Duration::from_secs(1);
         let untracked = snapshot

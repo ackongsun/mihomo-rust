@@ -60,13 +60,13 @@ mod vless;
 mod vmess;
 pub use automatic_groups::AutomaticGroupPlan;
 pub use connection::{
-    ConnectionContext, ConnectionGuard, ConnectionInfo, ConnectionMetadata, ConnectionRegistry,
-    ConnectionSnapshot, MeteredTunnel, TrackedTcp,
+    ConnectionCancellation, ConnectionContext, ConnectionGuard, ConnectionInfo, ConnectionMetadata,
+    ConnectionRegistry, ConnectionSnapshot, MeteredTunnel, TrackedTcp,
 };
 pub use control::{ProxyInfo, RoutingMode, SelectionError};
 use ss::SsSettings;
 pub use ss::SsUdpProxy;
-pub use udp::{UdpProxy, UdpRoute};
+pub use udp::{UdpProxy, UdpRoute, UdpTrackingPlan};
 use vless::VlessSettings;
 pub use vless::VlessUdpProxy;
 use vmess::VmessSettings;
@@ -552,7 +552,7 @@ impl RuntimeSnapshot {
         flow: &FlowMetadata,
         catalog: &mihomo_rule_provider::Catalog,
         bootstrap: providers::RuleResolveContext<'_>,
-        mut observation: Option<&mut connection::TcpObservation>,
+        mut observation: Option<&mut connection::ConnectionObservation>,
     ) -> io::Result<(RouteId, Option<IpAddr>)> {
         if flow.network != Network::Tcp {
             return Err(io::Error::new(

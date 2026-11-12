@@ -5,7 +5,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use mihomo_core::RuntimeSnapshot;
+use mihomo_core::{ConnectionContext, RuntimeSnapshot};
 use mihomo_transport::transparent::{
     bind_tproxy_udp_reply, local_ip_addresses, TransparentUdpSocket,
 };
@@ -54,7 +54,11 @@ impl TransparentUdpServer {
         budget: Arc<Semaphore>,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        let mut table = FlowTable::new(snapshot, budget, Some(self.address.port()), |source| {
+        // Go's redir UDP listener also uses the TProxy packet adapter; its
+        // inbound address is the bound listener, never the original target.
+        let mut context = ConnectionContext::new("TProxy", Some(self.address));
+        context.inbound_name = "DEFAULT-TPROXY".into();
+        let mut table = FlowTable::with_context(snapshot, budget, context, |source| {
             bind_tproxy_udp_reply(source).map(TransparentReply)
         });
         let mut buffer = vec![0; DATAGRAM_CAPACITY];

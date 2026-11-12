@@ -296,7 +296,7 @@ def strict_suite(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) 
     for name, binary in binaries.items():
         for authenticated in [False, True]:
             port = free_port()
-            with Candidate(name, binary, port, configuration(port, authenticated=authenticated)):
+            with Candidate(name, binary, port, configuration(port, authenticated=authenticated), go_ready=name == "go"):
                 for case, host, payload in [
                     ("ipv4", "127.0.0.1", b"udp-echo\x00\xff"),
                     ("domain-localhost", "localhost", b"domain-echo"),
@@ -310,7 +310,7 @@ def strict_suite(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) 
             port = free_port()
             config = configuration(port, rules=("MATCH,choice",))
             config += "proxy-groups: " + json.dumps([{"name": "choice", "type": "select", "proxies": [target]}]) + "\n"
-            with Candidate(name, binary, port, config):
+            with Candidate(name, binary, port, config, go_ready=name == "go"):
                 checks.case(f"udp/{name}/select-{target.lower()}", lambda t=target: ordinary_exchange(port, echo, False, "127.0.0.1", b"selected") if t == "DIRECT" else rejected_packet(port, echo))
 
 
@@ -327,8 +327,8 @@ def chain_check(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) -
         }]) + "\n"
         config += "proxy-groups: " + json.dumps([{"name": "choice", "type": "select", "proxies": ["upstream"]}]) + "\n"
         with contextlib.ExitStack() as stack:
-            stack.enter_context(Candidate(backend_name, binaries[backend_name], backend_port, configuration(backend_port, authenticated=True)))
-            stack.enter_context(Candidate(frontend_name, binaries[frontend_name], frontend_port, config))
+            stack.enter_context(Candidate(backend_name, binaries[backend_name], backend_port, configuration(backend_port, authenticated=True), go_ready=backend_name == "go"))
+            stack.enter_context(Candidate(frontend_name, binaries[frontend_name], frontend_port, config, go_ready=frontend_name == "go"))
             for case, host, payload in [
                 ("domain", "localhost", b"udp-authenticated-chain"),
                 ("ipv4", "127.0.0.1", b"udp-proxy-ipv4\x00\xff"),
@@ -364,7 +364,7 @@ def network_port_rules(checks: Checks, binaries: dict[str, Path], echo: EchoEndp
         for scenario, rule, fallback, allowed in scenarios:
             config = configuration(port, rules=(rule, f"MATCH,{fallback}"))
             for name, binary in binaries.items():
-                with Candidate(name, binary, port, config):
+                with Candidate(name, binary, port, config, go_ready=name == "go"):
                     def exercise() -> None:
                         with Association(port) as association:
                             marker = f"ports/{scenario}/{name}".encode()
@@ -392,7 +392,7 @@ def proxy_failure_checks(checks: Checks, binaries: dict[str, Path], echo: EchoEn
     if "rust" not in binaries:
         return
     backend_port = free_port()
-    with Candidate("go", binaries["go"], backend_port, configuration(backend_port, authenticated=True)):
+    with Candidate("go", binaries["go"], backend_port, configuration(backend_port, authenticated=True), go_ready=True):
         for case, overrides in [
             ("udp-disabled", {"udp": False}),
             ("unreachable", {"port": free_port()}),
@@ -504,7 +504,7 @@ def policy_suite(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) 
     values: dict[str, dict[str, object]] = {case: {} for case in ["no-association", "tcp-close", "changed-source-port", "stranger-reply", "large-datagram", "association-budget", "per-packet-rules"]}
     for name, binary in binaries.items():
         port = free_port()
-        with Candidate(name, binary, port, configuration(port, authenticated=True)):
+        with Candidate(name, binary, port, configuration(port, authenticated=True), go_ready=name == "go"):
             for case, probe, secure in [
                 ("no-association", lambda: no_association(port, echo), lambda result: not result["delivered_without_association"]),
                 ("tcp-close", lambda: closed_association(port, echo), lambda result: not result["delivered_after_tcp_close"]),
@@ -520,14 +520,14 @@ def policy_suite(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) 
         # Use a fresh candidate so recently closed associations cannot affect
         # the exact admission-boundary observation.
         port = free_port()
-        with Candidate(name, binary, port, configuration(port, authenticated=True)):
+        with Candidate(name, binary, port, configuration(port, authenticated=True), go_ready=name == "go"):
             result = observation(checks, f"udp/{name}/association-budget", lambda: association_budget(port))
             values["association-budget"][name] = result
             if name == "rust" and "error" not in result and result["accepted"] != ASSOCIATION_BUDGET:
                 checks.failed += 1
                 emit("FAIL", case="udp/rust/association-budget", error=f"Rust did not enforce its {ASSOCIATION_BUDGET}-association admission budget")
         port = free_port()
-        with Candidate(name, binary, port, configuration(port, authenticated=True, rules=("DOMAIN,localhost,REJECT", "MATCH,DIRECT"))):
+        with Candidate(name, binary, port, configuration(port, authenticated=True, rules=("DOMAIN,localhost,REJECT", "MATCH,DIRECT")), go_ready=name == "go"):
             result = observation(checks, f"udp/{name}/per-packet-rules", lambda: per_packet_rules(port, echo))
             values["per-packet-rules"][name] = result
             if name == "rust" and "error" not in result and result["later_rejected_target_delivered"]:

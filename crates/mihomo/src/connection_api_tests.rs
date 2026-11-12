@@ -14,7 +14,7 @@ use tokio::time::{timeout, Instant};
 
 use crate::ProxyServer;
 
-async fn api(address: SocketAddr, method: &str, path: &str) -> (u16, Vec<u8>) {
+pub(super) async fn api(address: SocketAddr, method: &str, path: &str) -> (u16, Vec<u8>) {
     timeout(Duration::from_secs(3), async {
         let mut socket = TcpStream::connect(address).await.unwrap();
         socket

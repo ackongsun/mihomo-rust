@@ -2,7 +2,9 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
-最新TCP连接批次支持REST快照、实际路由链、应用字节计数与主动关闭，覆盖SOCKS、HTTP/CONNECT/101及透明TCP/TUN共用路径。1536项Rust、371项Python通过；主机Go/Rust连接10组共同严格对照通过，miwifi私有namespace90项库测试及4项CLI检查通过。ARM64静态主程序 **11,445,944B（约10.92MiB）**。UDP/内部DNS连接跟踪、WebSocket及traffic/memory流仍未接线，验收边界与历史失败见[兼容记录](COMPATIBILITY.md)；本批未切换现用Nikki。
+UDP连接跟踪批次已接入SOCKS、透明UDP与TUN：按实际客户端源IP/端口聚合，跨目标累计应用字节，保留首包的元数据、规则和路由链；API删除后保留SOCKS控制连接与UDP端点，后续报文建立新UUID。1562项Rust、377项Python通过，九包ASan/TSan各1030项通过；Go/Rust连接对照与相关回归合计479项严格检查通过，miwifi私有namespace101项库测试及4项CLI检查通过。ARM64静态主程序 **11,500,136B（约10.97MiB）**，边界与历史失败见[兼容记录](COMPATIBILITY.md)；本批未切换生产Nikki。内部DNS/资源连接、WebSocket及traffic/memory流仍未接线。
+
+前一TCP连接批次支持REST快照、实际路由链、应用字节计数与主动关闭，覆盖SOCKS、HTTP/CONNECT/101及透明TCP/TUN共用路径。1536项Rust、371项Python通过；主机Go/Rust连接10组共同严格对照通过，miwifi私有namespace90项库测试及4项CLI检查通过。该批ARM64静态主程序 **11,445,944B（约10.92MiB）**，验收边界与历史失败见[兼容记录](COMPATIBILITY.md)；该批未切换现用Nikki。
 
 前一普通 DNS 缓存批次支持有界LRU、正负TTL、stale刷新及并发miss合并，并修复规则发布后新查询加入旧解析的问题。1508项Rust、351项Python、七包ASan/TSan各874项通过；主机缓存Go/Rust16组共同严格及基础TCP176项回归通过，miwifi私有namespace168项库测试、11项CLI功能检查通过。ARM64静态主程序 **11,311,416B（约10.79MiB）**。ARC当前回退LRU，差异与旧失败保留于[兼容记录](COMPATIBILITY.md)；该批未切换现用Nikki，生产接管与负载长稳继续单列。
 
@@ -185,7 +187,7 @@ file 使用相对运行目录的 `path`，始终只读；后台约每秒检查�
 
 节点和组的 `/delay` 接入真实 HTTP HEAD，强制经过指定节点或组当前链，绕过普通规则和 mode，不改变手动选择；HTTPS 验证证书，不跟随重定向。探测最多 8 个并发、组请求 admission 最多 2 个、总期限最多 30 秒；历史每项最多 10 条，每节点最多 4 个 URL、全局最多 256 个 URL。控制监听最多 32 个 HTTP 连接，头限 8 KiB/64 字段、body 限 64 KiB；普通响应 1 MiB、规则响应 4 MiB，全局输出预算 8 MiB。完整截止和资源所有权见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
-`GET /connections` 提供 TCP 连接快照、实际路由链和应用字节计数；`DELETE /connections/{id}` 与 `DELETE /connections` 请求关闭实际连接，未知 ID 也返回 204。HTTP keepalive 每次请求独立追踪，SOCKS、CONNECT/101、透明 TCP 与 TUN 共用路径均接入。空列表为 null，累计计数在连接关闭后保留。当前不统计 UDP 或内部 DNS/资源连接，GeoIP/ASN/进程路径等未采集字段保持空值，memory 为未采样的 0；这些值不代表完整设备流量或 RSS。
+`GET /connections` 提供 TCP/UDP 连接快照、实际路由链和应用字节计数；`DELETE /connections/{id}` 与 `DELETE /connections` 请求关闭实际连接，未知 ID 也返回 204。HTTP keepalive 每次请求独立追踪，SOCKS、CONNECT/101、透明 TCP 与 TUN 共用路径均接入。UDP 按规范化后的客户端源 IP/端口聚合，跨目标保留首包元数据、规则和链，后续数据报仍重新选路；删除会关闭该来源的上游通道，SOCKS 控制连接和 UDP 端点继续可用，下一有效数据报建立新 UUID。仅成功发送的应用载荷和成功交回客户端的有效回复计数，不包含协议封装或被拒包。空列表为 null，TCP/UDP 共用累计计数，连接关闭后累计量保留。内部 DNS/资源连接不追踪，GeoIP/ASN/进程路径等未采集字段保持空值，memory 为未采样的 0；这些值不代表完整设备流量或 RSS。
 
 traffic/memory/logs、重载/升级及 connections WebSocket 等未接线操作明确返回 501，相应有效配置仍拒绝。普通 HTTP query token 不作为认证；仅 WebSocket Upgrade 的非空 token 按 Go 优先校验，这不表示事件流已实现。阶段门禁、Go/Rust对照、交叉编译及私有设备验收分别记录于兼容文档；不代表完整Nikki兼容、生产接管或负载长稳验收。
 

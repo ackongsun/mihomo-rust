@@ -1,4 +1,4 @@
-//! TCP connection snapshots and owner-directed cancellation. Streaming events
+//! Client connection snapshots and owner-directed cancellation. Streaming events
 //! remain explicit unsupported surfaces until their lifecycle is connected.
 
 use axum::extract::{Path, State};

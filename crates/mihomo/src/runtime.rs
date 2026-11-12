@@ -541,7 +541,7 @@ struct Request {
 
 enum Negotiated {
     Connect(Request),
-    UdpAssociate,
+    UdpAssociate { user: String },
 }
 
 fn unspecified_bound() -> SocketAddr {
@@ -607,7 +607,7 @@ async fn negotiate(
                 )),
                 Advance::UdpAssociate { consumed } => {
                     buffer.consume(consumed).map_err(io::Error::other)?;
-                    return Ok(Some(Negotiated::UdpAssociate));
+                    return Ok(Some(Negotiated::UdpAssociate { user }));
                 }
                 Advance::Reject => {
                     Reply::Socks5.write(socket, 1, unspecified_bound()).await?;
@@ -747,9 +747,14 @@ async fn handle_connection(
     };
     let request = match request {
         Negotiated::Connect(request) => request,
-        Negotiated::UdpAssociate => {
+        Negotiated::UdpAssociate { user } => {
             drop(buffer);
-            return crate::udp_relay::associate(socket, snapshot, udp_budget).await;
+            let mut context = ConnectionContext::new("Socks5", Some(inbound_addr));
+            // Go's mixed UDP listener is the SOCKS UDP listener. Preserve
+            // the authenticated control identity available to this owner.
+            context.inbound_name = "DEFAULT-SOCKS".into();
+            context.inbound_user = user;
+            return crate::udp_relay::associate(socket, snapshot, udp_budget, context).await;
         }
     };
     let flow = FlowMetadata::new(Network::Tcp, request.destination, request.port)

@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use crate::udp_channel::{discard_control, UdpChannel, DATAGRAM_CAPACITY};
 use mihomo_common::{Destination, FlowMetadata, Network};
-use mihomo_core::{RuntimeSnapshot, UdpRoute};
+use mihomo_core::{
+    ConnectionCancellation, ConnectionContext, ConnectionGuard, RuntimeSnapshot, UdpRoute,
+    UdpTrackingPlan,
+};
 use mihomo_protocol::{
     encode_socks5_reply, encode_socks5_udp_header, parse_socks5_udp_datagram,
     socks_address_to_destination,
@@ -29,6 +32,7 @@ pub(crate) async fn associate(
     mut control: TcpStream,
     snapshot: Arc<RuntimeSnapshot>,
     budget: Arc<Semaphore>,
+    context: ConnectionContext,
 ) -> io::Result<()> {
     let Ok(_permit) = budget.try_acquire_owned() else {
         reply(&mut control, 1, SocketAddr::from(([0, 0, 0, 0], 0))).await?;
@@ -53,6 +57,8 @@ pub(crate) async fn associate(
         inbound_port,
         client: None,
         snapshot,
+        context,
+        guard: None,
         ipv4: None,
         ipv6: None,
         peers: PeerHistory::new(),
@@ -205,10 +211,19 @@ struct Relay {
     inbound_port: u16,
     client: Option<SocketAddr>,
     snapshot: Arc<RuntimeSnapshot>,
+    context: ConnectionContext,
+    guard: Option<ConnectionGuard>,
     ipv4: Option<Upstream>,
     ipv6: Option<Upstream>,
     peers: PeerHistory,
     proxies: [Option<ProxyChannel>; MAX_PROXY_SESSIONS],
+}
+
+async fn cancelled(cancellation: Option<&ConnectionCancellation>) {
+    match cancellation {
+        Some(cancellation) => cancellation.cancelled().await,
+        None => pending().await,
+    }
 }
 
 impl Relay {
@@ -217,12 +232,55 @@ impl Relay {
         loop {
             // Bound both receive and any DNS/send work by the same idle
             // deadline. A late lookup must not revive an expired association.
-            match tokio::time::timeout_at(deadline, self.step()).await {
-                Ok(true) => deadline = Instant::now() + IDLE_TIMEOUT,
-                Ok(false) => {}
-                Err(_) => return Ok(()),
+            let cancellation = self.guard.as_ref().map(ConnectionGuard::cancellation);
+            let result = tokio::select! {
+                biased;
+                _ = cancelled(cancellation.as_ref()) => None,
+                result = tokio::time::timeout_at(deadline, self.step()) => Some(result),
+            };
+            match result {
+                None => self.reset_data(),
+                Some(Ok(active)) => {
+                    // A source guard borrowed for DNS/setup cancellation only
+                    // becomes our lifetime lease once an upstream is open.
+                    if self.ipv4.is_none()
+                        && self.ipv6.is_none()
+                        && self.proxies.iter().all(Option::is_none)
+                    {
+                        self.guard = None;
+                    }
+                    if active {
+                        deadline = Instant::now() + IDLE_TIMEOUT;
+                    }
+                }
+                Some(Err(_)) => return Ok(()),
             }
         }
+    }
+
+    // A control close ends the current source generation, not the SOCKS
+    // association. Keep its endpoint, authenticated source lock and idle clock.
+    fn reset_data(&mut self) {
+        self.ipv4 = None;
+        self.ipv6 = None;
+        self.proxies = std::array::from_fn(|_| None);
+        self.peers.entries.clear();
+        self.guard = None;
+    }
+
+    fn activate(&mut self, plan: Option<UdpTrackingPlan>) -> bool {
+        if let Some(plan) = plan {
+            match plan.register() {
+                Ok(guard) => self.guard = Some(guard),
+                Err(_) => {
+                    self.reset_data();
+                    return false;
+                }
+            }
+        }
+        self.guard
+            .as_ref()
+            .is_some_and(|guard| !guard.is_cancelled())
     }
 
     async fn step(&mut self) -> bool {
@@ -309,6 +367,9 @@ impl Relay {
                     .ok()
                     == Some(total);
                 if forwarded {
+                    if let Some(guard) = &self.guard {
+                        guard.record_download(length);
+                    }
                     upstream.last_response = Instant::now();
                     self.peers.record_alias(source, response_source);
                 }
@@ -321,6 +382,13 @@ impl Relay {
     }
 
     fn report_proxy_failure(&self, route: Option<u16>, kind: io::ErrorKind) {
+        if self
+            .guard
+            .as_ref()
+            .is_some_and(ConnectionGuard::is_cancelled)
+        {
+            return;
+        }
         if matches!(
             kind,
             io::ErrorKind::InvalidData
@@ -359,11 +427,51 @@ impl Relay {
             .with_source_addr(source)
             .with_inbound_port(self.inbound_port);
         let payload_start = length - packet.payload.len();
-        let Ok(response_source) = self.snapshot.fake_reply_target(&flow) else {
+        if self.guard.is_none() {
+            self.guard = self.snapshot.udp_connection(canonical_address(source));
+        }
+        let cancellation = self.guard.as_ref().map(ConnectionGuard::cancellation);
+        let sent = tokio::select! {
+            biased;
+            _ = cancelled(cancellation.as_ref()) => false,
+            sent = self.send_routed(&flow, payload_start, length) => sent,
+        };
+        // Also covers a first packet whose guard was registered inside this
+        // step, after the outer loop took its cancellation snapshot.
+        if self
+            .guard
+            .as_ref()
+            .is_some_and(ConnectionGuard::is_cancelled)
+        {
+            self.reset_data();
+            return false;
+        }
+        sent
+    }
+
+    async fn send_routed(
+        &mut self,
+        flow: &FlowMetadata,
+        payload_start: usize,
+        length: usize,
+    ) -> bool {
+        let Ok(response_source) = self.snapshot.fake_reply_target(flow) else {
             return false;
         };
-        let Ok(route) = self.snapshot.udp_route(&flow).await else {
-            return false;
+        let (route, plan) = if self.guard.is_some() {
+            let Ok(route) = self.snapshot.udp_route(flow).await else {
+                return false;
+            };
+            (route, None)
+        } else {
+            let Ok(plan) = self
+                .snapshot
+                .udp_route_tracked(flow, self.context.clone())
+                .await
+            else {
+                return false;
+            };
+            (plan.route, Some(plan))
         };
         let target = match route {
             UdpRoute::Drop => return false,
@@ -374,8 +482,8 @@ impl Relay {
                         0,
                         target,
                         response_source,
-                        payload_start,
-                        length,
+                        payload_start..length,
+                        plan,
                     )
                     .await;
             }
@@ -387,8 +495,8 @@ impl Relay {
                         route,
                         target,
                         response_source,
-                        payload_start,
-                        length,
+                        payload_start..length,
+                        plan,
                     )
                     .await;
             }
@@ -399,8 +507,8 @@ impl Relay {
                         route,
                         target,
                         response_source,
-                        payload_start,
-                        length,
+                        payload_start..length,
+                        plan,
                     )
                     .await;
             }
@@ -411,8 +519,8 @@ impl Relay {
                         route,
                         target,
                         response_source,
-                        payload_start,
-                        length,
+                        payload_start..length,
+                        plan,
                     )
                     .await;
             }
@@ -423,8 +531,8 @@ impl Relay {
                         route,
                         target,
                         response_source,
-                        payload_start,
-                        length,
+                        payload_start..length,
+                        plan,
                     )
                     .await;
             }
@@ -447,11 +555,26 @@ impl Relay {
             };
             *upstream = Some(socket);
         }
-        let socket = &upstream.as_ref().expect("upstream was initialized").socket;
-        let payload = &self.buffer[payload_start..length];
-        if socket.send_to(payload, target).await.ok() != Some(payload.len()) {
+        if !self.activate(plan) {
             return false;
         }
+        let guard = self.guard.as_ref().expect("tracker was activated").clone();
+        let upstream = if target.is_ipv4() {
+            &self.ipv4
+        } else {
+            &self.ipv6
+        };
+        let socket = &upstream.as_ref().expect("upstream was initialized").socket;
+        let payload = &self.buffer[payload_start..length];
+        let sent = tokio::select! {
+            biased;
+            _ = guard.cancelled() => false,
+            sent = socket.send_to(payload, target) => sent.ok() == Some(payload.len()),
+        };
+        if !sent {
+            return false;
+        }
+        guard.record_upload(payload.len());
         self.peers
             .record_alias(target, response_source.unwrap_or(target));
         true
@@ -463,9 +586,11 @@ impl Relay {
         route: u16,
         target: SocketAddr,
         response_source: Option<SocketAddr>,
-        payload_start: usize,
-        length: usize,
+        payload: std::ops::Range<usize>,
+        plan: Option<UdpTrackingPlan>,
     ) -> bool {
+        let payload_start = payload.start;
+        let length = payload.end;
         let target = canonical_address(target);
         // CommandUDP VMess tunnels authenticate one destination in their
         // header. A different target must never reuse that byte stream.
@@ -543,14 +668,19 @@ impl Relay {
                 index
             }
         };
+        if !self.activate(plan) {
+            return false;
+        }
+        let guard = self.guard.as_ref().expect("tracker was activated").clone();
         let channel = self.proxies[index]
             .as_mut()
             .expect("proxy channel was initialized");
-        match channel
-            .proxy
-            .send(target, &mut self.buffer, payload_start..length)
-            .await
-        {
+        let result = tokio::select! {
+            biased;
+            _ = guard.cancelled() => return false,
+            result = channel.proxy.send(target, &mut self.buffer, payload_start..length) => result,
+        };
+        match result {
             Ok(true) => {}
             Ok(false) => return false,
             Err(error) => {
@@ -561,6 +691,7 @@ impl Relay {
                 return false;
             }
         }
+        guard.record_upload(length - payload_start);
         channel
             .peers
             .record_alias(target, response_source.unwrap_or(target));
@@ -591,8 +722,9 @@ impl Relay {
         ) else {
             return false;
         };
+        let payload_length = payload.len();
         let header = header.as_bytes();
-        let total = header.len() + payload.len();
+        let total = header.len() + payload_length;
         if total > u16::MAX as usize {
             return false;
         }
@@ -606,6 +738,9 @@ impl Relay {
             != Some(total)
         {
             return false;
+        }
+        if let Some(guard) = &self.guard {
+            guard.record_download(payload_length);
         }
         channel.last_activity = Instant::now();
         channel.last_response = Instant::now();

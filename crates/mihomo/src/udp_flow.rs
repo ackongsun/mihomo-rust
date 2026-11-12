@@ -3,11 +3,13 @@ use std::collections::HashMap;
 use std::future::{pending, Future};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mihomo_common::{Destination, FlowMetadata, Network};
-use mihomo_core::{RuntimeSnapshot, UdpRoute};
+use mihomo_core::{
+    ConnectionCancellation, ConnectionContext, ConnectionGuard, RuntimeSnapshot, UdpRoute,
+};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -39,6 +41,37 @@ pub(crate) struct FlowKey {
 struct FlowEntry {
     sender: mpsc::Sender<Packet>,
     generation: u64,
+    cancellation: CancellationSlot,
+}
+
+type CancellationSlot = Arc<Mutex<Option<ConnectionCancellation>>>;
+
+struct FlowTracking {
+    context: ConnectionContext,
+    guard: Option<ConnectionGuard>,
+    cancellation: CancellationSlot,
+}
+
+impl FlowTracking {
+    fn new(snapshot: &RuntimeSnapshot, source: SocketAddr, context: ConnectionContext) -> Self {
+        let guard = snapshot.udp_connection(source);
+        let cancellation = Arc::new(Mutex::new(
+            guard.as_ref().map(ConnectionGuard::cancellation),
+        ));
+        Self {
+            context,
+            guard,
+            cancellation,
+        }
+    }
+
+    fn adopt(&mut self, guard: ConnectionGuard) {
+        *self
+            .cancellation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard.cancellation());
+        self.guard = Some(guard);
+    }
 }
 
 struct Packet {
@@ -55,6 +88,7 @@ pub(crate) struct FlowTable<B> {
     snapshot: Arc<RuntimeSnapshot>,
     budget: Arc<Semaphore>,
     inbound_port: Option<u16>,
+    context: ConnectionContext,
     bind_reply: B,
     flows: HashMap<FlowKey, FlowEntry>,
     pub(crate) jobs: JoinSet<(FlowKey, u64)>,
@@ -76,10 +110,13 @@ where
         bind_reply: B,
     ) -> Self {
         let (recycle, recycled) = mpsc::channel(MAX_PACKET_BUFFERS);
+        let mut context = ConnectionContext::new("Tun", None);
+        context.inbound_name = "DEFAULT-TUN".into();
         Self {
             snapshot,
             budget,
             inbound_port,
+            context,
             bind_reply,
             flows: HashMap::with_capacity(MAX_FLOWS),
             jobs: JoinSet::new(),
@@ -88,6 +125,18 @@ where
             recycled,
             recycle,
         }
+    }
+
+    pub(crate) fn with_context(
+        snapshot: Arc<RuntimeSnapshot>,
+        budget: Arc<Semaphore>,
+        context: ConnectionContext,
+        bind_reply: B,
+    ) -> Self {
+        let inbound_port = context.inbound_addr.map(|address| address.port());
+        let mut table = Self::new(snapshot, budget, inbound_port, bind_reply);
+        table.context = context;
+        table
     }
 
     fn packet(&mut self, payload: &[u8]) -> Option<Packet> {
@@ -123,11 +172,15 @@ where
             source: canonical(source),
             destination: canonical(destination),
         };
-        if self
-            .flows
-            .get(&key)
-            .is_some_and(|entry| entry.sender.is_closed())
-        {
+        if self.flows.get(&key).is_some_and(|entry| {
+            entry.sender.is_closed()
+                || entry
+                    .cancellation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(ConnectionCancellation::is_cancelled)
+        }) {
             self.flows.remove(&key);
         }
         let Some(packet) = self.packet(payload) else {
@@ -149,12 +202,32 @@ where
             let recycle = self.recycle.clone();
             let bind_reply = self.bind_reply.clone();
             let inbound_port = self.inbound_port;
+            // Capture a live source generation synchronously: DELETE may run
+            // before the newly spawned owner receives its first poll.
+            let tracking = FlowTracking::new(&snapshot, key.source, self.context.clone());
+            let cancellation = tracking.cancellation.clone();
             self.jobs.spawn(async move {
                 let _permit = permit;
-                run_flow(key, snapshot, receiver, recycle, inbound_port, bind_reply).await;
+                run_flow(
+                    key,
+                    snapshot,
+                    receiver,
+                    recycle,
+                    inbound_port,
+                    bind_reply,
+                    tracking,
+                )
+                .await;
                 (key, generation)
             });
-            self.flows.insert(key, FlowEntry { sender, generation });
+            self.flows.insert(
+                key,
+                FlowEntry {
+                    sender,
+                    generation,
+                    cancellation,
+                },
+            );
         }
         match self.flows[&key].sender.try_send(packet) {
             Ok(()) => true,
@@ -198,10 +271,11 @@ where
 }
 
 fn valid_endpoint(address: SocketAddr) -> bool {
+    let ip = address.ip().to_canonical();
     address.port() != 0
-        && !address.ip().is_unspecified()
-        && !address.ip().is_multicast()
-        && !matches!(address.ip().to_canonical(), IpAddr::V4(ip) if ip.is_broadcast())
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
 }
 
 fn canonical(address: SocketAddr) -> SocketAddr {
@@ -258,6 +332,7 @@ async fn run_flow<B, S>(
     recycle: mpsc::Sender<Packet>,
     inbound_port: Option<u16>,
     bind_reply: B,
+    mut tracking: FlowTracking,
 ) where
     B: Fn(SocketAddr) -> io::Result<S>,
     S: ReplySink,
@@ -275,6 +350,14 @@ async fn run_flow<B, S>(
     let mut buffer = vec![0; DATAGRAM_CAPACITY];
     let mut deadline = Instant::now() + IDLE_TIMEOUT;
     loop {
+        // Another target/entry point may have established this source while
+        // our owner was queued. Join it before any rule/DNS/setup await.
+        if tracking.guard.is_none() {
+            if let Some(guard) = snapshot.udp_connection(key.source) {
+                tracking.adopt(guard);
+            }
+        }
+        let cancellation = tracking.guard.as_ref().map(ConnectionGuard::cancellation);
         enum Event {
             Packet(Option<Packet>),
             Reply(io::Result<usize>),
@@ -287,7 +370,15 @@ async fn run_flow<B, S>(
             match event {
                 Event::Packet(Some(mut packet)) => {
                     let sent = async {
-                        let route = snapshot.udp_route(&metadata).await?;
+                        let plan = if tracking.guard.is_none() {
+                            Some(snapshot.udp_route_tracked(&metadata, tracking.context.clone()).await?)
+                        } else {
+                            None
+                        };
+                        let route = match &plan {
+                            Some(plan) => plan.route,
+                            None => snapshot.udp_route(&metadata).await?,
+                        };
                         let destination = target(route).ok_or_else(|| {
                             io::Error::new(
                                 io::ErrorKind::PermissionDenied,
@@ -321,19 +412,27 @@ async fn run_flow<B, S>(
                             channel = Some((route, opened));
                             last_response = Instant::now();
                         }
-                        let encoded = channel
-                            .as_mut()
-                            .expect("initialized UDP channel")
-                            .1
-                            .send(destination, &mut packet.buffer, 0..packet.length)
-                            .await
-                            .inspect_err(|error| report_failure(&snapshot, route, error.kind()))?;
+                        if let Some(plan) = plan {
+                            tracking.adopt(plan.register()?);
+                        }
+                        let guard = tracking.guard.as_ref().expect("initialized UDP channel is tracked");
+                        // The first registration happens inside this step, so
+                        // its outer cancellation snapshot may still be None.
+                        let encoded = tokio::select! {
+                            biased;
+                            _ = guard.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+                            result = channel.as_mut().expect("initialized UDP channel").1
+                                .send(destination, &mut packet.buffer, 0..packet.length) => {
+                                result.inspect_err(|error| report_failure(&snapshot, route, error.kind()))?
+                            }
+                        };
                         if !encoded {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "transparent UDP packet cannot be encoded",
                             ));
                         }
+                        guard.record_upload(packet.length);
                         if reply.is_none() {
                             reply = Some(bind_reply(key.destination)?);
                         }
@@ -368,16 +467,31 @@ async fn run_flow<B, S>(
                     };
                     let payload = &buffer[payload];
                     reply.send(key.destination, key.source, payload).await?;
+                    if let Some(guard) = &tracking.guard {
+                        guard.record_download(payload.len());
+                    }
                     last_response = Instant::now();
                     Ok(true)
                 }
             }
         };
-        match tokio::time::timeout_at(deadline, step).await {
+        let result = tokio::select! {
+            biased;
+            _ = cancelled_connection(cancellation) => break,
+            result = tokio::time::timeout_at(deadline, step) => result,
+        };
+        match result {
             Ok(Ok(true)) => deadline = Instant::now() + IDLE_TIMEOUT,
             Ok(Ok(false)) => {}
             Ok(Err(_)) | Err(_) => break,
         }
+    }
+}
+
+async fn cancelled_connection(cancellation: Option<ConnectionCancellation>) {
+    match cancellation {
+        Some(cancellation) => cancellation.cancelled().await,
+        None => pending().await,
     }
 }
 

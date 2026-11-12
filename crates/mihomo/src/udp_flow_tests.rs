@@ -28,9 +28,10 @@ async fn receive(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
     (bytes, source)
 }
 
-async fn finished<B>(table: &mut FlowTable<B>)
+async fn finished<B, S>(table: &mut FlowTable<B>)
 where
-    B: Fn(SocketAddr) -> io::Result<UdpSocket> + Clone + Send + Sync + 'static,
+    B: Fn(SocketAddr) -> io::Result<S> + Clone + Send + Sync + 'static,
+    S: ReplySink + Send + 'static,
 {
     for _ in 0..1000 {
         table.reap().unwrap();
@@ -126,6 +127,8 @@ async fn reject_unknown_fake_and_invalid_metadata_never_bind_reply_sockets() {
         let destination = "198.18.0.99:43210".parse().unwrap();
         assert!(table.dispatch(source, destination, b"bad"));
         finished(&mut table).await;
+        assert!(state.connections().snapshot().connections.is_empty());
+        assert_eq!(state.connections().snapshot().upload_total, 0);
         assert_eq!(binds.load(Ordering::Relaxed), 0);
         assert_eq!(budget.available_permits(), 32);
         for (source, destination) in [
@@ -134,6 +137,12 @@ async fn reject_unknown_fake_and_invalid_metadata_never_bind_reply_sockets() {
             ("127.0.0.1:12345", "0.0.0.0:43210"),
             ("127.0.0.1:12345", "224.0.0.1:43210"),
             ("127.0.0.1:12345", "127.0.0.1:0"),
+            ("[::ffff:0.0.0.0]:12345", "127.0.0.1:43210"),
+            ("[::ffff:224.0.0.1]:12345", "127.0.0.1:43210"),
+            ("[::ffff:255.255.255.255]:12345", "127.0.0.1:43210"),
+            ("127.0.0.1:12345", "[::ffff:0.0.0.0]:43210"),
+            ("127.0.0.1:12345", "[::ffff:224.0.0.1]:43210"),
+            ("127.0.0.1:12345", "[::ffff:255.255.255.255]:43210"),
         ] {
             assert!(!table.dispatch(
                 source.parse().unwrap(),
@@ -756,4 +765,414 @@ async fn flow_table_uses_listener_port_and_tun_keeps_unknown_inbound_port() {
         table.stop().await;
         state.shutdown_resolver().await;
     }
+}
+
+async fn tracked_udp_connections(
+    state: &RuntimeSnapshot,
+    expected: usize,
+) -> mihomo_core::ConnectionSnapshot {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let view = state.connections().snapshot();
+            if view.connections.len() == expected {
+                return view;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("UDP connection registry did not reach the expected owner count")
+}
+
+#[tokio::test]
+async fn tracked_udp_sources_share_targets_counts_first_metadata_and_empty_datagrams() {
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let first_target = first.local_addr().unwrap();
+    let second_target = second.local_addr().unwrap();
+    let state = snapshot(&format!(
+        "proxies: [{{name: alternate, type: direct}}]\nrules: ['DST-PORT,{},alternate', 'MATCH,DIRECT']",
+        second_target.port()
+    ));
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = client.local_addr().unwrap();
+    let budget = Arc::new(Semaphore::new(8));
+    let listener: SocketAddr = "0.0.0.0:43210".parse().unwrap();
+    let mut context = mihomo_core::ConnectionContext::new("TProxy", Some(listener));
+    context.inbound_name = "DEFAULT-TPROXY".into();
+    let mut table = FlowTable::with_context(state.clone(), budget.clone(), context, local_reply);
+    assert!(state.connections().snapshot().connections.is_empty());
+    for (from, origin, payload) in [
+        (&client, &first, b"".as_slice()),
+        (&client, &first, b"one".as_slice()),
+        (&client, &second, b"two".as_slice()),
+        (&other, &second, b"other".as_slice()),
+    ] {
+        assert!(table.dispatch(
+            from.local_addr().unwrap(),
+            origin.local_addr().unwrap(),
+            payload
+        ));
+        let (bytes, peer) = receive(origin).await;
+        assert_eq!(bytes, payload);
+        origin.send_to(payload, peer).await.unwrap();
+        assert_eq!(receive(from).await.0, payload);
+        if payload.is_empty() {
+            let empty = tracked_udp_connections(&state, 1).await;
+            assert_eq!(
+                (empty.connections[0].upload, empty.connections[0].download),
+                (0, 0)
+            );
+        }
+    }
+    let view = tracked_udp_connections(&state, 2).await;
+    let first_entry = view
+        .connections
+        .iter()
+        .find(|entry| entry.metadata.source_port == source.port().to_string())
+        .unwrap();
+    assert_eq!(first_entry.metadata.network, "udp");
+    assert_eq!(first_entry.metadata.inbound_type, "TProxy");
+    assert_eq!(first_entry.metadata.inbound_name, "DEFAULT-TPROXY");
+    assert_eq!(first_entry.metadata.inbound_ip, Some(listener.ip()));
+    assert_eq!(
+        first_entry.metadata.inbound_port,
+        listener.port().to_string()
+    );
+    assert_eq!(
+        first_entry.metadata.destination_port,
+        first_target.port().to_string()
+    );
+    assert_eq!(first_entry.chains, ["DIRECT"]);
+    assert_eq!((first_entry.upload, first_entry.download), (6, 6));
+    let second_entry = view
+        .connections
+        .iter()
+        .find(|entry| entry.metadata.source_port == other.local_addr().unwrap().port().to_string())
+        .unwrap();
+    assert_ne!(first_entry.id, second_entry.id);
+    assert_eq!(second_entry.chains, ["alternate"]);
+    assert_eq!((second_entry.upload, second_entry.download), (5, 5));
+    assert_eq!((view.upload_total, view.download_total), (11, 11));
+    table.stop().await;
+    assert!(state.connections().snapshot().connections.is_empty());
+    assert_eq!(budget.available_permits(), 8);
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn tracked_udp_mapped_unicast_shares_the_native_source_flow() {
+    let state = snapshot("rules: ['MATCH,DIRECT']");
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = client.local_addr().unwrap();
+    let target = origin.local_addr().unwrap();
+    let mapped_source = format!("[::ffff:127.0.0.1]:{}", source.port())
+        .parse()
+        .unwrap();
+    let mapped_target = format!("[::ffff:127.0.0.1]:{}", target.port())
+        .parse()
+        .unwrap();
+    let mut table = FlowTable::new(
+        state.clone(),
+        Arc::new(Semaphore::new(4)),
+        None,
+        local_reply,
+    );
+    let mut first_peer = None;
+    for (from, destination, payload) in [
+        (mapped_source, mapped_target, b"mapped".as_slice()),
+        (source, target, b"native".as_slice()),
+    ] {
+        assert!(table.dispatch(from, destination, payload));
+        let (bytes, peer) = receive(&origin).await;
+        assert_eq!(bytes, payload);
+        if let Some(first) = first_peer {
+            assert_eq!(peer, first);
+        }
+        first_peer = Some(peer);
+        origin.send_to(payload, peer).await.unwrap();
+        assert_eq!(receive(&client).await.0, payload);
+    }
+    assert_eq!(table.flows.len(), 1);
+    let view = tracked_udp_connections(&state, 1).await;
+    assert_eq!(view.connections[0].metadata.source_ip, Some(source.ip()));
+    assert_eq!(
+        view.connections[0].metadata.destination_ip,
+        Some(target.ip())
+    );
+    assert_eq!(
+        (view.connections[0].upload, view.connections[0].download),
+        (12, 12)
+    );
+    table.stop().await;
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn tracked_udp_close_fans_out_and_immediate_packet_survives_old_completion() {
+    let state = snapshot("rules: ['MATCH,DIRECT']");
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = client.local_addr().unwrap();
+    let destination = first.local_addr().unwrap();
+    let budget = Arc::new(Semaphore::new(8));
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
+    for (from, origin) in [(&client, &first), (&client, &second), (&other, &first)] {
+        assert!(table.dispatch(
+            from.local_addr().unwrap(),
+            origin.local_addr().unwrap(),
+            b"old"
+        ));
+        let (bytes, peer) = receive(origin).await;
+        origin.send_to(&bytes, peer).await.unwrap();
+        receive(from).await;
+    }
+    let before = tracked_udp_connections(&state, 2).await;
+    let old = before
+        .connections
+        .iter()
+        .find(|entry| entry.metadata.source_port == source.port().to_string())
+        .unwrap();
+    let key = FlowKey {
+        source,
+        destination,
+    };
+    let generation = table.flows[&key].generation;
+    assert!(state.connections().close(&old.id));
+    // There is deliberately no yield/reap between DELETE and this packet.
+    assert!(table.dispatch(source, destination, b"replacement"));
+    let (bytes, peer) = receive(&first).await;
+    assert_eq!(bytes, b"replacement");
+    first.send_to(&bytes, peer).await.unwrap();
+    assert_eq!(receive(&client).await.0, b"replacement");
+    table.reap().unwrap();
+    assert!(table.flows[&key].generation > generation);
+    let after = tracked_udp_connections(&state, 2).await;
+    let fresh = after
+        .connections
+        .iter()
+        .find(|entry| entry.metadata.source_port == source.port().to_string())
+        .unwrap();
+    assert_ne!(fresh.id, old.id);
+    assert_eq!((fresh.upload, fresh.download), (11, 11));
+    let other_id = before
+        .connections
+        .iter()
+        .find(|entry| entry.id != old.id)
+        .unwrap()
+        .id
+        .clone();
+    assert!(after.connections.iter().any(|entry| entry.id == other_id));
+    state.connections().close_all();
+    finished(&mut table).await;
+    assert!(state.connections().snapshot().connections.is_empty());
+    assert_eq!(budget.available_permits(), 8);
+    assert_eq!(
+        table.packet_budget.available_permits() + table.recycled.len(),
+        MAX_PACKET_BUFFERS
+    );
+    table.stop().await;
+    assert_eq!(table.packet_budget.available_permits(), MAX_PACKET_BUFFERS);
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn tracked_udp_dispatch_captures_existing_generation_before_worker_first_poll() {
+    let state = snapshot("rules: ['MATCH,DIRECT']");
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = client.local_addr().unwrap();
+    let destination = origin.local_addr().unwrap();
+    let flow = FlowMetadata::new(
+        Network::Udp,
+        Destination::Ip(destination.ip()),
+        destination.port(),
+    )
+    .with_source_addr(source);
+    let plan = state
+        .udp_route_tracked(&flow, mihomo_core::ConnectionContext::new("Socks5", None))
+        .await
+        .unwrap();
+    let channel = UdpChannel::open(&state, plan.route).await.unwrap();
+    let guard = plan.register().unwrap();
+    let old = state.connections().snapshot().connections[0].id.clone();
+    let budget = Arc::new(Semaphore::new(4));
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
+    assert!(table.dispatch(source, destination, b"must-not-send"));
+    assert!(state.connections().close(&old));
+    assert!(table.dispatch(source, destination, b"fresh"));
+    drop(channel);
+    drop(guard);
+    let (payload, peer) = receive(&origin).await;
+    assert_eq!(
+        payload, b"fresh",
+        "the cancelled pre-poll packet reached the upstream"
+    );
+    origin.send_to(&payload, peer).await.unwrap();
+    assert_eq!(receive(&client).await.0, b"fresh");
+    table.reap().unwrap();
+    let view = tracked_udp_connections(&state, 1).await;
+    assert_ne!(view.connections[0].id, old);
+    assert_eq!(
+        (view.connections[0].upload, view.connections[0].download),
+        (5, 5)
+    );
+    table.stop().await;
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn tracked_udp_cross_tables_share_source_and_release_only_last_owner() {
+    let state = snapshot("rules: ['MATCH,DIRECT']");
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let destination = origin.local_addr().unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = client.local_addr().unwrap();
+    let budget = Arc::new(Semaphore::new(8));
+    let mut tun = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
+    let mut context =
+        mihomo_core::ConnectionContext::new("TProxy", Some("0.0.0.0:43210".parse().unwrap()));
+    context.inbound_name = "DEFAULT-TPROXY".into();
+    let mut transparent =
+        FlowTable::with_context(state.clone(), budget.clone(), context, local_reply);
+    for table in [&mut tun, &mut transparent] {
+        assert!(table.dispatch(source, destination, b"one"));
+        let (payload, peer) = receive(&origin).await;
+        origin.send_to(&payload, peer).await.unwrap();
+        receive(&client).await;
+    }
+    let before = tracked_udp_connections(&state, 1).await;
+    assert_eq!(before.connections[0].metadata.inbound_type, "Tun");
+    assert_eq!(before.connections[0].metadata.inbound_name, "DEFAULT-TUN");
+    assert_eq!(before.connections[0].metadata.inbound_ip, None);
+    assert_eq!(
+        (before.connections[0].upload, before.connections[0].download),
+        (6, 6)
+    );
+    assert!(state.connections().close(&before.connections[0].id));
+    finished(&mut tun).await;
+    finished(&mut transparent).await;
+    assert!(state.connections().snapshot().connections.is_empty());
+    for table in [&mut tun, &mut transparent] {
+        assert!(table.dispatch(source, destination, b"again"));
+        let (payload, peer) = receive(&origin).await;
+        origin.send_to(&payload, peer).await.unwrap();
+        receive(&client).await;
+    }
+    let current = tracked_udp_connections(&state, 1).await;
+    assert_ne!(current.connections[0].id, before.connections[0].id);
+    tun.stop().await;
+    assert_eq!(state.connections().snapshot().connections.len(), 1);
+    transparent.stop().await;
+    assert!(state.connections().snapshot().connections.is_empty());
+    assert_eq!(budget.available_permits(), 8);
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn tracked_udp_close_cancels_reply_backpressure_without_counting_unsent_bytes() {
+    let state = snapshot("rules: ['MATCH,DIRECT']");
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = "192.0.2.7:32123".parse().unwrap();
+    let destination = origin.local_addr().unwrap();
+    let budget = Arc::new(Semaphore::new(4));
+    let live = Arc::new(AtomicUsize::new(0));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempting = Arc::new(tokio::sync::Notify::new());
+    let (sender, mut replies) = mpsc::channel(1);
+    let observed = live.clone();
+    let observed_attempts = attempts.clone();
+    let observed_attempting = attempting.clone();
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, move |_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        Ok(MemoryReply {
+            sender: sender.clone(),
+            live: observed.clone(),
+            attempts: observed_attempts.clone(),
+            attempting: observed_attempting.clone(),
+        })
+    });
+    assert!(table.dispatch(source, destination, b"up"));
+    let (_, peer) = receive(&origin).await;
+    origin.send_to(b"queued", peer).await.unwrap();
+    origin.send_to(b"blocked", peer).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while attempts.load(Ordering::Relaxed) < 2 {
+            attempting.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+    let view = tracked_udp_connections(&state, 1).await;
+    assert_eq!(
+        (view.connections[0].upload, view.connections[0].download),
+        (2, 6)
+    );
+    assert!(state.connections().close(&view.connections[0].id));
+    finished(&mut table).await;
+    assert_eq!(live.load(Ordering::Relaxed), 0);
+    assert_eq!(budget.available_permits(), 4);
+    let closed = state.connections().snapshot();
+    assert!(closed.connections.is_empty());
+    assert_eq!((closed.upload_total, closed.download_total), (2, 6));
+    assert_eq!(replies.recv().await.unwrap().2, b"queued");
+    table.stop().await;
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn tracked_udp_close_cancels_a_second_targets_pending_proxy_setup() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let direct = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy_target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let state = snapshot(&format!(
+        "proxies: [{{name: node, type: socks5, server: 127.0.0.1, port: {proxy_port}, udp: true}}]\nproxy-groups: [{{name: auto, type: url-test, proxies: [node]}}]\nrules: ['DST-PORT,{},DIRECT', 'MATCH,auto']",
+        direct.local_addr().unwrap().port()
+    ));
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = client.local_addr().unwrap();
+    let budget = Arc::new(Semaphore::new(4));
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
+    assert!(table.dispatch(source, direct.local_addr().unwrap(), b"live"));
+    receive(&direct).await;
+    let id = tracked_udp_connections(&state, 1).await.connections[0]
+        .id
+        .clone();
+    assert!(table.dispatch(source, proxy_target.local_addr().unwrap(), b"pending"));
+    let (mut control, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut greeting = [0; 3];
+    tokio::time::timeout(WAIT, control.read_exact(&mut greeting))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(greeting, [5, 1, 0]);
+    let _ = state.take_group_probe_requests();
+    assert!(state.connections().close(&id));
+    finished(&mut table).await;
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(WAIT, control.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert!(state.connections().snapshot().connections.is_empty());
+    assert!(
+        state.take_group_probe_requests().is_empty(),
+        "API close was reported as a proxy failure"
+    );
+    assert_eq!(budget.available_permits(), 4);
+    assert_eq!(table.packet_budget.available_permits(), MAX_PACKET_BUFFERS);
+    table.stop().await;
+    state.shutdown_resolver().await;
 }

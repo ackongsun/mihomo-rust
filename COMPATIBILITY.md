@@ -677,3 +677,31 @@ SOCKS4/5、普通HTTP逐请求、CONNECT/101及透明TCP/TUN共用路径均接�
 功能边界：UDP与内部DNS/资源连接不追踪，累计量只含已追踪TCP；memory保持未采样0。WS连接事件、traffic/memory流、日志事件与重载未接线，相关请求仍501。GeoIP/ASN、进程路径等未采集字段为空，不把字段齐全当成值语义全部对齐；Go DROP删除与实际60秒read等待的行为差异按Rust独立策略记录。本批不代替全部加密协议、真实节点、设备Go差分、LAN/IPv6生产接管或负载长稳验收。
 
 总验收记录：`target/connections-final-acceptance.json`。分项证据：`target/connections-final-{check,python,release,cross,asan,tsan}.log`、`target/connections-final-{interop,tcp-regression,http-regression,controller-regression}.{jsonl,stderr}`、`target/connections-final-{frozen-inputs,artifacts}.json`、`target/connections-final-musl-test-{artifacts.jsonl,build.log}`、`target/connections-device-final-{acceptance.log,summary.json}`及`target/connections-device-final-accepted/`。红测/早期材料为`target/connections-{check-first,clippy-second,targeted-first}.log`、`target/connections-interop-red.*`、`target/connections-hosts-{core-red,python-red,python-green}.log`、`target/connections-localhost-metadata-diagnostic.json`及`target/connections-device-{acceptance,acceptance-final}.log`。仅合成配置、临时目录和本地端点，未读取或修改真实订阅/生产配置。
+
+
+## 2026-11-13：UDP来源连接REST、载荷计数与扇出取消
+
+SOCKS、透明UDP（TPROXY及redir的UDP分支）与TUN接入现有`GET /connections`及DELETE单条/全部。来源键为canonical客户端IP/端口，IPv4-mapped地址先规范化；同来源跨目标与上游通道共享UUID，保留首包的恢复后目标、入站元数据、规则和同次leaf→inner→outer链，后续报文仍按既有UDP流程重新选路。TCP/UDP共用注册表和累计量，空列表仍为null；没有把内部DNS、资源下载或探测连接算入客户端流量。
+
+- `UdpTrackingPlan`在DNS/进程await前捕获已有来源租约，channel成功建立后才消费计划登记。被取消的旧计划返回Interrupted，不复活旧包；DROP不登记常驻UDP条目。上传仅在成功发送后按原payload累计，下载在解码、来源验证并成功交回客户端后累计；协议/加密封装、坏包、拒绝包及失败收发不计数，有效空载荷可有零字节记录。
+- DELETE扇出清理来源下的SOCKS双栈直连、四个代理slot及透明/TUN目标flow。SOCKS保留控制TCP、UDP端点、认证后的来源锁和原空闲deadline，下一有效报文建立新UUID；不关闭控制连接冒充删除UDP流。透明/TUN在dispatch处识别取消的旧代，容量允许时第一个新包即可重建，满额时仍等待原permit归还，原flow/packet预算不扩大。取消覆盖setup、send和ReplySink背压；首次登记后的send也检查关闭信号。
+- UUID条目与来源Weak索引同锁，升级Arc在解锁后才释放；旧Lease Drop仅在索引UUID仍匹配时删除索引。取消观察者不保活Lease或owner，但其watch/计数存储沿用原注册表预算收费。没有上游channel的SOCKS临时借用guard在该轮处理后释放，不空持其他关联记录到idle期限。未新增无界队列、常驻watcher或每连接OS线程。
+- SOCKS入站保留真实认证用户并使用Socks5/DEFAULT-SOCKS；透明UDP使用TProxy/DEFAULT-TPROXY和实际绑定地址，TUN使用Tun/DEFAULT-TUN。代理UDP的remoteDestination为实际leaf的配置server host，DIRECT为空，不为展示额外解析。固定Go的UDP静态listener不继承控制认证用户，Rust认证身份及控制owner关闭释放来源单列为独立策略。
+
+验证设施新增`tools/udp_connection_interop.py`及合成自测，复用原TCP/API字段校验和原生Go post-up就绪屏障；旧TCP校验默认仍严格network=tcp，混合测试才显式接受TCP/UDP。旧UDP互通的Go候选也显式启用同一就绪方式。共同场景包括首包前无记录、有效空载荷、同源多目标和删除后同端点新ID、不同来源隔离、DELETE全部重建、坏包不登记/计数、认证代理嵌套链及TCP/UDP共用累计量；功能报文不重试。Rust控制认证身份和控制owner释放按独立策略记录，不能混作共同严格通过。
+
+两项既有TCP路由/登记测试的首次超时已用原测试精确插桩复现：macOS读取系统DNS配置耗时约1.003秒，耗尽原1秒拨号期限，随后才进入socket尝试；不是UDP注册表或虚拟时钟的证据。生产在绑定监听前完成resolver初始化。现仅为这两个字面IP测试预置不会发包的合成resolver，保持DNS disabled、原1秒拨号/3秒总期限及全部断言；临时插桩和诊断example已移除。先前example在cold tracked前先调用系统配置读取而预热，不能用其成功否定冷启动原因。原失败、socket观察和插桩证据分别保留于`target/udp-connections-core-{tcp-diagnostic-first,socket-observation,tcp-instrumented-first}`相关材料，修正fixture的定向结果为`target/udp-connections-core-tcp-fixture-fixed.log`。
+
+已确认本批`./build.sh check`的fmt、clippy `-D warnings`及workspace **1562项Rust通过**，完整Python设施**377项通过**；两个TCP fixture修正后的4项定向测试通过。证据为`target/udp-connections-check-final.log`、`target/udp-connections-python-batch.log`及上述定向日志。
+
+最终验收：workspace Release与ARM64 musl构建通过。主机主程序 **11,530,688B**，SHA256 `b5bfb4340b0ad1b8f247a746c37ad5a6b0e46a941f0f2880cac618c5de4a3259`；ARM64静态主程序 **11,500,136B（约10.97MiB）**，SHA256 `7db19b7acd1335b6594ea5c528bfff4de6cc9adbef8bf2e668fb921c84342ac5`，无INTERP/NEEDED。两份产物与源码哈希独立保存在`target/accepted-udp-connections-7db19b7acd13/`。
+
+- 固定原生Go先独立通过8组UDP连接基线；最终新UDP连接互通为8组两端共16项严格检查、2项Rust策略通过。原TCP连接20项严格/2项策略、普通TCP176、HTTP30、controller176项严格/16项策略与普通UDP61项严格回归全部通过；合计479项严格检查。HTTP的3项差异、普通UDP7项观察/6项差异和TCP1项相同观察继续单列，不混作严格对齐。
+- 九包config/dns/rule-provider/transport/routing/outbound/core/api/app的ASan、TSan各 **1030项通过**；nightly重建std且RUSTFLAGS/RUSTDOCFLAGS一致，无新增跳过或豁免。不据此声称第三方C/汇编全插桩、全workspace或设备sanitizer已覆盖。
+- miwifi私有namespace **101项库测试通过**：app UDP flow24、SOCKS UDP46、TCP/UDP真实API2、透明UDP4、core UDP tracking7/connection11及API7；实际CLI另有配置校验和查询/删除3项检查通过。上传校验完整SHA，临时文件、进程和namespace已清理，生产PID13785及原执行文件、宿主网络指纹保持不变。未重启或切换生产Nikki，没有读取真实订阅或连接真实节点；该设备范围不替代完整透明内核矩阵或现网接管。
+
+原始红测继续保留：旧b335372 TCP Release对新UDP合同仅首包前无记录通过，其余7组和2项Rust策略失败；同次Go8组通过。新工具初稿null集合诊断已修为显式断言，不以工具崩溃作为产品红测。首轮门禁泛型ReplySink夹具编译失败已修；透明流回收测试原先漏计合法recycled缓存，现stop前严格检查available+recycled=原预算，stop后检查全额归还，没有扩大预算。SOCKS临时guard保活缺陷已补用例修复。历史TCP/VMess/Reality及其他未归因失败不因本批绿色而清零。
+
+总记录：`target/udp-connections-final-acceptance.json`。分项证据：`target/udp-connections-{check-final,python-batch,release-final,cross-final,final-asan,final-tsan}.log`、`target/udp-connections-interop-final.{jsonl,stderr}`、`target/udp-connections-{tcp-connections,tcp,http,controller,udp}-regression.{jsonl,stderr}`、`target/udp-connections-final-{frozen-inputs,artifacts}.json`、`target/udp-connections-final-musl-test-{artifacts.jsonl,build.log}`和`target/udp-connections-device-final-{acceptance.log,summary.json}`。原始失败见`target/udp-connections-interop-red-complete.jsonl`、`target/udp-connections-targeted-second.log`及前述TCP诊断；所有验证只使用合成配置、临时端点。
+
+范围仍限客户端TCP/UDP REST和计数，memory未采样且为0。内部DNS/资源连接展示、connections WebSocket、traffic/memory及日志事件流仍未接线；未采集的GeoIP/ASN/进程路径等字段为空。主机、Go互通、musl构建和私有OpenWrt验证必须分开记录，不以旧TCP批次产物或历史绿色代表当前批次，不替代真实节点、LAN/IPv6/Nikki生产接管或负载长稳验收。

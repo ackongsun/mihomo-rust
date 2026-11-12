@@ -33,13 +33,25 @@ impl Association {
         let snapshot =
             Arc::new(RuntimeSnapshot::from_config(&parse_config_str(yaml).unwrap()).unwrap());
         snapshot.initialize_dns(std::path::Path::new(".")).unwrap();
+        Self::open_snapshot(snapshot, budget, ip).await
+    }
+
+    async fn open_snapshot(
+        snapshot: Arc<RuntimeSnapshot>,
+        budget: Arc<Semaphore>,
+        ip: IpAddr,
+    ) -> Self {
         let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
         let mut control = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (server, _) = listener.accept().await.unwrap();
         let state = snapshot.clone();
-        let task = tokio::spawn(associate(server, state, budget));
+        let mut context =
+            mihomo_core::ConnectionContext::new("Socks5", Some(server.local_addr().unwrap()));
+        context.inbound_name = "DEFAULT-SOCKS".into();
+        context.inbound_user = "synthetic-user".into();
+        let task = tokio::spawn(associate(server, state, budget, context));
         let (status, mut endpoint) = tokio::time::timeout(WAIT, async {
             let mut header = [0; 4];
             control.read_exact(&mut header).await.unwrap();
@@ -728,7 +740,8 @@ async fn port_rules_use_actual_udp_sender_and_logical_socks_listener() {
             };
             let config = parse_config_str(&format!("rules: ['SRC-PORT,{control_source},REJECT', '{rule},{payload},DIRECT', 'MATCH,REJECT']")).unwrap();
             let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
-            let owner = tokio::spawn(associate(server, snapshot.clone(), Arc::new(Semaphore::new(1))));
+            let context = mihomo_core::ConnectionContext::new("Socks5", Some(server.local_addr().unwrap()));
+            let owner = tokio::spawn(associate(server, snapshot.clone(), Arc::new(Semaphore::new(1)), context));
             let mut response = [0; 10];
             control.read_exact(&mut response).await.unwrap();
             assert_eq!(&response[..4], &[5,0,0,1]);
@@ -744,5 +757,499 @@ async fn port_rules_use_actual_udp_sender_and_logical_socks_listener() {
             owner.await.unwrap().unwrap();
             snapshot.shutdown_resolver().await;
         }).await.unwrap();
+    }
+}
+
+async fn tracked_udp(snapshot: &RuntimeSnapshot, count: usize) -> Vec<mihomo_core::ConnectionInfo> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let connections = snapshot.connections().snapshot().connections;
+            if connections.len() == count {
+                return connections;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("UDP source owner must update the tracker registry")
+}
+
+#[tokio::test]
+async fn tracking_starts_with_the_first_valid_send_and_keeps_one_identity_for_all_targets() {
+    let association =
+        Association::ready("rules: ['MATCH,DIRECT']", Arc::new(Semaphore::new(1))).await;
+    assert!(association
+        .snapshot
+        .connections()
+        .snapshot()
+        .connections
+        .is_empty());
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"bad", association.endpoint).await.unwrap();
+    no_packet(&first).await;
+    assert!(association
+        .snapshot
+        .connections()
+        .snapshot()
+        .connections
+        .is_empty());
+    exchange(
+        &association,
+        &client,
+        &first,
+        Destination::Ip(first.local_addr().unwrap().ip()),
+        b"",
+    )
+    .await;
+    let initial = tracked_udp(&association.snapshot, 1).await.remove(0);
+    assert_eq!((initial.upload, initial.download), (0, 0));
+    assert_eq!(initial.metadata.network, "udp");
+    assert_eq!(initial.metadata.inbound_type, "Socks5");
+    assert_eq!(initial.metadata.inbound_name, "DEFAULT-SOCKS");
+    assert_eq!(initial.metadata.inbound_user, "synthetic-user");
+    assert_eq!(
+        initial.metadata.source_port,
+        client.local_addr().unwrap().port().to_string()
+    );
+    assert_eq!(
+        initial.metadata.destination_port,
+        first.local_addr().unwrap().port().to_string()
+    );
+    assert_eq!(initial.chains, ["DIRECT"]);
+    exchange(
+        &association,
+        &client,
+        &second,
+        Destination::Ip(second.local_addr().unwrap().ip()),
+        b"second",
+    )
+    .await;
+    let after = tracked_udp(&association.snapshot, 1).await.remove(0);
+    assert_eq!(after.id, initial.id);
+    assert_eq!(
+        after.metadata.destination_port,
+        initial.metadata.destination_port
+    );
+    assert_eq!((after.upload, after.download), (6, 6));
+    let snapshot = association.snapshot.clone();
+    association.finish().await;
+    assert!(snapshot.connections().snapshot().connections.is_empty());
+}
+
+#[tokio::test]
+async fn tracking_excludes_policy_drops_malformed_and_unauthorized_datagrams() {
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = origin.local_addr().unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let association = Association::ready(
+        "rules: ['DOMAIN,blocked.invalid,REJECT', 'MATCH,DIRECT']",
+        Arc::new(Semaphore::new(1)),
+    )
+    .await;
+    client
+        .send_to(
+            &packet(
+                &Destination::Domain("blocked.invalid".into()),
+                target.port(),
+                b"dropped",
+            ),
+            association.endpoint,
+        )
+        .await
+        .unwrap();
+    no_packet(&origin).await;
+    assert!(association
+        .snapshot
+        .connections()
+        .snapshot()
+        .connections
+        .is_empty());
+    let upstream = exchange(
+        &association,
+        &client,
+        &origin,
+        Destination::Ip(target.ip()),
+        b"valid",
+    )
+    .await;
+    let before = tracked_udp(&association.snapshot, 1).await.remove(0);
+    stranger
+        .send_to(
+            &packet(
+                &Destination::Ip(target.ip()),
+                target.port(),
+                b"wrong client",
+            ),
+            association.endpoint,
+        )
+        .await
+        .unwrap();
+    stranger.send_to(b"wrong remote", upstream).await.unwrap();
+    client
+        .send_to(b"malformed", association.endpoint)
+        .await
+        .unwrap();
+    client
+        .send_to(
+            &packet(
+                &Destination::Domain("blocked.invalid".into()),
+                target.port(),
+                b"drop again",
+            ),
+            association.endpoint,
+        )
+        .await
+        .unwrap();
+    no_packet(&origin).await;
+    no_packet(&client).await;
+    let after = tracked_udp(&association.snapshot, 1).await.remove(0);
+    assert_eq!(after.id, before.id);
+    assert_eq!((after.upload, after.download), (5, 5));
+    association.finish().await;
+}
+
+#[tokio::test]
+async fn tracking_control_close_resets_both_families_but_preserves_endpoint_control_and_source_lock(
+) {
+    let ipv4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ipv6 = UdpSocket::bind("[::1]:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let budget = Arc::new(Semaphore::new(1));
+    let mut association = Association::ready("rules: ['MATCH,DIRECT']", budget.clone()).await;
+    let old4 = exchange(
+        &association,
+        &client,
+        &ipv4,
+        Destination::Ip(ipv4.local_addr().unwrap().ip()),
+        b"four",
+    )
+    .await;
+    let old6 = exchange(
+        &association,
+        &client,
+        &ipv6,
+        Destination::Ip(ipv6.local_addr().unwrap().ip()),
+        b"six",
+    )
+    .await;
+    let initial = tracked_udp(&association.snapshot, 1).await.remove(0);
+    association.snapshot.connections().close(&initial.id);
+    tracked_udp(&association.snapshot, 0).await;
+    assert_eq!(budget.available_permits(), 0);
+    assert!(!association.task.as_ref().unwrap().is_finished());
+    assert!(UdpSocket::bind(association.endpoint).await.is_err());
+    association
+        .control
+        .as_mut()
+        .unwrap()
+        .write_all(b"control remains live")
+        .await
+        .unwrap();
+    ipv4.send_to(b"late", old4).await.unwrap();
+    ipv6.send_to(b"late", old6).await.unwrap();
+    stranger
+        .send_to(
+            &packet(
+                &Destination::Ip(ipv4.local_addr().unwrap().ip()),
+                ipv4.local_addr().unwrap().port(),
+                b"steal",
+            ),
+            association.endpoint,
+        )
+        .await
+        .unwrap();
+    no_packet(&client).await;
+    no_packet(&ipv4).await;
+    exchange(
+        &association,
+        &client,
+        &ipv4,
+        Destination::Ip(ipv4.local_addr().unwrap().ip()),
+        b"again",
+    )
+    .await;
+    let next = tracked_udp(&association.snapshot, 1).await.remove(0);
+    assert_ne!(next.id, initial.id);
+    assert_eq!((next.upload, next.download), (5, 5));
+    let totals = association.snapshot.connections().snapshot();
+    assert_eq!((totals.upload_total, totals.download_total), (12, 12));
+    association.finish().await;
+    assert_eq!(budget.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn tracking_close_cancels_pending_proxy_setup_and_allows_a_new_generation() {
+    tokio::time::timeout(WAIT, async {
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = proxy.local_addr().unwrap();
+        let association = Association::ready(&format!("proxies: [{{name: pending, type: socks5, server: 127.0.0.1, port: {}, udp: true}}]\nrules: ['DST-PORT,9,pending', 'MATCH,DIRECT']", address.port()), Arc::new(Semaphore::new(1))).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        exchange(&association, &client, &origin, Destination::Ip(target.ip()), b"first").await;
+        let initial = tracked_udp(&association.snapshot, 1).await.remove(0);
+        client.send_to(&packet(&Destination::Ip(target.ip()), 9, b"waiting"), association.endpoint).await.unwrap();
+        let (mut stalled, _) = proxy.accept().await.unwrap();
+        stalled.read_exact(&mut [0; 3]).await.unwrap();
+        association.snapshot.connections().close(&initial.id);
+        assert_eq!(stalled.read(&mut [0]).await.unwrap(), 0);
+        tracked_udp(&association.snapshot, 0).await;
+        exchange(&association, &client, &origin, Destination::Ip(target.ip()), b"new").await;
+        assert_ne!(tracked_udp(&association.snapshot, 1).await[0].id, initial.id);
+        association.finish().await;
+    }).await.expect("DELETE must cancel setup rather than wait for its ten-second timeout");
+}
+
+#[tokio::test]
+async fn tracking_control_close_does_not_extend_the_association_idle_deadline() {
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let budget = Arc::new(Semaphore::new(1));
+    let mut association = Association::ready("rules: ['MATCH,DIRECT']", budget.clone()).await;
+    exchange(
+        &association,
+        &client,
+        &origin,
+        Destination::Ip(origin.local_addr().unwrap().ip()),
+        b"last activity",
+    )
+    .await;
+    let initial = tracked_udp(&association.snapshot, 1).await.remove(0);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    association.snapshot.connections().close(&initial.id);
+    tracked_udp(&association.snapshot, 0).await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    tokio::time::timeout(WAIT, association.task.take().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(budget.available_permits(), 1);
+    association.snapshot.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn tracking_four_proxy_slots_share_one_payload_counter_and_close_all_controls() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut jobs = tokio::task::JoinSet::new();
+        let mut yaml = String::from("proxies:\n");
+        let mut rules = String::from("rules:\n");
+        for port in 1..=4 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let bound = udp.local_addr().unwrap();
+            yaml.push_str(&format!(
+                "- {{name: p{port}, type: socks5, server: 127.0.0.1, port: {}, udp: true}}\n",
+                address.port()
+            ));
+            rules.push_str(&format!("- DST-PORT,{port},p{port}\n"));
+            jobs.spawn(async move {
+                let (mut control, _) = listener.accept().await.unwrap();
+                control.read_exact(&mut [0; 3]).await.unwrap();
+                control.write_all(&[5, 0]).await.unwrap();
+                let mut header = [0; 4];
+                control.read_exact(&mut header).await.unwrap();
+                let size = match header[3] {
+                    1 => 6,
+                    4 => 18,
+                    _ => panic!("literal UDP associate target"),
+                };
+                control.read_exact(&mut vec![0; size]).await.unwrap();
+                let reply = mihomo_protocol::encode_socks5_reply(
+                    0,
+                    &Destination::Ip(bound.ip()),
+                    bound.port(),
+                )
+                .unwrap();
+                control.write_all(reply.as_bytes()).await.unwrap();
+                let (envelope, source) = receive(&udp).await;
+                let packet = parse_socks5_udp_datagram(&envelope).unwrap();
+                assert_eq!(packet.payload, b"proxy");
+                udp.send_to(&envelope, source).await.unwrap();
+                assert_eq!(control.read(&mut [0]).await.unwrap(), 0);
+            });
+        }
+        rules.push_str("- MATCH,DIRECT\n");
+        yaml.push_str(&rules);
+        let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut first_id = None;
+        for port in 1..=4 {
+            client
+                .send_to(
+                    &packet(
+                        &Destination::Ip("192.0.2.1".parse().unwrap()),
+                        port,
+                        b"proxy",
+                    ),
+                    association.endpoint,
+                )
+                .await
+                .unwrap();
+            let (response, _) = receive(&client).await;
+            assert_eq!(
+                parse_socks5_udp_datagram(&response).unwrap().payload,
+                b"proxy"
+            );
+            let info = tracked_udp(&association.snapshot, 1).await.remove(0);
+            if let Some(id) = &first_id {
+                assert_eq!(&info.id, id);
+            } else {
+                first_id = Some(info.id.clone());
+            }
+            assert_eq!(info.chains, ["p1"]);
+            assert_eq!(info.metadata.destination_port, "1");
+        }
+        let info = tracked_udp(&association.snapshot, 1).await.remove(0);
+        assert_eq!((info.upload, info.download), (20, 20));
+        association.snapshot.connections().close_all();
+        while let Some(result) = jobs.join_next().await {
+            result.unwrap();
+        }
+        tracked_udp(&association.snapshot, 0).await;
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        exchange(
+            &association,
+            &client,
+            &origin,
+            Destination::Ip(origin.local_addr().unwrap().ip()),
+            b"new",
+        )
+        .await;
+        assert_ne!(
+            tracked_udp(&association.snapshot, 1).await[0].id,
+            first_id.unwrap()
+        );
+        association.finish().await;
+    })
+    .await
+    .expect("one control close must release all four proxy sessions");
+}
+
+#[tokio::test]
+async fn tracking_same_udp_source_shares_identity_and_delete_fans_out_to_both_associations() {
+    let snapshot = Arc::new(
+        RuntimeSnapshot::from_config(&parse_config_str("rules: ['MATCH,DIRECT']").unwrap())
+            .unwrap(),
+    );
+    snapshot.initialize_dns(std::path::Path::new(".")).unwrap();
+    let budget = Arc::new(Semaphore::new(2));
+    let first =
+        Association::open_snapshot(snapshot.clone(), budget.clone(), Ipv4Addr::LOCALHOST.into())
+            .await;
+    let second =
+        Association::open_snapshot(snapshot.clone(), budget.clone(), Ipv4Addr::LOCALHOST.into())
+            .await;
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    exchange(
+        &first,
+        &client,
+        &origin,
+        Destination::Ip(origin.local_addr().unwrap().ip()),
+        b"one",
+    )
+    .await;
+    let initial = tracked_udp(&snapshot, 1).await.remove(0);
+    exchange(
+        &second,
+        &client,
+        &origin,
+        Destination::Ip(origin.local_addr().unwrap().ip()),
+        b"two",
+    )
+    .await;
+    let shared = tracked_udp(&snapshot, 1).await.remove(0);
+    assert_eq!(shared.id, initial.id);
+    assert_eq!((shared.upload, shared.download), (6, 6));
+    snapshot.connections().close(&initial.id);
+    tracked_udp(&snapshot, 0).await;
+    assert!(!first.task.as_ref().unwrap().is_finished());
+    assert!(!second.task.as_ref().unwrap().is_finished());
+    exchange(
+        &first,
+        &client,
+        &origin,
+        Destination::Ip(origin.local_addr().unwrap().ip()),
+        b"new",
+    )
+    .await;
+    assert_ne!(tracked_udp(&snapshot, 1).await[0].id, initial.id);
+    first.finish().await;
+    second.finish().await;
+}
+
+#[tokio::test]
+async fn tracking_close_cancels_pending_dns_without_replaying_the_old_datagram() {
+    tokio::time::timeout(WAIT, async {
+        let nameserver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap();
+        let association = Association::ready(&format!(
+            "dns: {{enable: true, use-hosts: false, use-system-hosts: false, nameserver: ['{}']}}\nrules: ['MATCH,DIRECT']",
+            nameserver.local_addr().unwrap()
+        ), Arc::new(Semaphore::new(1))).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        exchange(&association, &client, &origin, Destination::Ip(target.ip()), b"first").await;
+        let initial = tracked_udp(&association.snapshot, 1).await.remove(0);
+        client.send_to(&packet(&Destination::Domain("pending.test".into()), target.port(), b"cancelled lookup"), association.endpoint).await.unwrap();
+        receive(&nameserver).await;
+        association.snapshot.connections().close(&initial.id);
+        tracked_udp(&association.snapshot, 0).await;
+        exchange(&association, &client, &origin, Destination::Ip(target.ip()), b"next").await;
+        let next = tracked_udp(&association.snapshot, 1).await.remove(0);
+        assert_ne!(next.id, initial.id);
+        assert_eq!((next.upload, next.download), (4, 4));
+        no_packet(&origin).await;
+        association.finish().await;
+    }).await.expect("DELETE must cancel DNS work owned by the current UDP source");
+}
+
+#[tokio::test]
+async fn tracking_failed_first_packet_borrows_cancellation_without_becoming_a_source_owner() {
+    for setup_failure in [false, true] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_port = proxy.local_addr().unwrap().port();
+            let destination = if setup_failure { "pending" } else { "REJECT" };
+            let config = parse_config_str(&format!(
+                "proxies: [{{name: pending, type: socks5, server: 127.0.0.1, port: {proxy_port}, udp: true}}]\nrules: ['DST-PORT,9,{destination}', 'MATCH,DIRECT']"
+            )).unwrap();
+            let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
+            snapshot.initialize_dns(std::path::Path::new(".")).unwrap();
+            let budget = Arc::new(Semaphore::new(2));
+            let first = Association::open_snapshot(snapshot.clone(), budget.clone(), Ipv4Addr::LOCALHOST.into()).await;
+            let mut second = Association::open_snapshot(snapshot.clone(), budget.clone(), Ipv4Addr::LOCALHOST.into()).await;
+            let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            exchange(&first, &client, &origin, Destination::Ip(origin.local_addr().unwrap().ip()), b"live").await;
+            let initial = tracked_udp(&snapshot, 1).await.remove(0);
+            client.send_to(&packet(&Destination::Ip("127.0.0.1".parse().unwrap()), 9, b"not sent"), second.endpoint).await.unwrap();
+            if setup_failure {
+                let (mut control, _) = proxy.accept().await.unwrap();
+                control.read_exact(&mut [0; 3]).await.unwrap();
+                drop(control);
+            }
+            no_packet(&client).await;
+            no_packet(&origin).await;
+            let unchanged = tracked_udp(&snapshot, 1).await.remove(0);
+            assert_eq!(unchanged.id, initial.id);
+            assert_eq!((unchanged.upload, unchanged.download), (4, 4));
+            first.finish().await;
+            tracked_udp(&snapshot, 0).await;
+            assert_eq!(budget.available_permits(), 1);
+            assert!(!second.task.as_ref().unwrap().is_finished());
+            second.control.as_mut().unwrap().write_all(b"still associated").await.unwrap();
+            assert!(matches!(second.control.as_ref().unwrap().try_read(&mut [0]), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+            second.finish().await;
+            assert_eq!(budget.available_permits(), 2);
+        }).await.expect("a failed first packet must not keep another association's tracker alive");
     }
 }

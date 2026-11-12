@@ -1,5 +1,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use mihomo_common::{Destination, FlowMetadata, Network};
 use mihomo_outbound::{
@@ -9,7 +11,54 @@ use mihomo_outbound::{
 use mihomo_transport::ProxyStream;
 use tokio::net::UdpSocket;
 
-use crate::{builtin_host_ip, RoutingMode, RuntimeSnapshot, TcpAdapter};
+use crate::connection::{canonical_source, ConnectionObservation};
+use crate::{
+    builtin_host_ip, ConnectionContext, ConnectionGuard, ConnectionInfo, ConnectionMetadata,
+    ConnectionRegistry, RoutingMode, RuntimeSnapshot, TcpAdapter,
+};
+
+/// A single packet's route. Registration happens only after its channel is
+/// ready; a captured cancelled generation must never be revived by that packet.
+pub struct UdpTrackingPlan {
+    pub route: UdpRoute,
+    registry: Arc<ConnectionRegistry>,
+    source: SocketAddr,
+    info: Option<ConnectionInfo>,
+    existing: Option<ConnectionGuard>,
+}
+impl std::fmt::Debug for UdpTrackingPlan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UdpTrackingPlan")
+            .field("route", &self.route)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+impl UdpTrackingPlan {
+    pub fn register(self) -> io::Result<ConnectionGuard> {
+        if self.route == UdpRoute::Drop {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "UDP route rejected",
+            ));
+        }
+        if let Some(guard) = self.existing {
+            if guard.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "UDP connection was closed during setup",
+                ));
+            }
+            return Ok(guard);
+        }
+        self.registry.register_udp(
+            self.info
+                .ok_or_else(|| io::Error::other("UDP tracking metadata is unavailable"))?,
+            self.source,
+        )
+    }
+}
 
 /// A datagram's selected leaf and resolved destination. Proxy sessions remain
 /// owned by the caller, so selecting a different leaf does not reuse stale
@@ -54,6 +103,102 @@ enum UdpProxyKind {
 }
 
 impl RuntimeSnapshot {
+    pub fn udp_connection(&self, source: SocketAddr) -> Option<ConnectionGuard> {
+        self.connections.udp_connection(source)
+    }
+
+    pub async fn udp_route_tracked(
+        &self,
+        flow: &FlowMetadata,
+        context: ConnectionContext,
+    ) -> io::Result<UdpTrackingPlan> {
+        let source = match (flow.source_ip, flow.source_port) {
+            (Some(ip), Some(port)) if port != 0 && flow.network == Network::Udp => {
+                canonical_source(SocketAddr::new(ip, port))
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "tracked UDP requires a client source endpoint",
+                ))
+            }
+        };
+        // Capture before the first DNS/process await. Keeping this lease in the
+        // plan lets register reject an old packet even if a new source ID exists.
+        let existing = self.udp_connection(source);
+        if existing.is_none() {
+            crate::connection::validate_input(flow, &context)?;
+        }
+        let restored = self.restore_fake_destination(flow)?;
+        let prepared = restored.as_ref();
+        let mut observation = existing.is_none().then(ConnectionObservation::default);
+        let route = self
+            .udp_route_observed(prepared, observation.as_mut())
+            .await?;
+        let info = if let (Some(observation), false) = (observation, route == UdpRoute::Drop) {
+            let observed = observation.flow.as_ref().unwrap_or(prepared);
+            let ip = match route {
+                UdpRoute::Direct(target)
+                | UdpRoute::Socks5 { target, .. }
+                | UdpRoute::Shadowsocks { target, .. }
+                | UdpRoute::Vmess { target, .. }
+                | UdpRoute::Vless { target, .. } => target.ip().to_canonical(),
+                UdpRoute::Drop => unreachable!("drop plans do not create metadata"),
+            };
+            let mut metadata = ConnectionMetadata::from_flow(
+                observed,
+                context,
+                Some(ip),
+                crate::connection::dns_mode(flow, prepared),
+            );
+            // Go's packet connection reports the configured proxy server host,
+            // not this datagram's target or a separately resolved proxy IP.
+            // The selected route already identifies the actual leaf.
+            let server = route
+                .proxy_route_id()
+                .and_then(|leaf| leaf.checked_sub(FIRST_ADAPTER_ROUTE))
+                .and_then(|index| self.adapters.get(usize::from(index)))
+                .and_then(|adapter| match adapter {
+                    TcpAdapter::Socks5(settings) => Some(&settings.server),
+                    TcpAdapter::Shadowsocks(settings) => Some(&settings.server),
+                    TcpAdapter::Vmess(settings) => Some(&settings.endpoint.server),
+                    TcpAdapter::Vless(settings) => Some(&settings.endpoint.server),
+                    _ => None,
+                });
+            if let Some(server) = server {
+                metadata.remote_destination = server.to_string();
+            }
+            let (rule, rule_payload) = observation.rule_index.map_or_else(
+                || (String::new(), String::new()),
+                |index| crate::connection::rule_identity(&self.rules.rules()[index]),
+            );
+            Some(ConnectionInfo {
+                id: String::new(),
+                metadata,
+                upload: 0,
+                download: 0,
+                start: SystemTime::now(),
+                chains: observation
+                    .chain
+                    .iter()
+                    .map(|route| self.routes.names()[*route as usize].clone())
+                    .collect(),
+                provider_chains: vec![String::new(); observation.chain.len()],
+                rule,
+                rule_payload,
+            })
+        } else {
+            None
+        };
+        Ok(UdpTrackingPlan {
+            route,
+            registry: self.connections.clone(),
+            source,
+            info,
+            existing,
+        })
+    }
+
     /// Resolve a datagram for a DIRECT-only caller. Proxy plans return a fixed
     /// unsupported error rather than exposing the target through DIRECT.
     pub async fn udp_destination(&self, flow: &FlowMetadata) -> io::Result<Option<SocketAddr>> {
@@ -93,11 +238,23 @@ impl RuntimeSnapshot {
     }
 
     pub(crate) async fn udp_route_prepared(&self, flow: &FlowMetadata) -> io::Result<UdpRoute> {
+        self.udp_route_observed(flow, None).await
+    }
+
+    async fn udp_route_observed(
+        &self,
+        flow: &FlowMetadata,
+        mut observation: Option<&mut ConnectionObservation>,
+    ) -> io::Result<UdpRoute> {
         if flow.network != Network::Udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "UDP routing cannot handle TCP",
             ));
+        }
+
+        if let Some(observation) = observation.as_deref_mut() {
+            observation.flow = Some(flow.clone());
         }
         if flow.destination_port == 0 {
             return Err(io::Error::new(
@@ -115,12 +272,26 @@ impl RuntimeSnapshot {
         let mut route = DIRECT_ROUTE;
         let mode = self.mode();
         if mode == RoutingMode::Global {
-            route = self.global_route(flow)?;
+            route = match observation.as_deref_mut() {
+                Some(observation) => self
+                    .routes
+                    .lookup("GLOBAL")
+                    .and_then(|global| {
+                        self.available_route_observed(global, flow, Some(&mut observation.chain))
+                    })
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::Unsupported, "GLOBAL route is unavailable")
+                    })?,
+                None => self.global_route(flow)?,
+            };
         } else if mode == RoutingMode::Rule {
             let identified = self
                 .prepare_process_flow(flow, catalog.needs_process())
                 .await;
             let flow = identified.as_ref();
+            if let Some(observation) = observation.as_deref_mut() {
+                observation.flow = Some(flow.clone());
+            }
             for (index, target) in self.rule_routes.iter().enumerate() {
                 if self
                     .rule_matches_async(
@@ -133,11 +304,28 @@ impl RuntimeSnapshot {
                     )
                     .await?
                 {
-                    route = self.available_route(*target, flow).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::Unsupported, "UDP route is unavailable")
-                    })?;
+                    route = self
+                        .available_route_observed(
+                            *target,
+                            flow,
+                            observation
+                                .as_deref_mut()
+                                .map(|observation| &mut observation.chain),
+                        )
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::Unsupported, "UDP route is unavailable")
+                        })?;
+                    if let Some(observation) = observation.as_deref_mut() {
+                        observation.rule_index = Some(index);
+                    }
                     break;
                 }
+            }
+        }
+
+        if let Some(observation) = observation {
+            if observation.chain.is_empty() {
+                observation.chain.push(route);
             }
         }
 
@@ -278,6 +466,10 @@ impl RuntimeSnapshot {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "udp_tracking_tests.rs"]
+mod tracking_tests;
 
 pub(super) async fn lookup_first(
     resolver: &mihomo_transport::AddressResolver,

@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::SystemTime;
 
@@ -24,6 +24,7 @@ const BASE_BYTES: usize = 4096;
 // Per-entry allowance covers BTreeMap nodes/slack, watch allocation, Arc
 // headers, allocator padding and the shared owner lease.
 const ENTRY_OVERHEAD: usize = 1024;
+const SOURCE_INDEX_BYTES: usize = 512;
 
 #[derive(Clone, Debug)]
 pub struct ConnectionContext {
@@ -89,7 +90,7 @@ fn serialize_ip<S: Serializer>(ip: &Option<IpAddr>, serializer: S) -> Result<S::
 }
 
 impl ConnectionMetadata {
-    fn from_flow(
+    pub(super) fn from_flow(
         flow: &FlowMetadata,
         context: ConnectionContext,
         resolved: Option<IpAddr>,
@@ -160,7 +161,7 @@ impl ConnectionMetadata {
 }
 
 #[derive(Default)]
-pub(super) struct TcpObservation {
+pub(super) struct ConnectionObservation {
     pub flow: Option<FlowMetadata>,
     pub chain: Vec<mihomo_outbound::RouteId>,
     pub rule_index: Option<usize>,
@@ -242,9 +243,14 @@ struct Entry {
 }
 
 pub struct ConnectionRegistry {
-    entries: Mutex<BTreeMap<Uuid, Arc<Entry>>>,
+    state: Mutex<RegistryState>,
     budget: Arc<Budget>,
     totals: Arc<Totals>,
+}
+#[derive(Default)]
+struct RegistryState {
+    entries: BTreeMap<Uuid, Arc<Entry>>,
+    sources: BTreeMap<SocketAddr, (Uuid, Weak<Lease>)>,
 }
 impl Default for ConnectionRegistry {
     fn default() -> Self {
@@ -254,7 +260,7 @@ impl Default for ConnectionRegistry {
 impl ConnectionRegistry {
     pub fn new() -> Self {
         Self {
-            entries: Mutex::new(BTreeMap::new()),
+            state: Mutex::new(RegistryState::default()),
             budget: Arc::new(Budget {
                 used: AtomicUsize::new(BASE_BYTES),
             }),
@@ -271,7 +277,27 @@ impl ConnectionRegistry {
 
     fn register_with_random(
         self: &Arc<Self>,
+        info: ConnectionInfo,
+        random: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> io::Result<ConnectionGuard> {
+        self.register_inner(info, None, random)
+    }
+
+    pub(super) fn register_udp(
+        self: &Arc<Self>,
+        info: ConnectionInfo,
+        source: SocketAddr,
+    ) -> io::Result<ConnectionGuard> {
+        self.register_inner(info, Some(canonical_source(source)), |bytes| {
+            getrandom::fill(bytes)
+                .map_err(|_| io::Error::other("cannot generate connection identity"))
+        })
+    }
+
+    fn register_inner(
+        self: &Arc<Self>,
         mut info: ConnectionInfo,
+        source: Option<SocketAddr>,
         random: impl FnOnce(&mut [u8]) -> io::Result<()>,
     ) -> io::Result<ConnectionGuard> {
         let mut bytes = [0; 16];
@@ -287,32 +313,91 @@ impl ConnectionRegistry {
             + vector_bytes(&info.chains)
             + vector_bytes(&info.provider_chains)
             + info.rule.capacity()
-            + info.rule_payload.capacity();
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if entries.len() >= MAX_CONNECTIONS || entries.contains_key(&id) {
-            return Err(capacity_error());
-        }
-        let storage = self.budget.reserve(retained)?;
-        let (stop, _) = watch::channel(false);
-        let entry = Arc::new(Entry {
-            info,
-            counters: Arc::new(Counters {
-                totals: Totals::default(),
-                _storage: storage,
-            }),
-            stop,
-        });
-        entries.insert(id, entry.clone());
-        Ok(ConnectionGuard {
-            lease: Arc::new(Lease {
+            + info.rule_payload.capacity()
+            + if source.is_some() {
+                SOURCE_INDEX_BYTES
+            } else {
+                0
+            };
+        // This upgraded Arc lives OUTSIDE the closure which owns the lock.
+        // Its last drop may run Lease::drop and lock this registry again.
+        let mut previous = None;
+        let result = (|| {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(source) = source {
+                previous = state
+                    .sources
+                    .get(&source)
+                    .and_then(|(_, lease)| lease.upgrade());
+                if let Some(lease) = previous
+                    .as_ref()
+                    .filter(|lease| !*lease.entry.stop.borrow())
+                {
+                    return Ok(ConnectionGuard {
+                        lease: lease.clone(),
+                    });
+                }
+                state.sources.remove(&source);
+            }
+            if state.entries.len() >= MAX_CONNECTIONS || state.entries.contains_key(&id) {
+                return Err(capacity_error());
+            }
+            let storage = self.budget.reserve(retained)?;
+            let (stop, _) = watch::channel(false);
+            let entry = Arc::new(Entry {
+                info,
+                counters: Arc::new(Counters {
+                    totals: Totals::default(),
+                    _storage: storage,
+                }),
+                stop,
+            });
+            let lease = Arc::new(Lease {
                 registry: self.clone(),
                 id,
-                entry,
-            }),
-        })
+                entry: entry.clone(),
+                source,
+            });
+            state.entries.insert(id, entry);
+            if let Some(source) = source {
+                state.sources.insert(source, (id, Arc::downgrade(&lease)));
+            }
+            Ok(ConnectionGuard { lease })
+        })();
+        // The registry mutex is released on every success/error path above.
+        drop(previous);
+        result
+    }
+
+    pub(super) fn udp_connection(self: &Arc<Self>, source: SocketAddr) -> Option<ConnectionGuard> {
+        let source = canonical_source(source);
+        let previous;
+        let result = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            previous = state
+                .sources
+                .get(&source)
+                .and_then(|(_, lease)| lease.upgrade());
+            if let Some(lease) = previous
+                .as_ref()
+                .filter(|lease| !*lease.entry.stop.borrow())
+            {
+                Some(ConnectionGuard {
+                    lease: lease.clone(),
+                })
+            } else {
+                state.sources.remove(&source);
+                None
+            }
+        };
+        drop(previous);
+        result
     }
 
     pub fn snapshot(&self) -> ConnectionSnapshot {
@@ -321,12 +406,13 @@ impl ConnectionRegistry {
     }
 
     pub fn snapshot_limited(&self, max_retained_bytes: usize) -> io::Result<ConnectionSnapshot> {
-        let entries = self
-            .entries
+        let state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let copied =
-            entries
+            state
+                .entries
                 .values()
                 .try_fold(size_of::<Vec<ConnectionInfo>>(), |bytes, entry| {
                     let info = &entry.info;
@@ -347,7 +433,8 @@ impl ConnectionRegistry {
         if copied > max_retained_bytes {
             return Err(capacity_error());
         }
-        let connections = entries
+        let connections = state
+            .entries
             .values()
             .map(|entry| {
                 let mut info = entry.info.clone();
@@ -369,11 +456,15 @@ impl ConnectionRegistry {
         let Ok(id) = Uuid::parse_str(requested) else {
             return false;
         };
-        let entries = self
-            .entries
+        let state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = entries.get(&id).filter(|entry| entry.info.id == requested) {
+        if let Some(entry) = state
+            .entries
+            .get(&id)
+            .filter(|entry| entry.info.id == requested)
+        {
             entry.stop.send_replace(true);
             true
         } else {
@@ -382,11 +473,11 @@ impl ConnectionRegistry {
     }
 
     pub fn close_all(&self) {
-        let entries = self
-            .entries
+        let state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for entry in entries.values() {
+        for entry in state.entries.values() {
             entry.stop.send_replace(true);
         }
     }
@@ -403,14 +494,25 @@ struct Lease {
     registry: Arc<ConnectionRegistry>,
     id: Uuid,
     entry: Arc<Entry>,
+    source: Option<SocketAddr>,
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.registry
-            .entries
+        let mut state = self
+            .registry
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entries.remove(&self.id);
+        if let Some(source) = self.source {
+            if state
+                .sources
+                .get(&source)
+                .is_some_and(|(id, _)| *id == self.id)
+            {
+                state.sources.remove(&source);
+            }
+        }
     }
 }
 
@@ -427,16 +529,25 @@ impl std::fmt::Debug for ConnectionGuard {
     }
 }
 impl ConnectionGuard {
-    pub async fn cancelled(&self) {
-        let mut receiver = self.lease.entry.stop.subscribe();
-        loop {
-            if *receiver.borrow_and_update() {
-                return;
-            }
-            if receiver.changed().await.is_err() {
-                return;
-            }
+    pub fn is_cancelled(&self) -> bool {
+        *self.lease.entry.stop.borrow()
+    }
+    pub fn cancellation(&self) -> ConnectionCancellation {
+        ConnectionCancellation {
+            stop: self.lease.entry.stop.clone(),
+            _counters: self.lease.entry.counters.clone(),
         }
+    }
+    pub fn record_upload(&self, bytes: usize) {
+        add(&self.lease.entry.counters.totals.upload, bytes);
+        add(&self.lease.registry.totals.upload, bytes);
+    }
+    pub fn record_download(&self, bytes: usize) {
+        add(&self.lease.entry.counters.totals.download, bytes);
+        add(&self.lease.registry.totals.download, bytes);
+    }
+    pub async fn cancelled(&self) {
+        wait_for_cancel(&self.lease.entry.stop).await;
     }
     fn meter(&self, inner: TunnelStream) -> MeteredTunnel {
         MeteredTunnel {
@@ -444,6 +555,68 @@ impl ConnectionGuard {
             counters: self.lease.entry.counters.clone(),
             totals: self.lease.registry.totals.clone(),
         }
+    }
+}
+
+/// A close observer which keeps charged watch/counter storage alive, but
+/// never keeps the connection lease, socket or owning task alive.
+#[derive(Clone)]
+pub struct ConnectionCancellation {
+    stop: watch::Sender<bool>,
+    _counters: Arc<Counters>,
+}
+impl ConnectionCancellation {
+    pub fn is_cancelled(&self) -> bool {
+        *self.stop.borrow()
+    }
+    pub async fn cancelled(&self) {
+        wait_for_cancel(&self.stop).await;
+    }
+}
+
+async fn wait_for_cancel(stop: &watch::Sender<bool>) {
+    let mut receiver = stop.subscribe();
+    loop {
+        if *receiver.borrow_and_update() {
+            return;
+        }
+        if receiver.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+pub(super) fn canonical_source(source: SocketAddr) -> SocketAddr {
+    SocketAddr::new(source.ip().to_canonical(), source.port())
+}
+
+pub(super) fn validate_input(flow: &FlowMetadata, context: &ConnectionContext) -> io::Result<()> {
+    let bytes = flow
+        .destination
+        .as_domain()
+        .map_or(0, str::len)
+        .saturating_add(flow.dns_host.as_ref().map_or(0, String::len))
+        .saturating_add(flow.process_name.as_ref().map_or(0, String::len))
+        .saturating_add(context.inbound_name.len())
+        .saturating_add(context.inbound_user.len());
+    if bytes > MAX_RETAINED_BYTES {
+        Err(capacity_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn dns_mode(original: &FlowMetadata, prepared: &FlowMetadata) -> &'static str {
+    if prepared.destination.as_domain().is_some()
+        && crate::builtin_host_ip(&prepared.destination).is_some()
+    {
+        "hosts"
+    } else if prepared.dns_host.is_some() {
+        "redir-host"
+    } else if original.destination != prepared.destination {
+        "fake-ip"
+    } else {
+        "normal"
     }
 }
 
@@ -561,17 +734,7 @@ impl RuntimeSnapshot {
     ) -> io::Result<TrackedTcp> {
         // Bound copies before enriching a caller-supplied flow. Registration
         // separately charges all final metadata and the actual selected chain.
-        let source_bytes = flow
-            .destination
-            .as_domain()
-            .map_or(0, str::len)
-            .saturating_add(flow.dns_host.as_ref().map_or(0, String::len))
-            .saturating_add(flow.process_name.as_ref().map_or(0, String::len))
-            .saturating_add(context.inbound_name.len())
-            .saturating_add(context.inbound_user.len());
-        if source_bytes > MAX_RETAINED_BYTES {
-            return Err(capacity_error());
-        }
+        validate_input(flow, &context)?;
         let mut selected = None;
         let operation = async {
             let restored = self.restore_fake_destination(flow)?;
@@ -584,19 +747,9 @@ impl RuntimeSnapshot {
             }
             // Go applies builtin hosts during final dialing, after enhanced
             // mode restoration, so a known builtin domain takes precedence.
-            let dns_mode = if prepared.destination.as_domain().is_some()
-                && crate::builtin_host_ip(&prepared.destination).is_some()
-            {
-                "hosts"
-            } else if prepared.dns_host.is_some() {
-                "redir-host"
-            } else if flow.destination != prepared.destination {
-                "fake-ip"
-            } else {
-                "normal"
-            };
+            let dns_mode = dns_mode(flow, prepared);
             let catalog = self.pin_rule_providers()?;
-            let mut observation = TcpObservation::default();
+            let mut observation = ConnectionObservation::default();
             let (route, resolved) = self
                 .tcp_decision_catalog_observed(
                     prepared,
@@ -675,7 +828,7 @@ impl RuntimeSnapshot {
     }
 }
 
-fn rule_identity(rule: &mihomo_rules::Rule) -> (String, String) {
+pub(super) fn rule_identity(rule: &mihomo_rules::Rule) -> (String, String) {
     use mihomo_rules::{PortKind, Rule};
     let (kind, payload) = match rule {
         Rule::Match { .. } => ("Match", String::new()),

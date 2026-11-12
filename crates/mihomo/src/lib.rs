@@ -17,6 +17,8 @@ mod transparent_udp;
 mod tun_device;
 mod tun_runtime;
 mod udp_channel;
+#[cfg(test)]
+mod udp_connection_api_tests;
 mod udp_flow;
 mod udp_relay;
 
