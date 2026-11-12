@@ -31,6 +31,9 @@ Preparation and transfers retry after temporary network loss. Service switching
 also reconnects for up to 600 seconds; MIHOMO_DEPLOY_WAIT_SECONDS sets 1..3600
 seconds for each of these two stages.
 --wait resumes observation without uploading or switching the core.
+If an unstarted preparation outlasts the network wait, rerun the recovery
+command printed by the script. MIHOMO_DEPLOY_REQUEST_TOKEN must match the
+original request; it never adopts another client's lock.
 HELP
 }
 
@@ -148,6 +151,9 @@ wait_for_result() {
     esac
     if [[ "$SECONDS" -ge "$deadline" ]]; then
       printf '等待 %s 秒后仍未确认结果；这不表示部署失败。恢复连接后执行：./build.sh deploy --wait %s\n' "$deployment_wait_seconds" "$router" >&2
+      if [[ "$status_state" == preparing ]]; then
+        printf '%s\n' '准备任务尚未启动；--wait 只观察。请使用最初输出的原请求恢复命令继续准备和启动。' >&2
+      fi
       return "$result"
     fi
     sleep 2
@@ -214,7 +220,8 @@ readonly sha="$(hash_file "$artifact")"
 artifact_bytes=$(wc -c <"$artifact" | tr -d '[:space:]')
 [[ "$artifact_bytes" =~ $NUMBER_PATTERN && "$artifact_bytes" -gt 0 ]] || fail '二进制大小无效'
 readonly artifact_kib=$(((artifact_bytes + 1023) / 1024))
-readonly prepare_token="$$-$RANDOM-$RANDOM"
+readonly prepare_token="${MIHOMO_DEPLOY_REQUEST_TOKEN:-$$-$RANDOM-$RANDOM}"
+[[ "$prepare_token" =~ ^[0-9-]{1,32}$ ]] || fail 'MIHOMO_DEPLOY_REQUEST_TOKEN 格式无效'
 # Deploying a host build (Mach-O) or a script bricks the router, so require a
 # Linux AArch64 ELF: magic 0x7f454c46 and e_machine 0xB7 (little-endian).
 elf_head="$(od -An -tx1 -N20 "$artifact" 2>/dev/null | tr -d ' \n')"
@@ -307,10 +314,15 @@ LINKSTATE
 # on the device. Restore the newest hash-verified backup first so the deploy
 # keeps a real rollback target, mirroring manual recovery.
 repair_remote_link() {
-  local reply backup sha12
+  local reply backup repair_sha
   reply=$(retry_transport '设备链接检查' 0 remote_link_state) || fail '无法确认设备链接状态'
   case "$reply" in
-    busy) fail '设备有未结束的部署；请使用 deploy --wait 等待，不重复切换' ;;
+    busy)
+      # Explicit recovery still has to pass PREPARE's request-token, SHA and
+      # lock-generation checks before any upload. Never adopt by SHA alone.
+      [[ -z "${MIHOMO_DEPLOY_REQUEST_TOKEN:-}" ]] || return 0
+      fail '设备有未结束的部署；运行中请用 deploy --wait，未启动任务请用原请求恢复命令'
+      ;;
     recovery) fail '设备保留着未确认恢复的任务；请先处理回滚现场' ;;
     ok|broken) ;;
     *) fail '设备链接状态响应无效' ;;
@@ -319,37 +331,131 @@ repair_remote_link() {
   mkdir -p -- "$backup_dir"
   [[ -d "$backup_dir" && ! -L "$backup_dir" ]] || fail '备份目录异常'
   backup=$(newest_verified_backup)
-  sha12="${backup##*-}"
-  printf '设备链接损坏，先用已校验备份 mihomo-router-%s 恢复：\n' "$sha12"
-  scp -O -q "${ssh_options[@]}" -- "$backup" "$router:/tmp/mihomo-repair"
-  ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha12" <<'REPAIR'
+  repair_sha=$(hash_file "$backup")
+  printf '设备链接损坏，先用已校验备份 mihomo-router-%s 恢复：\n' "${repair_sha:0:12}"
+  retry_transport '设备链接恢复' 0 repair_remote_attempt
+  printf '已恢复设备链接指向 mihomo-rust-%s，随后部署会重启服务\n' "${repair_sha:0:12}"
+}
+
+# The private upload survives a lost repair acknowledgement. Every retry
+# checks whether the exact target is already installed before sending bytes.
+repair_remote_step() {
+  ssh "${ssh_options[@]}" -- "$router" sh -s -- "$1" "$repair_sha" "$prepare_token" "$upload_id" <<'REPAIR'
 set -eu
 umask 077
-sha12=$1
+trap '' HUP
+action=$1
+sha=$2
+sha12=$(printf '%.12s' "$sha")
 link=/usr/libexec/mihomo
 target="/usr/libexec/mihomo-rust-$sha12"
+work=/tmp/mihomo-rust-deploy
+stage="/tmp/mihomo-rust-repair-$3"
+upload="$stage/upload-$4"
 [ "$(id -u)" = 0 ] && [ "$(uname -m)" = aarch64 ] || exit 1
-[ -f /tmp/mihomo-repair ] && [ ! -L /tmp/mihomo-repair ] || exit 1
-repair_digest=$(sha256sum /tmp/mihomo-repair | awk '{print $1}')
-case "$repair_digest" in "$sha12"*) ;; *) exit 1 ;; esac
-chmod 0755 /tmp/mihomo-repair
-if [ -e "$target" ] || [ -L "$target" ]; then
-  if [ "$(sha256sum "$target" 2>/dev/null | awk '{print $1}')" = "$repair_digest" ]; then
-    rm -f /tmp/mihomo-repair
-  else
-    mv -f "$target" "$target.stale.$$"
-    mv -f /tmp/mihomo-repair "$target"
-  fi
+# A network retry must not overwrite a deployment or a link repaired by
+# someone else while we were disconnected. Serialize publication with PREPARE.
+if [ ! -e "$work" ] && [ ! -L "$work" ]; then mkdir -m 700 "$work"; fi
+[ -d "$work" ] && [ ! -L "$work" ] || exit 1
+metadata=$(LC_ALL=C ls -nd "$work")
+[ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ] || exit 1
+[ ! -L "$work/lock" ] || exit 1
+mkdir "$work/lock" 2>/dev/null || exit 75
+repair_inode=$(ls -id "$work/lock" | awk '{print $1}')
+release_repair_lock() {
+  [ "$(ls -id "$work/lock" 2>/dev/null | awk '{print $1}')" = "$repair_inode" ] || return 0
+  rmdir "$work/lock"
+}
+trap release_repair_lock 0
+trap 'exit 1' INT TERM PIPE
+repair_reply() {
+  # Publish no SSH output while holding the lock: a lost channel can deliver
+  # SIGPIPE without running the shell's EXIT trap.
+  release_repair_lock
+  trap - 0
+  printf '%s\n' "$1"
+}
+for marker in "$work/running" "$work/rollback.bin" /tmp/mihomo-cpp-deploy/lock; do
+  [ ! -e "$marker" ] && [ ! -L "$marker" ] || exit 1
+done
+if [ -f "$work/status" ]; then
+  case "$(head -c 160 "$work/status")" in rollback-failed\ *) exit 1 ;; esac
+fi
+if [ -e "$stage" ] || [ -L "$stage" ]; then
+  [ -d "$stage" ] && [ ! -L "$stage" ] || exit 1
+  metadata=$(LC_ALL=C ls -nd "$stage")
+  [ "$(printf '%s\n' "$metadata" | awk '{print $3 ":" $1}')" = '0:drwx------' ] || exit 1
 else
-  mv -f /tmp/mihomo-repair "$target"
+  mkdir -m 700 "$stage"
+fi
+if [ -L "$link" ] && [ -f "$link" ] && [ -x "$link" ]; then
+  [ "$(readlink -f "$link")" = "$target" ] &&
+    [ "$(sha256sum "$target" | awk '{print $1}')" = "$sha" ] || exit 1
+  rm -f "$stage/artifact" "$stage"/upload-*
+  rmdir "$stage"
+  repair_reply done
+  exit 0
+fi
+[ ! -d "$link" ] || exit 1
+for file in "$stage/artifact" "$upload"; do
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    [ -f "$file" ] && [ ! -L "$file" ] || exit 1
+  fi
+done
+if [ "$action" = check ]; then
+  # Previous failed uploads are private to this repair request. Each attempt
+  # has its own name, so a late apply cannot read a new partial SCP transfer.
+  rm -f "$stage"/upload-*
+  repair_reply upload
+  exit 0
+fi
+[ "$action" = apply ] || exit 1
+[ -f "$upload" ] && [ ! -L "$upload" ] || exit 1
+mv -f "$upload" "$stage/artifact"
+[ -f "$stage/artifact" ] && [ ! -L "$stage/artifact" ] || exit 1
+[ "$(sha256sum "$stage/artifact" | awk '{print $1}')" = "$sha" ] || exit 1
+chmod 0755 "$stage/artifact"
+if [ -e "$target" ] || [ -L "$target" ]; then
+  [ -f "$target" ] && [ ! -L "$target" ] &&
+    [ "$(sha256sum "$target" | awk '{print $1}')" = "$sha" ] || exit 1
+else
+  # cp can be interrupted before publishing; retry only our own temp path.
+  temporary="$target.repair.$3"
+  if [ -e "$temporary" ] || [ -L "$temporary" ]; then
+    [ -f "$temporary" ] && [ ! -L "$temporary" ] || exit 1
+  fi
+  cp "$stage/artifact" "$temporary"
+  [ "$(sha256sum "$temporary" | awk '{print $1}')" = "$sha" ] || exit 1
+  mv -f "$temporary" "$target"
 fi
 chmod 0755 "$target"
-next="$link.repair.$$"
-[ ! -e "$next" ] && [ ! -L "$next" ] || exit 1
-ln -s "mihomo-rust-$sha12" "$next" && mv -f "$next" "$link"
+next="$link.repair.$3"
+if [ -L "$next" ]; then
+  [ "$(readlink "$next")" = "mihomo-rust-$sha12" ] || exit 1
+else
+  [ ! -e "$next" ] || exit 1
+  ln -s "mihomo-rust-$sha12" "$next"
+fi
+mv -f "$next" "$link"
 [ "$(readlink -f "$link")" = "$target" ] && [ -x "$target" ]
+rm -f "$stage/artifact" "$stage"/upload-*
+rmdir "$stage"
+repair_reply done
 REPAIR
-  printf '已恢复设备链接指向 mihomo-rust-%s，随后部署会重启服务\n' "$sha12"
+}
+
+repair_remote_attempt() {
+  local reply result=0 upload_id="$RANDOM-$RANDOM"
+  reply=$(repair_remote_step check) || return $?
+  case "$reply" in done) return 0 ;; upload) ;; *) return 1 ;; esac
+  scp -O -q "${ssh_options[@]}" -- "$backup" \
+    "$router:/tmp/mihomo-rust-repair-$prepare_token/upload-$upload_id" || result=$?
+  # Legacy SCP reports some interrupted transfers as exit 1. Only transfer
+  # failure is mapped to retryable transport failure, never remote validation.
+  [[ "$result" -ne 1 ]] || return 255
+  [[ "$result" -eq 0 ]] || return "$result"
+  reply=$(repair_remote_step apply) || return $?
+  [[ "$reply" == done ]]
 }
 
 prepare_remote() {
@@ -477,6 +583,8 @@ retry_transport() {
   done
 }
 
+printf '未启动准备任务的恢复命令（使用同一产物）：MIHOMO_DEPLOY_REQUEST_TOKEN=%q ./build.sh deploy %q %q\n' \
+  "$prepare_token" "$router" "$artifact"
 repair_remote_link
 prepare_reply=$(retry_transport '设备准备' 0 prepare_remote) || fail '设备准备失败，未请求切换；可用 --status 查询'
 [[ "$prepare_reply" != *$'\n'* ]] || fail '设备准备响应无效'

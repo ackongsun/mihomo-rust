@@ -509,6 +509,10 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 
 补充验证：bash/sh语法、diff检查及**14项临时烟测通过**，包含提取实际PREPARE脚本并关闭回包管道、同请求恢复、不同请求/产物/运行状态拒绝、未完成身份发布等待、旧核心变化拒绝、完整本地编排多阶段断线及带回包的SSH失败、身份改变停止上传、校验失败不重试和重连期限终止。证据`target/deploy-interruption-smoke.log`。仅使用临时合成文件与SSH/SCP替身，未新增常驻测试文件，未连接或重启生产路由器；未重跑Rust全量门禁，也不代表实网切换已验收。
 
+再次补齐损坏链接恢复路径：原先裸SCP/SSH改为有界重试，私有目录及独立上传文件避免覆盖迟到apply正在读取的数据；安装发布与PREPARE共用锁，完整SHA校验及原子链接更新保证丢回包后幂等确认。已存在且内容不符的目标保留并拒绝修复，不再挪走。修复回包前释放锁，处理闭合SSH管道触发SIGPIPE而不执行EXIT trap的边界。部署打印原请求恢复命令，`MIHOMO_DEPLOY_REQUEST_TOKEN`可恢复超时后遗留的未启动准备任务，仍严格验证token、SHA和inode；`--wait`保持只读并提示未启动状态。
+
+本次验证：**20项编排/准备烟测及13项链接恢复烟测通过**，覆盖原请求重入、无token拒绝、非法token在SSH前拒绝、部分上传、修复回包丢失、发布互斥、其他健康核心不覆盖、目标内容冲突、私有路径校验和验证错误不重试。证据`target/deploy-recovery-current-smoke.log`、`target/deploy-repair-smoke.log`；bash/sh语法及diff检查通过。仅临时合成文件与传输替身，未新增常驻测试、未重启生产Nikki，也未重跑Rust全量门禁。
+
 ## 2026-11-13：NETWORK 与端口规则完整入口接线
 
 实现 `NETWORK`、`SRC-PORT`、`DST-PORT`、`IN-PORT`，支持纯匹配、TCP/UDP数据面、显式HTTP/SOCKS、透明入口、TUN和`GET /rules`展示。端口表达式编译为最多28个闭区间，支持`/`联合及倒序；热路径不分配、不解析、不触发DNS。修复SOCKS UDP仅带source IP而丢失实际发送方端口的问题，来源验证与端口锁定保持不变。Fake-IP/redir-host恢复保留三个端口身份，HTTP复用请求/CONNECT/101保留接受连接的身份。没有新增依赖或任务/队列，原有预算和半关闭生命周期保持。
