@@ -88,8 +88,10 @@ pub(crate) fn router(state: ApiState) -> Router {
         .route("/traffic", get(unsupported))
         .route("/memory", get(unsupported))
         .route("/logs", get(unsupported))
-        .route("/connections", get(unsupported).delete(unsupported))
-        .route("/connections/{id}", axum::routing::delete(unsupported))
+        .route("/connections", get(crate::connections::snapshot).delete(crate::connections::close_all))
+        .route("/connections/", get(crate::connections::snapshot).delete(crate::connections::close_all))
+        .route("/connections/{id}", axum::routing::delete(crate::connections::close_one))
+        .route("/connections/{id}/", axum::routing::delete(crate::connections::close_one))
         .route("/restart", axum::routing::post(unsupported))
         .route("/upgrade", axum::routing::post(unsupported))
         .route("/upgrade/ui", axum::routing::post(unsupported))
@@ -203,10 +205,23 @@ async fn boundary(State(state): State<ApiState>, request: Request, next: Next) -
     } else {
         RESPONSE_LIMIT
     };
+    // A connections view retains a bounded copy of live metadata while the
+    // bounded serializer constructs its output. Charge both under the same
+    // global budget; never build an uncharged JSON Value tree.
+    let reservation = if request.method() == Method::GET
+        && request
+            .extensions()
+            .get::<MatchedPath>()
+            .is_some_and(|path| matches!(path.as_str(), "/connections" | "/connections/"))
+    {
+        2 * response_limit
+    } else {
+        response_limit
+    };
     let Ok(permit) = state
         .output_budget
         .clone()
-        .try_acquire_many_owned(response_limit as u32)
+        .try_acquire_many_owned(reservation as u32)
     else {
         return close(error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -309,7 +324,7 @@ pub(crate) fn json(value: Value) -> Response {
     json_serialized(&value, RESPONSE_LIMIT)
 }
 
-fn json_serialized(value: &impl Serialize, limit: usize) -> Response {
+pub(crate) fn json_serialized(value: &impl Serialize, limit: usize) -> Response {
     let mut writer = LimitedWriter {
         bytes: Vec::with_capacity(4096),
         limit,

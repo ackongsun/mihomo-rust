@@ -605,12 +605,20 @@ def run_policies(policies, candidate):
     if candidate.name != "rust":
         return
     for method, path, body in [("PUT", "/configs", {"payload": "mixed-port: 0"}),
-                               ("POST", "/upgrade/ui", None), ("GET", "/connections", None),
+                               ("POST", "/upgrade/ui", None),
                                ("GET", "/traffic", None), ("GET", "/memory", None), ("GET", "/logs", None)]:
         def unsupported(method=method, path=path, body=body):
             response = expect_status(request(candidate.api, method, path, body=body), 501)
             require(isinstance(response.json().get("message"), str), "unsupported operation lacks a fixed reason")
         policies.case("rust/known-unsupported" + path, unsupported)
+    def connections_snapshot():
+        response = expect_status(request(candidate.api, "GET", "/connections"), 200)
+        snapshot = response.json()
+        require(set(snapshot) == {"downloadTotal", "uploadTotal", "connections", "memory"},
+                "connection snapshot differs from the Go schema")
+        require(snapshot["connections"] is None or isinstance(snapshot["connections"], list),
+                "connections must be null or an array")
+    policies.case("rust/connections-http-snapshot", connections_snapshot)
 
 
 def main():

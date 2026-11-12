@@ -425,7 +425,7 @@ impl RouteTable {
         route: RouteId,
         accept: Option<&dyn Fn(RouteId) -> bool>,
     ) -> Option<RouteId> {
-        self.resolve_with_key(route, accept, RouteFlowKey::default(), false)
+        self.resolve_with_key(route, accept, RouteFlowKey::default(), false, None)
             .map(|(leaf, _)| leaf)
     }
 
@@ -438,7 +438,7 @@ impl RouteTable {
         route: RouteId,
         accept: Option<&dyn Fn(RouteId) -> bool>,
     ) -> Option<(RouteId, Option<RouteId>)> {
-        self.resolve_with_key(route, accept, RouteFlowKey::default(), false)
+        self.resolve_with_key(route, accept, RouteFlowKey::default(), false, None)
     }
 
     pub fn resolve_data_path_with_key(
@@ -447,8 +447,21 @@ impl RouteTable {
         accept: Option<&dyn Fn(RouteId) -> bool>,
         key: RouteFlowKey,
     ) -> Option<RouteId> {
-        self.resolve_with_key(route, accept, key, true)
+        self.resolve_with_key(route, accept, key, true, None)
             .map(|(leaf, _)| leaf)
+    }
+
+    /// Resolve once and record the successful path in leaf-to-root order.
+    /// Selection and load-balance commits are the same walk as the data path.
+    pub fn resolve_data_path_with_key_traced(
+        &self,
+        route: RouteId,
+        accept: Option<&dyn Fn(RouteId) -> bool>,
+        key: RouteFlowKey,
+    ) -> Option<(RouteId, Vec<RouteId>)> {
+        let mut chain = Vec::new();
+        self.resolve_with_key(route, accept, key, true, Some(&mut chain))
+            .map(|(leaf, _)| (leaf, chain))
     }
 
     pub fn configure_automatic(
@@ -629,6 +642,7 @@ impl RouteTable {
         accept: Option<&dyn Fn(RouteId) -> bool>,
         key: RouteFlowKey,
         touch: bool,
+        mut trace: Option<&mut Vec<RouteId>>,
     ) -> Option<(RouteId, Option<RouteId>)> {
         // Each graph node expands at most once. Shared DAG branches therefore
         // cannot repeatedly allocate candidate lists or grow an exponential stack.
@@ -647,9 +661,15 @@ impl RouteTable {
             parents[index] = parent;
             if choices.is_empty() {
                 if accept.is_none_or(|admitted| admitted(route)) {
+                    if let Some(chain) = trace.as_deref_mut() {
+                        chain.push(route);
+                    }
                     let mut current = route;
                     let mut root_member = None;
                     while let Some((group, member)) = parents[current as usize] {
+                        if let Some(chain) = trace.as_deref_mut() {
+                            chain.push(group);
+                        }
                         if parents[group as usize].is_none() {
                             root_member = Some(current);
                         }
@@ -682,7 +702,17 @@ impl RouteTable {
         }
         // Exhausted automatic policies must never become an implicit DIRECT
         // fallback through a later rule. A rejecting leaf preserves fail-closed.
-        automatic_seen.then_some((REJECT_ROUTE, None))
+        if automatic_seen {
+            if let Some(chain) = trace {
+                chain.push(REJECT_ROUTE);
+                if route != REJECT_ROUTE {
+                    chain.push(route);
+                }
+            }
+            Some((REJECT_ROUTE, None))
+        } else {
+            None
+        }
     }
 }
 
@@ -708,6 +738,75 @@ mod tests {
             RouteNameLayout::AdapterNames,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn traced_resolution_records_the_chosen_chain_without_advancing_round_robin_twice() {
+        let routes = table(
+            vec![
+                select("outer", &["inner"]),
+                GroupSpec {
+                    name: "inner".into(),
+                    kind: GroupKind::LoadBalance,
+                    members: vec!["a".into(), "b".into()],
+                    route_members: vec![],
+                },
+            ],
+            &["a", "b"],
+        );
+        assert!(routes.configure_automatic("inner", 0, LoadBalanceStrategy::RoundRobin));
+        let outer = routes.lookup("outer").unwrap();
+        let (leaf, chain) = routes
+            .resolve_data_path_with_key_traced(outer, None, RouteFlowKey::default())
+            .unwrap();
+        assert_eq!(routes.names()[leaf as usize], "a");
+        assert_eq!(
+            chain
+                .iter()
+                .map(|id| routes.names()[*id as usize].as_str())
+                .collect::<Vec<_>>(),
+            ["a", "inner", "outer"]
+        );
+        let next = routes
+            .resolve_data_path_with_key(outer, None, RouteFlowKey::default())
+            .unwrap();
+        assert_eq!(routes.names()[next as usize], "b");
+    }
+
+    #[test]
+    fn traced_resolution_discards_failed_candidate_branches() {
+        let routes = table(
+            vec![
+                select("outer", &["inner"]),
+                GroupSpec {
+                    name: "inner".into(),
+                    kind: GroupKind::Fallback,
+                    members: vec!["a".into(), "b".into()],
+                    route_members: vec![],
+                },
+            ],
+            &["a", "b"],
+        );
+        let outer = routes.lookup("outer").unwrap();
+        let a = routes.lookup("a").unwrap();
+        let (leaf, chain) = routes
+            .resolve_data_path_with_key_traced(
+                outer,
+                Some(&|leaf| leaf != a),
+                RouteFlowKey::default(),
+            )
+            .unwrap();
+        assert_eq!(routes.names()[leaf as usize], "b");
+        assert_eq!(
+            chain
+                .iter()
+                .map(|id| routes.names()[*id as usize].as_str())
+                .collect::<Vec<_>>(),
+            ["b", "inner", "outer"]
+        );
+        assert!(routes
+            .resolve_data_path_with_key_traced(u16::MAX, None, RouteFlowKey::default())
+            .is_none());
     }
 
     #[test]

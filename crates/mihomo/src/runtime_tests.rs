@@ -1740,3 +1740,135 @@ async fn configured_runtime_budgets_reach_shared_admission() {
     assert_eq!(server.snapshot.health_probe_concurrency(), 2);
     server.serve(async {}).await.unwrap();
 }
+
+async fn tracking_runtime(
+    config: &str,
+) -> (
+    SocketAddr,
+    Arc<RuntimeSnapshot>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<io::Result<()>>,
+) {
+    let mut server = ProxyServer::bind(&parse_config_str(config).unwrap())
+        .await
+        .unwrap();
+    let snapshot = server.snapshot.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    server.listeners.push((listener, ListenerKind::Mixed));
+    let (stop, stopped) = oneshot::channel();
+    let owner = tokio::spawn(server.serve(async {
+        let _ = stopped.await;
+    }));
+    (address, snapshot, stop, owner)
+}
+
+async fn tracked_runtime_connections(
+    snapshot: &RuntimeSnapshot,
+    count: usize,
+) -> Vec<mihomo_core::ConnectionInfo> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let connections = snapshot.connections().snapshot().connections;
+            if connections.len() == count {
+                return connections;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("connection owner must update the registry")
+}
+
+#[tokio::test]
+async fn tracked_socks_preserves_context_counts_early_data_and_closes_both_sockets() {
+    for version in [4, 5] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = origin.local_addr().unwrap();
+            let credentials = if version == 4 {
+                "synthetic:"
+            } else {
+                "synthetic:password"
+            };
+            let (address, snapshot, stop, owner) = tracking_runtime(&format!(
+                "authentication: ['{credentials}']\nrules: ['MATCH,DIRECT']"
+            ))
+            .await;
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let source = client.local_addr().unwrap();
+            if version == 4 {
+                let mut request = vec![4, 1];
+                request.extend(target.port().to_be_bytes());
+                request.extend([127, 0, 0, 1]);
+                request.extend(b"synthetic\0early");
+                client.write_all(&request).await.unwrap();
+                client.read_exact(&mut [0; 8]).await.unwrap();
+            } else {
+                client.write_all(&[5, 1, 2]).await.unwrap();
+                client.read_exact(&mut [0; 2]).await.unwrap();
+                client
+                    .write_all(b"\x01\x09synthetic\x08password")
+                    .await
+                    .unwrap();
+                client.read_exact(&mut [0; 2]).await.unwrap();
+                let mut request = socks_request(target);
+                request.extend(b"early");
+                client.write_all(&request).await.unwrap();
+                client.read_exact(&mut [0; 10]).await.unwrap();
+            }
+            let (mut upstream, _) = origin.accept().await.unwrap();
+            let mut early = [0; 5];
+            upstream.read_exact(&mut early).await.unwrap();
+            assert_eq!(&early, b"early");
+            upstream.write_all(b"reply").await.unwrap();
+            client.read_exact(&mut [0; 5]).await.unwrap();
+            let info = tracked_runtime_connections(&snapshot, 1).await.remove(0);
+            let metadata = serde_json::to_value(&info.metadata).unwrap();
+            assert_eq!(
+                metadata["type"],
+                if version == 4 { "Socks4" } else { "Socks5" }
+            );
+            assert_eq!(metadata["sourceIP"], source.ip().to_string());
+            assert_eq!(metadata["sourcePort"], source.port().to_string());
+            assert_eq!(metadata["inboundIP"], address.ip().to_string());
+            assert_eq!(metadata["inboundPort"], address.port().to_string());
+            assert_eq!(metadata["inboundName"], "DEFAULT-MIXED");
+            assert_eq!(metadata["inboundUser"], "synthetic");
+            assert_eq!(info.upload, 5);
+            assert_eq!(info.download, 5);
+            assert_eq!(info.chains, ["DIRECT"]);
+            snapshot.connections().close(&info.id);
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(upstream.read(&mut [0]).await.unwrap(), 0);
+            tracked_runtime_connections(&snapshot, 0).await;
+            finish(stop, owner).await;
+        })
+        .await
+        .expect("tracked SOCKS cancellation must release both directions");
+    }
+}
+
+#[tokio::test]
+async fn tracked_socks_reject_drop_can_be_closed_without_waiting_sixty_seconds() {
+    let (address, snapshot, stop, owner) = tracking_runtime("rules: ['MATCH,REJECT-DROP']").await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    let mut request = vec![5, 1, 0];
+    request.extend(socks_request("127.0.0.1:9".parse().unwrap()));
+    client.write_all(&request).await.unwrap();
+    client.read_exact(&mut [0; 12]).await.unwrap();
+    let info = tracked_runtime_connections(&snapshot, 1).await.remove(0);
+
+    assert_eq!(info.upload, 0);
+    assert_eq!(info.download, 0);
+    snapshot.connections().close_all();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), client.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    tracked_runtime_connections(&snapshot, 0).await;
+    finish(stop, owner).await;
+}

@@ -39,6 +39,10 @@ impl TunnelStream {
         self.inner.local_addr()
     }
 
+    pub fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.inner.peer_addr()
+    }
+
     /// Wrap `inner`, replaying `prefix` before any socket bytes.
     pub fn new(inner: impl Into<ProxyStream>, prefix: Vec<u8>) -> Self {
         Self {
@@ -99,6 +103,20 @@ impl AsyncRead for TunnelStream {
 }
 
 impl AsyncWrite for TunnelStream {
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write_vectored(cx, buffers);
+        this.report_error(result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

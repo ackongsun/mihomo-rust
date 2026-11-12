@@ -28,6 +28,7 @@ use mihomo_transport::{
 #[cfg(test)]
 mod automatic_group_tests;
 mod automatic_groups;
+mod connection;
 mod control;
 mod dns;
 mod dns_policy;
@@ -58,6 +59,10 @@ pub mod udp_channel;
 mod vless;
 mod vmess;
 pub use automatic_groups::AutomaticGroupPlan;
+pub use connection::{
+    ConnectionContext, ConnectionGuard, ConnectionInfo, ConnectionMetadata, ConnectionRegistry,
+    ConnectionSnapshot, MeteredTunnel, TrackedTcp,
+};
 pub use control::{ProxyInfo, RoutingMode, SelectionError};
 use ss::SsSettings;
 pub use ss::SsUdpProxy;
@@ -125,6 +130,7 @@ enum TcpAdapter {
 /// Immutable compiled state, except for atomic mode and manual selections.
 /// Secrets held by adapters are deliberately omitted from Debug output.
 pub struct RuntimeSnapshot {
+    connections: Arc<ConnectionRegistry>,
     rules: RuleSet,
     providers: providers::RuleProviders,
     rule_routes: Vec<RouteId>,
@@ -278,6 +284,7 @@ impl RuntimeSnapshot {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            connections: Arc::new(ConnectionRegistry::new()),
             rules,
             providers,
             rule_routes,
@@ -466,13 +473,33 @@ impl RuntimeSnapshot {
     }
 
     fn available_route(&self, route: RouteId, flow: &FlowMetadata) -> Option<RouteId> {
+        self.available_route_observed(route, flow, None)
+    }
+
+    fn available_route_observed(
+        &self,
+        route: RouteId,
+        flow: &FlowMetadata,
+        chain: Option<&mut Vec<RouteId>>,
+    ) -> Option<RouteId> {
         // Automatic groups can try another capable member. An unavailable
         // manual UDP target remains an error in udp_route, never a later rule.
-        self.routes.resolve_data_path_with_key(
-            route,
-            Some(&|leaf| self.registry.decide(leaf, flow.network).kind != Kind::Unsupported),
-            automatic_groups::flow_key(flow),
-        )
+        let accept = |leaf| self.registry.decide(leaf, flow.network).kind != Kind::Unsupported;
+        if let Some(chain) = chain {
+            let (leaf, selected) = self.routes.resolve_data_path_with_key_traced(
+                route,
+                Some(&accept),
+                automatic_groups::flow_key(flow),
+            )?;
+            *chain = selected;
+            Some(leaf)
+        } else {
+            self.routes.resolve_data_path_with_key(
+                route,
+                Some(&accept),
+                automatic_groups::flow_key(flow),
+            )
+        }
     }
 
     fn capable_route(&self, route: RouteId, network: Network) -> Option<RouteId> {
@@ -516,19 +543,48 @@ impl RuntimeSnapshot {
         catalog: &mihomo_rule_provider::Catalog,
         bootstrap: providers::RuleResolveContext<'_>,
     ) -> io::Result<(RouteId, Option<IpAddr>)> {
+        self.tcp_decision_catalog_observed(flow, catalog, bootstrap, None)
+            .await
+    }
+
+    async fn tcp_decision_catalog_observed(
+        &self,
+        flow: &FlowMetadata,
+        catalog: &mihomo_rule_provider::Catalog,
+        bootstrap: providers::RuleResolveContext<'_>,
+        mut observation: Option<&mut connection::TcpObservation>,
+    ) -> io::Result<(RouteId, Option<IpAddr>)> {
         if flow.network != Network::Tcp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "TCP connector cannot handle UDP",
             ));
         }
+        if let Some(observation) = observation.as_deref_mut() {
+            observation.flow = Some(flow.clone());
+        }
         let mut resolution = builtin_host_ip(&flow.destination).map(Ok);
         match self.mode() {
-            RoutingMode::Direct => return Ok((DIRECT_ROUTE, resolution.and_then(Result::ok))),
+            RoutingMode::Direct => {
+                if let Some(observation) = observation {
+                    observation.chain.push(DIRECT_ROUTE);
+                }
+                return Ok((DIRECT_ROUTE, resolution.and_then(Result::ok)));
+            }
             RoutingMode::Global => {
+                let global = self.routes.lookup("GLOBAL").ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Unsupported, "GLOBAL route is unavailable")
+                })?;
                 return self
-                    .global_route(flow)
+                    .available_route_observed(
+                        global,
+                        flow,
+                        observation.map(|observation| &mut observation.chain),
+                    )
                     .map(|route| (route, resolution.and_then(Result::ok)))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::Unsupported, "GLOBAL route is unavailable")
+                    });
             }
             RoutingMode::Rule => {}
         }
@@ -536,15 +592,30 @@ impl RuntimeSnapshot {
             .prepare_process_flow(flow, catalog.needs_process())
             .await;
         let flow = identified.as_ref();
+        if let Some(observation) = observation.as_deref_mut() {
+            observation.flow = Some(flow.clone());
+        }
         for (index, route) in self.rule_routes.iter().enumerate() {
             if self
                 .rule_matches_async(index, catalog, flow, *route, &mut resolution, bootstrap)
                 .await?
             {
-                if let Some(leaf) = self.available_route(*route, flow) {
+                if let Some(leaf) = self.available_route_observed(
+                    *route,
+                    flow,
+                    observation
+                        .as_deref_mut()
+                        .map(|observation| &mut observation.chain),
+                ) {
+                    if let Some(observation) = observation {
+                        observation.rule_index = Some(index);
+                    }
                     return Ok((leaf, resolution.and_then(Result::ok)));
                 }
             }
+        }
+        if let Some(observation) = observation {
+            observation.chain.push(DIRECT_ROUTE);
         }
         Ok((DIRECT_ROUTE, resolution.and_then(Result::ok)))
     }

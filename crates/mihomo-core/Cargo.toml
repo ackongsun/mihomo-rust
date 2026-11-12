@@ -23,6 +23,9 @@ mihomo-vmess.workspace = true
 mihomo-vless.workspace = true
 mihomo-reality.workspace = true
 tokio.workspace = true
+serde.workspace = true
+uuid.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 serde_yaml.workspace = true

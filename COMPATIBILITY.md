@@ -47,13 +47,14 @@
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、GEOIP/LAN、no-resolve | 🟡 已接入 TCP/UDP | 41 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、select/url-test/fallback/load-balance、隐式GLOBAL | 🟡 主机及Linux设备定向通过 | 256用户组/16384用户边；自动组定时HEAD健康检查、容差/顺序/哈希/RR/sticky策略，TCP/UDP能力过滤；全部失败拒绝；静态成员，proxy-provider/lazy未支持；未验真实节点自动切换 |
-| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 已验137项测试；三mode每入口一次原子读取、强制节点不绕过Fake-IP保护、选择缓存与并发保存；隔离节点不直连；重载/连接跟踪待接入 |
+| core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 三mode每入口一次原子读取、强制节点不绕过Fake-IP保护、选择缓存与并发保存；隔离节点不直连；TCP连接追踪按下节限定范围接入，重载与UDP追踪待接入 |
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机全量回归通过 | Hickory 0.26.3；每角色 16 查询/5 秒/64 结果/cache0；显式 main/proxy/direct，跨角色 16 个网络尝试 |
 | geodata | 本地 MMDB GEOIP、LAN、GeoIP2/sing/Meta | 🟡 本地真实 Go 互通通过 | 18 组资源/格式测试；TCP/UDP 接线；64MiB 原始文件、每解码 65536 步/1MiB payload、256 Meta 标签；非全库预校验 |
 | DNS/Fake-IP | 普通 UDP/TCP 服务、IPv4 合成/反查/filter/持久化 | 🟡 本地Go与隔离设备路径通过 | 本批DNS包主机36项/Linux40项及core/app接线；Go DNS190/190、旧设备TCP持久化短测；dd7f932私有TUN矩阵已验双栈TCP/UDP劫持；1000条/512KiB快照/5秒单writer；IPv6 Fake-IP、普通cache、加密DNS及生产DNS接管仍未实现或验收 |
 | storage | 手动选择持久化 | 🟡 本地Go与设备重启短测通过 | 默认store-selected=true，当前仅controller启用时初始化；独立512KiB/257记录缓存，5秒合并与正常停机保存；失败不回滚live选择，非Go bbolt兼容 |
 | 控制面 | 认证/CORS、查询、手动切换、mode、指定节点/组HEAD | 🟡 本地Go与设备基础短测通过 | 本批33项主机/37项Linux API库测试；真实强制节点路径与verified HTTPS，历史/取消/并发有界；设备为HTTP合成路径，UI/WS/遥测/重载/通用storage仍501 |
+| 控制面 | TCP连接REST快照、累计字节与实际关闭 | 🟡 本地Go与设备私有验收通过 | SOCKS4/5、HTTP/CONNECT/101、透明TCP/TUN共用路径；同次真实链、按成功应用IO计数、有界注册表；UDP/内部DNS连接、WS与traffic/memory流、GeoIP/ASN/进程路径等采集仍未接线，限定范围见末节 |
 | proxy-provider/geo | 动态代理成员、GeoSite/GeoIP.dat | ⬜ 尚未接线 | 非空proxy-provider配置严格拒绝；rule-provider独立接线不表示动态代理成员或GeoSite已实现 |
 | rule-provider | inline/file/http、YAML/text/MRS、RULE-SET、初载/刷新/API | 🟡 本地Go对照及设备隔离验收通过 | TCP 34组/UDP 12组共同严格；按流pin、classical懒DNS、src/no-resolve、缓存事务与资源预算；设备库79项＋CLI11项。明确Go策略差异、元数据轮询与串行IO边界，非生产/负载长稳 |
 | rules | PROCESS-NAME | 🟡 主机及Linux设备定向通过 | Linux本机TCP/UDP来源查询，未知及转发来源继续后续规则；miwifi真实本机socket识别2项通过；ASCII忽略大小写，非Linux平台查询、完整Unicode及缓存未实现 |
@@ -649,3 +650,26 @@ TCP工具现在对每个Go候选显式使用固定 `-post-up` 命令，在私有
 现有主机Release SHA256 `9a000ef4d057da4b324c9ed8b7de65c091ed61a3f6dbb65c3b0c5115b8310517` 与固定Go SHA256 `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e` 的完整TCP互通 **176项严格通过**，另1项hosts观察相同。Rust源码及产物未改，本批没有重复Rust构建、sanitizer或OpenWrt/生产服务切换；不据此关闭旧175通过/1项Go idle-drop失败及早期Go空流的逐例根因，也不扩大其他工具的就绪覆盖。
 
 证据：`target/tcp-startup-window-{repro,repro-direct}.log`、`target/tcp-startup-window-evidence.json`、`target/tcp-ready-barrier-{repro.log,evidence.json}`、`target/tcp-candidate-ready-red.log`、`target/tcp-ready-python-check.log`、`target/tcp-ready-interop.{jsonl,stderr}`。只使用合成配置及本地端点。
+
+## 2026-11-13：TCP连接REST、应用计数与实际关闭
+
+`GET /connections`接入真实TCP记录，输出完整Go字段名、UUIDv4、RFC3339、字符串端口、实际leaf→inner→outer链及匹配规则；空列表为null。`DELETE /connections/{id}`及DELETE全部发送关闭信号，未知/非法/重复ID均204空body；仅canonical UUID能命中实际条目。guard最后一个租约释放才移除记录，DELETE全部不阻止后续新连接。规则和链在同一次选路中捕获，不为展示再次推进负载均衡或重新解析。
+
+SOCKS4/5、普通HTTP逐请求、CONNECT/101及透明TCP/TUN共用路径均接入。成功出站后才登记，拨号失败无记录；虚拟DROP可被API取消。meter位于协议握手完成后的应用流，按实际成功读写计字节，覆盖预读、部分/vectored写入及半关闭尾回复。HTTP driver/body/升级计划共享租约，取消由连接owner的JoinSet监督，等待响应头或响应体背压时仍能实际释放双端。API主动关闭不报告节点I/O失败。
+
+注册表最多8192条且保留预算8MiB；meter仍存活时继续收费，不能仅因条目删除提前归还配额。快照在同锁下按实际复制上界先检查512KiB，再有界序列化至最多1MiB；既有8MiB API共享预算中为每份GET预留2MiB覆盖复制和输出，超额503，不截断列表。新增直接依赖复用已锁定的uuid 1.29.1/std，熵沿用getrandom，JSON/time沿用serde及API已有time；不增加运行时或OS线程。
+
+最后真实字段核对修复两处：IP规则经main解析到A、实际DIRECT独立解析到B时，metadata现在保留实际socket的B，规则身份仍为原IP规则；内置localhost由normal改为Go的hosts标记，不修改既有解析或选路。DIRECT测试同时覆盖内置与typedirect alias、本地双DNS各一次及真实payload；localhost用例明确先红normal/hosts，并有Go/Rust真实CLI字段诊断及最终严格对照。关闭ID变体不误关、providerChains与实际链等长空字符串、单次RR提交及retired meter预算均有回归。
+
+最终验收：
+
+- `./build.sh check`：fmt、clippy `-D warnings`、**1536项Rust**通过；完整Python设施**371项**通过。九包ASan与TSan各**1004项**通过，nightly重建std及匹配RUSTFLAGS/RUSTDOCFLAGS，不增加豁免。
+- 主机Release **11,463,984B**，SHA256 `e4d7313c02e4a7a82e3e582f191914d0052357488a87aea0386d0cf5c391e6ed`；ARM64 musl **11,445,944B（约10.92MiB）**，SHA256 `fb4e8c3cbafcd00e2509183a2f5eebc3c46354177aa912136485fd1ebabeb6a3`，ELF64/AArch64、无INTERP/NEEDED。506项已记录工作区输入在最终验证期间未变。
+- 固定Go `ac017cd`与最终Rust连接工具**10组共同严格、20项通过**，另2项Rust策略（WS明确501、DROP实际取消）。覆盖真实SOCKS4/5/CONNECT、精确早到与70001B计数、UUID/start稳定、nested链/规则、单条/全部关闭及新ID、半关闭尾计数、失败拨号与builtin hosts。普通TCP**176**、HTTP**30**、controller**176**严格回归通过；controller另16项策略仍分为12Rust/4Go，HTTP三项差异与hosts观察分别保留。
+- miwifi私有namespace **90项库测试通过**：app tracked9、完整代理/控制器真实连接关闭1、core连接9、API7、traced routing2、outbound62。最终CLI配置检查与GET/DELETE/DELETE全部3项检查通过。SHA核验、私有文件/进程/namespace清理及宿主路由不变通过，生产核心PID与可执行文件身份前后相同。未切换或重启Nikki。
+
+原始失败和范围继续保留：首轮门禁遇到当前Rust弃用fetch_update及多余trait导入，改为既有稳定原子CAS操作并删除本批无用导入，没有放宽clippy。新互通工具初稿仅等mixed端口、给拨号失败错误套用2秒主动关闭期限，出现API未监听和Go超时；现分别等待API纯TCP就绪、沿用原15秒总启动窗口及既有12秒拨号失败合同，功能请求不重试。设备驱动前两次分别被既有监督器拒绝env外层及未约定的unit文件路径，均在执行测试前结束并完成清理；按监督器约定直接执行私有unit产物后通过，未修改其门禁。此前1535项/371项与各1003项sanitizer、连接9组及设备89项对应修hosts前的不同产物，不能当作最终hash的验证；最终整批已重新验证。历史Go SOCKS4空流、idle-drop提前结束及其他旧失败仍不因本批绿色而逐例归因或清零。
+
+功能边界：UDP与内部DNS/资源连接不追踪，累计量只含已追踪TCP；memory保持未采样0。WS连接事件、traffic/memory流、日志事件与重载未接线，相关请求仍501。GeoIP/ASN、进程路径等未采集字段为空，不把字段齐全当成值语义全部对齐；Go DROP删除与实际60秒read等待的行为差异按Rust独立策略记录。本批不代替全部加密协议、真实节点、设备Go差分、LAN/IPv6生产接管或负载长稳验收。
+
+总验收记录：`target/connections-final-acceptance.json`。分项证据：`target/connections-final-{check,python,release,cross,asan,tsan}.log`、`target/connections-final-{interop,tcp-regression,http-regression,controller-regression}.{jsonl,stderr}`、`target/connections-final-{frozen-inputs,artifacts}.json`、`target/connections-final-musl-test-{artifacts.jsonl,build.log}`、`target/connections-device-final-{acceptance.log,summary.json}`及`target/connections-device-final-accepted/`。红测/早期材料为`target/connections-{check-first,clippy-second,targeted-first}.log`、`target/connections-interop-red.*`、`target/connections-hosts-{core-red,python-red,python-green}.log`、`target/connections-localhost-metadata-diagnostic.json`及`target/connections-device-{acceptance,acceptance-final}.log`。仅合成配置、临时目录和本地端点，未读取或修改真实订阅/生产配置。

@@ -54,6 +54,7 @@ time = { version = "0.3", features = ["formatting"] }
 smoltcp = { version = "=0.12.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "socket-udp", "async"] }
 etherparse = "=0.20.2"
 getrandom = "0.4"
+uuid = { version = "1.29", default-features = false, features = ["std"] }
 tun-rs = { version = "=2.8.18", default-features = false, features = ["async_tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "io-util", "time", "sync"] }
 tracing = "0.1"

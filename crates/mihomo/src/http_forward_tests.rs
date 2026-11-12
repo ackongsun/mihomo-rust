@@ -14,7 +14,7 @@ async fn start(auth: Authenticator) -> (SocketAddr, tokio::task::JoinHandle<io::
         let mut socket = socket;
         let count = socket.read(&mut prefix).await?;
         prefix.truncate(count);
-        serve(socket, prefix, snapshot, Arc::new(auth)).await
+        serve(socket, prefix, snapshot, Arc::new(auth), "DEFAULT-HTTP").await
     });
     (address, task)
 }
@@ -451,7 +451,13 @@ async fn start_drop() -> (
         // Preload the complete request. The first owner poll reaches the
         // static REJECT-DROP rule and its timer without DNS or other IO.
         let prefix = head(&mut socket).await;
-        let forward = serve(socket, prefix, snapshot, Arc::new(Authenticator::new()));
+        let forward = serve(
+            socket,
+            prefix,
+            snapshot,
+            Arc::new(Authenticator::new()),
+            "DEFAULT-HTTP",
+        );
         tokio::pin!(forward);
         let mut started = Some(started);
         std::future::poll_fn(|cx| {
@@ -513,4 +519,193 @@ async fn ordinary_reject_drop_is_cancelled_by_client_disconnect() {
         .expect("disconnect must cancel the 60-second reject-drop wait")
         .unwrap()
         .ok();
+}
+
+async fn start_tracked_http(
+    config: &str,
+) -> (
+    SocketAddr,
+    Arc<RuntimeSnapshot>,
+    tokio::task::JoinHandle<io::Result<()>>,
+) {
+    let config = mihomo_config::parse_config_str(config).unwrap();
+    let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
+    let auth = Arc::new(Authenticator::from_credentials(&config.authentication).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = snapshot.clone();
+    let owner = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        serve(socket, Vec::new(), state, auth, "DEFAULT-MIXED").await
+    });
+    (address, snapshot, owner)
+}
+
+async fn tracked_http_connections(
+    state: &RuntimeSnapshot,
+    count: usize,
+) -> Vec<mihomo_core::ConnectionInfo> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let connections = state.connections().snapshot().connections;
+            if connections.len() == count {
+                return connections;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("HTTP guard must follow its exchange lifetime")
+}
+
+#[tokio::test]
+async fn tracked_http_close_cancels_waiting_headers_and_closes_both_sockets() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let (address, state, owner) = start_tracked_http("rules: ['MATCH,DIRECT']").await;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(
+                format!("GET http://{target}/wait HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        let request = head(&mut upstream).await;
+        let info = tracked_http_connections(&state, 1).await.remove(0);
+        let metadata = serde_json::to_value(&info.metadata).unwrap();
+        assert_eq!(metadata["type"], "HTTP");
+        assert_eq!(metadata["inboundName"], "DEFAULT-MIXED");
+        assert_eq!(info.upload, request.len() as u64);
+        state.connections().close(&info.id);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(upstream.read(&mut [0]).await.unwrap(), 0);
+        owner.await.unwrap().unwrap();
+        tracked_http_connections(&state, 0).await;
+    })
+    .await
+    .expect("control close must cancel a pending response head");
+}
+
+#[tokio::test]
+async fn tracked_http_guard_survives_response_head_and_slow_response_body() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let (address, state, owner) = start_tracked_http("rules: ['MATCH,DIRECT']").await;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(
+                format!("GET http://{target}/body HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        head(&mut upstream).await;
+        upstream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\nstart")
+            .await
+            .unwrap();
+        assert!(head(&mut client).await.starts_with(b"HTTP/1.1 200"));
+        client.read_exact(&mut [0; 5]).await.unwrap();
+        let info = tracked_http_connections(&state, 1).await.remove(0);
+
+        assert!(info.download >= 5);
+        state.connections().close(&info.id);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(upstream.read(&mut [0]).await.unwrap(), 0);
+        owner.await.unwrap().unwrap();
+        tracked_http_connections(&state, 0).await;
+    })
+    .await
+    .expect("control close must own an unfinished streamed response");
+}
+
+#[tokio::test]
+async fn tracked_http_keep_alive_has_one_identity_per_authenticated_request() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let (address, state, owner) = start_tracked_http("authentication: ['synthetic:password']\nrules: ['MATCH,DIRECT']").await;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let mut ids = Vec::new();
+        for index in 0..2 {
+            let auth = if index == 0 { "Proxy-Authorization: Basic c3ludGhldGljOnBhc3N3b3Jk\r\n" } else { "" };
+            let keep = if index == 0 { "Proxy-Connection: keep-alive\r\n" } else { "" };
+            client.write_all(format!("GET http://{target}/{index} HTTP/1.1\r\nHost: {target}\r\n{auth}{keep}\r\n").as_bytes()).await.unwrap();
+            let (mut upstream, _) = listener.accept().await.unwrap();
+            let request = head(&mut upstream).await;
+            let info = tracked_http_connections(&state, 1).await.remove(0);
+            let metadata = serde_json::to_value(&info.metadata).unwrap();
+            ids.push(info.id.clone());
+            assert_eq!(metadata["inboundUser"], "synthetic");
+            assert_eq!(info.upload, request.len() as u64);
+            upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+            drop(upstream);
+            assert_eq!(fixed_response(&mut client).await.1, b"ok");
+            tracked_http_connections(&state, 0).await;
+        }
+        assert_ne!(ids[0], ids[1]);
+        owner.await.unwrap().unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn tracked_http_connect_and_101_keep_guards_until_raw_tunnels_end() {
+    for connect in [true, false] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = listener.local_addr().unwrap();
+            let (address, state, owner) = start_tracked_http("rules: ['MATCH,DIRECT']").await;
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let request = if connect {
+                format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n")
+            } else {
+                format!("GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+            };
+            client.write_all(request.as_bytes()).await.unwrap();
+            if connect { assert!(head(&mut client).await.starts_with(b"HTTP/1.1 200")); }
+            let (mut upstream, _) = listener.accept().await.unwrap();
+            if !connect {
+                head(&mut upstream).await;
+                upstream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").await.unwrap();
+                assert!(head(&mut client).await.starts_with(b"HTTP/1.1 101"));
+            }
+            client.write_all(b"early").await.unwrap();
+            upstream.read_exact(&mut [0; 5]).await.unwrap();
+            let info = tracked_http_connections(&state, 1).await.remove(0);
+            let metadata = serde_json::to_value(&info.metadata).unwrap();
+            assert_eq!(metadata["type"], if connect { "HTTPS" } else { "HTTP" });
+            if connect { assert_eq!(info.upload, 5); }
+            state.connections().close_all();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(upstream.read(&mut [0]).await.unwrap(), 0);
+            owner.await.unwrap().unwrap();
+            tracked_http_connections(&state, 0).await;
+        }).await.expect("raw HTTP upgrades must retain control-close ownership");
+    }
+}
+
+#[tokio::test]
+async fn tracked_http_reject_drop_is_cancelled_by_control_close() {
+    let (address, state, owner) = start_tracked_http("rules: ['MATCH,REJECT-DROP']").await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(b"GET http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n")
+        .await
+        .unwrap();
+    let info = tracked_http_connections(&state, 1).await.remove(0);
+
+    assert_eq!(info.upload, 0);
+    state.connections().close_all();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), client.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    owner.await.unwrap().unwrap();
+    tracked_http_connections(&state, 0).await;
 }

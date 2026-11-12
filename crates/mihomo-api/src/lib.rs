@@ -10,6 +10,7 @@ use mihomo_core::RuntimeSnapshot;
 use tokio::sync::Semaphore;
 
 mod auth;
+mod connections;
 mod health;
 mod router;
 mod server;
@@ -87,3 +88,6 @@ impl ApiState {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod connection_tests;

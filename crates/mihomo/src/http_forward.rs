@@ -7,15 +7,16 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use base64::Engine;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, HOST, UPGRADE};
 use hyper::service::service_fn;
 use hyper::upgrade::OnUpgrade;
@@ -23,7 +24,7 @@ use hyper::{Method, Request, Response, StatusCode, Uri, Version};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use mihomo_auth::Authenticator;
 use mihomo_common::{Destination, FlowMetadata, Network};
-use mihomo_core::RuntimeSnapshot;
+use mihomo_core::{ConnectionContext, ConnectionGuard, RuntimeSnapshot, TrackedTcp};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Semaphore};
@@ -42,28 +43,80 @@ type Driver = Pin<Box<dyn Future<Output = ()> + Send>>;
 enum Command {
     Drive(Driver, oneshot::Sender<AbortHandle>),
     Upgrade(Upgrade),
+    Watch(ConnectionGuard, oneshot::Receiver<()>),
 }
 
 enum Upgrade {
     Forward {
         downstream: OnUpgrade,
         upstream: OnUpgrade,
+        exchange: Arc<Exchange>,
     },
     Connect {
         downstream: OnUpgrade,
         flow: FlowMetadata,
+        context: ConnectionContext,
     },
 }
 
 #[derive(Clone)]
 struct ForwardState {
     source: std::net::SocketAddr,
-    inbound_port: u16,
+    inbound_addr: SocketAddr,
+    inbound_name: &'static str,
+    user: Arc<OnceLock<String>>,
     snapshot: Arc<RuntimeSnapshot>,
     auth: Arc<Authenticator>,
     trusted: Arc<AtomicBool>,
     commands: mpsc::Sender<Command>,
     budget: Arc<Semaphore>,
+}
+
+// The last driver/body/upgrade lease ends this exchange. Its owner watches
+// cancellation independently of body polling, including under backpressure.
+struct Exchange {
+    guard: ConnectionGuard,
+    _finished: oneshot::Sender<()>,
+}
+
+async fn track_exchange(
+    guard: ConnectionGuard,
+    commands: &mpsc::Sender<Command>,
+) -> io::Result<Arc<Exchange>> {
+    let (finished, completed) = oneshot::channel();
+    commands
+        .send(Command::Watch(guard.clone(), completed))
+        .await
+        .map_err(|_| io::Error::other("HTTP owner closed"))?;
+    Ok(Arc::new(Exchange {
+        guard,
+        _finished: finished,
+    }))
+}
+
+struct TrackedBody {
+    body: Body,
+    _exchange: Arc<Exchange>,
+}
+
+impl hyper::body::Body for TrackedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
 }
 
 struct PrefixedStream {
@@ -110,21 +163,23 @@ impl AsyncWrite for PrefixedStream {
 }
 
 /// Take ownership of an HTTP connection and any bytes already read by mixed
-/// classification. Initial CONNECT requests keep their existing runtime path;
-/// a CONNECT following a persistent forward exchange is also supported here.
+/// classification. The owner also supervises CONNECT and HTTP upgrade tunnels.
 pub(crate) async fn serve(
     socket: TcpStream,
     prefix: Vec<u8>,
     snapshot: Arc<RuntimeSnapshot>,
     auth: Arc<Authenticator>,
+    inbound_name: &'static str,
 ) -> io::Result<()> {
     let source = socket.peer_addr()?;
-    let inbound_port = socket.local_addr()?.port();
+    let inbound_addr = socket.local_addr()?;
     let trusted = Arc::new(AtomicBool::new(auth.allow_anonymous()));
     let (commands, mut received) = mpsc::channel(1);
     let state = ForwardState {
         source,
-        inbound_port,
+        inbound_addr,
+        inbound_name,
+        user: Arc::new(OnceLock::new()),
         snapshot: snapshot.clone(),
         auth,
         trusted,
@@ -156,13 +211,15 @@ pub(crate) async fn serve(
     tokio::pin!(connection);
     let mut drivers = JoinSet::new();
     let mut upgrade = None;
-    let result = loop {
+    let (result, cancelled) = loop {
         tokio::select! {
-            result = &mut connection => break result.map_err(io::Error::other),
+            result = &mut connection => break (result.map_err(io::Error::other), false),
             command = received.recv() => {
                 if let Some(command) = command { supervise(command, &mut drivers, &mut upgrade); }
             }
-            _ = drivers.join_next(), if !drivers.is_empty() => {}
+            result = drivers.join_next(), if !drivers.is_empty() => {
+                if matches!(result, Some(Ok(true))) { break (Ok(()), true); }
+            }
         }
     };
     // A service may queue its upgrade and finish the server connection in the
@@ -170,22 +227,36 @@ pub(crate) async fn serve(
     while let Ok(command) = received.try_recv() {
         supervise(command, &mut drivers, &mut upgrade);
     }
-    let result = match (result, upgrade) {
-        (Ok(()), Some(upgrade)) => relay_upgrade(upgrade, &snapshot).await,
-        (result, _) => result,
+    let result = if cancelled {
+        Ok(())
+    } else {
+        match (result, upgrade) {
+            (Ok(()), Some(upgrade)) => relay_upgrade(upgrade, &snapshot).await,
+            (result, _) => result,
+        }
     };
     drivers.shutdown().await;
     result
 }
 
-fn supervise(command: Command, drivers: &mut JoinSet<()>, upgrade: &mut Option<Upgrade>) {
+fn supervise(command: Command, drivers: &mut JoinSet<bool>, upgrade: &mut Option<Upgrade>) {
     match command {
         Command::Drive(driver, ready) => {
-            while drivers.try_join_next().is_some() {}
-            let handle = drivers.spawn(driver);
+            let handle = drivers.spawn(async {
+                driver.await;
+                false
+            });
             let _ = ready.send(handle);
         }
         Command::Upgrade(plan) => *upgrade = Some(plan),
+        Command::Watch(guard, completed) => {
+            drivers.spawn(async move {
+                tokio::select! {
+                    _ = guard.cancelled() => true,
+                    _ = completed => false,
+                }
+            });
+        }
     }
 }
 
@@ -194,43 +265,63 @@ async fn relay_upgrade(upgrade: Upgrade, snapshot: &RuntimeSnapshot) -> io::Resu
         Upgrade::Forward {
             downstream,
             upstream,
+            exchange,
         } => {
-            let (downstream, upstream) = tokio::time::timeout(SETUP_TIMEOUT, async {
-                Ok::<_, io::Error>((
-                    downstream.await.map_err(io::Error::other)?,
-                    upstream.await.map_err(io::Error::other)?,
-                ))
-            })
-            .await??;
-            mihomo_transport::relay_bidirectional(TokioIo::new(downstream), TokioIo::new(upstream))
+            let relay = async {
+                let (downstream, upstream) = tokio::time::timeout(SETUP_TIMEOUT, async {
+                    Ok::<_, io::Error>((
+                        downstream.await.map_err(io::Error::other)?,
+                        upstream.await.map_err(io::Error::other)?,
+                    ))
+                })
+                .await??;
+                mihomo_transport::relay_bidirectional(
+                    TokioIo::new(downstream),
+                    TokioIo::new(upstream),
+                )
                 .await?;
+                Ok::<_, io::Error>(())
+            };
+            tokio::select! {
+                _ = exchange.guard.cancelled() => {}
+                result = relay => { result?; }
+            }
         }
-        Upgrade::Connect { downstream, flow } => {
+        Upgrade::Connect {
+            downstream,
+            flow,
+            context,
+        } => {
             let downstream = tokio::time::timeout(SETUP_TIMEOUT, downstream)
                 .await?
                 .map_err(io::Error::other)?;
-            // As in the initial CONNECT path, 200 precedes route establishment.
-            let upstream = match snapshot
-                .connect_tcp_with_deadline(&flow, tokio::time::Instant::now() + SETUP_TIMEOUT)
+            // As in Go, CONNECT's 200 precedes route establishment.
+            let (upstream, guard) = match snapshot
+                .connect_tcp_tracked(&flow, tokio::time::Instant::now() + SETUP_TIMEOUT, context)
                 .await
             {
-                Ok(upstream) => upstream,
-                Err(error) if mihomo_core::is_reject_drop(&error) => {
-                    // Retain only the socket during Go's delayed reject-drop;
-                    // parser pre-read buffers must not occupy the entire wait.
+                Ok(TrackedTcp::Stream(upstream, guard)) => (upstream, guard),
+                Ok(TrackedTcp::Drop(guard)) => {
+                    // Free parser pre-read allocations for the delayed DROP.
                     let parts = downstream
                         .downcast::<TokioIo<HttpCompatIo<PrefixedStream>>>()
                         .map_err(|_| io::Error::other("unexpected HTTP upgrade transport"))?;
                     let PrefixedStream { socket, prefix, .. } = parts.io.into_inner().into_inner();
                     drop(prefix);
                     drop(parts.read_buf);
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    tokio::select! {
+                        _ = guard.cancelled() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
                     drop(socket);
                     return Ok(());
                 }
                 Err(error) => return Err(error),
             };
-            mihomo_transport::relay_bidirectional(TokioIo::new(downstream), upstream).await?;
+            tokio::select! {
+                _ = guard.cancelled() => {}
+                result = mihomo_transport::relay_bidirectional(TokioIo::new(downstream), upstream) => { result?; }
+            }
         }
     }
     Ok(())
@@ -261,6 +352,7 @@ fn authenticate(
     request: &Request<Incoming>,
     auth: &Authenticator,
     trusted: &AtomicBool,
+    user: &OnceLock<String>,
 ) -> Result<(), StatusCode> {
     if trusted.load(Ordering::Relaxed) {
         return Ok(());
@@ -279,6 +371,14 @@ fn authenticate(
     }
     if !auth.authenticate_http_basic(value) {
         return Err(StatusCode::FORBIDDEN);
+    }
+    // Authentication succeeded; preserve only the authenticated username.
+    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(value[6..].trim()) {
+        if let Some(colon) = decoded.iter().position(|byte| *byte == b':') {
+            if let Ok(name) = std::str::from_utf8(&decoded[..colon]) {
+                let _ = user.set(name.to_string());
+            }
+        }
     }
     trusted.store(true, Ordering::Relaxed);
     Ok(())
@@ -436,7 +536,9 @@ fn upgrade_protocol(headers: &HeaderMap) -> Option<String> {
 async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Response<Body> {
     let ForwardState {
         source,
-        inbound_port,
+        inbound_addr,
+        inbound_name,
+        user,
         snapshot,
         auth,
         trusted,
@@ -444,9 +546,19 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
         budget,
     } = state;
     let version = request.version();
-    if let Err(status) = authenticate(&request, &auth, &trusted) {
+    if let Err(status) = authenticate(&request, &auth, &trusted, &user) {
         return error_response(status, version);
     }
+    let mut context = ConnectionContext::new(
+        if request.method() == Method::CONNECT {
+            "HTTPS"
+        } else {
+            "HTTP"
+        },
+        Some(inbound_addr),
+    );
+    context.inbound_name = inbound_name.to_string();
+    context.inbound_user = user.get().cloned().unwrap_or_default();
     if request.method() == Method::CONNECT {
         let Some((destination, port, _)) = request
             .uri()
@@ -457,10 +569,14 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
         };
         let flow = FlowMetadata::new(Network::Tcp, destination, port)
             .with_source_addr(source)
-            .with_inbound_port(inbound_port);
+            .with_inbound_port(inbound_addr.port());
         let downstream = hyper::upgrade::on(&mut request);
         if commands
-            .send(Command::Upgrade(Upgrade::Connect { downstream, flow }))
+            .send(Command::Upgrade(Upgrade::Connect {
+                downstream,
+                flow,
+                context,
+            }))
             .await
             .is_err()
         {
@@ -498,7 +614,7 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
     };
     let flow = FlowMetadata::new(Network::Tcp, destination, port)
         .with_source_addr(source)
-        .with_inbound_port(inbound_port);
+        .with_inbound_port(inbound_addr.port());
     let keep_alive = request
         .headers()
         .get("proxy-connection")
@@ -540,14 +656,22 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
     };
     // Let the core own its deadline so a cancelled outer timeout cannot hide
     // the actual outbound failure from automatic-group health feedback.
-    let upstream = match snapshot.connect_tcp_with_deadline(&flow, deadline).await {
-        Ok(upstream) => upstream,
-        Err(error) if mihomo_core::is_reject_drop(&error) => {
+    let (upstream, guard) = match snapshot.connect_tcp_tracked(&flow, deadline, context).await {
+        Ok(TrackedTcp::Stream(upstream, guard)) => (upstream, guard),
+        Ok(TrackedTcp::Drop(guard)) => {
+            let Ok(_exchange) = track_exchange(guard, &commands).await else {
+                return error_response(StatusCode::BAD_GATEWAY, version);
+            };
             tokio::time::sleep(Duration::from_secs(60)).await;
             return error_response(StatusCode::BAD_GATEWAY, version);
         }
         Err(_) => return error_response(StatusCode::BAD_GATEWAY, version),
     };
+    let exchange = match track_exchange(guard, &commands).await {
+        Ok(exchange) => exchange,
+        Err(_) => return error_response(StatusCode::BAD_GATEWAY, version),
+    };
+    let driver_exchange = exchange.clone();
     let setup = async {
         let mut builder = hyper::client::conn::http1::Builder::new();
         builder.max_buf_size(HEADER_LIMIT).max_headers(HEADER_COUNT);
@@ -557,6 +681,7 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
             .map_err(io::Error::other)?;
         let driver = Box::pin(async move {
             let _permit = permit;
+            let _exchange = driver_exchange;
             let _ = connection.with_upgrades().await;
         });
         let (ready, started) = oneshot::channel();
@@ -597,6 +722,7 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
             .send(Command::Upgrade(Upgrade::Forward {
                 downstream,
                 upstream,
+                exchange,
             }))
             .await
             .is_err()
@@ -631,7 +757,13 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
             .headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
     }
-    response.map(|body| streaming_body(body, named))
+    response.map(|body| {
+        TrackedBody {
+            body: streaming_body(body, named),
+            _exchange: exchange,
+        }
+        .boxed_unsync()
+    })
 }
 
 #[cfg(test)]

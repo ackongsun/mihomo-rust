@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mihomo_common::{Destination, FlowMetadata, Network};
-use mihomo_core::RuntimeSnapshot;
+use mihomo_core::{ConnectionContext, RuntimeSnapshot, TrackedTcp};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -54,10 +54,26 @@ pub(crate) async fn serve_tcp(
     socket: TcpStream,
     target: SocketAddr,
     inbound_port: u16,
+    inbound_type: &'static str,
     snapshot: Arc<RuntimeSnapshot>,
 ) -> io::Result<()> {
     let source = socket.peer_addr()?;
-    serve_stream(socket, source, target, Some(inbound_port), snapshot).await
+    let mut context = ConnectionContext::new(inbound_type, Some(socket.local_addr()?));
+    context.inbound_name = if inbound_type == "Redir" {
+        "DEFAULT-REDIR"
+    } else {
+        "DEFAULT-TPROXY"
+    }
+    .to_string();
+    serve_stream_with_context(
+        socket,
+        source,
+        target,
+        Some(inbound_port),
+        snapshot,
+        context,
+    )
+    .await
 }
 
 /// Relay an accepted caller-owned stream using its original network endpoints.
@@ -71,22 +87,46 @@ pub(crate) async fn serve_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut context = ConnectionContext::new("Tun", None);
+    context.inbound_name = "DEFAULT-TUN".to_string();
+    serve_stream_with_context(socket, source, target, inbound_port, snapshot, context).await
+}
+
+async fn serve_stream_with_context<S>(
+    socket: S,
+    source: SocketAddr,
+    target: SocketAddr,
+    inbound_port: Option<u16>,
+    snapshot: Arc<RuntimeSnapshot>,
+    context: ConnectionContext,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let flow = transparent_flow(source, target, inbound_port)?;
-    let upstream = match snapshot
-        .connect_tcp_with_deadline(&flow, tokio::time::Instant::now() + CONNECT_TIMEOUT)
+    let (upstream, guard) = match snapshot
+        .connect_tcp_tracked(
+            &flow,
+            tokio::time::Instant::now() + CONNECT_TIMEOUT,
+            context,
+        )
         .await
     {
-        Ok(upstream) => upstream,
-        Err(error) if mihomo_core::is_reject_drop(&error) => {
-            // Retain the shared accept permit until this DROP finishes or the
-            // owning listener aborts its handlers during shutdown.
-            tokio::time::sleep(REJECT_DROP_DELAY).await;
+        Ok(TrackedTcp::Stream(upstream, guard)) => (upstream, guard),
+        Ok(TrackedTcp::Drop(guard)) => {
+            tokio::select! {
+                _ = guard.cancelled() => {}
+                _ = tokio::time::sleep(REJECT_DROP_DELAY) => {}
+            }
             return Ok(());
         }
         // There is no proxy-protocol acknowledgement on a transparent stream.
         Err(_) => return Ok(()),
     };
-    mihomo_transport::relay_bidirectional(socket, upstream).await?;
+    tokio::select! {
+        _ = guard.cancelled() => {}
+        result = mihomo_transport::relay_bidirectional(socket, upstream) => { result?; }
+    }
     Ok(())
 }
 

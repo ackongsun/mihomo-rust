@@ -77,7 +77,7 @@ async fn raw_tcp_preserves_protocol_looking_prefix_large_data_and_half_close_tai
         socket.write_all(b"tail-after-fin").await.unwrap();
         socket.shutdown().await.unwrap();
     });
-    let owner = tokio::spawn(serve_tcp(accepted, target, 7893, state.clone()));
+    let owner = tokio::spawn(serve_tcp(accepted, target, 7893, "TProxy", state.clone()));
     let mut banner = [0; 12];
     bounded(client.read_exact(&mut banner)).await.unwrap();
     assert_eq!(&banner, b"server-first");
@@ -103,6 +103,7 @@ async fn source_rules_apply_without_auth_or_waiting_for_a_client_prefix() {
         accepted,
         origin.local_addr().unwrap(),
         7893,
+        "TProxy",
         state.clone(),
     ));
     assert_eq!(bounded(client.read(&mut [0])).await.unwrap(), 0);
@@ -125,7 +126,7 @@ async fn unknown_fake_target_and_connection_failure_do_not_emit_protocol_replies
     drop(reservation);
     for target in ["198.18.0.4:443".parse().unwrap(), unused] {
         let (mut client, accepted) = incoming().await;
-        let owner = tokio::spawn(serve_tcp(accepted, target, 7893, state.clone()));
+        let owner = tokio::spawn(serve_tcp(accepted, target, 7893, "TProxy", state.clone()));
         assert_eq!(bounded(client.read(&mut [0])).await.unwrap(), 0);
         bounded(owner).await.unwrap().unwrap();
     }
@@ -141,6 +142,7 @@ async fn cancellation_closes_both_directions_during_a_server_first_connection() 
         accepted,
         origin.local_addr().unwrap(),
         7893,
+        "TProxy",
         state.clone(),
     ));
     let (mut upstream, _) = bounded(origin.accept()).await.unwrap();
@@ -279,7 +281,7 @@ async fn transparent_socket_routes_by_bound_listener_not_original_target_port() 
         "rules: ['IN-PORT,{listener_port},DIRECT', 'MATCH,REJECT']"
     ));
     let (mut client, accepted) = incoming().await;
-    let owner = tokio::spawn(serve_tcp(accepted, target, listener_port, state.clone()));
+    let owner = tokio::spawn(serve_tcp(accepted, target, listener_port, "TProxy", state.clone()));
     let (mut upstream, _) = bounded(origin.accept()).await.unwrap();
     upstream.write_all(b"metadata").await.unwrap();
     let mut bytes = [0; 8];
@@ -303,4 +305,59 @@ fn transparent_metadata_separates_listener_from_source_and_destination() {
     assert_eq!(tun.inbound_port, None);
     assert_eq!(tun.source_port, Some(32123));
     assert_eq!(tun.destination_port, 443);
+}
+
+
+#[tokio::test]
+async fn tracked_caller_stream_keeps_half_close_counts_and_accepts_control_close() {
+    let state = snapshot("rules: ['MATCH,DIRECT']");
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, stream) = tokio::io::duplex(3);
+    let owner = tokio::spawn(serve_stream(stream, "192.0.2.7:32123".parse().unwrap(), origin.local_addr().unwrap(), None, state.clone()));
+    let (mut upstream, _) = bounded(origin.accept()).await.unwrap();
+    client.write_all(b"abc").await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut upload = Vec::new();
+    bounded(upstream.read_to_end(&mut upload)).await.unwrap();
+    assert_eq!(upload, b"abc");
+    upstream.write_all(b"tail").await.unwrap();
+    client.read_exact(&mut [0; 4]).await.unwrap();
+    let info = state.connections().snapshot().connections.remove(0);
+    let metadata = serde_json::to_value(&info.metadata).unwrap();
+    assert_eq!(metadata["type"], "Tun");
+    assert_eq!(metadata["inboundName"], "DEFAULT-TUN");
+    assert_eq!(metadata["sourcePort"], "32123");
+    assert_eq!(metadata["inboundPort"], "0");
+    assert_eq!(info.upload, 3);
+    assert_eq!(info.download, 4);
+    state.connections().close(&info.id);
+    bounded(owner).await.unwrap().unwrap();
+    assert_eq!(bounded(client.read(&mut [0])).await.unwrap(), 0);
+    assert_eq!(bounded(upstream.read(&mut [0])).await.unwrap(), 0);
+    assert!(state.connections().snapshot().connections.is_empty());
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn tracked_transparent_socket_uses_actual_accepted_local_address() {
+    for kind in ["TProxy", "Redir"] {
+        let state = snapshot("rules: ['MATCH,DIRECT']");
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, accepted) = incoming().await;
+        let inbound = accepted.local_addr().unwrap();
+        let owner = tokio::spawn(serve_tcp(accepted, origin.local_addr().unwrap(), 7893, kind, state.clone()));
+        let (mut upstream, _) = bounded(origin.accept()).await.unwrap();
+        upstream.write_all(b"ready").await.unwrap();
+        client.read_exact(&mut [0; 5]).await.unwrap();
+        let info = state.connections().snapshot().connections.remove(0);
+        let metadata = serde_json::to_value(&info.metadata).unwrap();
+        assert_eq!(metadata["type"], kind);
+        assert_eq!(metadata["inboundIP"], inbound.ip().to_string());
+        assert_eq!(metadata["inboundPort"], inbound.port().to_string());
+        state.connections().close_all();
+        bounded(owner).await.unwrap().unwrap();
+        assert_eq!(bounded(client.read(&mut [0])).await.unwrap(), 0);
+        assert_eq!(bounded(upstream.read(&mut [0])).await.unwrap(), 0);
+        state.shutdown_resolver().await;
+    }
 }

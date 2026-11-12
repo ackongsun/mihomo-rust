@@ -203,6 +203,15 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - TCP 工具对 Go 候选显式启用原生 `-post-up` 就绪屏障：固定命令仅在候选私有工作目录写入精确 marker，marker 与可连接监听都满足后才发送功能请求。Go 的监听早于 provider/profile 初载和 `tunnel.OnRunning`，仅 TCP connect 或 `/version` 不能证明数据面就绪。沿用原15秒启动期限及停止回收，不增加功能请求重试或修改协议断言；共享 Candidate 的其他工具仍须各自明确选择就绪方式。
 - UDP 客户端只交付该关联 BND 来源的数据。在原有总 deadline 内最多丢弃 16 个外来来源包，有限计数记录；错误来源不能伪装成合法回复，耗尽预算也不能假装已确认沉默。合法 BND 的 malformed 报文继续失败。设施自身分别受端口占用、半关闭、并发、reset、取消、来源过滤及预算测试保护。
 
+## TCP 连接快照与控制关闭
+
+- core 的每份运行快照拥有一个连接注册表，最多8192条、保留预算8MiB。注册表保存元数据、原子字节计数和watch关闭信号，不保存socket或任务；实际入站owner持有guard，最后一个guard释放才移除记录。计数器的收费随最后一个meter释放，不能因列表移除而提前归还仍在使用的容量。DELETE只发送关闭信号，不提前伪造资源已释放；DELETE全部只作用于调用时的记录，后续仍能接受新连接。
+- TCP成功拨号后才登记，虚拟REJECT-DROP登记可取消等待；拨号失败不遗留记录。规则身份与leaf→inner→outer链来自同一次规则/组选择，展示不重新推进RR/sticky或重查DNS。协议握手结束后的meter按成功应用读写计字节，包含预读、部分写入、vectored write与半关闭尾回复；内部资源下载及健康探测保留不追踪的连接接口，主动关闭不作为节点I/O故障。
+- UUID复用锁定的`uuid 1.29.1`（只直接启用std，关闭默认特性）做UUIDv4构造和解析，随机字节沿用已有`getrandom 0.4`，熵错误向调用方传播，不增加随机运行时。core保留SystemTime，API沿用既有`time`格式化RFC3339；JSON由serde有界写出，不复制成无界Value树。
+- SOCKS4/5、HTTP CONNECT、普通HTTP/101以及透明TCP/TUN共用路径持有guard到实际转发结束。HTTP keepalive每请求独立追踪；driver、响应body与升级计划共享租约，既有连接JoinSet监督取消等待，慢读或等待响应头时无需依赖body再次被poll才响应关闭。元数据来自真实入站/恢复后flow和出站socket，端口为十进制字符串；未采集的GeoIP/ASN、进程路径等保持空值，不用协议输入冒充进程身份。
+- REST `GET /connections`输出Go字段，空列表为null；DELETE单条/全部和未知ID均204空body。快照复制先检查512KiB容量，输出最多1MiB，并在既有8MiB全局API输出预算中预留2MiB覆盖复制和序列化。超过预算返回503，不截断列表。API只发送关闭信号，实际任务退出和记录移除可稍晚于204。
+- 本批范围是TCP REST及其累计计数。UDP跟踪、内部DNS连接展示、WebSocket、`/traffic`和`/memory`流仍未接线；快照memory保持未采样默认0，累计量只包含已追踪TCP，不将其描述为完整设备流量或RSS。主机、Go互通与OpenWrt验收证据分别记录在COMPATIBILITY.md。
+
 ## HTTP 生态选型与兼容边界（2026-11-07）
 
 - 采用 `hyper`（仅 `client/server/http1`）、`hyper-util`（仅 `tokio`）和 `http-body-util`，均为 MIT 许可生态组件，兼容项目 GPL；不启用 HTTP/2、TLS、legacy client pool 或第二运行时。当前锁定版本分别为 1.12.0、0.1.21、0.1.5；以 Cargo.lock 为准。

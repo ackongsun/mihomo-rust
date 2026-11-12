@@ -7,7 +7,7 @@ use std::time::Duration;
 use mihomo_auth::Authenticator;
 use mihomo_common::{BoundedBuffer, Destination, FlowMetadata, Network};
 use mihomo_config::Config;
-use mihomo_core::RuntimeSnapshot;
+use mihomo_core::{ConnectionContext, RuntimeSnapshot, TrackedTcp};
 use mihomo_inbound::{
     detect, Advance, InboundProtocol, Socks4Advance, Socks4Handshake, Socks5Handshake,
 };
@@ -536,6 +536,7 @@ struct Request {
     destination: Destination,
     port: u16,
     reply: Reply,
+    user: String,
 }
 
 enum Negotiated {
@@ -570,11 +571,18 @@ async fn negotiate(
     }
     let mut socks5 = Socks5Handshake::new();
     let mut socks4 = Socks4Handshake::new();
+    let mut user = String::new();
     loop {
         let accepted = match protocol {
             InboundProtocol::Socks5 => match socks5.advance(buffer.readable(), auth) {
                 Advance::NeedMore => None,
                 Advance::Continue { reply, consumed } => {
+                    // Only an accepted RFC 1929 frame produces this reply.
+                    if reply == [1, 0] {
+                        let input = buffer.readable();
+                        user = String::from_utf8(input[2..2 + usize::from(input[1])].to_vec())
+                            .expect("authenticated SOCKS5 username is UTF-8");
+                    }
                     socket.write_all(&reply).await?;
                     buffer.consume(consumed).map_err(io::Error::other)?;
                     buffer.compact();
@@ -593,6 +601,7 @@ async fn negotiate(
                         destination,
                         port,
                         reply: Reply::Socks5,
+                        user: user.clone(),
                     },
                     consumed,
                 )),
@@ -622,6 +631,14 @@ async fn negotiate(
                         destination,
                         port,
                         reply: Reply::Socks4(reply),
+                        user: std::str::from_utf8(
+                            buffer.readable()[8..consumed]
+                                .split(|byte| *byte == 0)
+                                .next()
+                                .expect("SOCKS4 username field"),
+                        )
+                        .expect("authenticated SOCKS4 username is UTF-8")
+                        .to_string(),
                     },
                     consumed,
                 )),
@@ -675,10 +692,23 @@ async fn handle_connection(
         if transparent_self_target(target, listen, &local_ips, &self_targets) {
             return Ok(());
         }
-        return crate::transparent_tcp::serve_tcp(socket, target, listen.port(), snapshot).await;
+        let inbound_type = if matches!(kind, ListenerKind::Redir(_)) {
+            "Redir"
+        } else {
+            "TProxy"
+        };
+        return crate::transparent_tcp::serve_tcp(
+            socket,
+            target,
+            listen.port(),
+            inbound_type,
+            snapshot,
+        )
+        .await;
     }
     let source = socket.peer_addr()?;
-    let inbound_port = socket.local_addr()?.port();
+    let inbound_addr = socket.local_addr()?;
+    let inbound_port = inbound_addr.port();
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     // Peek only the discriminator. Hyper can then read the original HTTP bytes
     // directly, without copying a prefix or parsing the same headers twice.
@@ -699,7 +729,12 @@ async fn handle_connection(
         return Ok(());
     }
     if protocol == InboundProtocol::Http {
-        return crate::http_forward::serve(socket, Vec::new(), snapshot, auth).await;
+        let name = if matches!(kind, ListenerKind::Mixed) {
+            "DEFAULT-MIXED"
+        } else {
+            "DEFAULT-HTTP"
+        };
+        return crate::http_forward::serve(socket, Vec::new(), snapshot, auth, name).await;
     }
     let mut buffer = BoundedBuffer::with_capacity(HANDSHAKE_CAPACITY);
     let Some(request) = tokio::time::timeout_at(
@@ -720,33 +755,60 @@ async fn handle_connection(
     let flow = FlowMetadata::new(Network::Tcp, request.destination, request.port)
         .with_source_addr(source)
         .with_inbound_port(inbound_port);
+    let mut context = ConnectionContext::new(
+        if protocol == InboundProtocol::Socks4 {
+            "Socks4"
+        } else {
+            "Socks5"
+        },
+        Some(inbound_addr),
+    );
+    context.inbound_name = if matches!(kind, ListenerKind::Mixed) {
+        "DEFAULT-MIXED"
+    } else {
+        "DEFAULT-SOCKS"
+    }
+    .to_string();
+    context.inbound_user = request.user;
     // Bound DNS, TCP establishment and proxy negotiation as one operation.
     let upstream = snapshot
-        .connect_tcp_with_deadline(&flow, tokio::time::Instant::now() + CONNECT_TIMEOUT)
+        .connect_tcp_tracked(
+            &flow,
+            tokio::time::Instant::now() + CONNECT_TIMEOUT,
+            context,
+        )
         .await;
-    let mut upstream = match upstream {
-        Ok(upstream) => upstream,
-        Err(error) if mihomo_core::is_reject_drop(&error) => {
+    let (mut upstream, guard) = match upstream {
+        Ok(TrackedTcp::Stream(upstream, guard)) => (upstream, guard),
+        Ok(TrackedTcp::Drop(guard)) => {
             drop(buffer);
-            // Match Go's virtual DROP connection while retaining the global
-            // connection budget. Server shutdown cancels this timer promptly.
-            tokio::time::sleep(REJECT_DROP_DELAY).await;
+            // The owner retains its permit throughout virtual DROP, while a
+            // control close or listener shutdown can end the wait immediately.
+            tokio::select! {
+                _ = guard.cancelled() => {}
+                _ = tokio::time::sleep(REJECT_DROP_DELAY) => {}
+            }
             return Ok(());
         }
         // Acknowledgement has already been sent. Go closes on a route/dial
         // failure instead of injecting a second protocol reply into the tunnel.
         Err(_) => return Ok(()),
     };
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        upstream.write_all(buffer.readable()).await?;
-        // Protocol codecs can accept an owned frame before the socket is
-        // writable. The relay does not know about these preceding writes.
-        upstream.flush().await
-    })
-    .await??;
+    tokio::select! {
+        _ = guard.cancelled() => return Ok(()),
+        result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            upstream.write_all(buffer.readable()).await?;
+            // Protocol codecs can accept an owned frame before the socket is
+            // writable. The relay does not know about these preceding writes.
+            upstream.flush().await
+        }) => { result??; }
+    }
     // Release the handshake allocation before entering the long-lived relay.
     drop(buffer);
-    mihomo_transport::relay_bidirectional(socket, upstream).await?;
+    tokio::select! {
+        _ = guard.cancelled() => {}
+        result = mihomo_transport::relay_bidirectional(socket, upstream) => { result?; }
+    }
     Ok(())
 }
 
