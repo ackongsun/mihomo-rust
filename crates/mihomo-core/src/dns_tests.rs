@@ -69,7 +69,13 @@ async fn unknown_fakeip_and_mapped_aliases_fail_closed_even_in_direct_mode() {
 #[test]
 fn fakeip_restoration_preserves_source_and_discards_synthetic_resolved_ip() {
     let state=snapshot("rule","['SRC-IP-CIDR,192.0.2.0/24,REJECT', 'IP-CIDR,198.18.0.0/16,REJECT-DROP', 'DOMAIN,target.test,DIRECT']");
-    let mut request = fake_flow(&state, Network::Tcp, "target.test");
+    let mut request = fake_flow(&state, Network::Tcp, "target.test")
+        .with_source_addr("192.0.2.7:44000".parse().unwrap())
+        .with_inbound_port(7890);
+    let restored = state.restore_fake_destination(&request).unwrap();
+    assert_eq!(restored.source_port, Some(44000));
+    assert_eq!(restored.inbound_port, Some(7890));
+    assert_eq!(restored.destination_port, 443);
     assert_eq!(
         state.resolve_route(&request, None, None).unwrap(),
         Some("REJECT")

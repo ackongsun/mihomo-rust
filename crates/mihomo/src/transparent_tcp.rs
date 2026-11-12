@@ -29,28 +29,35 @@ fn representable(address: SocketAddr) -> bool {
         }
 }
 
-fn transparent_flow(source: SocketAddr, target: SocketAddr) -> io::Result<FlowMetadata> {
+fn transparent_flow(
+    source: SocketAddr,
+    target: SocketAddr,
+    inbound_port: Option<u16>,
+) -> io::Result<FlowMetadata> {
     if !representable(source) || !representable(target) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid transparent TCP endpoint",
         ));
     }
-    Ok(FlowMetadata::new(
+    let mut flow = FlowMetadata::new(
         Network::Tcp,
         Destination::Ip(target.ip().to_canonical()),
         target.port(),
     )
-    .with_source_addr(source))
+    .with_source_addr(source);
+    flow.inbound_port = inbound_port;
+    Ok(flow)
 }
 
 pub(crate) async fn serve_tcp(
     socket: TcpStream,
     target: SocketAddr,
+    inbound_port: u16,
     snapshot: Arc<RuntimeSnapshot>,
 ) -> io::Result<()> {
     let source = socket.peer_addr()?;
-    serve_stream(socket, source, target, snapshot).await
+    serve_stream(socket, source, target, Some(inbound_port), snapshot).await
 }
 
 /// Relay an accepted caller-owned stream using its original network endpoints.
@@ -58,12 +65,13 @@ pub(crate) async fn serve_stream<S>(
     socket: S,
     source: SocketAddr,
     target: SocketAddr,
+    inbound_port: Option<u16>,
     snapshot: Arc<RuntimeSnapshot>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let flow = transparent_flow(source, target)?;
+    let flow = transparent_flow(source, target, inbound_port)?;
     let upstream = match snapshot
         .connect_tcp_with_deadline(&flow, tokio::time::Instant::now() + CONNECT_TIMEOUT)
         .await

@@ -54,6 +54,7 @@ struct Packet {
 pub(crate) struct FlowTable<B> {
     snapshot: Arc<RuntimeSnapshot>,
     budget: Arc<Semaphore>,
+    inbound_port: Option<u16>,
     bind_reply: B,
     flows: HashMap<FlowKey, FlowEntry>,
     pub(crate) jobs: JoinSet<(FlowKey, u64)>,
@@ -71,12 +72,14 @@ where
     pub(crate) fn new(
         snapshot: Arc<RuntimeSnapshot>,
         budget: Arc<Semaphore>,
+        inbound_port: Option<u16>,
         bind_reply: B,
     ) -> Self {
         let (recycle, recycled) = mpsc::channel(MAX_PACKET_BUFFERS);
         Self {
             snapshot,
             budget,
+            inbound_port,
             bind_reply,
             flows: HashMap::with_capacity(MAX_FLOWS),
             jobs: JoinSet::new(),
@@ -145,9 +148,10 @@ where
             let snapshot = self.snapshot.clone();
             let recycle = self.recycle.clone();
             let bind_reply = self.bind_reply.clone();
+            let inbound_port = self.inbound_port;
             self.jobs.spawn(async move {
                 let _permit = permit;
-                run_flow(key, snapshot, receiver, recycle, bind_reply).await;
+                run_flow(key, snapshot, receiver, recycle, inbound_port, bind_reply).await;
                 (key, generation)
             });
             self.flows.insert(key, FlowEntry { sender, generation });
@@ -252,17 +256,19 @@ async fn run_flow<B, S>(
     snapshot: Arc<RuntimeSnapshot>,
     mut receiver: mpsc::Receiver<Packet>,
     recycle: mpsc::Sender<Packet>,
+    inbound_port: Option<u16>,
     bind_reply: B,
 ) where
     B: Fn(SocketAddr) -> io::Result<S>,
     S: ReplySink,
 {
-    let metadata = FlowMetadata::new(
+    let mut metadata = FlowMetadata::new(
         Network::Udp,
         Destination::Ip(key.destination.ip()),
         key.destination.port(),
     )
     .with_source_addr(key.source);
+    metadata.inbound_port = inbound_port;
     let mut channel: Option<(UdpRoute, UdpChannel)> = None;
     let mut last_response = Instant::now();
     let mut reply: Option<S> = None;

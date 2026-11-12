@@ -4,7 +4,7 @@ use std::fmt;
 use std::fmt::Write as _;
 
 use mihomo_core::ProxyInfo;
-use mihomo_rules::Rule;
+use mihomo_rules::{PortKind, Rule};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -156,6 +156,21 @@ impl Serialize for RuleEntry<'_> {
             Rule::SrcIpCidr { net, .. } => {
                 map.serialize_entry("type", "SrcIPCIDR")?;
                 map.serialize_entry("payload", &DisplayPayload(net))?;
+            }
+            Rule::Network { network, .. } => {
+                map.serialize_entry("type", "Network")?;
+                map.serialize_entry("payload", network.as_str())?;
+            }
+            Rule::Port { kind, payload, .. } => {
+                map.serialize_entry(
+                    "type",
+                    match kind {
+                        PortKind::Source => "SrcPort",
+                        PortKind::Destination => "DstPort",
+                        PortKind::Inbound => "InPort",
+                    },
+                )?;
+                map.serialize_entry("payload", payload)?;
             }
             Rule::GeoIp { country, .. } => {
                 map.serialize_entry("type", "GeoIP")?;

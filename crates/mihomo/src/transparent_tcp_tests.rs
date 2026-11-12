@@ -9,15 +9,25 @@ fn wildcard_guards_respect_canonical_address_family() {
     let v4 = "0.0.0.0:7890".parse().unwrap();
     let v6 = "[::]:7890".parse().unwrap();
     for address in ["[::1]:7890", "[2001:db8::7]:7890"] {
-        assert!(!self_target(address.parse().unwrap(), v4, &local), "{address}");
+        assert!(
+            !self_target(address.parse().unwrap(), v4, &local),
+            "{address}"
+        );
     }
-    for address in ["127.0.0.1:7890", "192.0.2.7:7890", "[::ffff:127.0.0.1]:7890"] {
+    for address in [
+        "127.0.0.1:7890",
+        "192.0.2.7:7890",
+        "[::ffff:127.0.0.1]:7890",
+    ] {
         let target = address.parse().unwrap();
         assert!(!self_target(target, v6, &local), "{address}");
         assert!(self_target(target, v4, &local), "{address}");
     }
     for address in ["[::1]:7890", "[2001:db8::7]:7890"] {
-        assert!(self_target(address.parse().unwrap(), v6, &local), "{address}");
+        assert!(
+            self_target(address.parse().unwrap(), v6, &local),
+            "{address}"
+        );
     }
     for address in ["192.0.2.8:7890", "[2001:db8::8]:7890", "127.0.0.1:7891"] {
         let target = address.parse().unwrap();
@@ -67,7 +77,7 @@ async fn raw_tcp_preserves_protocol_looking_prefix_large_data_and_half_close_tai
         socket.write_all(b"tail-after-fin").await.unwrap();
         socket.shutdown().await.unwrap();
     });
-    let owner = tokio::spawn(serve_tcp(accepted, target, state.clone()));
+    let owner = tokio::spawn(serve_tcp(accepted, target, 7893, state.clone()));
     let mut banner = [0; 12];
     bounded(client.read_exact(&mut banner)).await.unwrap();
     assert_eq!(&banner, b"server-first");
@@ -92,6 +102,7 @@ async fn source_rules_apply_without_auth_or_waiting_for_a_client_prefix() {
     let owner = tokio::spawn(serve_tcp(
         accepted,
         origin.local_addr().unwrap(),
+        7893,
         state.clone(),
     ));
     assert_eq!(bounded(client.read(&mut [0])).await.unwrap(), 0);
@@ -114,7 +125,7 @@ async fn unknown_fake_target_and_connection_failure_do_not_emit_protocol_replies
     drop(reservation);
     for target in ["198.18.0.4:443".parse().unwrap(), unused] {
         let (mut client, accepted) = incoming().await;
-        let owner = tokio::spawn(serve_tcp(accepted, target, state.clone()));
+        let owner = tokio::spawn(serve_tcp(accepted, target, 7893, state.clone()));
         assert_eq!(bounded(client.read(&mut [0])).await.unwrap(), 0);
         bounded(owner).await.unwrap().unwrap();
     }
@@ -129,6 +140,7 @@ async fn cancellation_closes_both_directions_during_a_server_first_connection() 
     let owner = tokio::spawn(serve_tcp(
         accepted,
         origin.local_addr().unwrap(),
+        7893,
         state.clone(),
     ));
     let (mut upstream, _) = bounded(origin.accept()).await.unwrap();
@@ -144,6 +156,7 @@ fn transparent_metadata_preserves_full_source_and_rejects_unrepresentable_endpoi
     let flow = transparent_flow(
         "192.0.2.7:32123".parse().unwrap(),
         "203.0.113.9:443".parse().unwrap(),
+        None,
     )
     .unwrap();
     assert_eq!(flow.source_ip, Some("192.0.2.7".parse().unwrap()));
@@ -162,19 +175,22 @@ fn transparent_metadata_preserves_full_source_and_rejects_unrepresentable_endpoi
         "[fe80::1%2]:443",
     ] {
         assert_eq!(
-            transparent_flow("127.0.0.1:1234".parse().unwrap(), target.parse().unwrap())
-                .unwrap_err()
-                .kind(),
+            transparent_flow(
+                "127.0.0.1:1234".parse().unwrap(),
+                target.parse().unwrap(),
+                None
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidInput
         );
     }
-    assert!(
-        transparent_flow(
-            "[fe80::1%2]:1234".parse().unwrap(),
-            "[::1]:443".parse().unwrap()
-        )
-        .is_err()
-    );
+    assert!(transparent_flow(
+        "[fe80::1%2]:1234".parse().unwrap(),
+        "[::1]:443".parse().unwrap(),
+        None
+    )
+    .is_err());
 }
 
 #[tokio::test]
@@ -187,6 +203,7 @@ async fn caller_owned_stream_preserves_explicit_source_and_half_close() {
         stream,
         "192.0.2.7:32123".parse().unwrap(),
         target,
+        None,
         state.clone(),
     ));
     let (mut upstream, _) = bounded(origin.accept()).await.unwrap();
@@ -217,6 +234,7 @@ async fn caller_owned_stream_cancel_closes_both_directions() {
         stream,
         "192.0.2.7:32123".parse().unwrap(),
         origin.local_addr().unwrap(),
+        None,
         state.clone(),
     ));
     let (mut upstream, _) = bounded(origin.accept()).await.unwrap();
@@ -236,6 +254,7 @@ async fn caller_owned_stream_drop_wait_is_cancelled_with_its_owner() {
         stream,
         "192.0.2.7:32123".parse().unwrap(),
         "203.0.113.8:443".parse().unwrap(),
+        None,
         state.clone(),
     ));
     tokio::task::yield_now().await;
@@ -245,4 +264,43 @@ async fn caller_owned_stream_drop_wait_is_cancelled_with_its_owner() {
     assert!(owner.await.unwrap_err().is_cancelled());
     assert_eq!(bounded(client.read(&mut [0])).await.unwrap(), 0);
     state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn transparent_socket_routes_by_bound_listener_not_original_target_port() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = origin.local_addr().unwrap();
+    let listener_port = if target.port() == u16::MAX {
+        1
+    } else {
+        target.port() + 1
+    };
+    let state = snapshot(&format!(
+        "rules: ['IN-PORT,{listener_port},DIRECT', 'MATCH,REJECT']"
+    ));
+    let (mut client, accepted) = incoming().await;
+    let owner = tokio::spawn(serve_tcp(accepted, target, listener_port, state.clone()));
+    let (mut upstream, _) = bounded(origin.accept()).await.unwrap();
+    upstream.write_all(b"metadata").await.unwrap();
+    let mut bytes = [0; 8];
+    bounded(client.read_exact(&mut bytes)).await.unwrap();
+    assert_eq!(&bytes, b"metadata");
+    client.shutdown().await.unwrap();
+    upstream.shutdown().await.unwrap();
+    bounded(owner).await.unwrap().unwrap();
+    state.shutdown_resolver().await;
+}
+
+#[test]
+fn transparent_metadata_separates_listener_from_source_and_destination() {
+    let source = "192.0.2.7:32123".parse().unwrap();
+    let target = "203.0.113.9:443".parse().unwrap();
+    let transparent = transparent_flow(source, target, Some(7893)).unwrap();
+    assert_eq!(transparent.inbound_port, Some(7893));
+    assert_eq!(transparent.source_port, Some(32123));
+    assert_eq!(transparent.destination_port, 443);
+    let tun = transparent_flow(source, target, None).unwrap();
+    assert_eq!(tun.inbound_port, None);
+    assert_eq!(tun.source_port, Some(32123));
+    assert_eq!(tun.destination_port, 443);
 }

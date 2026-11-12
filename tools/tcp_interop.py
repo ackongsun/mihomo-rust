@@ -6,7 +6,8 @@ already exist; this script never builds, downloads, or reads user config.
 All configurations are synthetic and all dialable endpoints are loopback.
 
 Strict PASS cases cover application behavior, authentication, early payload,
-write-half-close, handshake replies, rejection, and bounded DROP cancellation.
+write-half-close, handshake replies, rejection, bounded DROP cancellation, and
+NETWORK/source/destination/inbound-port rules over real accepted TCP flows.
 The hosts cross-check remains an OBSERVATION and is not included in the strict
 interoperability count.
 """
@@ -177,9 +178,18 @@ def exchange(
     authenticated: bool = False,
     expected: bool | None = True,
     http_version: str = "1.1",
+    bound_client: socket.socket | None = None,
 ) -> dict[str, object]:
     payload = b"early-payload-before-proxy-reply\x00\xff"
-    with connect(proxy_port) as stream:
+    # A source-port rule needs ownership of the reservation through connect,
+    # rather than releasing a discovered port and racing to bind it again.
+    with (bound_client if bound_client is not None else connect(proxy_port)) as stream:
+        if bound_client is not None:
+            reserved_source = stream.getsockname()
+            require(reserved_source[1] != 0, "source port was not reserved before candidate startup")
+            stream.settimeout(SOCKET_TIMEOUT)
+            stream.connect(("127.0.0.1", proxy_port))
+            require(stream.getsockname() == reserved_source, "connect changed the reserved source endpoint")
         result = request_tunnel(stream, protocol, host, target_port, payload, authenticated=authenticated, http_version=http_version)
         data = remaining(stream, allow_reset=expected is not True)
     require(data in (b"", b"echo:" + payload), "tunnel returned corrupted or unexpected data")
@@ -468,6 +478,70 @@ def route_checks(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) 
                     checks.case(f"routing/{scenario}/{name}/{host}", lambda h=host, e=expected: exchange(port, "socks5", echo.port, host=h, expected=e))
 
 
+def network_port_checks(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) -> None:
+    different_destination = 1 if echo.port != 1 else 2
+    lower, upper = max(0, echo.port - 1), min(65535, echo.port + 1)
+    scenarios = [
+        ("network-tcp", ("NETWORK,tCp,DIRECT", "MATCH,REJECT"), True),
+        ("network-udp-does-not-match-tcp", ("NETWORK,UDP,REJECT", "MATCH,DIRECT"), True),
+        ("network-tcp-reject", ("NETWORK,TCP,REJECT", "MATCH,DIRECT"), False),
+        ("destination-single", (f"DST-PORT,{echo.port},DIRECT", "MATCH,REJECT"), True),
+        ("destination-union", (f"DST-PORT,0/{echo.port}/65535,DIRECT", "MATCH,REJECT"), True),
+        ("destination-range", (f"DST-PORT,{lower}-{upper},DIRECT", "MATCH,REJECT"), True),
+        ("destination-reversed-range", (f"DST-PORT,{upper}-{lower},DIRECT", "MATCH,REJECT"), True),
+        ("destination-full-range", ("DST-PORT,0-65535,DIRECT", "MATCH,REJECT"), True),
+        ("destination-does-not-match", (f"DST-PORT,{different_destination},REJECT", "MATCH,DIRECT"), True),
+        ("destination-reject", (f"DST-PORT,{echo.port},REJECT", "MATCH,DIRECT"), False),
+        ("inbound-listener", ("IN-PORT,{inbound},DIRECT", "MATCH,REJECT"), True),
+        ("inbound-does-not-match", ("IN-PORT,{other_inbound},REJECT", "MATCH,DIRECT"), True),
+        ("inbound-reject", ("IN-PORT,{inbound},REJECT", "MATCH,DIRECT"), False),
+    ]
+    for scenario, rules, expected in scenarios:
+        port = free_port()
+        # Both candidates use this exact configuration. IN-PORT names the
+        # listener, not the target echo port or the client's ephemeral port.
+        config = configuration(port, rules=tuple(rule.format(inbound=port, other_inbound=port % 65535 + 1) for rule in rules))
+        for name, binary in binaries.items():
+            with Candidate(name, binary, port, config):
+                for protocol in ("socks4", "socks5", "http"):
+                    checks.case(
+                        f"routing-metadata/{scenario}/{name}/{protocol}",
+                        lambda p=protocol: exchange(port, p, echo.port, expected=expected),
+                    )
+    source_port_checks(checks, binaries, echo)
+
+
+def source_port_checks(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) -> None:
+    protocols = ("socks4", "socks5", "http")
+    for scenario, target, expected in [("source-union", "DIRECT", True), ("source-reject", "REJECT", False), ("source-does-not-match", "REJECT", True)]:
+        with contextlib.ExitStack() as reservations:
+            clients = {}
+            for name in binaries:
+                for protocol in protocols:
+                    stream = reservations.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                    stream.bind(("127.0.0.1", 0))
+                    clients[name, protocol] = stream
+            # Each lane keeps a different bound socket. Reconnecting with one
+            # released source port would depend on OS-specific TIME_WAIT reuse.
+            # The shared union gives both candidates identical YAML and the
+            # same match contract over all of the still-owned source ports.
+            ports = [stream.getsockname()[1] for stream in clients.values()]
+            decoy = reservations.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            decoy.bind(("127.0.0.1", 0))
+            require(decoy.getsockname()[1] not in ports, "decoy source reservation overlaps a client")
+            payload = str(decoy.getsockname()[1]) if scenario == "source-does-not-match" else "/".join(map(str, ports))
+            fallback = "REJECT" if target == "DIRECT" else "DIRECT"
+            port = free_port()
+            config = configuration(port, rules=(f"SRC-PORT,{payload},{target}", f"MATCH,{fallback}"))
+            for name, binary in binaries.items():
+                with Candidate(name, binary, port, config):
+                    for protocol in protocols:
+                        checks.case(
+                            f"routing-metadata/{scenario}/{name}/{protocol}",
+                            lambda p=protocol, client=clients[name, protocol]: exchange(port, p, echo.port, expected=expected, bound_client=client),
+                        )
+
+
 def failed_dial_reply(port: int, protocol: str, target_port: int) -> None:
     with connect(port) as stream:
         # With no payload or half-close, require the successful protocol reply
@@ -601,6 +675,7 @@ def main() -> int:
             self_checks(checks, binaries, echo)
             chain_checks(checks, binaries, echo)
             route_checks(checks, binaries, echo)
+            network_port_checks(checks, binaries, echo)
             contract_checks(checks, binaries, echo)
             observations(checks, binaries, echo)
     except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as error:

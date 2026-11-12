@@ -4,6 +4,7 @@ use std::net::IpAddr;
 use mihomo_common::{is_lan_ip as is_lan, FlowMetadata};
 
 use crate::rule::{parse_rule, Rule, RuleError};
+use crate::PortKind;
 
 /// An ordered, immutable set of compiled rules. Resolution returns the target of
 /// the first matching rule; the hot path parses nothing and holds no YAML.
@@ -147,6 +148,12 @@ impl Rule {
         let host = flow.routing_host();
         match self {
             Self::Match { .. } => true,
+            Self::Network { network, .. } => flow.network == *network,
+            Self::Port { kind, ranges, .. } => ranges.contains(match kind {
+                PortKind::Source => flow.source_port.unwrap_or(0),
+                PortKind::Destination => flow.destination_port,
+                PortKind::Inbound => flow.inbound_port.unwrap_or(0),
+            }),
             Self::Domain { host: expected, .. } => {
                 host.is_some_and(|host| host.eq_ignore_ascii_case(expected))
             }

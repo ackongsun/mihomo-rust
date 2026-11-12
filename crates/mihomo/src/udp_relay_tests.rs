@@ -698,3 +698,51 @@ async fn fake_domains_sharing_one_real_endpoint_keep_reply_namespaces_separate()
     association.finish().await;
     dns_task.abort();
 }
+
+#[tokio::test]
+async fn port_rules_use_actual_udp_sender_and_logical_socks_listener() {
+    for rule in ["NETWORK", "SRC-PORT", "DST-PORT", "IN-PORT"] {
+        tokio::time::timeout(WAIT, async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let inbound = listener.local_addr().unwrap();
+            // Keep this UDP port occupied so the per-association endpoint
+            // cannot accidentally equal the logical SOCKS listening port.
+            let _reserved = UdpSocket::bind(inbound).await.unwrap();
+            let mut control = TcpStream::connect(inbound).await.unwrap();
+            let control_source = control.local_addr().unwrap().port();
+            let (server, _) = listener.accept().await.unwrap();
+            let mut client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            if client.local_addr().unwrap().port() == control_source {
+                let replacement = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                client = replacement;
+            }
+            let sender_port = client.local_addr().unwrap().port();
+            assert_ne!(sender_port, control_source);
+            let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = origin.local_addr().unwrap();
+            let payload = match rule {
+                "NETWORK" => "UDP".to_string(),
+                "SRC-PORT" => sender_port.to_string(),
+                "DST-PORT" => target.port().to_string(),
+                _ => inbound.port().to_string(),
+            };
+            let config = parse_config_str(&format!("rules: ['SRC-PORT,{control_source},REJECT', '{rule},{payload},DIRECT', 'MATCH,REJECT']")).unwrap();
+            let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
+            let owner = tokio::spawn(associate(server, snapshot.clone(), Arc::new(Semaphore::new(1))));
+            let mut response = [0; 10];
+            control.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response[..4], &[5,0,0,1]);
+            let endpoint = SocketAddr::from(([response[4],response[5],response[6],response[7]],u16::from_be_bytes([response[8],response[9]])));
+            assert_ne!(endpoint.port(), inbound.port());
+            client.send_to(&packet(&Destination::Ip(target.ip()), target.port(), b"metadata"), endpoint).await.unwrap();
+            let (body, source) = receive(&origin).await;
+            assert_eq!(body, b"metadata");
+            origin.send_to(&body, source).await.unwrap();
+            let (body, _) = receive(&client).await;
+            assert_eq!(parse_socks5_udp_datagram(&body).unwrap().payload, b"metadata");
+            drop(control);
+            owner.await.unwrap().unwrap();
+            snapshot.shutdown_resolver().await;
+        }).await.unwrap();
+    }
+}

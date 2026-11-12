@@ -1,6 +1,8 @@
 use ipnet::IpNet;
 use thiserror::Error;
 
+use crate::{PortKind, PortRanges};
+
 /// A single compiled routing rule.
 ///
 /// Domain arguments are lowercased at parse time so matching is case-insensitive
@@ -20,6 +22,16 @@ pub enum Rule {
     },
     DomainKeyword {
         keyword: String,
+        target: String,
+    },
+    Network {
+        network: mihomo_common::Network,
+        target: String,
+    },
+    Port {
+        kind: PortKind,
+        payload: String,
+        ranges: PortRanges,
         target: String,
     },
     ProcessName {
@@ -55,6 +67,8 @@ impl Rule {
             | Rule::DomainSuffix { target, .. }
             | Rule::DomainKeyword { target, .. }
             | Rule::ProcessName { target, .. }
+            | Rule::Network { target, .. }
+            | Rule::Port { target, .. }
             | Rule::IpCidr { target, .. }
             | Rule::SrcIpCidr { target, .. }
             | Rule::GeoIp { target, .. } => target,
@@ -94,7 +108,8 @@ fn is_ip_type(t: &str) -> bool {
 ///
 /// Supported types: `MATCH`, `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`,
 /// `PROCESS-NAME`, `IP-CIDR` (IPv4), `IP-CIDR6` (IPv6),
-/// `SRC-IP-CIDR` (IPv4/IPv6), `GEOIP`.
+/// `SRC-IP-CIDR` (IPv4/IPv6), `GEOIP`, `NETWORK`, `SRC-PORT`, `DST-PORT`,
+/// and `IN-PORT`. Port unions use `/`, with at most 28 values or ranges.
 /// Type tokens are case-insensitive. GeoIP labels are lowercased without
 /// restricting them to ISO codes: Meta databases may contain arbitrary tags.
 /// Parsing never opens a GeoIP database. Other types yield [`RuleError::Unsupported`].
@@ -159,6 +174,39 @@ pub fn parse_rule(raw: &str) -> Result<Rule, RuleError> {
                     keyword: arg_lower,
                     target,
                 },
+            })
+        }
+        "NETWORK" => {
+            if tokens.len() != 3 {
+                return Err(invalid(raw, "NETWORK expects TYPE,TCP/UDP,TARGET"));
+            }
+            let network = if tokens[1].eq_ignore_ascii_case("tcp") {
+                mihomo_common::Network::Tcp
+            } else if tokens[1].eq_ignore_ascii_case("udp") {
+                mihomo_common::Network::Udp
+            } else {
+                return Err(invalid(raw, "NETWORK expects either TCP or UDP"));
+            };
+            Ok(Rule::Network {
+                network,
+                target: target_or_err(raw, tokens[2])?,
+            })
+        }
+        "SRC-PORT" | "DST-PORT" | "IN-PORT" => {
+            if tokens.len() != 3 {
+                return Err(invalid(raw, "port rules expect TYPE,PORTS,TARGET"));
+            }
+            let ranges = PortRanges::parse(tokens[1]).map_err(|reason| invalid(raw, reason))?;
+            let kind = match type_token.as_str() {
+                "SRC-PORT" => PortKind::Source,
+                "DST-PORT" => PortKind::Destination,
+                _ => PortKind::Inbound,
+            };
+            Ok(Rule::Port {
+                kind,
+                payload: tokens[1].to_string(),
+                ranges,
+                target: target_or_err(raw, tokens[2])?,
             })
         }
         "GEOIP" => {

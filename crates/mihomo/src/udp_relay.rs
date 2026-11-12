@@ -36,6 +36,7 @@ pub(crate) async fn associate(
     };
     let source_ip = canonical_ip(control.peer_addr()?.ip());
     let mut bound = control.local_addr()?;
+    let inbound_port = bound.port();
     bound.set_port(0);
     let endpoint = match UdpSocket::bind(bound).await {
         Ok(socket) => socket,
@@ -49,6 +50,7 @@ pub(crate) async fn associate(
         endpoint,
         buffer: vec![0; DATAGRAM_CAPACITY],
         source_ip,
+        inbound_port,
         client: None,
         snapshot,
         ipv4: None,
@@ -200,6 +202,7 @@ struct Relay {
     endpoint: UdpSocket,
     buffer: Vec<u8>,
     source_ip: IpAddr,
+    inbound_port: u16,
     client: Option<SocketAddr>,
     snapshot: Arc<RuntimeSnapshot>,
     ipv4: Option<Upstream>,
@@ -353,7 +356,8 @@ impl Relay {
         };
         self.client = Some(source);
         let flow = FlowMetadata::new(Network::Udp, destination, packet.address.port)
-            .with_source_ip(self.source_ip);
+            .with_source_addr(source)
+            .with_inbound_port(self.inbound_port);
         let payload_start = length - packet.payload.len();
         let Ok(response_source) = self.snapshot.fake_reply_target(&flow) else {
             return false;

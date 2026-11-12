@@ -764,3 +764,30 @@ async fn packet_driver_dns_tcp_client_fin_returns_complete_response_and_server_f
         context.snapshot.shutdown_resolver().await;
     }
 }
+
+#[tokio::test]
+async fn tun_tcp_has_no_fabricated_inbound_port() {
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = origin.local_addr().unwrap();
+    let context = context(&format!(
+        "rules: ['IN-PORT,{},REJECT', 'IN-PORT,0,DIRECT', 'MATCH,REJECT']",
+        destination.port()
+    ));
+    let (mut client, stream) = tokio::io::duplex(32);
+    let owner = tokio::spawn(serve_connection(
+        stream,
+        "192.0.2.7:32123".parse().unwrap(),
+        destination,
+        context.clone(),
+        std::future::pending(),
+    ));
+    let (mut upstream, _) = bounded(origin.accept()).await.unwrap();
+    upstream.write_all(b"live").await.unwrap();
+    let mut body = [0; 4];
+    bounded(client.read_exact(&mut body)).await.unwrap();
+    assert_eq!(&body, b"live");
+    client.shutdown().await.unwrap();
+    upstream.shutdown().await.unwrap();
+    bounded(owner).await.unwrap().unwrap();
+    context.snapshot.shutdown_resolver().await;
+}

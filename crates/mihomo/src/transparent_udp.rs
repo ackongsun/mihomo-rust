@@ -54,7 +54,7 @@ impl TransparentUdpServer {
         budget: Arc<Semaphore>,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        let mut table = FlowTable::new(snapshot, budget, |source| {
+        let mut table = FlowTable::new(snapshot, budget, Some(self.address.port()), |source| {
             bind_tproxy_udp_reply(source).map(TransparentReply)
         });
         let mut buffer = vec![0; DATAGRAM_CAPACITY];

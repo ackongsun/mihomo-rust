@@ -210,6 +210,7 @@ where
                 socket,
                 source,
                 destination,
+                None,
                 context.snapshot.clone(),
             )
             .await
@@ -281,7 +282,7 @@ async fn serve_udp(
     stopped_receiver: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let reply_sender = sender.clone();
-    let mut table = FlowTable::new(context.snapshot.clone(), budget, move |_| {
+    let mut table = FlowTable::new(context.snapshot.clone(), budget, None, move |_| {
         Ok(TunUdpSink(reply_sender.clone()))
     });
     let mut dns_jobs = JoinSet::new();

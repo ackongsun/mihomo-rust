@@ -501,3 +501,18 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - 回滚未确认恢复时保留rollback.bin和诊断，后续部署拒绝覆盖恢复现场；领取运行资格后的PID写入错误纳入清理。
 
 验证：bash/sh语法及diff检查通过；临时SSH替身验证连续断线后重新确认成功、同SHA但不同任务身份返回未确认。OpenWrt私有临时假服务验证restart正常退出、exit7和缩短监督窗口后的挂起回收，生产核心PID不变；未添加常驻部署测试设施。最后对现用相同SHA执行真实deploy，返回success/done、四字段任务9878，核对核心PID/完整SHA不变，部署锁与运行标记释放；新`--status`/`--wait`均成功。未为验证故意切断实际网络或重启生产Nikki，不将此宣称为实网掉线切换验收。证据在`target/deploy-reconnect-{local-smoke,remote-smoke,same-artifact,after}.log`。这类shell变更未触发Rust全量构建/测试。
+
+## 2026-11-13：NETWORK 与端口规则完整入口接线
+
+实现 `NETWORK`、`SRC-PORT`、`DST-PORT`、`IN-PORT`，支持纯匹配、TCP/UDP数据面、显式HTTP/SOCKS、透明入口、TUN和`GET /rules`展示。端口表达式编译为最多28个闭区间，支持`/`联合及倒序；热路径不分配、不解析、不触发DNS。修复SOCKS UDP仅带source IP而丢失实际发送方端口的问题，来源验证与端口锁定保持不变。Fake-IP/redir-host恢复保留三个端口身份，HTTP复用请求/CONNECT/101保留接受连接的身份。没有新增依赖或任务/队列，原有预算和半关闭生命周期保持。
+
+- 先成组补齐解析、匹配、core/API及入口测试，再集中实现验证。最终`./build.sh check`的fmt、严格Clippy和workspace **1313项**通过；Python设施 **300项** `-Werror`通过。首轮仅新增HTTP持久请求夹具遗漏`Proxy-Connection: keep-alive`导致失败，按既有Go协议合同补头并新增保活确认断言，未改生产保活语义、时限或后续数据断言；定向后完整门禁通过。
+- workspace Release、ARM64 musl Release与device测试harness均构建成功。主程序为静态ARM64 ELF、无INTERP/NEEDED，**9,721,560 B**，SHA256 `2cfaa5bb85b6d64ac50e9360d53b81674617521e3aba4bd744d63b58f2738bc2`。
+- 新扩展TCP互通保留原80项，增加四规则的96项（两端×SOCKS4/5/HTTP CONNECT；预绑定并持有source socket，相同YAML包含各lane真实端口，正反匹配、早到payload和半关闭原断言均保留）。首次 **173过/3失败**，失败均为Go SOCKS4客户端握手成功后得到空流，含原基线一项、新规则两项。20个新建Go候选的额外EOF/发送诊断均成功，未定位首轮根因。停止插桩后用原样完整命令复验，最终 **176项全部通过**；原三失败继续列为未归因，不被后续通过关闭，也不据此称Go缓冲或夹具缺陷已修复。
+- UDP对照 **61项共同严格通过**，含新增22项四规则与实际UDP sender正反匹配；负例同时验证无回复及origin计数不增。7项策略观察、6项差异分列；关联预算边界由旧夹具32更新为已部署默认64，验证第65个准入，未弱化上界断言。另用两端真实CLI `-t`确认溢出端口和多余modifier的Rust严格拒绝/Go接受差异，两项不计共同严格通过。
+- nightly重建标准库、RUSTFLAGS/RUSTDOCFLAGS一致，common/rules/core/API/app五包lib的ASan、TSan各 **451项全部通过**，没有新增跳过或豁免。范围不包含第三方C/汇编全插桩、全workspace或设备sanitizer。
+- miwifi私有目录传输后校验完整SHA，rules全包51、core端口4及Fake-IP/redir-host保留2、app端口相关19，共 **76项通过**；app含真实mixed/专用SOCKS4/5/HTTP矩阵、持久HTTP、UDP实际source/逻辑listener、透明listener与target分离及TUN默认0。测试仅合成配置、本地端点；私有文件/进程清理完成，生产PID不变，未切换现用核心、未读真实订阅/节点凭据。这不替代新产物的LAN/透明内核完整矩阵或长期负载验收。
+
+明确的Go差异：Go端口u64→u16溢出截断，Rust拒绝超过65535；非IP规则额外modifier/`no-resolve`仍严格拒绝，Go可能忽略。Go SOCKS UDP共享配置端口，Rust每关联临时socket，但IN-PORT保持逻辑SOCKS/mixed监听端口。Rust TUN TCP/UDP均使用IN-PORT=0；Go mixed/system TCP为内部动态forwarder端口、gvisor TCP为原目标、TUN UDP为0，不宣称这些TUN TCP身份完全一致。内部DNS/显式测速不继承客户端身份，显式测速仍绕过普通规则。
+
+证据：`target/port-network-{check-final,python,release,cross,asan,tsan}.log`、`target/port-network-{tcp-go,tcp-go-final,udp-go}.jsonl`、`target/port-network-go-{socks4-diagnostic,input-policy}.json`及`target/port-network-device/`。原始TCP首次失败、HTTP夹具首次失败和单独诊断记录均保留。

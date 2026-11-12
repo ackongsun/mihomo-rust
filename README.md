@@ -135,6 +135,8 @@ rules:
 
 自动代理组支持 `url-test`、`fallback` 和 `load-balance`，可嵌套在手动 `select` 中。`url-test` 使用成功 HEAD 探测的延迟选择成员，并按 `tolerance`（毫秒）保留相近的当前成员；`fallback` 按配置顺序选择可用成员；`load-balance.strategy` 支持 `consistent-hashing`、`round-robin`、`sticky-sessions`。一致哈希采用 rendezvous 算法，保持目的地址分配稳定，但不承诺与 Go 选择相同节点。`url` 支持 HTTP/HTTPS，`interval` 为秒（默认 300），`timeout` 为毫秒（默认及最大 5000）；探测仅在服务运行后启动，全局最多 8 个，关闭时取消并排空。首次探测前允许使用候选，全部失败则拒绝连接；成员/URL配置保持静态，provider、lazy 和其他未列选项仍不支持。
 
+`NETWORK,tcp|udp,目标`、`SRC-PORT,端口表达式,目标`、`DST-PORT,端口表达式,目标`、`IN-PORT,端口表达式,目标` 支持 TCP/UDP，按原规则顺序首个匹配生效。端口可写 `53/80/443/1000-2000`，闭区间支持倒序、最多28个 `/` 片段，值域0..65535；这些规则不触发DNS。`IN-PORT` 使用逻辑代理监听端口，SOCKS UDP使用SOCKS/mixed配置端口，`SRC-PORT`使用实际UDP发送方端口。TUN没有代理监听端口，按0匹配（与Go不同TUN栈的内部端口存在策略差异）。Rust拒绝溢出端口及多余修饰符，详见兼容记录。
+
 `PROCESS-NAME,程序名,目标` 已接入 TCP/UDP 规则。Linux 按本机来源 socket 查询进程 executable 的文件名，HTTP/CONNECT/SOCKS 保留源端口供查询；ASCII 名称忽略大小写。查询使用最多 4 个共享 blocking 许可，并限制 socket/PID/fd 扫描量。路由器转发的远端主机流量、无法识别的进程及非 Linux 平台继续匹配后续规则，不把代理客户端自报名称当作进程身份。本机 UDP 暂无查询缓存，密集数据报性能仍待优化。`GEOIP,CN` 等规则仍需运行目录内有效的本地 MMDB，`-t` 不检查资源存在性。
 
 

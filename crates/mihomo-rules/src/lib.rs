@@ -5,10 +5,15 @@
 //! grammar and [`RuleSet::resolve`] for evaluation semantics.
 
 mod matcher;
+mod ports;
 mod rule;
 
 pub use matcher::RuleSet;
+pub use ports::{PortKind, PortRanges};
 pub use rule::{parse_rule, Rule, RuleError};
 
 #[cfg(test)]
 mod geoip_tests;
+
+#[cfg(test)]
+mod port_network_tests;

@@ -960,3 +960,33 @@ async fn automatic_group_view_reports_health_freshness() {
     assert_eq!(view["health-stale"], false);
     assert!(view["last-probe-age-ms"].as_u64().is_some());
 }
+
+#[tokio::test]
+async fn rules_inventory_preserves_port_payloads_and_normalizes_network() {
+    let config = parse_config_str("rules: ['NETWORK,UDP,DIRECT', 'SRC-PORT,80/443-1000,DIRECT', 'DST-PORT,9000-8000,REJECT', 'IN-PORT,7890,DIRECT']").unwrap();
+    let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
+    let (_, _, body) = request(
+        app(snapshot, &config),
+        Method::GET,
+        "/rules",
+        Body::empty(),
+        &[],
+    )
+    .await;
+    let view: Value = serde_json::from_slice(&body).unwrap();
+    let rules = view["rules"].as_array().unwrap();
+    for (index, (kind, payload, target)) in [
+        ("Network", "udp", "DIRECT"),
+        ("SrcPort", "80/443-1000", "DIRECT"),
+        ("DstPort", "9000-8000", "REJECT"),
+        ("InPort", "7890", "DIRECT"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            rules[index],
+            json!({"index":index, "type":kind, "payload":payload, "proxy":target, "size":-1})
+        );
+    }
+}

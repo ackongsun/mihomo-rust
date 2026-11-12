@@ -52,7 +52,7 @@ async fn repeated_flow_uses_one_channel_and_preserves_every_payload() {
     let destination = origin.local_addr().unwrap();
     let binds = Arc::new(Mutex::new(Vec::new()));
     let observed = binds.clone();
-    let mut table = FlowTable::new(state.clone(), budget.clone(), move |original| {
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, move |original| {
         observed.lock().unwrap().push(original);
         local_reply(original)
     });
@@ -83,7 +83,7 @@ async fn sources_and_original_destinations_are_separate_flow_keys() {
     let second_origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let first_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let second_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let mut table = FlowTable::new(state.clone(), budget, local_reply);
+    let mut table = FlowTable::new(state.clone(), budget, None, local_reply);
     let cases = [
         (&first_client, &first_origin, b"one".as_slice()),
         (&second_client, &first_origin, b"two".as_slice()),
@@ -118,7 +118,7 @@ async fn reject_unknown_fake_and_invalid_metadata_never_bind_reply_sockets() {
         let binds = Arc::new(AtomicUsize::new(0));
         let seen = binds.clone();
         let budget = Arc::new(Semaphore::new(32));
-        let mut table = FlowTable::new(state.clone(), budget.clone(), move |target| {
+        let mut table = FlowTable::new(state.clone(), budget.clone(), None, move |target| {
             seen.fetch_add(1, Ordering::Relaxed);
             local_reply(target)
         });
@@ -156,7 +156,7 @@ async fn shared_budget_and_full_inbox_drop_without_waiting_or_losing_live_flow()
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let metadata = (client.local_addr().unwrap(), origin.local_addr().unwrap());
-    let mut table = FlowTable::new(state.clone(), budget.clone(), local_reply);
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
     assert!(!table.dispatch(metadata.0, metadata.1, b"one"));
     drop(socks_owner);
     assert!(table.dispatch(metadata.0, metadata.1, b"one"));
@@ -183,7 +183,7 @@ async fn idle_and_cancellation_release_flows_inboxes_and_socket_ownership() {
     let budget = Arc::new(Semaphore::new(32));
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let mut table = FlowTable::new(state.clone(), budget.clone(), local_reply);
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
     let metadata = (client.local_addr().unwrap(), origin.local_addr().unwrap());
     assert!(table.dispatch(metadata.0, metadata.1, b"one"));
     receive(&origin).await;
@@ -207,7 +207,7 @@ async fn reply_socket_failure_never_falls_back_to_an_unrelated_source() {
     let budget = Arc::new(Semaphore::new(32));
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let mut table = FlowTable::new(state.clone(), budget.clone(), |_| {
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, |_| {
         Err::<UdpSocket, _>(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "synthetic reply bind denied",
@@ -239,7 +239,7 @@ async fn sixty_four_flows_recycle_bounded_packets_and_admit_again_after_shutdown
     for _ in 0..65 {
         clients.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     }
-    let mut table = FlowTable::new(state.clone(), budget.clone(), local_reply);
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
     for round in 0..4_u8 {
         for (index, client) in clients[..64].iter().enumerate() {
             let payload = [round, index as u8];
@@ -307,6 +307,7 @@ async fn fake_domains_same_real_peer_keep_original_reply_sources_when_replies_ar
     let mut table = FlowTable::new(
         state.clone(),
         Arc::new(Semaphore::new(32)),
+        None,
         move |original| {
             assert!([original_first, original_second].contains(&original));
             observed.fetch_add(1, Ordering::Relaxed);
@@ -379,7 +380,7 @@ async fn socks_channel_checks_source_envelope_and_closes_control_on_cancellation
     let origin_guard = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = origin_guard.local_addr().unwrap();
     let budget = Arc::new(Semaphore::new(32));
-    let mut table = FlowTable::new(state.clone(), budget.clone(), local_reply);
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
     assert!(table.dispatch(client.local_addr().unwrap(), target, b"payload"));
     let (bytes, peer) = receive(&proxy_udp).await;
     let packet = parse_socks5_udp_datagram(&bytes).unwrap();
@@ -424,7 +425,12 @@ async fn authenticated_shadowsocks_replies_require_the_exact_sent_target() {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let origin_guard = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = origin_guard.local_addr().unwrap();
-        let mut table = FlowTable::new(state.clone(), Arc::new(Semaphore::new(32)), local_reply);
+        let mut table = FlowTable::new(
+            state.clone(),
+            Arc::new(Semaphore::new(32)),
+            None,
+            local_reply,
+        );
         assert!(table.dispatch(client.local_addr().unwrap(), target, b"payload"));
         let (mut bytes, peer) = receive(&proxy).await;
         let config = SsConfig::new(
@@ -474,7 +480,7 @@ async fn cancellation_during_proxy_setup_releases_the_owned_job_and_packet_buffe
     let budget = Arc::new(Semaphore::new(32));
     let binds = Arc::new(AtomicUsize::new(0));
     let seen = binds.clone();
-    let mut table = FlowTable::new(state.clone(), budget.clone(), move |target| {
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, move |target| {
         seen.fetch_add(1, Ordering::Relaxed);
         local_reply(target)
     });
@@ -567,7 +573,7 @@ async fn memory_sink_preserves_original_tuple_and_cancellation_releases_backpres
     let seen_attempts = attempts.clone();
     let seen_attempting = attempting.clone();
     let (sender, mut replies) = mpsc::channel(1);
-    let mut table = FlowTable::new(state.clone(), budget.clone(), move |original| {
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, move |original| {
         assert_eq!(original, destination);
         observed.fetch_add(1, Ordering::Relaxed);
         Ok(MemoryReply {
@@ -608,7 +614,7 @@ async fn memory_sink_preserves_original_tuple_and_cancellation_releases_backpres
 async fn exhausted_packet_budget_does_not_admit_an_empty_flow() {
     let state = snapshot("rules: ['MATCH,DIRECT']");
     let budget = Arc::new(Semaphore::new(64));
-    let mut table = FlowTable::new(state.clone(), budget.clone(), local_reply);
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
     let held = table
         .packet_budget
         .clone()
@@ -636,7 +642,7 @@ async fn continuous_one_way_flow_reopens_channel_without_replaying_payloads() {
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
     let destination = origin.local_addr().unwrap();
-    let mut table = FlowTable::new(state.clone(), budget.clone(), local_reply);
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
     assert!(table.dispatch(source, destination, b"first"));
     let (bytes, first) = receive(&origin).await;
     assert_eq!(bytes, b"first");
@@ -674,7 +680,12 @@ async fn authorized_downstream_activity_keeps_a_live_channel_past_its_open_age()
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
     let destination = origin.local_addr().unwrap();
-    let mut table = FlowTable::new(state.clone(), Arc::new(Semaphore::new(64)), local_reply);
+    let mut table = FlowTable::new(
+        state.clone(),
+        Arc::new(Semaphore::new(64)),
+        None,
+        local_reply,
+    );
     assert!(table.dispatch(source, destination, b"initial"));
     let (_, first) = receive(&origin).await;
     for _ in 0..2 {
@@ -703,7 +714,12 @@ async fn refused_udp_proxy_setup_requests_automatic_group_recheck() {
     let state = snapshot(&format!(
         "proxies: [{{name: local, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}]\nproxy-groups: [{{name: auto, type: url-test, proxies: [local]}}]\nrules: ['MATCH,auto']"
     ));
-    let mut table = FlowTable::new(state.clone(), Arc::new(Semaphore::new(64)), local_reply);
+    let mut table = FlowTable::new(
+        state.clone(),
+        Arc::new(Semaphore::new(64)),
+        None,
+        local_reply,
+    );
     assert!(table.dispatch(
         "127.0.0.1:12345".parse().unwrap(),
         "127.0.0.1:12346".parse().unwrap(),
@@ -713,4 +729,31 @@ async fn refused_udp_proxy_setup_requests_automatic_group_recheck() {
     assert_eq!(state.take_group_probe_requests(), ["auto"]);
     table.stop().await;
     state.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn flow_table_uses_listener_port_and_tun_keeps_unknown_inbound_port() {
+    for transparent in [true, false] {
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap();
+        let listener_port = if target.port() == u16::MAX {
+            1
+        } else {
+            target.port() + 1
+        };
+        let inbound_port = transparent.then_some(listener_port);
+        let state = snapshot(&format!("rules: ['NETWORK,TCP,REJECT', 'IN-PORT,{},REJECT', 'IN-PORT,{},DIRECT', 'MATCH,REJECT']", target.port(), inbound_port.unwrap_or(0)));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut table = FlowTable::new(
+            state.clone(),
+            Arc::new(Semaphore::new(1)),
+            inbound_port,
+            local_reply,
+        );
+        assert!(table.dispatch(client.local_addr().unwrap(), target, b"metadata"));
+        let (body, _) = receive(&origin).await;
+        assert_eq!(body, b"metadata");
+        table.stop().await;
+        state.shutdown_resolver().await;
+    }
 }

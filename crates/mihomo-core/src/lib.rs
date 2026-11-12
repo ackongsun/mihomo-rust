@@ -36,6 +36,8 @@ mod dns_routing;
 mod geoip;
 #[cfg(test)]
 mod health_feedback_tests;
+#[cfg(test)]
+mod port_rule_tests;
 mod process;
 #[cfg(test)]
 mod redir_host_tests;

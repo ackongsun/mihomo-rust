@@ -47,7 +47,7 @@ from tcp_interop import (
 MAX_DATAGRAM = 65535
 UDP_TIMEOUT = 2.0
 SILENCE_TIMEOUT = 0.25
-ASSOCIATION_BUDGET = 32
+ASSOCIATION_BUDGET = 64
 RELAY_SOURCE_DROP_BUDGET = 16
 
 
@@ -338,6 +338,47 @@ def chain_check(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) -
                 checks.case(f"udp/chain/{frontend_name}-outbound-to-{backend_name}-inbound/auth-{case}", lambda h=host, p=payload: ordinary_exchange(frontend_port, echo, False, h, p))
 
 
+def network_port_rules(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) -> None:
+    # Hold the real UDP sender for both lanes. Its port is independent of the
+    # control TCP peer, public listener, relay endpoint and wrapped destination.
+    with udp_socket() as sender:
+        source_port = sender.getsockname()[1]
+        port = free_port()
+        while port in (source_port, echo.port):
+            port = free_port()
+        different_source = source_port - 1
+        different_listener = port - 1
+        scenarios = [
+            ("network-udp", "NETWORK,UDP,DIRECT", "REJECT", True),
+            ("network-tcp-nonmatch", "NETWORK,tcp,REJECT", "DIRECT", True),
+            ("network-udp-reject", "NETWORK,udp,REJECT", "DIRECT", False),
+            ("destination-exact", f"DST-PORT,{echo.port},DIRECT", "REJECT", True),
+            ("destination-union", f"DST-PORT,0/{echo.port}/65535,DIRECT", "REJECT", True),
+            ("destination-reversed", f"DST-PORT,{echo.port}-{echo.port - 1},DIRECT", "REJECT", True),
+            ("destination-nonmatch", f"DST-PORT,{echo.port - 1},DIRECT", "REJECT", False),
+            ("source-exact", f"SRC-PORT,{source_port},DIRECT", "REJECT", True),
+            ("source-nonmatch", f"SRC-PORT,{different_source},DIRECT", "REJECT", False),
+            ("inbound-exact", f"IN-PORT,{port},DIRECT", "REJECT", True),
+            ("inbound-nonmatch", f"IN-PORT,{different_listener},DIRECT", "REJECT", False),
+        ]
+        for scenario, rule, fallback, allowed in scenarios:
+            config = configuration(port, rules=(rule, f"MATCH,{fallback}"))
+            for name, binary in binaries.items():
+                with Candidate(name, binary, port, config):
+                    def exercise() -> None:
+                        with Association(port) as association:
+                            marker = f"ports/{scenario}/{name}".encode()
+                            before = echo.count()
+                            association.send(datagram("127.0.0.1", echo.port, marker), source=sender)
+                            if allowed:
+                                received = association.receive(source=sender)
+                                require(received == ("127.0.0.1", echo.port, marker), "port rule lost or changed UDP payload")
+                            else:
+                                require(association.receive(source=sender, silence=True) is None, "rejected UDP port rule delivered a reply")
+                                require(echo.count() == before, "rejected UDP port rule leaked a packet to origin")
+                    checks.case(f"udp-rules/{scenario}/{name}", exercise)
+
+
 def failed_proxy_then_direct(port: int, echo: EchoEndpoint) -> None:
     with Association(port) as association:
         before = echo.count()
@@ -484,7 +525,7 @@ def policy_suite(checks: Checks, binaries: dict[str, Path], echo: EchoEndpoint) 
             values["association-budget"][name] = result
             if name == "rust" and "error" not in result and result["accepted"] != ASSOCIATION_BUDGET:
                 checks.failed += 1
-                emit("FAIL", case="udp/rust/association-budget", error="Rust did not enforce its 32-association admission budget")
+                emit("FAIL", case="udp/rust/association-budget", error=f"Rust did not enforce its {ASSOCIATION_BUDGET}-association admission budget")
         port = free_port()
         with Candidate(name, binary, port, configuration(port, authenticated=True, rules=("DOMAIN,localhost,REJECT", "MATCH,DIRECT"))):
             result = observation(checks, f"udp/{name}/per-packet-rules", lambda: per_packet_rules(port, echo))
@@ -516,6 +557,7 @@ def main() -> int:
         fixture_checks()
         with EchoEndpoint() as echo:
             strict_suite(checks, binaries, echo)
+            network_port_rules(checks, binaries, echo)
             chain_check(checks, binaries, echo)
             proxy_failure_checks(checks, binaries, echo)
             policy_suite(checks, binaries, echo)

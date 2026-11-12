@@ -67,6 +67,9 @@ pub struct FlowMetadata {
     pub destination_port: u16,
     pub source_ip: Option<IpAddr>,
     pub source_port: Option<u16>,
+    /// Logical listener port supplied by the inbound owner. TUN and internal
+    /// operations have no proxy listener and leave this absent (rule value 0).
+    pub inbound_port: Option<u16>,
     /// Executable basename supplied by a trusted local process lookup.
     pub process_name: Option<String>,
     /// Host recovered from the local redir-host DNS mapping. The destination
@@ -82,6 +85,7 @@ impl FlowMetadata {
             destination_port,
             source_ip: None,
             source_port: None,
+            inbound_port: None,
             process_name: None,
             dns_host: None,
         }
@@ -99,6 +103,11 @@ impl FlowMetadata {
     pub fn with_source_addr(mut self, source: SocketAddr) -> Self {
         self.source_ip = Some(source.ip().to_canonical());
         self.source_port = Some(source.port());
+        self
+    }
+
+    pub fn with_inbound_port(mut self, inbound_port: u16) -> Self {
+        self.inbound_port = Some(inbound_port);
         self
     }
 
@@ -159,5 +168,26 @@ mod tests {
             .with_source_addr("[::ffff:192.0.2.7]:54321".parse().unwrap());
         assert_eq!(flow.source_ip, Some("192.0.2.7".parse().unwrap()));
         assert_eq!(flow.source_port, Some(54321));
+    }
+}
+
+#[cfg(test)]
+mod inbound_port_tests {
+    use super::*;
+
+    #[test]
+    fn listener_identity_is_separate_from_source_and_destination_ports() {
+        let flow = FlowMetadata::new(
+            Network::Tcp,
+            Destination::Domain("example.test".into()),
+            443,
+        )
+        .with_source_addr("127.0.0.1:54321".parse().unwrap());
+        assert_eq!(flow.inbound_port, None);
+        let flow = flow.with_inbound_port(7890);
+        assert_eq!(flow.inbound_port, Some(7890));
+        assert_eq!(flow.source_port, Some(54321));
+        assert_eq!(flow.destination_port, 443);
+        assert_eq!(flow.clone(), flow);
     }
 }

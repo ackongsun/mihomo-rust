@@ -646,9 +646,10 @@ async fn handle_connection(
         if transparent_self_target(target, listen, &local_ips, &self_targets) {
             return Ok(());
         }
-        return crate::transparent_tcp::serve_tcp(socket, target, snapshot).await;
+        return crate::transparent_tcp::serve_tcp(socket, target, listen.port(), snapshot).await;
     }
     let source = socket.peer_addr()?;
+    let inbound_port = socket.local_addr()?.port();
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     // Peek only the discriminator. Hyper can then read the original HTTP bytes
     // directly, without copying a prefix or parsing the same headers twice.
@@ -687,8 +688,9 @@ async fn handle_connection(
             return crate::udp_relay::associate(socket, snapshot, udp_budget).await;
         }
     };
-    let flow =
-        FlowMetadata::new(Network::Tcp, request.destination, request.port).with_source_addr(source);
+    let flow = FlowMetadata::new(Network::Tcp, request.destination, request.port)
+        .with_source_addr(source)
+        .with_inbound_port(inbound_port);
     // Bound DNS, TCP establishment and proxy negotiation as one operation.
     let upstream = snapshot
         .connect_tcp_with_deadline(&flow, tokio::time::Instant::now() + CONNECT_TIMEOUT)

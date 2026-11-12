@@ -153,10 +153,15 @@ async fn learned_alias_routes_tcp_udp_and_pure_queries_while_preserving_real_ip(
             Destination::Ip(V4.into()),
             Destination::Domain(V4.to_string()),
         ] {
-            let tcp = FlowMetadata::new(Network::Tcp, destination.clone(), 443);
+            let tcp = FlowMetadata::new(Network::Tcp, destination.clone(), 443)
+                .with_source_addr("127.0.0.1:44000".parse().unwrap())
+                .with_inbound_port(7890);
             let restored = state.restore_fake_destination(&tcp).unwrap();
             assert_eq!(restored.destination, Destination::Ip(V4.into()));
             assert_eq!(restored.dns_host.as_deref(), Some(HOST));
+            assert_eq!(restored.source_port, Some(44000));
+            assert_eq!(restored.inbound_port, Some(7890));
+            assert_eq!(restored.destination_port, 443);
             assert_eq!(
                 state.resolve_route(&tcp, None, None).unwrap(),
                 Some("REJECT")

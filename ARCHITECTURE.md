@@ -34,6 +34,14 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 保持单一 Tokio 运行时；HTTP 数据面复用 Hyper，而非翻译 C++ Reactor/pump。`rust-toolchain.toml` 跟随 stable。协议库的 HTTP 编解码接口仍可独立测试，运行时主要由 Hyper 处理 framing，仅边界观察适配复用已有 Http1BodyFramer。
 - TCP 成功握手先于上游拨号，SOCKS5 BND 使用入站 socket 地址；HTTP 成功与认证失败均保留请求版本。REJECT 在成功握手后 EOF，REJECT-DROP 延迟 60 秒，普通 HTTP 转发则延迟后 502；等待均可被服务/客户端取消。已通过固定 Go 基线的相应用例；仍不等于全部差分或设备验收。
 
+## 网络与端口规则（2026-11-13）
+
+- `NETWORK` 仅接受 TCP/UDP，类型与payload按既有大小写规范处理；API payload为小写。`SRC-PORT`/`DST-PORT`/`IN-PORT`共用编译后的 `PortRanges`（最多28对u16闭区间），不展开单个端口、不增加依赖，复用标准整数解析及既有规则执行器。匹配仅读取FlowMetadata，不解析文本、不分配、不触发DNS/GeoIP。原payload保留供 `/rules` 展示。
+- 范围支持单值、`/`联合、倒序端点、Go的方括号修剪及空片段行为。超过28个输入片段在分配前拒绝，空片段也计入限制；空联合与`*`拒绝。Go将u64溢出截断到u16，Rust明确拒绝超过65535的端口；非IP规则的额外参数/no-resolve仍严格拒绝，不复制Go忽略这些参数的宽松行为。
+- FlowMetadata新增 `inbound_port: Option<u16>`，缺失源/入站端口按0匹配。显式HTTP（含持久请求、CONNECT/101）、SOCKS4/5取真实接受连接的监听端口；TPROXY TCP显式取listener端口，不能把透明socket的原目标local_addr当作入站；透明UDP每张独立FlowTable持有监听端口。Fake-IP/redir-host还原保留源、目标、入站三个端口。
+- SOCKS UDP在源IP/已锁定客户端tuple核验后，用真实UDP发送方构造完整source addr；不再丢失源端口。Rust每关联UDP临时端口与Go共享同配置端口的结构不同，逻辑IN-PORT保留原SOCKS/mixed TCP监听端口，便于同一订阅区分入站。没有新增连接/数据报状态机、队列或任务。
+- Rust TUN TCP/UDP均没有逻辑代理listener，IN-PORT稳定为0。Go mixed/system TCP经内部动态forwarder，gvisor TCP取原目标port，TUN UDP为0；不伪造某一Go栈的动态/目标端口。内部DNS和显式测速重新构造自身metadata，保持未知来源/入站，不继承客户端身份；显式测速照旧绕过普通规则。
+
 ## Linux TUN 选型与实现合同（2026-11-08，私有设备基本路径已验）
 
 本节功能基线为 `dd7f932`，已过主机门禁、Release/musl、sanitizer，以及 miwifi 私有 namespace 的完整 MTU9000 和 MTU1280 矩阵；具体计数及历史失败见 COMPATIBILITY.md。范围为 loopback UID 路由下的 DIRECT/SOCKS、双栈 TCP/UDP、DNS 劫持与本地 ICMP echo，不能外推 LAN/veth、Nikki 生产接管、加密透明路径或负载长稳。Rust 的 MTU1280 过 MTU 回复覆盖通过；Go 的 IPv6 raw 分片存在内核 routing-bypass，不计 Go 用户态分片回复覆盖。设备分片重叠及 IPv6 扩展头仍未验，单元覆盖单独记录。主目录后续 redir 开发改动不计入这份已验基线。
