@@ -5,6 +5,7 @@ members = [
     "crates/mihomo-common",
     "crates/mihomo-config",
     "crates/mihomo-rules",
+    "crates/mihomo-rule-provider",
     "crates/mihomo-sniff",
     "crates/mihomo-auth",
     "crates/mihomo-core",
@@ -32,6 +33,7 @@ rust-version = "1.88"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
+zstd = { version = "=0.13.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 thiserror = "1"
@@ -76,6 +78,7 @@ nix = { version = "0.30.1", default-features = false, features = ["net", "socket
 mihomo-common = { path = "crates/mihomo-common", version = "0.1.0" }
 mihomo-config = { path = "crates/mihomo-config", version = "0.1.0" }
 mihomo-rules = { path = "crates/mihomo-rules", version = "0.1.0" }
+mihomo-rule-provider = { path = "crates/mihomo-rule-provider", version = "0.1.0" }
 mihomo-sniff = { path = "crates/mihomo-sniff", version = "0.1.0" }
 mihomo-auth = { path = "crates/mihomo-auth", version = "0.1.0" }
 mihomo-core = { path = "crates/mihomo-core", version = "0.1.0" }

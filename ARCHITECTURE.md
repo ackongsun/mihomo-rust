@@ -343,6 +343,15 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 5. 补齐控制面的热更新、连接跟踪、外部 UI、日志/流量 WebSocket 与 Nikki 服务集成。
 6. 长尾协议、server listener；在目标路由器执行 RSS、吞吐、延迟和长稳测试。
 
+## 规则资源内容引擎（运行时接线中）
+
+- `mihomo-rule-provider` 隔离资源内容解码和不可变匹配数据，不拥有文件、网络、调度或 DNS。提供 domain/ipcidr/classical 的 YAML/text/inline 编译，以及 domain/ipcidr MRS；classical 保留内部规则顺序，供运行时按需解析 DNS，不把资源中的规则展开为顶层路由。
+- 复用既有 `serde`/`serde_yaml`、`ipnet` 和规则编译器；MRS 解压选择固定 `zstd 0.13.3`、关闭默认特性，复用成熟 Zstd 实现与现有 musl C 工具链。没有增加运行时或后台线程。未采用已知存在窗口限制绕过漏洞的旧 `ruzstd`；本机没有新版纯 Rust 解码器的既有 musl 验证依据，不以免 C 依赖替代资源边界验收。主机 Release、ARM64 musl 静态测试程序和设备内容测试已通过，此时主程序尚未引用该 crate，不能据此报告新主程序体积。
+- MRS domain 使用专用 LOUDS 格式适配器，以紧凑 bitmap、label 和 rank 表直接保留 `.suffix` 与 `+.suffix` 的区别；通用 trie 库无法直接承接该格式。匹配无堆分配、无递归，使用父边恢复通配符回溯，Unicode 按 rune 倒序与简单小写处理。IP 表为分族排序合并的闭区间，二分查询；文本 mapped IPv6 保留 IPv6，MRS 端点按 Go Unmap。
+- 默认源内容 4 MiB、解压结果 16 MiB、编译存储 16 MiB、262144 条、单条 4096 B，调用方只能调低限额；Zstd window 最大 8 MiB，首次读取前设置，完整读取串接帧至 EOF 以校验尾部和 checksum。二进制长度/LOUDS 连通性与 padding 在按声明分配前检查；YAML 序列逐条计数，包括 alias 展开。`memory_bytes` 表示内容的保留存储，不是含原始输入、解压窗口、临时解析状态与 allocator 的 RSS 上界。
+- 错误使用固定原因，禁止输出资源内容；坏条目整份拒绝，不静默缩小路由集合。Rust 保留完整 wildcard 回溯，固定 Go 的压缩 DomainSet 在部分精确前缀耗尽时会漏候选，这是已实测并记录的策略差异。
+- 当前非空 `rule-providers` 与 `RULE-SET` 仍未启用。配置模型、按流固定版本、初载/缓存/HTTP、更新回滚、动态 PROCESS/GEOIP 资源准备和控制 API 必须接线并验收后才能移除门禁；内容引擎通过不代表 provider 功能完成。
+
 ## 验证标准（参照 cpp）
 
 - 批次门禁：`./build.sh check` = `cargo fmt --all --check` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace`。

@@ -1,0 +1,15 @@
+[package]
+name = "mihomo-rule-provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mihomo-common.workspace = true
+mihomo-rules.workspace = true
+ipnet.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+zstd.workspace = true

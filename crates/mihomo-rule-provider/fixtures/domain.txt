@@ -1,0 +1,8 @@
+example.test
++.include.test
+.only.test
+*.wild.test
+a.*.multi.test
+bücher.test
+例子.测试
+EXAMPLE.TEST

@@ -520,3 +520,14 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 明确的Go差异：Go端口u64→u16溢出截断，Rust拒绝超过65535；非IP规则额外modifier/`no-resolve`仍严格拒绝，Go可能忽略。Go SOCKS UDP共享配置端口，Rust每关联临时socket，但IN-PORT保持逻辑SOCKS/mixed监听端口。Rust TUN TCP/UDP均使用IN-PORT=0；Go mixed/system TCP为内部动态forwarder端口、gvisor TCP为原目标、TUN UDP为0，不宣称这些TUN TCP身份完全一致。内部DNS/显式测速不继承客户端身份，显式测速仍绕过普通规则。
 
 证据：`target/port-network-{check-final,python,release,cross,asan,tsan}.log`、`target/port-network-{tcp-go,tcp-go-final,udp-go}.jsonl`、`target/port-network-go-{socks4-diagnostic,input-policy}.json`及`target/port-network-device/`。原始TCP首次失败、HTTP夹具首次失败和单独诊断记录均保留。
+
+## 2026-11-13：rule-provider 有界内容引擎，尚未启用配置
+
+新增独立 `mihomo-rule-provider` crate，编译 domain/ipcidr/classical YAML/text/inline 与 domain/ipcidr MRS。覆盖整个资源的坏条目拒绝、脱敏错误、YAML alias 预算、classical 顺序/修饰符、IP 合并/双栈/映射地址、Unicode/通配符/后缀 apex、LOUDS 结构与 padding、所有截断、负数/巨长声明、Zstd 窗口/输出/尾部/checksum/串接帧及各项预算。复用固定 `zstd 0.13.3` 与现有 serde/ipnet/rules，选型和存储边界见 ARCHITECTURE.md。
+
+- fmt、严格 clippy、workspace **1344项**通过，新增内容层 **31项**；内容库 Release 与 ARM64 musl Release 测试程序构建通过。首次门禁只遇到新代码 `chunks_exact` 的 Clippy 建议，改为 Rust 1.88 已稳定的 `as_chunks` 后通过，未加 lint 豁免。
+- 合成 Go `ac017cd` converter 生成的 domain/IP MRS 夹具作为固定输入，原始字节数与 SHA 记录在 crate fixtures；无真实订阅/凭据。独立 Go 查询 oracle **21条观察**包含 Unicode、空 label、组合通配符，与 Rust 用例对照；不是 TCP/UDP provider 运行时互通。
+- 明确差异：`[*.test, a.foo.test]` 查询 `foo.test` 时，Go DomainTrie 为 true、压缩 DomainSet 为 false；Rust 为 true，保留完整 wildcard 回溯，文本及 MRS 往返用例均固定该行为。Go 压缩集合对 `a.*.test` 的 `a..test` 为 true，Rust 同样接受，不能用 Go Trie 对非法空 label 的 false 冒充压缩集合行为。
+- ARM64 内容测试程序 **1214576 B**，SHA256 `9267862d1d4c941904df13f3131d5630bddeb46143966ff21004a1ceece6d090`。上传后核对 SHA，在路由器私有目录/网络 namespace、目标端 30 秒监督器下 **31项通过**；生产 PID/executable 与宿主网络 namespace 未变，私有文件和 namespace 清理完成。前两次设备辅助命令使用了设备没有的 stat/unshare，未运行测试，现场均已清理；改用现有 ls/ip netns 后通过，失败日志保留。
+
+证据：`target/rule-provider-content-{first,check,release,device,device-first,device-second}.log`、`target/rule-provider-content-musl-{build.log,artifacts.jsonl}`、`target/rule-provider-go-domain-oracle.jsonl`。本批尚未做 provider 运行时初载/更新、API、DNS 路由、TCP/UDP 端到端或 sanitizer 验收；`rule-providers`/`RULE-SET` 的配置拒绝保持，不能将此内容层记录标记为 provider 已支持。
