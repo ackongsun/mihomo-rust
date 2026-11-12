@@ -5,6 +5,10 @@ use crate::rule_provider::{
 };
 use crate::ConfigError;
 
+fn provider_map(yaml: &str) -> Result<BTreeMap<String, RuleProviderConfig>, serde_yaml::Error> {
+    crate::rule_provider::deserialize_rule_providers(serde_yaml::Deserializer::from_str(yaml))
+}
+
 fn parse(yaml: &str) -> RuleProviderConfig {
     serde_yaml::from_str(yaml).unwrap()
 }
@@ -349,4 +353,112 @@ fn rule_provider_scalar_boundaries_and_debug_are_sanitized() {
     config.size_limit = 0;
     config.url = Some(format!("https://example.test/{}", "x".repeat(4096)));
     assert!(config.validate().is_err());
+}
+
+#[test]
+fn rule_provider_maps_are_bounded_validate_candidates_and_reject_duplicate_names() {
+    assert!(provider_map("{}").unwrap().is_empty());
+    for yaml in [
+        "[]",
+        "private-provider-sentinel",
+        "'': {type: inline, behavior: domain}",
+        "\"private-provider-sentinel\\n\": {type: inline, behavior: domain}",
+        "r: {type: file, behavior: domain}",
+        "r: {type: http, behavior: domain, url: 'https://private-provider-sentinel.test/#bad'}",
+        "r: {type: inline, behavior: domain}\nr: {type: inline, behavior: domain}",
+    ] {
+        let error = provider_map(yaml).unwrap_err();
+        assert!(!error.to_string().contains("private-provider-sentinel"));
+    }
+    let invalid_name = format!("'{}': {{type: inline, behavior: domain}}", "x".repeat(257));
+    assert!(provider_map(&invalid_name).is_err());
+    let boundary_name = format!("'{}': {{type: inline, behavior: domain}}", "x".repeat(256));
+    assert_eq!(provider_map(&boundary_name).unwrap().len(), 1);
+    let mut yaml = (0..64)
+        .map(|index| format!("r{index}: {{type: inline, behavior: domain, payload: [a.test]}}\n"))
+        .collect::<String>();
+    assert_eq!(provider_map(&yaml).unwrap().len(), 64);
+    yaml.push_str("overflow: {type: inline, behavior: domain}\n");
+    assert!(provider_map(&yaml).is_err());
+}
+
+#[test]
+fn rule_provider_maps_share_payload_budgets_across_aliased_candidates() {
+    let first = format!(
+        "one:\n  type: inline\n  behavior: domain\n  payload: &entries [&entry '{}', {}]\n",
+        "x".repeat(4096),
+        vec!["*entry"; 511].join(",")
+    );
+    let second = "two: {type: inline, behavior: domain, payload: *entries}\n";
+    let mut yaml = format!("{first}{second}");
+    assert_eq!(provider_map(&yaml).unwrap().len(), 2);
+    yaml.push_str("three: {type: inline, behavior: domain, payload: *entries}\n");
+    assert!(provider_map(&yaml).is_err());
+
+    let first = format!(
+        "one:\n  type: inline\n  behavior: domain\n  payload: &entries [&entry '', {}]\n",
+        vec!["*entry"; 131_071].join(",")
+    );
+    let mut yaml = format!("{first}{second}");
+    assert_eq!(provider_map(&yaml).unwrap().len(), 2);
+    yaml.push_str("three: {type: inline, behavior: domain, payload: ['']}\n");
+    assert!(provider_map(&yaml).is_err());
+}
+
+#[test]
+fn config_programmatic_provider_validation_and_debug_do_not_expose_names_or_urls() {
+    let provider = valid("type: http\nbehavior: domain\nurl: https://user:private-provider-sentinel@example.test/rules?token=private-provider-sentinel\nheader: {Authorization: [private-provider-sentinel]}\npayload: [private-provider-sentinel]");
+    let mut config = crate::Config::default();
+    config
+        .rule_providers
+        .insert("private-provider-sentinel".into(), provider.clone());
+    config.validate().unwrap();
+    assert!(!format!("{config:?}").contains("private-provider-sentinel"));
+    config
+        .rule_providers
+        .get_mut("private-provider-sentinel")
+        .unwrap()
+        .interval = u64::MAX;
+    assert!(config.validate().is_err());
+    config.rule_providers.clear();
+    config
+        .rule_providers
+        .insert("bad\nname".into(), provider.clone());
+    assert!(config.validate().is_err());
+    config.rule_providers.clear();
+    config.rule_providers = (0..65)
+        .map(|index| (format!("r{index}"), provider.clone()))
+        .collect();
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn rule_provider_refresh_intervals_reject_clock_overflow_without_echo() {
+    let mut provider =
+        valid("type: http\nbehavior: domain\nurl: https://example.test/rules\ninterval: 3600");
+    provider.interval = u64::MAX;
+    assert!(provider.validate().is_err());
+    provider.interval = 0;
+    provider.validate().unwrap();
+}
+
+#[test]
+fn config_programmatic_maps_share_payload_and_header_capacity_limits() {
+    let mut provider = valid("type: inline\nbehavior: domain");
+    provider.payload = vec!["x".repeat(4096); 512];
+    let mut config = crate::Config::default();
+    config.rule_providers.insert("one".into(), provider.clone());
+    config.rule_providers.insert("two".into(), provider.clone());
+    config.validate().unwrap();
+    config.rule_providers.insert("three".into(), provider);
+    assert!(config.validate().is_err());
+
+    let mut provider = valid("type: http\nbehavior: domain\nurl: https://example.test/rules");
+    provider
+        .header
+        .insert("X".into(), vec!["x".repeat(16 * 1024 - 1)]);
+    config.rule_providers = (0..64)
+        .map(|index| (format!("r{index}"), provider.clone()))
+        .collect();
+    config.validate().unwrap();
 }

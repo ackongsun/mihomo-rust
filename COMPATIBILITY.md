@@ -6,7 +6,7 @@
 
 ## 当前状态（2026-11-13）
 
-最新规则资源基础批次：workspace **1365项Rust**、config/provider两包ASan/TSan各**161项**通过，新增Zstd C解码代码也显式插桩；workspace Release、ARM64 musl测试程序及miwifi私有namespace **52项**通过，生产核心未切换。内容编解码、独立配置模型和版本注册表已验；初载、HTTP/缓存更新、路由和API尚未接线，非空 `rule-providers` 与 `RULE-SET` 仍拒绝。详见末节，不能据此称provider功能可用。
+最新RULE-SET运行时批次：workspace **1435项Rust**、**312项Python**、六包ASan/TSan各**669项**通过，Zstd C解码代码继续显式插桩；workspace Release与ARM64 musl构建通过。inline/file/http规则集初载、更新、缓存、TCP/UDP路由与API已接线；主机Go/Rust **TCP 34组、UDP 12组共同严格对照**通过，另有Rust策略6项及Go差异观察。miwifi私有namespace **79项库测试＋11项真实CLI功能检查**通过，生产核心、配置和宿主网络保持不变并完成清理。musl主程序 **10,215,904B（约9.74MiB）**，CLI单样本RSS7520KiB/5threads；非生产Nikki/LAN、真实代理节点或负载长稳验收，详见末节。
 
 最新普通DNS fallback批次已完成配置、服务/内部角色与资源初始化接线：**1189项Rust、300项Python、十二包ASan/TSan各795项**通过，Release/musl与Linux严格clippy通过。固定二进制主机Go/Rust **64组共同严格对照**，原DNS190/GeoIP122/TCP80严格回归通过；miwifi私有CLI五条路径各UDP/TCP/HTTP、两项资源启动策略及Linux库**497项**通过，两轮清理与宿主网络不变。musl主程序**9,097,088B（约8.68MiB）**。仅普通literal-IP UDP/TCP fallback，非生产Nikki或完整DNS兼容，证据与局限见末节。
 
@@ -22,11 +22,11 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 最新1365项Rust；本批config/provider两包ASan/TSan各161项、workspace Release与ARM64 musl测试程序通过；Python300及完整Linux/互通矩阵属于前批证据，设备分项另列 |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 最新1435项Rust、312项Python；本批六包ASan/TSan各669项、workspace Release与ARM64 musl通过；规则集主机TCP/UDP对照及设备范围分项另列 |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 12 项测试；容量检查、紧凑、复用，source_port/with_source_addr |
-| config | Go 顶层 port/socks-port/mixed-port/tproxy-port/redir-port、tun、controller、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 本批61项配置测试；TUN仅Linux基本子集，三mode大小写规范化、secret/CORS与profile；4MiB文档上限及集合容量，旧general嵌套拒绝；非空provider/UI等明确拒绝，其他未建模顶层仍有容忍范围 |
+| config | Go 顶层 port/socks-port/mixed-port/tproxy-port/redir-port、tun、controller、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 本批128项config库测试；TUN仅Linux基本子集，三mode大小写规范化、secret/CORS与profile；4MiB文档上限及集合容量，旧general嵌套拒绝；rule-provider已接线；非空proxy-provider等明确拒绝，其他未建模顶层仍有容忍范围 |
 | config | DNS/profile 子集 | 🟡 主机全量回归通过 | normal/fake-ip/redir-host、普通 IP 上游/角色、IPv6 真实解析选项、filter、store-fake-ip；Vec<String> 严格拒绝数值/bool，未支持选项明确拒绝 |
-| app | 启动全部必需 listener、编译完整快照、-t/-v、信号关闭 | 🟡 主机全量回归通过 | 本批主机122项app库＋1项main＋6项进程＋3项controller集成，Linux app库136项另验；必需资源失败回滚已绑端口，TUN/显式入口共享配额；-t不绑定/读缓存，-v不读配置 |
+| app | 启动全部必需 listener、编译完整快照、-t/-v、信号关闭 | 🟡 主机全量回归通过 | 本批主机193项app库及进程/controller集成通过，Linux provider相关app库38项另验；必需资源失败回滚已绑端口，TUN/显式入口共享配额；-t不绑定/读缓存，-v不读配置 |
 | 日志 | tracing + file-rotate 大小滚动 | 🟡 主机验证通过，设备待验收 | 开源库直接负责大小切分/数字备份；默认 1 MiB / 2 备份，支持路径和保留数量配置；1024 条异步队列，满时丢弃。正常 I/O 按字节切分；日志级别和第三方过滤保持不变，异常存储故障不保证日志完整或自动退出 |
 | inbound | mixed、HTTP CONNECT、SOCKS4/4a/5 TCP | 🟡 主机全量回归通过 | 77 项值握手测试，另有运行时端到端测试；纯 HTTP/SOCKS 端口拒绝异类协议；成功应答时机/BND/HTTP 版本已对齐下述固定 Go 契约 |
 | inbound | HTTP absolute-form forward、keep-alive、101 Upgrade | 🟡 本地真实 Go 互通通过 | Hyper 流式 body、chunked/trailers、Host 选路、认证缓存及取消；不支持 https 绝对 URL；资源策略差异单独记录 |
@@ -46,7 +46,7 @@
 | transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 本批98项主机库测试、119项Linux库及独立probe12项，非Linux透明bind拒绝；Linux透明socket/cmsg与TUN基本路径另有私有设备证据；含DNS完整消息/资源/角色解析、WS、普通Vision TLS13、部分写入/背压/半关闭与停机清理；REDIR本批私有内核范围另列 |
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、GEOIP/LAN、no-resolve | 🟡 已接入 TCP/UDP | 41 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
-| routing | 有界组图、select/url-test/fallback/load-balance、隐式GLOBAL | 🟡 主机及Linux设备定向通过 | 256用户组/16384用户边；自动组定时HEAD健康检查、容差/顺序/哈希/RR/sticky策略，TCP/UDP能力过滤；全部失败拒绝；静态成员，provider/lazy未支持；未验真实节点自动切换 |
+| routing | 有界组图、select/url-test/fallback/load-balance、隐式GLOBAL | 🟡 主机及Linux设备定向通过 | 256用户组/16384用户边；自动组定时HEAD健康检查、容差/顺序/哈希/RR/sticky策略，TCP/UDP能力过滤；全部失败拒绝；静态成员，proxy-provider/lazy未支持；未验真实节点自动切换 |
 | core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 已验137项测试；三mode每入口一次原子读取、强制节点不绕过Fake-IP保护、选择缓存与并发保存；隔离节点不直连；重载/连接跟踪待接入 |
 | sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机全量回归通过 | Hickory 0.26.3；每角色 16 查询/5 秒/64 结果/cache0；显式 main/proxy/direct，跨角色 16 个网络尝试 |
@@ -54,8 +54,8 @@
 | DNS/Fake-IP | 普通 UDP/TCP 服务、IPv4 合成/反查/filter/持久化 | 🟡 本地Go与隔离设备路径通过 | 本批DNS包主机36项/Linux40项及core/app接线；Go DNS190/190、旧设备TCP持久化短测；dd7f932私有TUN矩阵已验双栈TCP/UDP劫持；1000条/512KiB快照/5秒单writer；IPv6 Fake-IP、普通cache、加密DNS及生产DNS接管仍未实现或验收 |
 | storage | 手动选择持久化 | 🟡 本地Go与设备重启短测通过 | 默认store-selected=true，当前仅controller启用时初始化；独立512KiB/257记录缓存，5秒合并与正常停机保存；失败不回滚live选择，非Go bbolt兼容 |
 | 控制面 | 认证/CORS、查询、手动切换、mode、指定节点/组HEAD | 🟡 本地Go与设备基础短测通过 | 本批33项主机/37项Linux API库测试；真实强制节点路径与verified HTTPS，历史/取消/并发有界；设备为HTTP合成路径，UI/WS/遥测/重载/通用storage仍501 |
-| provider/geo | rule/proxy-provider运行时、GeoSite/GeoIP.dat | ⬜ 尚未接线 | 非空provider配置严格拒绝；空provider查询不代表已实现下载或动态成员 |
-| rule-provider基础 | 有界YAML/text/inline/MRS、配置元数据、版本注册表 | 🟡 基础模块主机及设备定向通过 | 内容/注册表40项及独立配置模型12项设备通过；未接初载/更新/路由/API，MRS编解码不等于RULE-SET可用 |
+| proxy-provider/geo | 动态代理成员、GeoSite/GeoIP.dat | ⬜ 尚未接线 | 非空proxy-provider配置严格拒绝；rule-provider独立接线不表示动态代理成员或GeoSite已实现 |
+| rule-provider | inline/file/http、YAML/text/MRS、RULE-SET、初载/刷新/API | 🟡 本地Go对照及设备隔离验收通过 | TCP 34组/UDP 12组共同严格；按流pin、classical懒DNS、src/no-resolve、缓存事务与资源预算；设备库79项＋CLI11项。明确Go策略差异、元数据轮询与串行IO边界，非生产/负载长稳 |
 | rules | PROCESS-NAME | 🟡 主机及Linux设备定向通过 | Linux本机TCP/UDP来源查询，未知及转发来源继续后续规则；miwifi真实本机socket识别2项通过；ASCII忽略大小写，非Linux平台查询、完整Unicode及缓存未实现 |
 | 其他加密代理 | SS2022/Trojan | ⬜ 未实现 | SS2022/Trojan仍未实现；REDIR、TPROXY与TUN基本子集及其设备边界分别列示 |
 | OpenWrt | aarch64 musl构建与隔离设备基本运行 | 🟡 构建及私有内核矩阵通过 | 本批bfa205…/a6b153…完成REDIR私有内核矩阵、地址族回归及清理；miwifi旧HTTP/SOCKS/CONNECT/GEOIP、TCP DNS/Fake-IP持久化及TPROXY短测保留；dd7f932/2af694…通过loopback UID的TUN完整/MTU1280矩阵，含双栈基本TCP/UDP与DNS劫持；旧54平台/3启动专项另属原阶段；LAN/veth/Nikki、生产IPv6/DNS接管、设备TLS/真实加密节点/真实数据库及负载长稳未验收 |
@@ -87,7 +87,7 @@
 ## 已知约束与后续
 
 - `serde_yaml` 上游标记 deprecated，当前功能正常；若维护状态恶化，迁移到后继 crate（受测的兼容迁移）。
-- 配置模型仍仅覆盖子集。controller与手动select、Linux基本TUN已接线；TUN未支持模式/自动路由等有效未实现选项、非空自定义hosts、非空listeners、provider和外部UI等明确拒绝，其他未建模顶层仍有容忍范围。无fallback时保留但不执行fallback-filter，坏字段类型仍拒绝；非空fallback功能仍未实现。REDIR当前开发状态不计入已验支持范围。
+- 配置模型仍仅覆盖子集。controller与手动select、Linux基本TUN已接线；TUN未支持模式/自动路由等有效未实现选项、非空自定义hosts、非空listeners、proxy-provider等明确拒绝，其他未建模顶层仍有容忍范围。无fallback时保留但不执行fallback-filter，坏字段类型仍拒绝；非空fallback功能仍未实现。REDIR当前开发状态不计入已验支持范围。
 - VLESS Reality 使用独立 crate 与当前 rustls 的六文件补丁；支持边界及阶段验证见下文，不据固定指纹宣称完整 uTLS/当前 Chrome Auto。
 
 ## TCP 运行时阶段验证（2026-11-07）
@@ -550,3 +550,34 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - miwifi私有目录/网络namespace、逐次SHA核对与目标端30秒监督：provider **40项**、新config **12项**，共 **52项通过**；生产PID13785/可执行文件及宿主namespace保持不变，私有文件/namespace清理完成。provider测试程序1291728B，SHA `288db648c4a3787a6ccc16ac062ed5c35b91977c5dfd5fb51fd30e5ebd15f584`；config测试程序1898352B，SHA `5d2514c754d11dab58438cdb28bff7f324f4b0b6352cd4abe0da00ec8055233f`。这是模块验收，不是新主程序的provider端到端或实际路由切换验收。
 
 证据：`target/rule-provider-foundation-{check,check-second,asan,asan-second,tsan,release,device}.log`、`target/rule-provider-foundation-{sanitizer-evidence,device-summary}.json`及`target/rule-provider-foundation-musl-{artifacts.jsonl,build.log}`。下一批仍需完成RULE-SET解析/按流版本固定/懒DNS、file/http/inline初载与refresh、失败保留cache/data/time、动态资源预检、控制API及关闭排空，之后再做Go/OpenWrt端到端；本批不开放配置门禁。
+
+## 2026-11-13：RULE-SET 与规则资源运行时
+
+本批开放 `rule-providers` 与 `RULE-SET,name,target[,src][,no-resolve]`，接通配置、core、app资源所有者及controller。来源为inline/file/http，behavior为domain/ipcidr/classical，文件/HTTP支持YAML/text及domain/ipcidr MRS；proxy-provider、GeoSite、嵌套RULE-SET与SUB-RULE仍未实现。
+
+- 外层规则保持顺序、provider名与目标，classical内部按顺序执行、仅到达IP条目才解析。普通TCP/UDP及纯查询先pin同一catalog，跨DNS await不混代，direct/global也不能绕过not-ready；`src`交换IP/端口、保留域名且不新增DNS，缺失source不变成0.0.0.0。PROCESS/GEOIP需求与内容同代，候选资源预检失败不发布或毒化后续重试。
+- `-t`只编译inline/fallback，不读缓存/文件/MMDB/选择存储，不下载、不绑端口。启动先seed所有可用file/cache，再串行处理HTTP；仅显式有效fallback可接替失败来源。私有冷下载入口允许缺失集合暂不命中，使用proxy bootstrap DNS；普通路径不继承此例外。下载前只读恢复selector，选择缓存写权限仍待必需监听准备成功后提交；有效外部内容替换的旧GEOIP fallback不提前触发多余MMDB加载，既有静态GEOIP启动错误合同保持。
+- Hyper HTTP/1、Tokio/rustls承接请求、TLS和连接driver，单次总期限20秒、redirect最多10次，body最多4MiB（可调低），响应头/累计trailers16KiB/64字段。URL凭据及显式Authorization按既定优先级，跨origin剥离凭据；304须实际发送匹配ETag，当前cache经BLAKE3确认仍对应已发布body。HTTP默认缓存名为raw URL的MD5；MD5仅用于Go兼容文件名。
+- safe nix目录fd接口拒绝逃逸、子目录/leaf软链接与FIFO，HTTP缓存不可覆盖配置/其他持久资源/日志/冲突写路径；file始终只读。同一blocking job持有writer做预检、版本容量预占、0600临时文件write/sync和同目录rename，随后无失败commit；fetch/解析/预检/写入失败保留旧catalog/cache/updatedAt。正常停机取消网络并等待已开始的提交，不能以abort拆开改名/发布。初始化成功缓存可在后续监听失败前已落盘；不承诺断电后的目录项持久性。
+- provider最多64份，全局inline/fallback最多4MiB/262144条，headers合计1MiB；内容、解压、编译及保留版本另有限额。一个owner串行执行下载与解析，manual通道与待答者各32项；file约每秒检查元数据，慢HTTP/磁盘操作会延后轮询和停机，不是1秒发布/3秒停机硬SLA。坏file仅stamp变化或PUT时重试；外部MMDB补齐后需PUT/touch。元数据完全碰撞的同inode/同长度覆写可能检测不到，推荐原子替换或PUT强制重读。
+- `GET /providers/rules`返回真实库存及时间，`/rules`只展示外层身份；`PUT /providers/rules/:name`成功204、未知404、不可用或更新错误503，认证/CORS/body及输出预算保持。core等待30秒，API更新独立期限31秒；认证的provider更新连接沿用health的35秒绝对上限，普通连接仍为30秒。**等待超时/连接取消不撤销已入队或已开始的提交**，即使调用方收到503/408或断开，资源仍可能随后成功更新；应查询库存时间与路由结果确认。此情形不同于更新本身失败时保留旧状态的合同。
+
+本批验收：
+
+- 最终 `./build.sh check`：fmt、严格clippy、workspace **1435项Rust通过**，无失败/忽略；Python标准库设施 **312项通过**。workspace Release、ARM64 musl主程序与相关库测试程序构建通过。六包nightly重建标准库的ASan/TSan各 **669项通过**，Zstd C对象也分别显式插桩并检查符号；修正设备时钟夹具及API连接期限后，最终冻结源码再次集中完成这六包验证。
+- 固定Go `ac017cd`与Rust主机规则集TCP：**34组共同严格、68项通过**，另4项策略检查；覆盖真实HTTP CONNECT/SOCKS、file/http/inline、YAML/text/MRS、缓存优先、manual PUT、失败保留、lazy/no-resolve/src及源文件只读。UDP新增 **12组共同严格、24项通过**，另2项Rust逐包更新断言；负向包观察窗口1秒，同时校验origin收包计数及独立正向控制，不外推任意网络延迟。基础TCP首轮 **176项通过**；最终固定产物重跑为 **175通过/1项Go失败**，失败为SOCKS4 idle REJECT-DROP提前结束，Rust用例全部通过。UDP最终 **61项严格通过**；不是所有加密协议工具的重跑。
+- miwifi私有namespace中按SHA核对、目标端30秒监督：app HTTP/store/runtime/scheduler **38项**、core provider/bootstrap/Linux进程 **13项**、config **17项**、rules **5项**、API **6项**，共 **79项库测试通过**。独立私有CLI另 **11项功能检查通过**：纯校验、HTTP冷下载/缓存、初始与更新后DIRECT/REJECT、PUT、真实库存/时间、精确源站ledger、TERM正常退出0。源站仅收到2次GET规则与2次GET允许请求；功能请求不重试，readiness可轮询。生产PID/执行链接/配置及宿主namespace不变；库测试还核对完整宿主link/rule/route状态，临时文件和namespace均已清理。
+- host Release **10,195,216B**，SHA256 `1c406117da07c8cbc97ef9abc341aad1a0ef4b601992f30e05c73e5d1e8eedf7`；ARM64 musl静态ELF **10,215,904B（约9.74MiB）**，SHA256 `7adfa38b813412b3d9430fba9df850024622d38b3d3cde53a04fd24b3c3951eb`，无INTERP/NEEDED。私有HTTP资源CLI单样本 **7520KiB RSS/5threads**，不是峰值、吞吐、压力或长稳数据。
+
+保留的差异和初轮失败：
+
+- Rust库存不返回Go的inline payload；坏资源整份拒绝并保留旧cache，固定Go可跳过坏条目、返回204并替换cache。Rust完整wildcard回溯可命中固定Go压缩DomainSet漏掉的组合；这些差异未合并成共同严格通过。
+- HTTP资源更新后，Go既有UDP流仍可沿缓存的DIRECT发送；Rust下一包即重评新规则，恢复后同association可继续。fresh association双方均按已发布内容执行；共有观测两项，其中一项相同、一项不同。
+- TCP初轮fixture错误只允许RFC3339 `Z`时间，Go合法`+08:00`被误判未ready；改为验证时区感知RFC3339。第二轮Go为33/34、Rust34/34，唯一严格失败经精确DNS ledger证实为省略顶层`ipv6`导致Go默认发A+AAAA各1次；显式设置顶层false后仅A1次，原严格单查询断言未放宽。初次musl库构建发现Linux-only进程用例缺少新增布尔实参，修正接线后通过。早期GEOIP资源/已保存selector红测及修后结果继续保留。
+- 最终连接期审查发现provider handler虽允许31秒，底层连接仍被普通30秒期限提前取消。新增真实socket分组红测覆盖canonical/trailing两路径，在接收请求体前等待3秒、owner等待27.5秒，证实连接年龄30.5秒时提前取消；认证后设置现有长连接标记，使provider更新使用35秒上限。原断言/时间窗口保留，最终主机与设备均通过。
+- 最终基础TCP的Go SOCKS4 idle-drop失败继续保留，不被先前176项通过覆盖；一次Go-only精确wire/时间/debug日志诊断未复现（9B空payload请求、8B成功回复，302ms接收超时，TERM后约14ms正常退出）。仅证明诊断中匹配REJECT-DROP且未半关闭，原失败根因仍未定位。
+- 设备首轮store测试中2毫秒等待不足以推进该文件系统ctime；夹具现先以同目录探针确认时钟已推进，再只覆写一次，保留mtime、len/dev/inode和ctime变化的原严格断言。产品仍采用元数据轮询，上述时间戳碰撞边界明确保留。私有CLI首轮因BusyBox不支持小数sleep退出，改用整数readiness等待后通过，两轮均清理；未更改产品超时或功能断言。最终门禁前的格式检查差异修正后通过，无豁免。
+
+证据：`target/rule-provider-runtime-check-{last,verified,verified-final,final,complete}.log`、`target/rule-provider-runtime-python-{final,verified}.log`、`target/rule-provider-runtime-{release-verified,release-complete,cross-final,cross-complete,musl-final-build,musl-app-verified-build,musl-complete-build}.log`及musl artifacts JSONL；`target/rule-provider-runtime-{asan,tsan}-{final,app-verified,complete}.log`；`target/rule-provider-runtime-go-{first,second,final,complete}.{json,jsonl}`、`target/rule-provider-runtime-go-dns-{diagnostic,fixed-diagnostic}.log`、`target/rule-provider-runtime-udp-go-{first,final,complete}.{json,jsonl}`、`target/rule-provider-runtime-{tcp,udp}-regression{,-complete}.jsonl`及`target/rule-provider-runtime-go-drop-diagnostic.jsonl`；`target/rule-provider-runtime-device{,-verified,-complete,-cli-first,-cli-second,-cli-complete}.log`、`target/rule-provider-runtime-device{-summary,-cli-summary,-first-inputs}.json`和`target/rule-provider-runtime-frozen-{verified,complete}-inputs.json`、`target/rule-provider-runtime-complete-evidence.json`及`target/rule-provider-runtime-api-{connection-red,format-first}.log`。仅合成配置/临时端点，不读取或连接真实订阅节点，未切换生产Nikki核心、重启服务或修改其配置/防火墙；设备UDP RULE-SET外部客户端、LAN/veth、真实HTTP代理节点/TLS信任库、全协议组合及负载长稳未在本批验收。
+
+下一功能批次优先完成DoH、独立default-nameserver bootstrap与nameserver-policy闭环；复用Hyper/rustls/Hickory wire并显式拥有连接driver及资源预算，gRPC继续后排。既有脱敏审计中的前三份配置旧阻塞已被本批及前批功能覆盖，但未重新读取原文，不据此宣称整份配置已重验通过；重复YAML键、缺失代理节点属于数据错误，不放宽验证掩盖。

@@ -106,6 +106,7 @@ impl RuntimeSnapshot {
             ));
         }
 
+        let catalog = self.pin_rule_providers()?;
         let mut resolution = flow
             .destination
             .as_ip()
@@ -116,23 +117,15 @@ impl RuntimeSnapshot {
         if mode == RoutingMode::Global {
             route = self.global_route(flow)?;
         } else if mode == RoutingMode::Rule {
-            let identified = self.prepare_process_flow(flow).await;
+            let identified = self
+                .prepare_process_flow(flow, catalog.needs_process())
+                .await;
             let flow = identified.as_ref();
-            for (rule, target) in self.rules.rules().iter().zip(&self.rule_routes) {
-                if rule.needs_resolution() && resolution.is_none() {
-                    if let Destination::Domain(host) = &flow.destination {
-                        // Resolver initialization failures are startup/resource
-                        // failures, not a negative DNS answer to memoize.
-                        resolution = Some(lookup_first(self.resolver()?, host).await);
-                    }
-                }
-                let resolved_ip = resolution
-                    .as_ref()
-                    .and_then(|result| result.as_ref().ok())
-                    .copied();
-                if rule.matches_with_geoip(flow, resolved_ip, |ip, country| {
-                    self.geoip_matches(ip, country)
-                })? {
+            for (index, target) in self.rule_routes.iter().enumerate() {
+                if self
+                    .rule_matches_async(index, &catalog, flow, *target, &mut resolution, false)
+                    .await?
+                {
                     route = self.available_route(*target, flow).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::Unsupported, "UDP route is unavailable")
                     })?;

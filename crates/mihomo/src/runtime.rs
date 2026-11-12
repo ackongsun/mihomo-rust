@@ -53,6 +53,7 @@ pub struct ProxyServer {
     transparent_targets: Arc<[SocketAddr]>,
     controller: Option<mihomo_api::ApiServer>,
     group_health: Option<crate::group_health::Prepared>,
+    rule_providers: Option<crate::rule_providers::Prepared>,
     selected_persistence: bool,
     tun: Option<crate::tun_runtime::TunRuntime>,
     tcp_budget: Arc<Semaphore>,
@@ -81,9 +82,21 @@ impl ProxyServer {
 
     /// Initialize required local resources relative to the configured run directory.
     pub async fn bind_in_dir(config: &Config, directory: &std::path::Path) -> anyhow::Result<Self> {
-        use anyhow::Context;
-
         let (snapshot, authenticator) = Self::compile(config)?;
+        let result = Self::bind_compiled(config, directory, snapshot.clone(), authenticator).await;
+        if result.is_err() {
+            snapshot.shutdown_resolver().await;
+        }
+        result
+    }
+
+    async fn bind_compiled(
+        config: &Config,
+        directory: &std::path::Path,
+        snapshot: Arc<RuntimeSnapshot>,
+        authenticator: Arc<Authenticator>,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context;
         snapshot
             .initialize_geoip(directory)
             .context("initializing GEOIP resources")?;
@@ -96,6 +109,20 @@ impl ProxyServer {
         snapshot
             .initialize_resolver()
             .context("initializing the system address resolver")?;
+        let selected_persistence =
+            config.controller.address.is_some() && config.profile.store_selected;
+        if selected_persistence && !snapshot.rule_provider_plans().is_empty() {
+            snapshot
+                .restore_selected_for_resources(directory)
+                .context("restoring selected routes for rule-provider initialization")?;
+        }
+        let rule_providers = crate::rule_providers::Prepared::prepare(
+            snapshot.clone(),
+            directory,
+            &config.resolved_log_file(directory),
+        )
+        .await
+        .context("initializing required rule providers")?;
         let group_health = if snapshot.automatic_group_plans().is_empty() {
             None
         } else {
@@ -104,8 +131,6 @@ impl ProxyServer {
                     .context("initializing automatic group health checks")?,
             )
         };
-        let selected_persistence =
-            config.controller.address.is_some() && config.profile.store_selected;
         let tcp_budget = Arc::new(Semaphore::new(config.runtime.tcp_max_connections));
         let udp_budget = Arc::new(Semaphore::new(config.runtime.udp_max_connections));
         let dns_work = Arc::new(Semaphore::new(32));
@@ -293,6 +318,7 @@ impl ProxyServer {
             transparent_targets,
             controller,
             group_health,
+            rule_providers,
             selected_persistence,
             tun,
             tcp_budget,
@@ -354,6 +380,9 @@ impl ProxyServer {
         let budget = self.tcp_budget.clone();
         let udp_budget = self.udp_budget.clone();
         let (stop, stopped) = watch::channel(false);
+        if let Some(providers) = self.rule_providers {
+            listeners.spawn(providers.serve(stopped.clone()));
+        }
         if let Some(health) = self.group_health {
             listeners.spawn(health.serve(stopped.clone()));
         }
@@ -724,3 +753,8 @@ async fn handle_connection(
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod provider_runtime_tests {
+    include!("provider_runtime_tests.rs");
+}

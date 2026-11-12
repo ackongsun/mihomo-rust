@@ -12,6 +12,7 @@ impl RuntimeSnapshot {
     /// LAN do not need a file; pure configuration compilation never reads one.
     pub fn initialize_geoip(&self, directory: &Path) -> io::Result<()> {
         if !self.rules.needs_geoip()
+            && !self.providers.inline_needs_geoip()
             && !self
                 .dns_config
                 .as_ref()
@@ -25,6 +26,21 @@ impl RuntimeSnapshot {
                     .and_then(CountryMatcher::load)
                     .map(Arc::new)
             })
+            .as_ref()
+            .map(|_| ())
+            .map_err(copy_error)
+    }
+
+    pub(super) fn ensure_geoip(&self, directory: &Path) -> io::Result<()> {
+        if let Some(result) = self.geoip.get() {
+            return result.as_ref().map(|_| ()).map_err(copy_error);
+        }
+        // Failed candidate preflight must not poison future update attempts.
+        let matcher = Arc::new(CountryMatcher::load(database_path(directory)?)?);
+        let _ = self.geoip.set(Ok(matcher));
+        self.geoip
+            .get()
+            .expect("initialized GEOIP resource")
             .as_ref()
             .map(|_| ())
             .map_err(copy_error)

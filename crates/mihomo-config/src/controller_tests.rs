@@ -50,18 +50,28 @@ fn controller_binds_literal_endpoints_with_bounded_cors_and_authentication() {
 }
 
 #[test]
-fn absent_providers_are_distinct_from_unimplemented_effective_resources() {
+fn absent_providers_remain_inert() {
     assert!(parse_config_str("proxy-providers: {}\nrule-providers: {}\nexternal-ui: ''").is_ok());
+    assert!(parse_config_str("rule-providers: []").is_err());
+}
+
+#[test]
+fn proxy_providers_and_unimplemented_controller_resources_remain_rejected() {
     for yaml in [
         "proxy-providers: {p: {type: http, url: 'https://example.test'}}",
-        "rule-providers: {r: {type: file, path: fixture}}",
         "external-controller-tls: '127.0.0.1:9091'",
         "external-controller-unix: /tmp/fixture",
         "external-controller-pipe: fixture",
     ] {
         assert!(parse_config_str(yaml).is_err(), "{yaml}");
     }
-    assert!(parse_config_str("rule-providers: []").is_err());
+}
+
+#[test]
+fn rule_provider_configuration_is_pure_before_runtime_resource_loading() {
+    let result =
+        parse_config_str("rule-providers: {r: {type: file, behavior: domain, path: fixture}}");
+    assert!(result.is_ok());
 }
 
 #[test]

@@ -8,7 +8,10 @@ use serde::{Deserialize, Deserializer};
 pub use crate::dns::Dns;
 use crate::dns::Profile;
 use crate::error::ConfigError;
-use crate::{Controller, ControllerCors, LogConfig, RuntimeOptions, Secret, Tun, UiOptions};
+use crate::{
+    Controller, ControllerCors, LogConfig, RuleProviderConfig, RuntimeOptions, Secret, Tun,
+    UiOptions,
+};
 
 /// Modeled mihomo configuration. General options use the upstream top-level
 /// YAML layout; unrelated, unmodeled sections remain tolerated.
@@ -25,6 +28,7 @@ pub struct Config {
     pub rules: Vec<String>,
     pub authentication: Vec<String>,
     pub proxy_groups: Vec<ProxyGroup>,
+    pub rule_providers: BTreeMap<String, RuleProviderConfig>,
 }
 
 impl<'de> Deserialize<'de> for Config {
@@ -93,8 +97,11 @@ impl<'de> Deserialize<'de> for Config {
             external_ui_url: String,
             #[serde(default)]
             proxy_providers: BTreeMap<String, serde_yaml::Value>,
-            #[serde(default)]
-            rule_providers: BTreeMap<String, serde_yaml::Value>,
+            #[serde(
+                default,
+                deserialize_with = "crate::rule_provider::deserialize_rule_providers"
+            )]
+            rule_providers: BTreeMap<String, RuleProviderConfig>,
             #[serde(default)]
             hosts: BTreeMap<String, serde_yaml::Value>,
         }
@@ -142,7 +149,6 @@ impl<'de> Deserialize<'de> for Config {
                 "external-controller-pipe",
             ),
             (!input.proxy_providers.is_empty(), "proxy-providers"),
-            (!input.rule_providers.is_empty(), "rule-providers"),
         ] {
             if enabled {
                 return Err(serde::de::Error::custom(format!(
@@ -167,6 +173,7 @@ impl<'de> Deserialize<'de> for Config {
             rules: input.rules,
             authentication: input.authentication,
             proxy_groups: input.proxy_groups,
+            rule_providers: input.rule_providers,
         })
     }
 }
@@ -185,6 +192,7 @@ impl fmt::Debug for Config {
             .field("rules", &self.rules)
             .field("authentication_count", &self.authentication.len())
             .field("proxy_groups", &self.proxy_groups)
+            .field("rule_provider_count", &self.rule_providers.len())
             .finish()
     }
 }
@@ -449,6 +457,7 @@ impl Config {
         self.controller.ui.validate()?;
         self.log.validate()?;
         self.runtime.validate()?;
+        crate::rule_provider::validate_rule_providers(&self.rule_providers)?;
         match self.general.mode.as_str() {
             "rule" | "direct" | "global" => {}
             _ => {

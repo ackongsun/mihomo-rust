@@ -12,8 +12,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use mihomo_core::{RoutingMode, SelectionError};
+use mihomo_core::{RoutingMode, RuleProviderInfo, SelectionError};
 use serde::de::{Error as _, MapAccess, Visitor};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json as value, Value};
 use tokio::sync::OwnedSemaphorePermit;
@@ -80,14 +81,10 @@ pub(crate) fn router(state: ApiState) -> Router {
             "/providers/proxies/",
             get(|| async { json(value!({"providers":{}})) }),
         )
-        .route(
-            "/providers/rules",
-            get(|| async { json(value!({"providers":{}})) }),
-        )
-        .route(
-            "/providers/rules/",
-            get(|| async { json(value!({"providers":{}})) }),
-        )
+        .route("/providers/rules", get(rule_providers))
+        .route("/providers/rules/", get(rule_providers))
+        .route("/providers/rules/{name}", axum::routing::put(update_rule_provider))
+        .route("/providers/rules/{name}/", axum::routing::put(update_rule_provider))
         .route("/traffic", get(unsupported))
         .route("/memory", get(unsupported))
         .route("/logs", get(unsupported))
@@ -225,7 +222,17 @@ async fn boundary(State(state): State<ApiState>, request: Request, next: Next) -
                 "/proxies/{name}/delay" | "/group/{name}/delay"
             )
         });
-    if health {
+    let provider_update = request.method() == Method::PUT
+        && request
+            .extensions()
+            .get::<MatchedPath>()
+            .is_some_and(|path| {
+                matches!(
+                    path.as_str(),
+                    "/providers/rules/{name}" | "/providers/rules/{name}/"
+                )
+            });
+    if health || provider_update {
         if let Some(connection) = request.extensions().get::<HealthConnection>() {
             connection.0.store(true, Ordering::Release);
         }
@@ -249,13 +256,15 @@ async fn boundary(State(state): State<ApiState>, request: Request, next: Next) -
         next.run(Request::from_parts(parts, Body::from(bytes)))
             .await
     };
-    let response =
-        match tokio::time::timeout(Duration::from_secs(if health { 31 } else { 5 }), operation)
-            .await
-        {
-            Ok(response) => response,
-            Err(_) => close(error(StatusCode::REQUEST_TIMEOUT, "Timeout")),
-        };
+    let response = match tokio::time::timeout(
+        Duration::from_secs(if health || provider_update { 31 } else { 5 }),
+        operation,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => close(error(StatusCode::REQUEST_TIMEOUT, "Timeout")),
+    };
     let (parts, body) = response.into_parts();
     match to_bytes(body, response_limit).await {
         Ok(bytes) => Response::from_parts(
@@ -444,4 +453,108 @@ async fn patch_configs(State(state): State<ApiState>, bytes: Bytes) -> Response 
 
 async fn rules(State(state): State<ApiState>) -> Response {
     json_serialized(&views::Rules(state.snapshot.rules()), RULES_RESPONSE_LIMIT)
+}
+
+#[derive(Serialize)]
+struct RuleProviders<'a> {
+    providers: RuleProviderMap<'a>,
+}
+
+struct RuleProviderMap<'a>(&'a [RuleProviderInfo]);
+
+impl Serialize for RuleProviderMap<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for info in self.0 {
+            let updated_at = provider_time(info.updated_at)
+                .map_err(|()| serde::ser::Error::custom("invalid rule-provider timestamp"))?;
+            let entry = RuleProviderView {
+                name: &info.name,
+                behavior: info.behavior,
+                format: info.format,
+                rule_count: info.rule_count,
+                kind: "Rule",
+                vehicle_type: info.vehicle_type,
+                updated_at,
+            };
+            map.serialize_entry(&info.name, &entry)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuleProviderView<'a> {
+    name: &'a str,
+    behavior: &'a str,
+    format: &'a str,
+    rule_count: usize,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    vehicle_type: &'a str,
+    updated_at: String,
+}
+
+fn provider_time(value: Option<std::time::SystemTime>) -> Result<String, ()> {
+    let Some(value) = value else {
+        return Ok("0001-01-01T00:00:00Z".into());
+    };
+    let nanos = match value.duration_since(std::time::SystemTime::UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    };
+    time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .map_err(|_| ())?
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| ())
+}
+
+async fn rule_providers(State(state): State<ApiState>) -> Response {
+    let infos = state.snapshot.rule_provider_infos();
+    json_serialized(
+        &RuleProviders {
+            providers: RuleProviderMap(&infos),
+        },
+        RESPONSE_LIMIT,
+    )
+}
+
+async fn update_rule_provider(State(state): State<ApiState>, Path(name): Path<String>) -> Response {
+    match state.snapshot.update_rule_provider(&name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            self::error(StatusCode::NOT_FOUND, "Resource not found")
+        }
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Rule provider update unavailable",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod provider_time_tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    #[test]
+    fn provider_times_use_go_zero_value_and_utc_rfc3339_nanoseconds() {
+        assert_eq!(provider_time(None).unwrap(), "0001-01-01T00:00:00Z");
+        assert_eq!(
+            provider_time(Some(SystemTime::UNIX_EPOCH)).unwrap(),
+            "1970-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            provider_time(Some(
+                SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_400_000)
+            ))
+            .unwrap(),
+            "2023-11-14T22:13:20.1234Z"
+        );
+        assert_eq!(
+            provider_time(Some(SystemTime::UNIX_EPOCH - Duration::from_secs(1))).unwrap(),
+            "1969-12-31T23:59:59Z"
+        );
+    }
 }

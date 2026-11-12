@@ -17,3 +17,6 @@ mod geoip_tests;
 
 #[cfg(test)]
 mod port_network_tests;
+
+#[cfg(test)]
+mod provider_rule_tests;

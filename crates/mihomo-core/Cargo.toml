@@ -12,6 +12,7 @@ mihomo-dns.workspace = true
 mihomo-common.workspace = true
 mihomo-config.workspace = true
 mihomo-rules.workspace = true
+mihomo-rule-provider.workspace = true
 thiserror.workspace = true
 mihomo-outbound.workspace = true
 mihomo-protocol.workspace = true
@@ -24,6 +25,7 @@ mihomo-reality.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+serde_yaml.workspace = true
 hickory-resolver.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 rustls.workspace = true

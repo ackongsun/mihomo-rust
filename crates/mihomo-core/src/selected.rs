@@ -45,6 +45,28 @@ impl SelectedState {
 }
 
 impl RuntimeSnapshot {
+    /// Restore the private startup snapshot for resource routing without
+    /// creating or replacing the selection cache. Listener admission still
+    /// precedes the normal writable persistence initialization.
+    pub fn restore_selected_for_resources(&self, directory: &Path) -> io::Result<()> {
+        if !self.store_selected {
+            return Ok(());
+        }
+        let _writer = self
+            .selected_io
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retained: BTreeMap<_, _> = load(&directory.join("selected-cache"))?
+            .into_iter()
+            .collect();
+        for (group, _) in self.active_selections() {
+            if let Some(member) = retained.get(&group) {
+                self.routes.select(&group, member);
+            }
+        }
+        Ok(())
+    }
+
     /// Explicit startup initialization. Disabled storage does not inspect the
     /// path. No-controller library snapshots can select normally without ever
     /// initializing this subsystem or creating a cache in the working directory.

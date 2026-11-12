@@ -59,8 +59,8 @@ impl ApiServer {
     }
 
     /// Ordinary connections have a 30-second absolute lifetime; authenticated
-    /// health requests may extend that to 35 seconds. All active connections
-    /// are aborted and joined when shutdown or a required accept failure occurs.
+    /// health and provider-update requests may extend that to 35 seconds. All
+    /// active connections are aborted and joined on shutdown or accept failure.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let ui = self.state.ui.clone();
         let stopping_ui = ui.clone();

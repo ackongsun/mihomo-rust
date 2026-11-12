@@ -317,6 +317,9 @@ pub(crate) fn classical_memory(rules: &[Rule]) -> Result<usize> {
         .ok_or(Error::Limit("compiled bytes"))?;
     rules.iter().try_fold(base, |sum, rule| {
         let dynamic = match rule {
+            Rule::RuleSet {
+                provider, target, ..
+            } => provider.capacity().checked_add(target.capacity()),
             Rule::Domain { host, target } => host.capacity().checked_add(target.capacity()),
             Rule::DomainSuffix { suffix, target } => {
                 suffix.capacity().checked_add(target.capacity())

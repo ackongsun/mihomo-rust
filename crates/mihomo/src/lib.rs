@@ -3,6 +3,11 @@
 mod group_health;
 mod http_compat_io;
 mod http_forward;
+mod provider_http;
+mod provider_store;
+#[cfg(test)]
+mod provider_store_tests;
+mod rule_providers;
 mod runtime;
 mod selected_persistence;
 mod transparent_tcp;

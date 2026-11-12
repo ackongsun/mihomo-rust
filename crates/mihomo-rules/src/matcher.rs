@@ -71,6 +71,7 @@ impl RuleSet {
     /// Return the first matching target without DNS or database access.
     /// Database-backed GeoIP rules do not match through this pure interface;
     /// resource-owning callers must evaluate [`Rule::matches_with_geoip`].
+    /// Provider references also do not match without runtime-owned provider data.
     pub fn resolve(&self, flow: &FlowMetadata, resolved_ip: Option<IpAddr>) -> Option<&str> {
         self.resolve_with(flow, resolved_ip, |_| true)
     }
@@ -103,7 +104,9 @@ fn suffix_matches(host: &str, suffix: &str) -> bool {
 }
 
 impl Rule {
-    /// Whether this destination-IP rule may request DNS from its caller.
+    /// Whether this inline destination-IP rule may request DNS from its caller.
+    /// Provider references return false: their runtime owner preserves each
+    /// provider generation's resource needs and classical rule evaluation order.
     pub fn needs_resolution(&self) -> bool {
         matches!(
             self,
@@ -143,11 +146,13 @@ impl Rule {
 
     /// Match normalized flow metadata and an optional IP already resolved by
     /// the caller. Matching itself never performs network I/O or allocates.
-    /// Database-backed GeoIP rules are false; LAN is evaluated locally.
+    /// Database-backed GeoIP and provider references are false; LAN is evaluated
+    /// locally. Provider matching requires the runtime's pinned provider data.
     pub fn matches(&self, flow: &FlowMetadata, resolved_ip: Option<IpAddr>) -> bool {
         let host = flow.routing_host();
         match self {
             Self::Match { .. } => true,
+            Self::RuleSet { .. } => false,
             Self::Network { network, .. } => flow.network == *network,
             Self::Port { kind, ranges, .. } => ranges.contains(match kind {
                 PortKind::Source => flow.source_port.unwrap_or(0),

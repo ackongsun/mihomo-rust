@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3.workspace = true
+mihomo-rule-provider.workspace = true
+url.workspace = true
+base64.workspace = true
+md-5.workspace = true
+nix = { workspace = true, features = ["fs"] }
 mihomo-tun.workspace = true
 ipnet.workspace = true
 mihomo-api.workspace = true
@@ -33,6 +39,11 @@ lru.workspace = true
 tun-rs.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
+serde_yaml.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
 etherparse.workspace = true
 hickory-resolver.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

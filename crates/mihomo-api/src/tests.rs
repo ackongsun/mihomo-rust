@@ -990,3 +990,174 @@ async fn rules_inventory_preserves_port_payloads_and_normalizes_network() {
         );
     }
 }
+
+fn provider_fixture() -> (Arc<RuntimeSnapshot>, Config) {
+    fixture("rule-providers: {'inline synthetic': {type: inline, behavior: domain, format: mrs, payload: [private-provider-payload.test, '+.second.test']}}")
+}
+
+#[tokio::test]
+async fn rule_provider_inventory_reports_inline_metadata_without_payloads() {
+    let (snapshot, config) = provider_fixture();
+    let app = app(snapshot, &config);
+    for path in ["/providers/rules", "/providers/rules/"] {
+        let (status, _, body) = request(app.clone(), Method::GET, path, Body::empty(), AUTH).await;
+        assert_eq!(status, StatusCode::OK);
+        let view: Value = serde_json::from_slice(&body).unwrap();
+        let providers = view["providers"].as_object().unwrap();
+        assert_eq!(providers.len(), 1);
+        let info = providers["inline synthetic"].as_object().unwrap();
+        assert_eq!(info.len(), 7);
+        assert_eq!(info["behavior"], "Domain");
+        assert_eq!(info["format"], "");
+        assert_eq!(info["name"], "inline synthetic");
+        assert_eq!(info["ruleCount"], 2);
+        assert_eq!(info["type"], "Rule");
+        assert_eq!(info["vehicleType"], "Inline");
+        let updated = info["updatedAt"].as_str().unwrap();
+        assert!(updated.contains('T') && updated.ends_with('Z'));
+        assert_ne!(updated, "0001-01-01T00:00:00Z");
+        assert!(!String::from_utf8_lossy(&body).contains("private-provider-payload"));
+        assert!(!String::from_utf8_lossy(&body).contains("synthetic-controller-only"));
+    }
+    assert_eq!(
+        request(
+            app,
+            Method::GET,
+            "/providers/rules/inline%20synthetic",
+            Body::empty(),
+            AUTH
+        )
+        .await
+        .0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+}
+
+#[tokio::test]
+async fn rule_provider_updates_report_missing_owner_and_unknown_names() {
+    let (snapshot, config) = provider_fixture();
+    let app = app(snapshot, &config);
+    for path in [
+        "/providers/rules/inline%20synthetic",
+        "/providers/rules/inline%20synthetic/",
+    ] {
+        let (status, _, body) = request(app.clone(), Method::PUT, path, Body::empty(), AUTH).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"message":"Rule provider update unavailable"})
+        );
+    }
+    for path in ["/providers/rules/missing", "/providers/rules/missing/"] {
+        let (status, _, body) = request(app.clone(), Method::PUT, path, Body::empty(), AUTH).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"message":"Resource not found"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn rule_provider_update_acknowledges_owner_success_and_redacts_failure() {
+    for success in [true, false] {
+        let (snapshot, config) = provider_fixture();
+        let (sender, mut updates) = tokio::sync::mpsc::channel(32);
+        snapshot.install_rule_provider_updates(sender).unwrap();
+        let owner = tokio::spawn(async move {
+            let update = updates.recv().await.unwrap();
+            assert_eq!(update.index, 0);
+            let result = if success {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("private-provider-owner-failure"))
+            };
+            let _ = update.response.send(result);
+        });
+        let (status, _, body) = request(
+            app(snapshot, &config),
+            Method::PUT,
+            "/providers/rules/inline%20synthetic",
+            Body::empty(),
+            AUTH,
+        )
+        .await;
+        owner.await.unwrap();
+        if success {
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert!(body.is_empty());
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"message":"Rule provider update unavailable"})
+            );
+            assert!(!String::from_utf8_lossy(&body).contains("private-provider-owner-failure"));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rule_provider_update_uses_its_owner_deadline_instead_of_the_ordinary_five_seconds() {
+    let (snapshot, config) = provider_fixture();
+    let (sender, mut updates) = tokio::sync::mpsc::channel(32);
+    snapshot.install_rule_provider_updates(sender).unwrap();
+    let app = app(snapshot, &config);
+    let client = tokio::spawn(request(
+        app,
+        Method::PUT,
+        "/providers/rules/inline%20synthetic",
+        Body::empty(),
+        AUTH,
+    ));
+    let pending = updates.recv().await.unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(29)).await;
+    assert!(!client.is_finished());
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let (status, _, body) = client.await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"message":"Rule provider update unavailable"})
+    );
+    drop(pending);
+}
+
+#[tokio::test]
+async fn rule_provider_routes_share_authentication_cors_and_body_limits() {
+    let (snapshot, config) = provider_fixture();
+    let app = app(snapshot, &config);
+    for (method, path) in [
+        (Method::GET, "/providers/rules"),
+        (Method::PUT, "/providers/rules/inline%20synthetic"),
+    ] {
+        let (status, _, body) = request(app.clone(), method, path, Body::empty(), &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!String::from_utf8_lossy(&body).contains("synthetic-controller-only"));
+    }
+    let (status, headers, _) = request(
+        app.clone(),
+        Method::OPTIONS,
+        "/providers/rules/inline%20synthetic",
+        Body::empty(),
+        &[
+            ("origin", "https://dashboard.synthetic.test"),
+            ("access-control-request-method", "PUT"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["access-control-allow-origin"], "*");
+    assert_eq!(
+        request(
+            app,
+            Method::PUT,
+            "/providers/rules/inline%20synthetic",
+            Body::from(vec![0; 65537]),
+            AUTH
+        )
+        .await
+        .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}

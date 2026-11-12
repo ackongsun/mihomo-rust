@@ -24,6 +24,13 @@ pub enum Rule {
         keyword: String,
         target: String,
     },
+    /// Provider data and its resource requirements belong to the runtime owner.
+    RuleSet {
+        provider: String,
+        target: String,
+        no_resolve: bool,
+        source: bool,
+    },
     Network {
         network: mihomo_common::Network,
         target: String,
@@ -66,6 +73,7 @@ impl Rule {
             | Rule::Domain { target, .. }
             | Rule::DomainSuffix { target, .. }
             | Rule::DomainKeyword { target, .. }
+            | Rule::RuleSet { target, .. }
             | Rule::ProcessName { target, .. }
             | Rule::Network { target, .. }
             | Rule::Port { target, .. }
@@ -104,12 +112,53 @@ fn is_ip_type(t: &str) -> bool {
     matches!(t, "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "GEOIP")
 }
 
+fn parse_provider_rule(raw: &str, tokens: &[&str]) -> Result<Rule, RuleError> {
+    if !(3..=5).contains(&tokens.len()) {
+        return Err(invalid(
+            raw,
+            "RULE-SET expects TYPE,PROVIDER,TARGET[,src][,no-resolve]",
+        ));
+    }
+    let provider = tokens[1];
+    // Validate the original field as well: token trimming must not erase a
+    // leading/trailing control character from an invalid provider name.
+    let has_control = raw
+        .split(',')
+        .nth(1)
+        .is_some_and(|field| field.chars().any(char::is_control));
+    if provider.is_empty() || provider.len() > 256 || has_control {
+        return Err(invalid(
+            raw,
+            "expected a provider name of 1..256 bytes without control characters",
+        ));
+    }
+    let mut source = false;
+    let mut no_resolve = false;
+    for modifier in &tokens[3..] {
+        if modifier.eq_ignore_ascii_case("src") && !source {
+            source = true;
+        } else if modifier.eq_ignore_ascii_case("no-resolve") && !no_resolve {
+            no_resolve = true;
+        } else {
+            return Err(invalid(raw, "unknown or duplicate RULE-SET modifier"));
+        }
+    }
+    Ok(Rule::RuleSet {
+        provider: provider.to_string(),
+        target: target_or_err(raw, tokens[2])?,
+        no_resolve: no_resolve || source,
+        source,
+    })
+}
+
 /// Parse a mihomo rule string of the form `TYPE,ARGUMENT,TARGET[,no-resolve]`.
 ///
 /// Supported types: `MATCH`, `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`,
 /// `PROCESS-NAME`, `IP-CIDR` (IPv4), `IP-CIDR6` (IPv6),
 /// `SRC-IP-CIDR` (IPv4/IPv6), `GEOIP`, `NETWORK`, `SRC-PORT`, `DST-PORT`,
-/// and `IN-PORT`. Port unions use `/`, with at most 28 values or ranges.
+/// `IN-PORT`, and `RULE-SET`. Port unions use `/`, with at most 28 values or
+/// ranges. RULE-SET permits `src` and `no-resolve` in either order; `src`
+/// also disables resolution. Its provider data is resolved by the runtime.
 /// Type tokens are case-insensitive. GeoIP labels are lowercased without
 /// restricting them to ISO codes: Meta databases may contain arbitrary tags.
 /// Parsing never opens a GeoIP database. Other types yield [`RuleError::Unsupported`].
@@ -125,6 +174,10 @@ pub fn parse_rule(raw: &str) -> Result<Rule, RuleError> {
     }
 
     let type_token = tokens[0].to_ascii_uppercase();
+
+    if type_token == "RULE-SET" {
+        return parse_provider_rule(raw, &tokens);
+    }
 
     // Optional trailing no-resolve token (IP rules only).
     let mut no_resolve = false;
@@ -446,10 +499,6 @@ mod tests {
             RuleError::Unsupported(t) => assert_eq!(t, "UNKNOWN"),
             other => panic!("unexpected error: {other:?}"),
         }
-        assert!(matches!(
-            parse_rule("RULE-SET,myset,PROXY").unwrap_err(),
-            RuleError::Unsupported(_)
-        ));
     }
 
     #[test]

@@ -40,6 +40,15 @@ mod health_feedback_tests;
 mod port_rule_tests;
 mod process;
 #[cfg(test)]
+mod provider_bootstrap_tests;
+#[cfg(test)]
+mod provider_tests;
+mod providers;
+pub use providers::{
+    provider_behavior, provider_format, rule_provider_error, RuleProviderInfo,
+    RuleProviderUpdateRequest,
+};
+#[cfg(test)]
 mod redir_host_tests;
 mod selected;
 mod ss;
@@ -59,6 +68,12 @@ pub use vmess::VmessUdpProxy;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
+    #[error("invalid rule provider: {0}")]
+    RuleProvider(#[from] mihomo_rule_provider::Error),
+    #[error("rule refers to an unknown rule provider")]
+    UnknownRuleProvider,
+    #[error("rule-provider refers to an unknown proxy")]
+    UnknownRuleProviderProxy,
     #[error("invalid configuration: {0}")]
     Config(#[from] ConfigError),
     #[error("invalid rule set: {0}")]
@@ -110,6 +125,7 @@ enum TcpAdapter {
 /// Secrets held by adapters are deliberately omitted from Debug output.
 pub struct RuntimeSnapshot {
     rules: RuleSet,
+    providers: providers::RuleProviders,
     rule_routes: Vec<RouteId>,
     registry: OutboundRegistry,
     routes: Arc<RouteTable>,
@@ -153,6 +169,7 @@ impl RuntimeSnapshot {
             })?;
         }
         let rules = RuleSet::from_strings(&config.rules)?;
+        let providers = providers::RuleProviders::compile(config, &rules)?;
         let mut names: Vec<&str> = mihomo_outbound::BUILTIN_NAMES.into_iter().collect();
         names.extend(config.proxies.iter().map(|node| node.name.as_str()));
         names.sort_unstable();
@@ -221,6 +238,16 @@ impl RuntimeSnapshot {
             registry.names().to_vec(),
             RouteNameLayout::CompleteNamespace,
         )?);
+        for plan in config.rule_providers.values() {
+            if plan
+                .proxy
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .is_some_and(|name| routes.lookup(name).is_none())
+            {
+                return Err(CoreError::UnknownRuleProviderProxy);
+            }
+        }
         let automatic_groups = Self::compile_automatic_groups(config, &routes)?;
         let rule_routes = rules
             .targets()
@@ -232,6 +259,7 @@ impl RuntimeSnapshot {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             rules,
+            providers,
             rule_routes,
             registry,
             routes,
@@ -379,6 +407,7 @@ impl RuntimeSnapshot {
         sniffed_host: Option<&str>,
         resolved_ip: Option<IpAddr>,
     ) -> io::Result<Option<&str>> {
+        let catalog = self.pin_rule_providers()?;
         let restored = self.restore_fake_destination(flow)?;
         let resolved_ip = if restored.dns_host.is_some() {
             restored.destination.as_ip()
@@ -402,14 +431,13 @@ impl RuntimeSnapshot {
             flow
         };
         let resolved_ip = builtin_host_ip(&flow.destination).or(resolved_ip);
-        for rule in self.rules.rules() {
-            if rule.matches_with_geoip(flow, resolved_ip, |ip, country| {
-                self.geoip_matches(ip, country)
-            })? && self
-                .routes
-                .lookup(rule.target())
-                .and_then(|route| self.capable_route(route, flow.network))
-                .is_some()
+        for (index, rule) in self.rules.rules().iter().enumerate() {
+            if self.rule_matches_pure(index, rule, &catalog, flow, resolved_ip)?
+                && self
+                    .routes
+                    .lookup(rule.target())
+                    .and_then(|route| self.capable_route(route, flow.network))
+                    .is_some()
             {
                 return Ok(Some(rule.target()));
             }
@@ -457,52 +485,47 @@ impl RuntimeSnapshot {
         &self,
         flow: &FlowMetadata,
     ) -> io::Result<(RouteId, Option<IpAddr>)> {
+        let catalog = self.pin_rule_providers()?;
+        self.tcp_decision_catalog(flow, &catalog, false).await
+    }
+
+    async fn tcp_decision_catalog(
+        &self,
+        flow: &FlowMetadata,
+        catalog: &mihomo_rule_provider::Catalog,
+        bootstrap: bool,
+    ) -> io::Result<(RouteId, Option<IpAddr>)> {
         if flow.network != Network::Tcp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "TCP connector cannot handle UDP",
             ));
         }
-        // Upstream installs localhost as a default hosts entry before rule
-        // matching. Keep the domain for DOMAIN rules, and make its IP visible
-        // even to no-resolve rules without consulting the system resolver.
-        let mut resolved_ip = builtin_host_ip(&flow.destination);
+        let mut resolution = builtin_host_ip(&flow.destination).map(Ok);
         match self.mode() {
-            RoutingMode::Direct => return Ok((DIRECT_ROUTE, resolved_ip)),
+            RoutingMode::Direct => return Ok((DIRECT_ROUTE, resolution.and_then(Result::ok))),
             RoutingMode::Global => {
-                return self.global_route(flow).map(|route| (route, resolved_ip))
+                return self
+                    .global_route(flow)
+                    .map(|route| (route, resolution.and_then(Result::ok)))
             }
             RoutingMode::Rule => {}
         }
-        let identified = self.prepare_process_flow(flow).await;
+        let identified = self
+            .prepare_process_flow(flow, catalog.needs_process())
+            .await;
         let flow = identified.as_ref();
-        let mut attempted_resolution = resolved_ip.is_some();
-        for (rule, route) in self.rules.rules().iter().zip(&self.rule_routes) {
-            if rule.needs_resolution() && !attempted_resolution {
-                if let Destination::Domain(host) = &flow.destination {
-                    // Only an eligible IP rule may disclose a proxy target to
-                    // DNS. This check does not consume a round-robin selection.
-                    if self.capable_route(*route, Network::Tcp).is_none() {
-                        continue;
-                    }
-                    attempted_resolution = true;
-                    resolved_ip = self
-                        .resolver()?
-                        .lookup_ip(host)
-                        .await
-                        .ok()
-                        .and_then(|addresses| addresses.into_iter().next());
-                }
-            }
-            if rule.matches_with_geoip(flow, resolved_ip, |ip, country| {
-                self.geoip_matches(ip, country)
-            })? {
+        for (index, route) in self.rule_routes.iter().enumerate() {
+            if self
+                .rule_matches_async(index, catalog, flow, *route, &mut resolution, bootstrap)
+                .await?
+            {
                 if let Some(leaf) = self.available_route(*route, flow) {
-                    return Ok((leaf, resolved_ip));
+                    return Ok((leaf, resolution.and_then(Result::ok)));
                 }
             }
         }
-        Ok((DIRECT_ROUTE, resolved_ip))
+        Ok((DIRECT_ROUTE, resolution.and_then(Result::ok)))
     }
 
     /// Establish a DIRECT or proxy tunnel. Deadlines and cancellation belong

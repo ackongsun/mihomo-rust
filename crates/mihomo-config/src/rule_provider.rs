@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path};
+use std::time::{Duration, Instant};
 
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -12,6 +13,8 @@ const PAYLOAD_LINES: usize = 262_144;
 const PAYLOAD_LINE_BYTES: usize = 4096;
 const HEADER_PAIRS: usize = 64;
 const HEADER_BYTES: usize = 16 * 1024;
+const PROVIDERS: usize = 64;
+const ALL_HEADER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleProviderType {
@@ -75,6 +78,15 @@ impl fmt::Debug for RuleProviderConfig {
 
 impl RuleProviderConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.interval != 0
+            && Instant::now()
+                .checked_add(Duration::from_secs(self.interval))
+                .is_none()
+        {
+            return Err(invalid(
+                "refresh interval exceeds the supported clock range",
+            ));
+        }
         if self.bundle_requested {
             return Err(ConfigError::Unsupported(
                 "rule-provider path-in-bundle is not supported".into(),
@@ -151,6 +163,122 @@ impl RuleProviderConfig {
 
 fn invalid(reason: &'static str) -> ConfigError {
     ConfigError::validation("rule-providers", reason)
+}
+
+fn validate_provider_name(name: &str) -> Result<(), ConfigError> {
+    if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+        return Err(invalid(
+            "provider names require 1..256 bytes without controls",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SharedBudget {
+    entries: usize,
+    payload_bytes: usize,
+    header_bytes: usize,
+}
+
+impl SharedBudget {
+    fn include(&mut self, provider: &RuleProviderConfig) -> Result<(), ConfigError> {
+        let overflow = || invalid("combined providers exceed their capacity limits");
+        self.entries = self
+            .entries
+            .checked_add(provider.payload.len())
+            .ok_or_else(overflow)?;
+        for entry in &provider.payload {
+            self.payload_bytes = self
+                .payload_bytes
+                .checked_add(entry.len())
+                .ok_or_else(overflow)?;
+        }
+        for (name, values) in &provider.header {
+            self.header_bytes = name
+                .len()
+                .checked_mul(values.len().max(1))
+                .and_then(|bytes| self.header_bytes.checked_add(bytes))
+                .ok_or_else(overflow)?;
+            for value in values {
+                self.header_bytes = self
+                    .header_bytes
+                    .checked_add(value.len())
+                    .ok_or_else(overflow)?;
+            }
+        }
+        if self.entries > PAYLOAD_LINES
+            || self.payload_bytes > SOURCE_BYTES
+            || self.header_bytes > ALL_HEADER_BYTES
+        {
+            return Err(overflow());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_rule_providers(
+    providers: &BTreeMap<String, RuleProviderConfig>,
+) -> Result<(), ConfigError> {
+    if providers.len() > PROVIDERS {
+        return Err(invalid("at most 64 rule providers are allowed"));
+    }
+    let mut budget = SharedBudget::default();
+    for (name, provider) in providers {
+        validate_provider_name(name)?;
+        provider.validate()?;
+        budget.include(provider)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn deserialize_rule_providers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, RuleProviderConfig>, D::Error> {
+    ProviderMapSeed
+        .deserialize(deserializer)
+        .map_err(|_| D::Error::custom("invalid or oversized rule-provider map"))
+}
+
+struct ProviderMapSeed;
+
+impl<'de> DeserializeSeed<'de> for ProviderMapSeed {
+    type Value = BTreeMap<String, RuleProviderConfig>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ProviderMapSeed {
+    type Value = BTreeMap<String, RuleProviderConfig>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a bounded rule-provider map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut providers = BTreeMap::new();
+        let mut budget = SharedBudget::default();
+        while let Some(name) = map.next_key_seed(StringSeed(TextBudget::ProviderName))? {
+            if providers.len() >= PROVIDERS || providers.contains_key(&name) {
+                return Err(A::Error::custom(
+                    "duplicate or excessive rule-provider names",
+                ));
+            }
+            // Each candidate has its own bounded decoder. The combined budget
+            // is checked before publishing it into the retained map.
+            let provider = map.next_value::<RuleProviderConfig>()?;
+            provider
+                .validate()
+                .map_err(|_| A::Error::custom("invalid rule-provider candidate"))?;
+            budget
+                .include(&provider)
+                .map_err(|_| A::Error::custom("combined rule-provider budget exceeded"))?;
+            providers.insert(name, provider);
+        }
+        Ok(providers)
+    }
 }
 
 fn validate_payload(payload: &[String]) -> Result<(), ConfigError> {
@@ -454,6 +582,7 @@ struct HeaderBudget {
 }
 
 enum TextBudget<'a> {
+    ProviderName,
     Scalar(usize),
     Payload(&'a mut PayloadBudget),
     HeaderName(&'a mut HeaderBudget),
@@ -467,6 +596,9 @@ enum TextBudget<'a> {
 impl TextBudget<'_> {
     fn check(&mut self, value: &str) -> Result<(), &'static str> {
         match self {
+            Self::ProviderName => {
+                validate_provider_name(value).map_err(|_| "invalid rule-provider name")?;
+            }
             Self::Scalar(maximum) => {
                 if value.len() > *maximum {
                     return Err("rule-provider scalar exceeds the byte limit");

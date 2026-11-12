@@ -145,6 +145,10 @@ impl Serialize for RuleEntry<'_> {
                 map.serialize_entry("type", "DomainKeyword")?;
                 map.serialize_entry("payload", keyword)?;
             }
+            Rule::RuleSet { provider, .. } => {
+                map.serialize_entry("type", "RuleSet")?;
+                map.serialize_entry("payload", provider)?;
+            }
             Rule::ProcessName { name, .. } => {
                 map.serialize_entry("type", "ProcessName")?;
                 map.serialize_entry("payload", name)?;
@@ -195,5 +199,26 @@ impl fmt::Display for UpperAscii<'_> {
             formatter.write_char(character.to_ascii_uppercase())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rules;
+
+    #[test]
+    fn rule_set_views_keep_go_fields_without_modifier_specific_extra() {
+        let rules = ["", ",src", ",no-resolve", ",no-resolve,src"].map(|modifiers| {
+            mihomo_rules::parse_rule(&format!("RULE-SET,Provider Name,Outer Target{modifiers}"))
+                .unwrap()
+        });
+        let actual = serde_json::to_value(Rules(&rules)).unwrap();
+        let expected = serde_json::json!({"rules": [
+            {"index":0,"type":"RuleSet","payload":"Provider Name","proxy":"Outer Target","size":-1},
+            {"index":1,"type":"RuleSet","payload":"Provider Name","proxy":"Outer Target","size":-1},
+            {"index":2,"type":"RuleSet","payload":"Provider Name","proxy":"Outer Target","size":-1},
+            {"index":3,"type":"RuleSet","payload":"Provider Name","proxy":"Outer Target","size":-1},
+        ]});
+        assert_eq!(actual, expected);
     }
 }

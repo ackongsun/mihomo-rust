@@ -13,8 +13,9 @@ impl RuntimeSnapshot {
     pub(crate) async fn prepare_process_flow<'a>(
         &self,
         flow: &'a FlowMetadata,
+        provider_needs_process: bool,
     ) -> Cow<'a, FlowMetadata> {
-        if flow.process_name.is_some() || !self.rules.needs_process() {
+        if flow.process_name.is_some() || (!self.rules.needs_process() && !provider_needs_process) {
             return Cow::Borrowed(flow);
         }
         #[cfg(target_os = "linux")]
@@ -218,7 +219,7 @@ mod tests {
             443,
         )
         .with_source_addr(client.local_addr().unwrap());
-        let prepared = snapshot.prepare_process_flow(&flow).await;
+        let prepared = snapshot.prepare_process_flow(&flow, false).await;
         assert_eq!(
             prepared.process_name.as_deref(),
             Some(executable_basename().as_str())
@@ -278,5 +279,64 @@ mod tests {
             snapshot.udp_route(&remote).await.unwrap(),
             UdpRoute::Direct(target)
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod provider_linux_tests {
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+
+    use mihomo_common::{Destination, FlowMetadata, Network};
+    use mihomo_config::parse_config_str;
+    use mihomo_outbound::REJECT_ROUTE;
+
+    use crate::{RuntimeSnapshot, UdpRoute};
+
+    #[tokio::test]
+    async fn classical_provider_process_requirement_identifies_real_tcp_and_udp_sources() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let name = std::env::current_exe()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let mut config =
+                parse_config_str("rules: ['RULE-SET,processes,REJECT', 'MATCH,DIRECT']").unwrap();
+            config.rule_providers = serde_yaml::from_str(&format!(
+                "processes: {{type: inline, behavior: classical, payload: [{:?}]}}",
+                format!("PROCESS-NAME,{name}")
+            ))
+            .unwrap();
+            let state = RuntimeSnapshot::from_config(&config).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (_accepted, _) = listener.accept().unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let tcp = FlowMetadata::new(
+                Network::Tcp,
+                Destination::Domain("provider-process.invalid".into()),
+                443,
+            )
+            .with_source_addr(client.local_addr().unwrap());
+            let udp = FlowMetadata::new(
+                Network::Udp,
+                Destination::Domain("provider-process.invalid".into()),
+                443,
+            )
+            .with_source_addr(socket.local_addr().unwrap());
+            assert_eq!(state.tcp_route(&tcp).await.unwrap(), REJECT_ROUTE);
+            assert!(matches!(
+                state.udp_route(&udp).await.unwrap(),
+                UdpRoute::Drop
+            ));
+            assert!(
+                state.resolver.get().is_none(),
+                "process matching must precede destination DNS"
+            );
+        })
+        .await
+        .expect("provider process lookup must remain bounded");
     }
 }

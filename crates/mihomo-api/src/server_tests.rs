@@ -33,6 +33,97 @@ async fn ordinary_ipv4_controller_reports_its_listener_on_every_platform() {
     assert_addresses(&server, vec![server.local_addr().unwrap()]);
 }
 
+#[tokio::test]
+async fn authenticated_provider_put_can_finish_after_the_ordinary_connection_deadline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::task::JoinSet;
+    use tokio::time::{advance, pause, resume, timeout};
+
+    for path in ["/providers/rules/p", "/providers/rules/p/"] {
+        let config = mihomo_config::parse_config_str(
+            "secret: synthetic-controller-only\nrule-providers: {p: {type: inline, behavior: domain, payload: []}}\nrules: ['RULE-SET,p,REJECT', 'MATCH,DIRECT']",
+        )
+        .unwrap();
+        let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
+        let (sender, mut updates) = mpsc::channel(1);
+        snapshot.install_rule_provider_updates(sender).unwrap();
+        let server = ApiServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            snapshot,
+            &config,
+            crate::PreparedUi::disabled(),
+        )
+        .unwrap();
+        let budget = server.state.output_budget.clone();
+        let address = server.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let mut jobs = JoinSet::new();
+        jobs.spawn(server.serve(async {
+            let _ = stopped.await;
+        }));
+        let mut client = timeout(Duration::from_secs(3), TcpStream::connect(address))
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .write_all(
+                format!(
+                    "PUT {path} HTTP/1.1\r\nHost: synthetic.test\r\nAuthorization: Bearer synthetic-controller-only\r\nContent-Length: 1\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // Observe the authenticated boundary before advancing time. Keep time
+        // running during real socket I/O so Tokio cannot auto-advance deadlines.
+        timeout(Duration::from_secs(3), async {
+            while budget.available_permits() != crate::OUTPUT_BUDGET - crate::RESPONSE_LIMIT {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        pause();
+        advance(Duration::from_secs(3)).await;
+        resume();
+        client.write_all(b"x").await.unwrap();
+        let pending = timeout(Duration::from_secs(3), updates.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.index, 0);
+        pause();
+        advance(Duration::from_millis(27_500)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // Connection age is over 30 seconds, but the boundary operation is
+        // under 31 seconds and the provider owner has waited only 27.5 seconds.
+        assert!(
+            !pending.response.is_closed(),
+            "the connection cancelled a provider update before its deadline: {path}"
+        );
+        pending.response.send(Ok(())).unwrap();
+        resume();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(3), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 204 No Content\r\n"),
+            "{path}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        assert!(response.ends_with(b"\r\n\r\n"));
+        stop.send(()).unwrap();
+        jobs.join_next().await.unwrap().unwrap().unwrap();
+        assert_eq!(budget.available_permits(), crate::OUTPUT_BUDGET);
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn linux_server(ip: std::net::IpAddr, only_v6: bool) -> ApiServer {
     use socket2::{Domain, Protocol, Socket, Type};

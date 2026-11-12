@@ -2,7 +2,9 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
-最新普通 DNS fallback 批次已完成限定验收：GeoIP/CIDR/domain、lazy-query、完整主备应答选择及内部角色隔离已接线。1189项Rust、300项Python、十二包ASan/TSan各795项、主机Go/Rust64组严格对照通过；miwifi私有CLI五条路径及Linux库497项通过，清理与宿主网络检查通过。ARM64 musl主程序 **9,097,088B（约8.68MiB）**；高级DNS、自动组、provider与完整Nikki接管仍有缺口。范围及历史失败见[兼容记录](COMPATIBILITY.md)。
+最新规则资源批次接入 `rule-providers`／`RULE-SET`：支持 inline/file/http、YAML/text/MRS、初载与手动/定时更新，失败保留旧规则、缓存和更新时间。1435项Rust、312项Python、六包ASan/TSan各669项通过；主机Go/Rust规则集TCP 34组、UDP 12组共同严格对照及miwifi私有namespace 79项通过。ARM64 musl主程序 **10,215,904B（约9.74MiB）**。proxy-provider、GeoSite、完整Nikki/LAN接管与负载长稳仍待后续验收，范围及历史失败见[兼容记录](COMPATIBILITY.md)。
+
+前一普通 DNS fallback 批次已完成限定验收：GeoIP/CIDR/domain、lazy-query、完整主备应答选择及内部角色隔离已接线。1189项Rust、300项Python、十二包ASan/TSan各795项、主机Go/Rust64组严格对照通过；miwifi私有CLI五条路径及Linux库497项通过，清理与宿主网络检查通过。该批ARM64 musl主程序 **9,097,088B（约8.68MiB）**；高级DNS与完整Nikki接管仍有缺口。
 
 前一本地 UI 批次提供已安装资源、分离公开 UI 与认证 REST，并保留连接/文件操作上限。1113项Rust、246项Python、ASan/TSan各660项通过；主机Go对照51组共同严格，miwifi私有实例53组共同严格及Linux单元156项通过。其ARM64 musl主程序9,058,064B；自动下载/升级仍未实现。
 
@@ -135,18 +137,41 @@ rules:
 
 可配置 `port`（HTTP 转发与 CONNECT）、`socks-port`、`authentication: ["user:password"]`，以及普通 `http`/`socks5` 代理节点和静态 `select` 组。普通 SOCKS5 节点显式设置 `udp: true` 后支持 UDP 代理出站。默认规则未匹配时 DIRECT；本批通过控制 API 接入手动选择，具体支持范围如下。
 
-自动代理组支持 `url-test`、`fallback` 和 `load-balance`，可嵌套在手动 `select` 中。`url-test` 使用成功 HEAD 探测的延迟选择成员，并按 `tolerance`（毫秒）保留相近的当前成员；`fallback` 按配置顺序选择可用成员；`load-balance.strategy` 支持 `consistent-hashing`、`round-robin`、`sticky-sessions`。一致哈希采用 rendezvous 算法，保持目的地址分配稳定，但不承诺与 Go 选择相同节点。`url` 支持 HTTP/HTTPS，`interval` 为秒（默认 300），`timeout` 为毫秒（默认及最大 5000）；探测仅在服务运行后启动，全局最多 8 个，关闭时取消并排空。首次探测前允许使用候选，全部失败则拒绝连接；成员/URL配置保持静态，provider、lazy 和其他未列选项仍不支持。
+自动代理组支持 `url-test`、`fallback` 和 `load-balance`，可嵌套在手动 `select` 中。`url-test` 使用成功 HEAD 探测的延迟选择成员，并按 `tolerance`（毫秒）保留相近的当前成员；`fallback` 按配置顺序选择可用成员；`load-balance.strategy` 支持 `consistent-hashing`、`round-robin`、`sticky-sessions`。一致哈希采用 rendezvous 算法，保持目的地址分配稳定，但不承诺与 Go 选择相同节点。`url` 支持 HTTP/HTTPS，`interval` 为秒（默认 300），`timeout` 为毫秒（默认及最大 5000）；探测仅在服务运行后启动，全局最多 8 个，关闭时取消并排空。首次探测前允许使用候选，全部失败则拒绝连接；成员/URL配置保持静态，proxy-provider、lazy 和其他未列选项仍不支持。
 
 `NETWORK,tcp|udp,目标`、`SRC-PORT,端口表达式,目标`、`DST-PORT,端口表达式,目标`、`IN-PORT,端口表达式,目标` 支持 TCP/UDP，按原规则顺序首个匹配生效。端口可写 `53/80/443/1000-2000`，闭区间支持倒序、最多28个 `/` 片段，值域0..65535；这些规则不触发DNS。`IN-PORT` 使用逻辑代理监听端口，SOCKS UDP使用SOCKS/mixed配置端口，`SRC-PORT`使用实际UDP发送方端口。TUN没有代理监听端口，按0匹配（与Go不同TUN栈的内部端口存在策略差异）。Rust拒绝溢出端口及多余修饰符，详见兼容记录。
 
 `PROCESS-NAME,程序名,目标` 已接入 TCP/UDP 规则。Linux 按本机来源 socket 查询进程 executable 的文件名，HTTP/CONNECT/SOCKS 保留源端口供查询；ASCII 名称忽略大小写。查询使用最多 4 个共享 blocking 许可，并限制 socket/PID/fd 扫描量。路由器转发的远端主机流量、无法识别的进程及非 Linux 平台继续匹配后续规则，不把代理客户端自报名称当作进程身份。本机 UDP 暂无查询缓存，密集数据报性能仍待优化。`GEOIP,CN` 等规则仍需运行目录内有效的本地 MMDB，`-t` 不检查资源存在性。
 
 
+### 规则资源与 RULE-SET
+
+规则资源支持 `type: inline/file/http`，`behavior: domain/ipcidr/classical`；file/http 可读 YAML、text，domain/ipcidr 另支持 MRS。以下合成配置按域名拒绝连接：
+
+```yaml
+mixed-port: 7890
+rule-providers:
+  local-block:
+    type: inline
+    behavior: domain
+    payload:
+      - blocked.example.test
+rules:
+  - RULE-SET,local-block,REJECT
+  - MATCH,DIRECT
+```
+
+file 使用相对运行目录的 `path`，始终只读；后台约每秒检查文件元数据，慢下载/文件操作可能延后检查。HTTP 使用 `url` 和可选 `path`，未指定缓存路径时为 `rules/<原始URL的MD5>`；`interval` 为秒，默认0表示不定时下载，仍可手动PUT刷新。有有效缓存时先用缓存；必需来源不可用且没有显式 `payload` 兜底时启动失败。HTTP 的可选 `proxy` 指定下载节点/组，否则沿规则和当前模式选路；冷启动只在私有下载入口临时跳过尚未就绪的集合，普通流量不能绕过资源就绪检查。
+
+`RULE-SET,资源名,目标[,src][,no-resolve]` 保留外层规则身份，classical 内部条目按原顺序匹配并按需解析。`src` 交换来源/目标IP和端口、保留域名，且禁止新增DNS解析；`no-resolve` 仍可匹配已知IP。一次选路固定一代资源，更新不会迁移已建立的隧道；UDP下一包重评规则。坏资源整份拒绝，失败保留已发布规则、HTTP缓存和更新时间。资源最多64份，单份源数据最多4MiB，注册表对当前代和保留代另有预算。
+
+路径不得逃逸运行目录或穿过子目录/文件软链接；HTTP缓存不得覆盖配置、日志、选择/Fake-IP/GeoIP存储或其他可写缓存。文件更新建议采用同目录原子替换；同inode、长度和全部时间戳都未变化的覆写不能由元数据轮询可靠检测，可用手动PUT强制重读。GeoSite、proxy-provider动态成员与嵌套RULE-SET仍不支持，详细边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
 ### Controller 支持范围与限制
 
 `external-controller` 使用独立的 IP/端口监听；`secret` 非空时要求精确的 `Authorization: Bearer <secret>`，空 secret 关闭认证。`external-controller-cors` 配置来源和私有网络预检，默认来源 `*`、允许私有网络，预检不要求认证。必需控制监听或资源初始化失败使整个启动失败并释放已绑定监听；`-v`/`--version` 输出真实 Rust 版本，不读取配置。
 
-接入 `GET /`、`/version`、`/proxies`、`/proxies/:name`、`/group`、`/group/:name`、`/rules`、`/configs`，以及两个 provider 列表。非空 provider 配置仍严格拒绝，空列表不表示动态 provider 已实现。`PUT /proxies/:group` 实时切换直接成员；组的 `now` 保留直接成员名，UDP 能力沿嵌套选择链计算。`PATCH /configs` 仅修改 `mode`；rule/direct/global 大小写规范化，global 使用 `GLOBAL` 组，隐式组按 DIRECT、REJECT、配置节点、配置组的顺序合成。未知有效修改返回 501 且不部分生效，非法输入返回 400。
+接入 `GET /`、`/version`、`/proxies`、`/proxies/:name`、`/group`、`/group/:name`、`/rules`、`/configs`，以及两个 provider 列表。`GET /providers/rules` 返回真实规则资源库存，`PUT /providers/rules/:name` 手动刷新，成功204、未知404、更新失败503；不返回URL、请求头或inline原文。等待超时或客户端断开不撤销已排队/提交中的更新，资源可能随后成功；可再次GET确认更新时间。proxy-provider列表仍为空，非空 `proxy-providers` 配置继续拒绝。`PUT /proxies/:group` 实时切换直接成员；组的 `now` 保留直接成员名，UDP 能力沿嵌套选择链计算。`PATCH /configs` 仅修改 `mode`；rule/direct/global 大小写规范化，global 使用 `GLOBAL` 组，隐式组按 DIRECT、REJECT、配置节点、配置组的顺序合成。未知有效修改返回 501 且不部分生效，非法输入返回 400。
 
 `profile.store-selected` 默认 true，但仅启用 controller 时初始化运行目录的独立 `selected-cache`；false 不读写选择缓存。文件最多 512 KiB、257 条记录、名称最多 512B；单 writer 每 5 秒合并 dirty 状态，正常停机最终保存。手动选择不等待写盘，保存失败保留 live 选择与 dirty 状态。临时移除的组/成员记录保留；满额时优先保留活动组，显式重新选择会覆盖旧记录。该格式与 Go bbolt 不互读；`store-fake-ip` 仍使用独立的 `fake-ip-cache`。
 
@@ -205,7 +230,7 @@ log:
 
 日志使用 `tracing` / `tracing-subscriber` 格式化和过滤，`tracing-appender` 提供 1024 条有界异步队列，`file-rotate` 负责大小切分和备份清理。队列满时丢弃日志，不阻塞数据转发；条数限制不等于内存字节上限。日志目录、文件打开或备份路径检查失败会阻止启动；`-t` 只校验配置，不创建日志文件。正常退出由库的 guard 请求有限时排空。运行期 I/O 故障沿用上游行为，可能丢失日志；本批不承诺存储故障后自动退出、恢复或严格容量保证。不同进程须使用不同文件，不与外部 logrotate 共同管理同一文件。验证范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
-mixed/HTTP/SOCKS 与透明 TCP 共用 256 个连接额度。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析每角色最多 16 项在途工作，单查询 5 秒、最多 64 个结果；DNS 服务最多 32 个请求和 16 个 TCP 客户端，显式上游各角色共用最多 16 个网络尝试、每角色最多 8 个端点。调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。未实现代理组策略会明确拒绝；REDIR、TPROXY与TUN仅在上文明确的私有拓扑范围验收。其他 UDP 代理出站、https 绝对 URL 转发、尚未列出的加密代理协议、provider、完整控制面和完整 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
+mixed/HTTP/SOCKS 与透明 TCP 共用 256 个连接额度。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析每角色最多 16 项在途工作，单查询 5 秒、最多 64 个结果；DNS 服务最多 32 个请求和 16 个 TCP 客户端，显式上游各角色共用最多 16 个网络尝试、每角色最多 8 个端点。调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。未实现代理组策略会明确拒绝；REDIR、TPROXY与TUN仅在上文明确的私有拓扑范围验收。其他 UDP 代理出站、https 绝对 URL 转发、尚未列出的加密代理协议、proxy-provider、完整控制面和完整 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
 
 SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，与 TPROXY/REDIR/TUN UDP 共用全局 32 个关联/流额度，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联的 DIRECT 路径最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。SOCKS5、SS、VMess、VLESS 每关联共用最多 4 条 UDP 通道，每槽有 64 KiB 接收缓冲及最多 64 个授权目标；SOCKS5/SS 使用 connected UDP socket；SOCKS5 另持有 TCP 控制连接，SS 不需要控制连接；按活跃时间淘汰、空闲 60 秒回收。代理握手上限 10 秒，失败静默丢弃而不直连。合法下行也更新来源有效期，连续回包不再被最后一次上行后的 60 秒期限切断。
 
