@@ -10,7 +10,12 @@ use mihomo_rules::Rule;
 
 mod domain;
 mod ip;
+mod registry;
 mod text;
+
+pub use registry::{
+    Catalog, PreparedUpdate, RegistryLimits, RegistryReader, RegistryWriter, Version,
+};
 
 #[cfg(test)]
 mod content_tests;
@@ -18,6 +23,8 @@ mod content_tests;
 mod domain_tests;
 #[cfg(test)]
 mod mrs_tests;
+#[cfg(test)]
+mod registry_tests;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -284,7 +291,12 @@ pub fn compile_inline(
         }
         Behavior::Classical => {
             let rules = text::compile_classical(payload, limits)?;
-            let bytes = classical_memory(&rules)?;
+            let spare = (rules.capacity() - rules.len())
+                .checked_mul(size_of::<Rule>())
+                .ok_or(Error::Limit("compiled bytes"))?;
+            let bytes = classical_memory(&rules)?
+                .checked_add(spare)
+                .ok_or(Error::Limit("compiled bytes"))?;
             (Content::Classical(rules), bytes)
         }
     };

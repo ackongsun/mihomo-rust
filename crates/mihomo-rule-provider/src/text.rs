@@ -232,6 +232,15 @@ pub(crate) fn compile_classical(payload: &[String], limits: &Limits) -> Result<V
     rules
         .try_reserve_exact(payload.len())
         .map_err(|_| Error::Limit("cannot allocate classical rules"))?;
+    // reserve_exact may provide more capacity than requested. Charge every
+    // retained slot rather than assuming capacity equals the payload length.
+    memory = rules
+        .capacity()
+        .checked_mul(size_of::<Rule>())
+        .ok_or(Error::Limit("compiled classical rules are too large"))?;
+    if memory > limits.compiled_bytes {
+        return Err(Error::Limit("compiled classical rules are too large"));
+    }
     let mut decoded = 0usize;
     for raw in payload {
         if raw.len() > MAX_ENTRY_BYTES {

@@ -350,6 +350,9 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 - MRS domain 使用专用 LOUDS 格式适配器，以紧凑 bitmap、label 和 rank 表直接保留 `.suffix` 与 `+.suffix` 的区别；通用 trie 库无法直接承接该格式。匹配无堆分配、无递归，使用父边恢复通配符回溯，Unicode 按 rune 倒序与简单小写处理。IP 表为分族排序合并的闭区间，二分查询；文本 mapped IPv6 保留 IPv6，MRS 端点按 Go Unmap。
 - 默认源内容 4 MiB、解压结果 16 MiB、编译存储 16 MiB、262144 条、单条 4096 B，调用方只能调低限额；Zstd window 最大 8 MiB，首次读取前设置，完整读取串接帧至 EOF 以校验尾部和 checksum。二进制长度/LOUDS 连通性与 padding 在按声明分配前检查；YAML 序列逐条计数，包括 alias 展开。`memory_bytes` 表示内容的保留存储，不是含原始输入、解压窗口、临时解析状态与 allocator 的 RSS 上界。
 - 错误使用固定原因，禁止输出资源内容；坏条目整份拒绝，不静默缩小路由集合。Rust 保留完整 wildcard 回溯，固定 Go 的压缩 DomainSet 在部分精确前缀耗尽时会漏候选，这是已实测并记录的策略差异。
+- 配置元数据模型独立校验 file/http/inline、格式、fallback payload、HTTP headers/proxy/缓存相对路径/下载大小。自定义 serde Visitor/Seed 在复制前检查 payload alias 展开和 headers 的全局字节/数量预算，拒绝重复字段、未知选项和框架拥有的 HTTP headers；允许 HTTP URL userinfo 与 Authorization 配置，但 Debug/error 不暴露其内容。该类型尚未接入顶层 Config，不意味着配置入口已开放。
+- 版本注册表复用 std `RwLock<Arc<Catalog>>`，单 Writer、可克隆 Reader；最多64槽，ready/versions/PROCESS/GEOIP需求同代发布，普通读取必须通过 `pin_serving`，仅启动资源所有者能检查未就绪的 seed catalog。默认当前代存储16MiB、所有保留代及候选32MiB，包括 catalog/slot分配与Arc对象保守开销；RAII permit在最后pin释放后回收，耗尽明确拒绝更新，旧版本/时间戳不变。该预算不涵盖解析前的源字节/解压临时状态。
+- `prepare_update` 先完成新版本及catalog的容量预占和分配，借用唯一 Writer 的事务 `commit` 无再次分配或可失败步骤；丢弃事务不发布。未来缓存最终改名与commit必须由不可丢弃的所有者步骤执行并在停机时排空，不能在改名可能完成后因取消丢弃事务；`mark_ready` 仍可能因容量不足失败，初始化必须传播该错误。目前尚无文件/HTTP更新所有者，不把注册表测试当成缓存原子性验收。
 - 当前非空 `rule-providers` 与 `RULE-SET` 仍未启用。配置模型、按流固定版本、初载/缓存/HTTP、更新回滚、动态 PROCESS/GEOIP 资源准备和控制 API 必须接线并验收后才能移除门禁；内容引擎通过不代表 provider 功能完成。
 
 ## 验证标准（参照 cpp）

@@ -17,6 +17,7 @@ pub mod error;
 mod logging;
 pub mod model;
 pub mod parse;
+mod rule_provider;
 mod runtime;
 mod tun;
 mod ui;
@@ -27,6 +28,9 @@ pub use error::ConfigError;
 pub use logging::LogConfig;
 pub use model::{Config, Dns, EnhancedMode, General, ProxyGroup, ProxyNode};
 pub use parse::{load_config_file, parse_config_str};
+pub use rule_provider::{
+    RuleProviderBehavior, RuleProviderConfig, RuleProviderFormat, RuleProviderType,
+};
 pub use runtime::RuntimeOptions;
 pub use tun::{Tun, TunDnsHijack};
 pub use ui::UiOptions;
@@ -45,3 +49,6 @@ mod tun_tests;
 
 #[cfg(test)]
 mod ui_tests;
+
+#[cfg(test)]
+mod rule_provider_tests;

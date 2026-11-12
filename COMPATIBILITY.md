@@ -4,7 +4,9 @@
 
 区分四个层级并如实标注：**用例已编写** / **定向验证通过** / **全量回归通过** / **真实 Go 互通通过**。当前处于 0.1 TCP/UDP 运行时切片阶段；主机回归通过不代表完整 Go 兼容或设备验收完成。
 
-## 当前状态（2026-11-08）
+## 当前状态（2026-11-13）
+
+最新规则资源基础批次：workspace **1365项Rust**、config/provider两包ASan/TSan各**161项**通过，新增Zstd C解码代码也显式插桩；workspace Release、ARM64 musl测试程序及miwifi私有namespace **52项**通过，生产核心未切换。内容编解码、独立配置模型和版本注册表已验；初载、HTTP/缓存更新、路由和API尚未接线，非空 `rule-providers` 与 `RULE-SET` 仍拒绝。详见末节，不能据此称provider功能可用。
 
 最新普通DNS fallback批次已完成配置、服务/内部角色与资源初始化接线：**1189项Rust、300项Python、十二包ASan/TSan各795项**通过，Release/musl与Linux严格clippy通过。固定二进制主机Go/Rust **64组共同严格对照**，原DNS190/GeoIP122/TCP80严格回归通过；miwifi私有CLI五条路径各UDP/TCP/HTTP、两项资源启动策略及Linux库**497项**通过，两轮清理与宿主网络不变。musl主程序**9,097,088B（约8.68MiB）**。仅普通literal-IP UDP/TCP fallback，非生产Nikki或完整DNS兼容，证据与局限见末节。
 
@@ -20,7 +22,7 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 最新1189项Rust、300项Python、十二包ASan/TSan各795项；主机/musl Release与Linux严格clippy通过，设备分项另列 |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 最新1365项Rust；本批config/provider两包ASan/TSan各161项、workspace Release与ARM64 musl测试程序通过；Python300及完整Linux/互通矩阵属于前批证据，设备分项另列 |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 12 项测试；容量检查、紧凑、复用，source_port/with_source_addr |
 | config | Go 顶层 port/socks-port/mixed-port/tproxy-port/redir-port、tun、controller、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 本批61项配置测试；TUN仅Linux基本子集，三mode大小写规范化、secret/CORS与profile；4MiB文档上限及集合容量，旧general嵌套拒绝；非空provider/UI等明确拒绝，其他未建模顶层仍有容忍范围 |
 | config | DNS/profile 子集 | 🟡 主机全量回归通过 | normal/fake-ip/redir-host、普通 IP 上游/角色、IPv6 真实解析选项、filter、store-fake-ip；Vec<String> 严格拒绝数值/bool，未支持选项明确拒绝 |
@@ -52,7 +54,8 @@
 | DNS/Fake-IP | 普通 UDP/TCP 服务、IPv4 合成/反查/filter/持久化 | 🟡 本地Go与隔离设备路径通过 | 本批DNS包主机36项/Linux40项及core/app接线；Go DNS190/190、旧设备TCP持久化短测；dd7f932私有TUN矩阵已验双栈TCP/UDP劫持；1000条/512KiB快照/5秒单writer；IPv6 Fake-IP、普通cache、加密DNS及生产DNS接管仍未实现或验收 |
 | storage | 手动选择持久化 | 🟡 本地Go与设备重启短测通过 | 默认store-selected=true，当前仅controller启用时初始化；独立512KiB/257记录缓存，5秒合并与正常停机保存；失败不回滚live选择，非Go bbolt兼容 |
 | 控制面 | 认证/CORS、查询、手动切换、mode、指定节点/组HEAD | 🟡 本地Go与设备基础短测通过 | 本批33项主机/37项Linux API库测试；真实强制节点路径与verified HTTPS，历史/取消/并发有界；设备为HTTP合成路径，UI/WS/遥测/重载/通用storage仍501 |
-| provider/geo | provider、GeoSite/GeoIP.dat、MRS | ⬜ 未实现 | 非空provider配置严格拒绝；空provider查询不代表已实现下载或动态成员 |
+| provider/geo | rule/proxy-provider运行时、GeoSite/GeoIP.dat | ⬜ 尚未接线 | 非空provider配置严格拒绝；空provider查询不代表已实现下载或动态成员 |
+| rule-provider基础 | 有界YAML/text/inline/MRS、配置元数据、版本注册表 | 🟡 基础模块主机及设备定向通过 | 内容/注册表40项及独立配置模型12项设备通过；未接初载/更新/路由/API，MRS编解码不等于RULE-SET可用 |
 | rules | PROCESS-NAME | 🟡 主机及Linux设备定向通过 | Linux本机TCP/UDP来源查询，未知及转发来源继续后续规则；miwifi真实本机socket识别2项通过；ASCII忽略大小写，非Linux平台查询、完整Unicode及缓存未实现 |
 | 其他加密代理 | SS2022/Trojan | ⬜ 未实现 | SS2022/Trojan仍未实现；REDIR、TPROXY与TUN基本子集及其设备边界分别列示 |
 | OpenWrt | aarch64 musl构建与隔离设备基本运行 | 🟡 构建及私有内核矩阵通过 | 本批bfa205…/a6b153…完成REDIR私有内核矩阵、地址族回归及清理；miwifi旧HTTP/SOCKS/CONNECT/GEOIP、TCP DNS/Fake-IP持久化及TPROXY短测保留；dd7f932/2af694…通过loopback UID的TUN完整/MTU1280矩阵，含双栈基本TCP/UDP与DNS劫持；旧54平台/3启动专项另属原阶段；LAN/veth/Nikki、生产IPv6/DNS接管、设备TLS/真实加密节点/真实数据库及负载长稳未验收 |
@@ -531,3 +534,15 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 - ARM64 内容测试程序 **1214576 B**，SHA256 `9267862d1d4c941904df13f3131d5630bddeb46143966ff21004a1ceece6d090`。上传后核对 SHA，在路由器私有目录/网络 namespace、目标端 30 秒监督器下 **31项通过**；生产 PID/executable 与宿主网络 namespace 未变，私有文件和 namespace 清理完成。前两次设备辅助命令使用了设备没有的 stat/unshare，未运行测试，现场均已清理；改用现有 ls/ip netns 后通过，失败日志保留。
 
 证据：`target/rule-provider-content-{first,check,release,device,device-first,device-second}.log`、`target/rule-provider-content-musl-{build.log,artifacts.jsonl}`、`target/rule-provider-go-domain-oracle.jsonl`。本批尚未做 provider 运行时初载/更新、API、DNS 路由、TCP/UDP 端到端或 sanitizer 验收；`rule-providers`/`RULE-SET` 的配置拒绝保持，不能将此内容层记录标记为 provider 已支持。
+
+## 2026-11-13：rule-provider 配置与版本发布基础，入口继续关闭
+
+在内容引擎上补齐独立 `RuleProviderConfig` 和单Writer版本注册表，尚未将其接入顶层Config/数据面。schema保留Go的type/behavior/format、interval默认0、inline忽略合法format、外部fallback payload、URL userinfo/Authorization、header列表与proxy；HTTP size-limit为0时使用4MiB默认或接受更小值。Rust明确限制相对路径无parent、64对/16KiB headers、payload 262144条/4MiB/单条4096B，拒绝框架拥有的HTTP头、未知选项、重复字段与非HTTP外部字段，path-in-bundle非空拒绝。Visitor/Seed在alias每次展开后、复制前检查预算，替代先构建完整Value树再检查的初稿；初稿未入已验提交。
+
+注册表以一次Arc替换发布ready、版本、时间戳和PROCESS/GEOIP需求；旧pin稳定，事务取消归还候选额度，容量耗尽保留旧代。每次更新预占整个候选版本及catalog，commit不再分配或失败；基础存储默认当前16MiB/保留32MiB，包含旧pin和catalog，源内容/解压/构建临时内存仍须由后续单一loader另行限额。修补classical Vec spare capacity记账，不假定reserve_exact必然无多余容量。尚未接入cache，因此没有声称“cache改名→发布”的原子性/停机行为已验。
+
+- 集中 `./build.sh check`：fmt、严格clippy、workspace **1365项通过**。config共121项，其中新模型12项；provider内容/注册表共40项，其中注册表9项，含真实并发pin与保留额度回收。初轮clippy因新Atomic fetch_update在当前工具链deprecated失败，改为MSRV可用的compare_exchange_weak后通过，无豁免。
+- workspace Release及两包ARM64 musl Release测试程序构建通过。config/provider两包nightly重建标准库、Rust/Rustdoc flags一致的ASan与TSan各 **161项通过**；Zstd C也分别以 `-fsanitize=address/thread` 插桩，并以C解压对象的sanitizer符号确认。首轮Apple Clang特有ASan ABI与Rust运行库不匹配导致链接失败，改用已有Homebrew LLVM23后通过；失败日志保留，没有降低覆盖或禁用sanitizer。
+- miwifi私有目录/网络namespace、逐次SHA核对与目标端30秒监督：provider **40项**、新config **12项**，共 **52项通过**；生产PID13785/可执行文件及宿主namespace保持不变，私有文件/namespace清理完成。provider测试程序1291728B，SHA `288db648c4a3787a6ccc16ac062ed5c35b91977c5dfd5fb51fd30e5ebd15f584`；config测试程序1898352B，SHA `5d2514c754d11dab58438cdb28bff7f324f4b0b6352cd4abe0da00ec8055233f`。这是模块验收，不是新主程序的provider端到端或实际路由切换验收。
+
+证据：`target/rule-provider-foundation-{check,check-second,asan,asan-second,tsan,release,device}.log`、`target/rule-provider-foundation-{sanitizer-evidence,device-summary}.json`及`target/rule-provider-foundation-musl-{artifacts.jsonl,build.log}`。下一批仍需完成RULE-SET解析/按流版本固定/懒DNS、file/http/inline初载与refresh、失败保留cache/data/time、动态资源预检、控制API及关闭排空，之后再做Go/OpenWrt端到端；本批不开放配置门禁。
