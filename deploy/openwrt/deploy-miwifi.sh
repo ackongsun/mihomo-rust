@@ -323,7 +323,7 @@ LINKSTATE
 # on the device. Restore the newest hash-verified backup first so the deploy
 # keeps a real rollback target, mirroring manual recovery.
 repair_remote_link() {
-  local reply backup repair_sha
+  local reply backup repair_sha repair_last_upload_id=none
   reply=$(retry_transport '设备链接检查' 0 remote_link_state) || fail '无法确认设备链接状态'
   case "$reply" in
     busy)
@@ -342,14 +342,14 @@ repair_remote_link() {
   backup=$(newest_verified_backup)
   repair_sha=$(hash_file "$backup")
   printf '设备链接损坏，先用已校验备份 mihomo-router-%s 恢复：\n' "${repair_sha:0:12}"
-  retry_transport '设备链接恢复' 0 repair_remote_attempt
+  retry_transport '设备链接恢复' 2 repair_remote_attempt
   printf '已恢复设备链接指向 mihomo-rust-%s，随后部署会重启服务\n' "${repair_sha:0:12}"
 }
 
 # The private upload survives a lost repair acknowledgement. Every retry
 # checks whether the exact target is already installed before sending bytes.
 repair_remote_step() {
-  ssh "${ssh_options[@]}" -- "$router" sh -s -- "$1" "$repair_sha" "$prepare_token" "$upload_id" <<'REPAIR'
+  ssh "${ssh_options[@]}" -- "$router" sh -s -- "$1" "$repair_sha" "$prepare_token" "$upload_id" "$previous_id" <<'REPAIR'
 set -eu
 umask 077
 trap '' HUP
@@ -361,6 +361,10 @@ target="/usr/libexec/mihomo-rust-$sha12"
 work=/tmp/mihomo-rust-deploy
 stage="/tmp/mihomo-rust-repair-$3"
 upload="$stage/upload-$4"
+case "$4" in ''|*[!0-9-]*) exit 1 ;; esac
+[ "${#4}" -le 64 ] || exit 1
+case "$5" in none) ;; ''|*[!0-9-]*) exit 1 ;; esac
+[ "${#5}" -le 64 ] && [ "$5" != "$4" ] || exit 1
 [ "$(id -u)" = 0 ] && [ "$(uname -m)" = aarch64 ] || exit 1
 # A network retry must not overwrite a deployment or a link repaired by
 # someone else while we were disconnected. Serialize publication with PREPARE.
@@ -412,9 +416,15 @@ for file in "$stage/artifact" "$upload"; do
   fi
 done
 if [ "$action" = check ]; then
-  # Previous failed uploads are private to this repair request. Each attempt
-  # has its own name, so a late apply cannot read a new partial SCP transfer.
-  rm -f "$stage"/upload-*
+  # A delayed check may arrive while the next attempt is uploading. Retire
+  # only this attempt's predecessor, never paths created by later retries.
+  if [ "$5" != none ]; then
+    previous="$stage/upload-$5"
+    if [ -e "$previous" ] || [ -L "$previous" ]; then
+      [ -f "$previous" ] && [ ! -L "$previous" ] || exit 1
+      rm -f "$previous"
+    fi
+  fi
   repair_reply upload
   exit 0
 fi
@@ -454,7 +464,8 @@ REPAIR
 }
 
 repair_remote_attempt() {
-  local reply result=0 upload_id="$RANDOM-$RANDOM"
+  local reply result=0 upload_id="$RANDOM-$RANDOM" previous_id=$repair_last_upload_id
+  repair_last_upload_id=$upload_id
   reply=$(repair_remote_step check) || return $?
   case "$reply" in done) return 0 ;; upload) ;; *) return 1 ;; esac
   scp -O -q "${ssh_options[@]}" -- "$backup" \
