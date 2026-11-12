@@ -5,7 +5,9 @@ use std::net::SocketAddr;
 use std::sync::Weak;
 
 use mihomo_common::{Destination, FlowMetadata, Network};
-use mihomo_transport::dns_exchange::{DnsDatagram, DnsDialer, DnsFuture, DnsStream};
+use mihomo_transport::dns_exchange::{
+    DnsBootstrap, DnsDatagram, DnsDialTarget, DnsDialer, DnsFuture, DnsStream,
+};
 
 use crate::udp_channel::{UdpChannel, DATAGRAM_CAPACITY};
 use crate::RuntimeSnapshot;
@@ -21,6 +23,71 @@ impl DnsDialer for RuleDnsDialer {
             let (route, resolved) = snapshot.tcp_decision_prepared(&flow).await?;
             let stream = snapshot.connect_tcp_leaf(&flow, route, resolved).await?;
             Ok(Box::new(stream) as Box<dyn DnsStream>)
+        })
+    }
+
+    fn connect_tcp_target<'a>(
+        &'a self,
+        target: DnsDialTarget<'a>,
+    ) -> DnsFuture<'a, Box<dyn DnsStream>> {
+        Box::pin(async move {
+            let snapshot = self.0.upgrade().ok_or_else(closed)?;
+            let mut flow = FlowMetadata::new(
+                Network::Tcp,
+                Destination::Ip(target.address.ip()),
+                target.address.port(),
+            );
+            flow.dns_host = target.host.map(str::to_owned);
+            let (route, resolved) = snapshot.tcp_decision_prepared(&flow).await?;
+            // The hostname is only a routing/TLS identity. Proxy codecs must
+            // receive the locally bootstrapped IP rather than resolve it anew.
+            flow.dns_host = None;
+            Ok(
+                Box::new(snapshot.connect_tcp_leaf(&flow, route, resolved).await?)
+                    as Box<dyn DnsStream>,
+            )
+        })
+    }
+
+    fn connect_tcp_hostname<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        bootstrap: &'a DnsBootstrap<'_>,
+    ) -> DnsFuture<'a, Box<dyn DnsStream>> {
+        Box::pin(async move {
+            let snapshot = self.0.upgrade().ok_or_else(closed)?;
+            let flow = FlowMetadata::new(Network::Tcp, Destination::Domain(host.to_owned()), port);
+            let catalog = snapshot.pin_rule_providers()?;
+            let (route, resolved) = snapshot
+                .tcp_decision_catalog(
+                    &flow,
+                    &catalog,
+                    crate::providers::RuleResolveContext::DnsBootstrap(bootstrap),
+                )
+                .await?;
+            let rejected = route == mihomo_outbound::REJECT_ROUTE
+                || route == mihomo_outbound::REJECT_DROP_ROUTE
+                || route
+                    .checked_sub(mihomo_outbound::FIRST_ADAPTER_ROUTE)
+                    .and_then(|index| snapshot.adapters.get(usize::from(index)))
+                    .is_some_and(|adapter| matches!(adapter, crate::TcpAdapter::Reject));
+            if rejected {
+                return snapshot
+                    .connect_tcp_leaf(&flow, route, resolved)
+                    .await
+                    .map(|stream| Box::new(stream) as Box<dyn DnsStream>);
+            }
+            let ip = match resolved {
+                Some(ip) => ip,
+                None => bootstrap.lookup(host).await?,
+            };
+            bootstrap.release();
+            let flow = FlowMetadata::new(Network::Tcp, Destination::Ip(ip), port);
+            Ok(
+                Box::new(snapshot.connect_tcp_leaf(&flow, route, Some(ip)).await?)
+                    as Box<dyn DnsStream>,
+            )
         })
     }
 

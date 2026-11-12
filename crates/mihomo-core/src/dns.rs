@@ -49,7 +49,21 @@ impl RuntimeSnapshot {
                 } else {
                     None
                 };
-                DnsRuntime::from_config_with_dialer(config, profile, directory, geoip, dialer)
+                let rule_sets = Arc::new(crate::dns_policy::DnsRuleSetBackend::new(
+                    self.rule_provider_plans(),
+                    self.rule_provider_reader(),
+                ));
+                DnsRuntime::from_config_with_resources(
+                    config,
+                    profile,
+                    directory,
+                    mihomo_dns::DnsRuntimeResources {
+                        geoip,
+                        dialer,
+                        rule_sets: Some(rule_sets),
+                        tls: None,
+                    },
+                )
             })
             .as_ref()
             .map(|_| ())

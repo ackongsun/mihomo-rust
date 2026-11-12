@@ -9,15 +9,50 @@ use hickory_resolver::proto::op::{Edns, Message, Query};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
 use hickory_resolver::Hosts;
 use mihomo_config::{Dns, EnhancedMode, FakeIpFilterMode, Profile};
-use mihomo_transport::dns_exchange::{DnsBudget, DnsClient, DnsDialer, DnsEndpoint, DnsFallback};
+use mihomo_transport::dns_exchange::{
+    DnsBudget, DnsClient, DnsClientOptions, DnsDialer, DnsEndpoint, DnsFallback, DnsPolicy,
+};
 use mihomo_transport::AddressResolver;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::fallback::FallbackFilter;
 use crate::filter::DomainFilter;
+use crate::policy::{CompiledPolicy, PolicyRuleSets};
 use crate::redir_host::RedirHostCache;
 use crate::FakeIpPool;
+
+#[derive(Default)]
+pub struct DnsRuntimeResources {
+    pub geoip: Option<Arc<mihomo_geodata::CountryMatcher>>,
+    pub dialer: Option<Arc<dyn DnsDialer>>,
+    pub rule_sets: Option<Arc<dyn PolicyRuleSets>>,
+    pub tls: Option<Arc<mihomo_transport::TlsClient>>,
+}
+
+fn upstream_texts(config: &Dns) -> impl Iterator<Item = &String> {
+    config
+        .nameserver
+        .iter()
+        .chain(&config.proxy_server_nameserver)
+        .chain(&config.direct_nameserver)
+        .chain(&config.fallback)
+        .chain(&config.default_nameserver)
+        .chain(
+            config
+                .nameserver_policy
+                .0
+                .iter()
+                .flat_map(|(_, servers)| servers),
+        )
+        .chain(
+            config
+                .proxy_server_nameserver_policy
+                .0
+                .iter()
+                .flat_map(|(_, servers)| servers),
+        )
+}
 
 pub struct DnsRuntime {
     config: Dns,
@@ -27,6 +62,7 @@ pub struct DnsRuntime {
     route_resolver: Arc<AddressResolver>,
     proxy_resolver: Arc<AddressResolver>,
     direct_resolver: Arc<AddressResolver>,
+    bootstrap: Option<(Arc<DnsClient>, Arc<AddressResolver>)>,
     hosts: Arc<Hosts>,
     filter: DomainFilter,
     pool: Option<Arc<FakeIpPool>>,
@@ -47,19 +83,14 @@ impl DnsRuntime {
             return Ok(());
         }
         if let Some(listen) = config.listen_address().map_err(|_| invalid_options())? {
-            for endpoint in config
-                .nameserver
-                .iter()
-                .chain(&config.proxy_server_nameserver)
-                .chain(&config.direct_nameserver)
-                .chain(&config.fallback)
-            {
-                let endpoint = DnsEndpoint::parse(endpoint)?;
-                if endpoint.address.port() == listen.port()
-                    && (endpoint.address.ip().to_canonical() == listen.ip().to_canonical()
+            for endpoint in upstream_texts(config) {
+                let Some(address) = DnsEndpoint::parse(endpoint)?.literal_address() else {
+                    continue;
+                };
+                if address.port() == listen.port()
+                    && (address.ip().to_canonical() == listen.ip().to_canonical()
                         || listen.ip().is_unspecified()
-                            && (endpoint.address.ip().is_loopback()
-                                || endpoint.address.ip().is_unspecified()))
+                            && (address.ip().is_loopback() || address.ip().is_unspecified()))
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -96,13 +127,37 @@ impl DnsRuntime {
         geoip: Option<Arc<mihomo_geodata::CountryMatcher>>,
         dialer: Option<Arc<dyn DnsDialer>>,
     ) -> io::Result<Arc<Self>> {
+        Self::from_config_with_resources(
+            config,
+            profile,
+            directory,
+            DnsRuntimeResources {
+                geoip,
+                dialer,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn from_config_with_resources(
+        config: &Dns,
+        profile: &Profile,
+        directory: &Path,
+        mut resources: DnsRuntimeResources,
+    ) -> io::Result<Arc<Self>> {
         Self::validate(config)?;
-        // Bind required prepared data before hosts or Fake-IP persistence IO.
-        // Inactive fallback metadata must never be compiled or consulted.
+        let policy = Arc::new(CompiledPolicy::new(
+            &config.nameserver_policy,
+            resources.rule_sets.clone(),
+        )?);
+        let proxy_policy = Arc::new(CompiledPolicy::new(
+            &config.proxy_server_nameserver_policy,
+            resources.rule_sets,
+        )?);
         let fallback_filter = if config.enable && !config.fallback.is_empty() {
             Some(Arc::new(FallbackFilter::new(
                 &config.fallback_filter,
-                geoip,
+                resources.geoip,
             )?))
         } else {
             None
@@ -114,6 +169,43 @@ impl DnsRuntime {
                 .map(|text| DnsEndpoint::parse(text))
                 .collect::<io::Result<Vec<_>>>()
         };
+        // A literal-only root can never inherit policy, routing, hosts or Fake-IP.
+        let bootstrap = if config.default_nameserver.is_empty() {
+            None
+        } else {
+            let client = Arc::new(DnsClient::new(
+                endpoints(&config.default_nameserver)?,
+                budget.clone(),
+            )?);
+            let mut resolver = AddressResolver::from_dns_client_with_hosts(
+                client.clone(),
+                Arc::new(Hosts::default()),
+                config.ipv6,
+            )?;
+            if matches!(
+                config
+                    .resolved_enhanced_mode()
+                    .map_err(|_| invalid_options())?,
+                Some(EnhancedMode::FakeIp)
+            ) {
+                resolver.forbid_fake_ipv4(config.fake_ip_network().map_err(|_| invalid_options())?);
+            }
+            Some((client, Arc::new(resolver)))
+        };
+        let tls = if upstream_texts(config).any(|text| text.starts_with("https://")) {
+            Some(match resources.tls.take() {
+                Some(tls) => tls,
+                None => Arc::new(mihomo_transport::TlsClient::from_system(true)?),
+            })
+        } else {
+            None
+        };
+        let options = |selected: Option<Arc<dyn DnsPolicy>>| DnsClientOptions {
+            bootstrap: bootstrap.as_ref().map(|(_, resolver)| resolver.clone()),
+            tls: tls.clone(),
+            policy: selected,
+        };
+        let main_policy = (!policy.is_empty()).then(|| policy.clone() as Arc<dyn DnsPolicy>);
         let main_endpoints = endpoints(&config.nameserver)?;
         let fallback = fallback_filter
             .map(|filter| -> io::Result<DnsFallback> {
@@ -124,43 +216,82 @@ impl DnsRuntime {
                 })
             })
             .transpose()?;
-        let main = Arc::new(if config.respect_rules {
-            let dialer = dialer.ok_or_else(|| {
+        let dialer = if config.respect_rules {
+            Some(resources.dialer.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotConnected,
                     "dns.respect-rules requires a routing-aware DNS initializer",
                 )
-            })?;
-            DnsClient::with_dialer(main_endpoints, fallback, budget.clone(), dialer)?
-        } else if let Some(fallback) = fallback {
-            DnsClient::with_fallback(main_endpoints, fallback, budget.clone())?
+            })?)
         } else {
-            DnsClient::new(main_endpoints, budget.clone())?
-        });
-        let proxy = if config.proxy_server_nameserver.is_empty()
-            || !config.respect_rules
-                && !fallback_active
-                && config.proxy_server_nameserver == config.nameserver
+            None
+        };
+        let main = Arc::new(DnsClient::with_options(
+            main_endpoints.clone(),
+            fallback.clone(),
+            budget.clone(),
+            dialer,
+            options(main_policy.clone()),
+        )?);
+        let proxy = if config.proxy_server_nameserver.is_empty() {
+            if policy.has_rule_sets() {
+                // This private role also resolves cold resource/proxy hosts.
+                // Available seed rules still apply; missing sets cannot recurse
+                // into their own download. Normal service queries retain ready.
+                Arc::new(DnsClient::with_options(
+                    main_endpoints,
+                    fallback,
+                    budget.clone(),
+                    None,
+                    options(Some(Arc::new(policy.for_initial()))),
+                )?)
+            } else {
+                main.clone()
+            }
+        } else if !config.respect_rules
+            && !fallback_active
+            && policy.is_empty()
+            && proxy_policy.is_empty()
+            && config.proxy_server_nameserver == config.nameserver
         {
             main.clone()
         } else {
-            Arc::new(DnsClient::new(
+            let selected = if proxy_policy.is_empty() {
+                None
+            } else if proxy_policy.has_rule_sets() {
+                Some(Arc::new(proxy_policy.for_initial()) as Arc<dyn DnsPolicy>)
+            } else {
+                Some(proxy_policy.clone() as Arc<dyn DnsPolicy>)
+            };
+            Arc::new(DnsClient::with_options(
                 endpoints(&config.proxy_server_nameserver)?,
+                None,
                 budget.clone(),
+                None,
+                options(selected),
             )?)
         };
+        let follows_policy = config.direct_nameserver_follow_policy && !policy.is_empty();
         let direct = if config.direct_nameserver.is_empty()
             || !config.respect_rules
                 && !fallback_active
                 && config.direct_nameserver == config.nameserver
+                && (policy.is_empty() || follows_policy)
         {
             main.clone()
-        } else if config.direct_nameserver == config.proxy_server_nameserver {
+        } else if !follows_policy
+            && proxy_policy.is_empty()
+            && !config.proxy_server_nameserver.is_empty()
+            && config.direct_nameserver == config.proxy_server_nameserver
+        {
             proxy.clone()
         } else {
-            Arc::new(DnsClient::new(
+            Arc::new(DnsClient::with_options(
                 endpoints(&config.direct_nameserver)?,
+                None,
                 budget,
+                None,
+                options(if follows_policy { main_policy } else { None }),
             )?)
         };
         let mut hosts = Hosts::default();
@@ -233,6 +364,7 @@ impl DnsRuntime {
             route_resolver,
             proxy_resolver,
             direct_resolver,
+            bootstrap,
             hosts,
             filter: DomainFilter::new(
                 &config.fake_ip_filter,
@@ -422,6 +554,10 @@ impl DnsRuntime {
         self.main.shutdown().await;
         self.proxy.shutdown().await;
         self.direct.shutdown().await;
+        if let Some((client, resolver)) = &self.bootstrap {
+            resolver.shutdown().await;
+            client.shutdown().await;
+        }
     }
 }
 
@@ -467,3 +603,7 @@ mod tests {
 mod fallback_tests {
     include!("fallback_tests.rs");
 }
+
+#[cfg(test)]
+#[path = "dns_roles_advanced_tests.rs"]
+mod advanced_roles_tests;

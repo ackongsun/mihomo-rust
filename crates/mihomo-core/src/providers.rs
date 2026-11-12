@@ -34,10 +34,17 @@ pub struct RuleProviderUpdateRequest {
     pub response: oneshot::Sender<io::Result<()>>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RuleResolveContext<'a> {
+    Ordinary,
+    ResourceBootstrap,
+    DnsBootstrap(&'a mihomo_transport::dns_exchange::DnsBootstrap<'a>),
+}
+
 pub(super) struct RuleProviders {
     pub(super) reader: RegistryReader,
     writer: Mutex<Option<RegistryWriter>>,
-    plans: Vec<(String, RuleProviderConfig)>,
+    pub(super) plans: Vec<(String, RuleProviderConfig)>,
     bindings: Vec<Option<usize>>,
     updates: OnceLock<mpsc::Sender<RuleProviderUpdateRequest>>,
 }
@@ -299,14 +306,19 @@ impl RuntimeSnapshot {
         flow: &FlowMetadata,
         route: RouteId,
         resolution: &mut Option<io::Result<IpAddr>>,
-        bootstrap: bool,
+        bootstrap: RuleResolveContext<'_>,
     ) -> io::Result<bool> {
         let rule = &self.rules.rules()[index];
         if let Rule::RuleSet {
             source, no_resolve, ..
         } = rule
         {
-            let Some(data) = self.provider_data(index, catalog, bootstrap)? else {
+            let Some(data) = self.provider_data(
+                index,
+                catalog,
+                matches!(bootstrap, RuleResolveContext::ResourceBootstrap),
+            )?
+            else {
                 return Ok(false);
             };
             let known = resolution
@@ -359,7 +371,7 @@ impl RuntimeSnapshot {
         route: RouteId,
         resolution: &mut Option<io::Result<IpAddr>>,
         resolve: bool,
-        bootstrap: bool,
+        bootstrap: RuleResolveContext<'_>,
     ) -> io::Result<bool> {
         if resolve
             && rule.needs_resolution()
@@ -383,7 +395,7 @@ impl RuntimeSnapshot {
         flow: &FlowMetadata,
         route: RouteId,
         resolution: &mut Option<io::Result<IpAddr>>,
-        bootstrap: bool,
+        bootstrap: RuleResolveContext<'_>,
     ) -> io::Result<bool> {
         if resolution.is_none() {
             if let Destination::Domain(host) = &flow.destination {
@@ -391,12 +403,15 @@ impl RuntimeSnapshot {
                 {
                     return Ok(false);
                 }
-                let resolver = if bootstrap {
-                    self.proxy_resolver()?
-                } else {
-                    self.resolver()?
-                };
-                *resolution = Some(crate::udp::lookup_first(resolver, host).await);
+                *resolution = Some(match bootstrap {
+                    RuleResolveContext::Ordinary => {
+                        crate::udp::lookup_first(self.resolver()?, host).await
+                    }
+                    RuleResolveContext::ResourceBootstrap => {
+                        crate::udp::lookup_first(self.proxy_resolver()?, host).await
+                    }
+                    RuleResolveContext::DnsBootstrap(lookup) => lookup.lookup(host).await,
+                });
             }
         }
         Ok(true)
@@ -431,7 +446,10 @@ impl RuntimeSnapshot {
                     })?;
                 (route, None)
             }
-            None => self.tcp_decision_catalog(flow, &catalog, true).await?,
+            None => {
+                self.tcp_decision_catalog(flow, &catalog, RuleResolveContext::ResourceBootstrap)
+                    .await?
+            }
         };
         let direct = route == DIRECT_ROUTE
             || route

@@ -29,64 +29,77 @@ const MAX_RECORDS: usize = 1024;
 const MAX_ENDPOINTS: usize = 8;
 const MAX_WORK: usize = 16;
 const MAX_ROUTED_WORK: usize = 8;
+const MAX_BOOTSTRAP_WORK: usize = 4;
 const MAX_DISCARDS: usize = 16;
 const MAX_FALLBACK_DOMAIN_KEY_BYTES: usize = 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DnsProtocol {
-    Udp,
-    Tcp,
-}
+pub use crate::dns_endpoint::{DnsEndpoint, DnsProtocol, DohEndpoint};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DnsEndpoint {
-    pub protocol: DnsProtocol,
+/// A pre-resolved endpoint retains its hostname only for rule matching and TLS.
+/// Dialers must connect the supplied address rather than resolve the host again.
+#[derive(Clone, Copy)]
+pub struct DnsDialTarget<'a> {
     pub address: SocketAddr,
+    pub host: Option<&'a str>,
 }
 
-impl DnsEndpoint {
-    pub fn new(address: SocketAddr, protocol: DnsProtocol) -> io::Result<Self> {
-        if address.port() == 0 {
-            return Err(invalid_input("DNS endpoint port is zero"));
-        }
-        Ok(Self { protocol, address })
-    }
-
-    /// Only literal endpoints are supported in this batch. Secure transports,
-    /// URL fragments/options and DNS bootstrap names are rejected explicitly.
-    pub fn parse(value: &str) -> io::Result<Self> {
-        let (protocol, address) = if let Some(value) = value.strip_prefix("udp://") {
-            (DnsProtocol::Udp, value)
-        } else if let Some(value) = value.strip_prefix("tcp://") {
-            (DnsProtocol::Tcp, value)
-        } else if value.contains("://") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "DNS upstream protocol is not supported",
+/// One admitted endpoint's independent DNS root. Its resolving slot is
+/// released as soon as resolution finishes, before a proxy can need this root.
+/// Routing and connection share this attempt's success or failure; a later
+/// endpoint attempt may retry independently.
+pub struct DnsBootstrap<'a> {
+    host: &'a str,
+    resolver: &'a crate::AddressResolver,
+    slot: std::sync::Mutex<Option<OwnedSemaphorePermit>>,
+    result: tokio::sync::OnceCell<Result<IpAddr, io::ErrorKind>>,
+}
+impl DnsBootstrap<'_> {
+    pub async fn lookup(&self, host: &str) -> io::Result<IpAddr> {
+        if host != self.host {
+            return Err(invalid_input(
+                "DNS bootstrap hostname does not match endpoint",
             ));
-        } else {
-            (DnsProtocol::Udp, value)
-        };
-        let parsed = if let Ok(ip) = address.parse::<IpAddr>() {
-            SocketAddr::new(ip, 53)
-        } else if let Some(ip) = address
-            .strip_prefix('[')
-            .and_then(|value| value.strip_suffix(']'))
-        {
-            SocketAddr::new(
-                ip.parse::<Ipv6Addr>()
-                    .map_err(|_| invalid_input("DNS endpoint must be a literal IP address"))?
-                    .into(),
-                53,
-            )
-        } else {
-            address
-                .parse::<SocketAddr>()
-                .map_err(|_| invalid_input("DNS endpoint must be a literal IP address"))?
-        };
-        Self::new(parsed, protocol)
+        }
+        let result = self
+            .result
+            .get_or_init(|| async {
+                let result = self
+                    .resolver
+                    .lookup_ip(host)
+                    .await
+                    .map_err(|error| error.kind())
+                    .and_then(|addresses| {
+                        addresses
+                            .into_iter()
+                            .next()
+                            .ok_or(io::ErrorKind::InvalidData)
+                    });
+                self.release();
+                result
+            })
+            .await;
+        (*result).map_err(|kind| io::Error::new(kind, "DNS bootstrap lookup failed"))
     }
+    pub fn release(&self) {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+}
+
+/// Selection runs for service and internal address queries alike. A selected
+/// nonempty group replaces main/fallback; an error must never fail open.
+pub trait DnsPolicy: Send + Sync {
+    fn select(&self, domain: &str) -> io::Result<Option<Arc<[DnsEndpoint]>>>;
+}
+
+#[derive(Clone, Default)]
+pub struct DnsClientOptions {
+    pub bootstrap: Option<Arc<crate::AddressResolver>>,
+    pub tls: Option<Arc<crate::TlsClient>>,
+    pub policy: Option<Arc<dyn DnsPolicy>>,
 }
 
 /// Caller-owned, cancellable DNS transport operations. No additional runtime
@@ -108,6 +121,27 @@ pub trait DnsDatagram: Send {
 pub trait DnsDialer: Send + Sync {
     fn connect_tcp(&self, address: SocketAddr) -> DnsFuture<'_, Box<dyn DnsStream>>;
     fn connect_udp(&self, address: SocketAddr) -> DnsFuture<'_, Box<dyn DnsDatagram>>;
+    fn connect_tcp_target<'a>(
+        &'a self,
+        target: DnsDialTarget<'a>,
+    ) -> DnsFuture<'a, Box<dyn DnsStream>> {
+        self.connect_tcp(target.address)
+    }
+    fn connect_tcp_hostname<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        bootstrap: &'a DnsBootstrap<'_>,
+    ) -> DnsFuture<'a, Box<dyn DnsStream>> {
+        Box::pin(async move {
+            let ip = bootstrap.lookup(host).await?;
+            self.connect_tcp_target(DnsDialTarget {
+                address: SocketAddr::new(ip, port),
+                host: Some(host),
+            })
+            .await
+        })
+    }
 }
 
 /// A fixed network-work cap shared by service, proxy and bootstrap roles.
@@ -117,6 +151,9 @@ pub struct DnsBudget {
     // Routed queries may bootstrap a domain-named proxy with this same global
     // budget. Limit them to eight, leaving capacity for bootstrap exchanges.
     routed: Arc<Semaphore>,
+    // Middle attempts may need the literal root while routed owners retain
+    // eight outer slots. Four resolving endpoints leave four root slots.
+    bootstrap: Arc<Semaphore>,
 }
 impl Default for DnsBudget {
     fn default() -> Self {
@@ -128,6 +165,7 @@ impl DnsBudget {
         Self {
             network: Arc::new(Semaphore::new(MAX_WORK)),
             routed: Arc::new(Semaphore::new(MAX_ROUTED_WORK)),
+            bootstrap: Arc::new(Semaphore::new(MAX_BOOTSTRAP_WORK)),
         }
     }
     pub fn available_work(&self) -> usize {
@@ -150,6 +188,7 @@ pub trait DnsFallbackFilter: Send + Sync {
     fn rejects_main_ip(&self, ip: IpAddr) -> io::Result<bool>;
 }
 
+#[derive(Clone)]
 pub struct DnsFallback {
     pub endpoints: Vec<DnsEndpoint>,
     pub lazy: bool,
@@ -161,6 +200,7 @@ struct State {
     fallback: Option<DnsFallback>,
     budget: Arc<DnsBudget>,
     dialer: Option<Arc<dyn DnsDialer>>,
+    options: DnsClientOptions,
     stop: watch::Sender<bool>,
 }
 
@@ -207,12 +247,35 @@ impl DnsClient {
         budget: Arc<DnsBudget>,
         dialer: Option<Arc<dyn DnsDialer>>,
     ) -> io::Result<Self> {
+        Self::with_options(
+            endpoints,
+            fallback,
+            budget,
+            dialer,
+            DnsClientOptions::default(),
+        )
+    }
+
+    pub fn with_options(
+        endpoints: Vec<DnsEndpoint>,
+        fallback: Option<DnsFallback>,
+        budget: Arc<DnsBudget>,
+        dialer: Option<Arc<dyn DnsDialer>>,
+        options: DnsClientOptions,
+    ) -> io::Result<Self> {
         for group in
             std::iter::once(&endpoints).chain(fallback.iter().map(|value| &value.endpoints))
         {
             if group.is_empty()
                 || group.len() > MAX_ENDPOINTS
-                || group.iter().any(|endpoint| endpoint.address.port() == 0)
+                || group.iter().any(|endpoint| match endpoint {
+                    DnsEndpoint::Plain { address, .. } => address.port() == 0,
+                    DnsEndpoint::Https(endpoint) => {
+                        endpoint.port == 0
+                            || options.tls.is_none()
+                            || endpoint.ip.is_none() && options.bootstrap.is_none()
+                    }
+                })
             {
                 return Err(invalid_input(
                     "DNS endpoint configuration exceeds its bounds",
@@ -226,6 +289,7 @@ impl DnsClient {
                 fallback,
                 budget,
                 dialer,
+                options,
                 stop,
             }),
             admission: Arc::new(Semaphore::new(MAX_WORK)),
@@ -295,12 +359,28 @@ async fn exchange_owned(
         return Err(closed());
     }
     let exchanges = async {
+        if let Some(policy) = &state.options.policy {
+            let domain = fallback_domain(request.queries[0].name())?;
+            if let Some(endpoints) = policy.select(&domain)?.filter(|group| !group.is_empty()) {
+                if endpoints.len() > MAX_ENDPOINTS {
+                    return Err(invalid_input("DNS policy endpoint count exceeds its bound"));
+                }
+                return exchange_group(
+                    admit(&endpoints, &state.budget, state.dialer.is_some()),
+                    &request,
+                    state.dialer.as_deref(),
+                    &state.options,
+                )
+                .await;
+            }
+        }
         let fallback = state.fallback.as_ref().filter(|_| is_ip_request(&request));
         let Some(fallback) = fallback else {
             return exchange_group(
                 admit(&state.endpoints, &state.budget, state.dialer.is_some()),
                 &request,
                 state.dialer.as_deref(),
+                &state.options,
             )
             .await;
         };
@@ -310,6 +390,7 @@ async fn exchange_owned(
                 admit(&fallback.endpoints, &state.budget, state.dialer.is_some()),
                 &request,
                 state.dialer.as_deref(),
+                &state.options,
             )
             .await;
         }
@@ -318,6 +399,7 @@ async fn exchange_owned(
                 admit(&state.endpoints, &state.budget, state.dialer.is_some()),
                 &request,
                 state.dialer.as_deref(),
+                &state.options,
             )
             .await
             {
@@ -329,6 +411,7 @@ async fn exchange_owned(
                 admit(&fallback.endpoints, &state.budget, state.dialer.is_some()),
                 &request,
                 state.dialer.as_deref(),
+                &state.options,
             )
             .await;
         }
@@ -343,15 +426,25 @@ async fn exchange_owned(
             ] {
                 if let Some(endpoint) = endpoints.get(index) {
                     if let Some(attempt) =
-                        admit_one(*endpoint, &state.budget, state.dialer.is_some())
+                        admit_one(endpoint.clone(), &state.budget, state.dialer.is_some())
                     {
                         admitted.push(attempt);
                     }
                 }
             }
         }
-        let main = maybe_done(exchange_group(main, &request, state.dialer.as_deref()));
-        let backup = maybe_done(exchange_group(backup, &request, state.dialer.as_deref()));
+        let main = maybe_done(exchange_group(
+            main,
+            &request,
+            state.dialer.as_deref(),
+            &state.options,
+        ));
+        let backup = maybe_done(exchange_group(
+            backup,
+            &request,
+            state.dialer.as_deref(),
+            &state.options,
+        ));
         tokio::pin!(main, backup);
         let mut main_checked = false;
         poll_fn(|cx| {
@@ -393,6 +486,7 @@ struct AdmittedAttempt {
     endpoint: DnsEndpoint,
     permit: OwnedSemaphorePermit,
     routed_permit: Option<OwnedSemaphorePermit>,
+    bootstrap_permit: Option<OwnedSemaphorePermit>,
 }
 
 fn admit_one(endpoint: DnsEndpoint, budget: &DnsBudget, routed: bool) -> Option<AdmittedAttempt> {
@@ -401,18 +495,24 @@ fn admit_one(endpoint: DnsEndpoint, budget: &DnsBudget, routed: bool) -> Option<
     } else {
         None
     };
+    let bootstrap_permit = if endpoint.needs_bootstrap() {
+        Some(budget.bootstrap.clone().try_acquire_owned().ok()?)
+    } else {
+        None
+    };
     let permit = budget.network.clone().try_acquire_owned().ok()?;
     Some(AdmittedAttempt {
         endpoint,
         permit,
         routed_permit,
+        bootstrap_permit,
     })
 }
 
 fn admit(endpoints: &[DnsEndpoint], budget: &DnsBudget, routed: bool) -> Vec<AdmittedAttempt> {
     let mut admitted = Vec::with_capacity(endpoints.len());
     for endpoint in endpoints {
-        let Some(attempt) = admit_one(*endpoint, budget, routed) else {
+        let Some(attempt) = admit_one(endpoint.clone(), budget, routed) else {
             break;
         };
         admitted.push(attempt);
@@ -424,6 +524,7 @@ async fn exchange_group(
     admitted: Vec<AdmittedAttempt>,
     request: &Message,
     dialer: Option<&dyn DnsDialer>,
+    options: &DnsClientOptions,
 ) -> io::Result<Message> {
     if admitted.is_empty() {
         return Err(io::Error::new(
@@ -438,7 +539,14 @@ async fn exchange_group(
             Some(Box::pin(async move {
                 let _permit = attempt.permit;
                 let _routed_permit = attempt.routed_permit;
-                exchange_one(attempt.endpoint, request, dialer).await
+                exchange_one(
+                    attempt.endpoint,
+                    request,
+                    dialer,
+                    options,
+                    attempt.bootstrap_permit,
+                )
+                .await
             }))
         })
         .collect();
@@ -545,24 +653,84 @@ async fn exchange_one(
     endpoint: DnsEndpoint,
     mut request: Message,
     dialer: Option<&dyn DnsDialer>,
+    options: &DnsClientOptions,
+    bootstrap_permit: Option<OwnedSemaphorePermit>,
 ) -> io::Result<Message> {
     let original_id = request.id;
-    let mut id = [0; 2];
-    getrandom::fill(&mut id).map_err(|_| io::Error::other("cannot generate DNS query identity"))?;
-    request.metadata.id = u16::from_be_bytes(id);
+    request.metadata.id = if matches!(&endpoint, DnsEndpoint::Https(_)) {
+        0
+    } else {
+        let mut id = [0; 2];
+        getrandom::fill(&mut id)
+            .map_err(|_| io::Error::other("cannot generate DNS query identity"))?;
+        u16::from_be_bytes(id)
+    };
     let wire = encode_request(&request)?;
     let mut discarded = 0;
-    let mut response = match endpoint.protocol {
-        DnsProtocol::Tcp => {
-            exchange_tcp(endpoint.address, &request, &wire, &mut discarded, dialer).await?
-        }
-        DnsProtocol::Udp => {
-            match exchange_udp(endpoint.address, &request, &wire, &mut discarded, dialer).await? {
-                UdpResponse::Complete(message) => message,
-                UdpResponse::Truncated => {
-                    exchange_tcp(endpoint.address, &request, &wire, &mut discarded, dialer).await?
-                }
+    let mut response = match endpoint {
+        DnsEndpoint::Plain {
+            address,
+            protocol: DnsProtocol::Tcp,
+        } => exchange_tcp(address, &request, &wire, &mut discarded, dialer).await?,
+        DnsEndpoint::Plain {
+            address,
+            protocol: DnsProtocol::Udp,
+        } => match exchange_udp(address, &request, &wire, &mut discarded, dialer).await? {
+            UdpResponse::Complete(message) => message,
+            UdpResponse::Truncated => {
+                exchange_tcp(address, &request, &wire, &mut discarded, dialer).await?
             }
+        },
+        DnsEndpoint::Https(endpoint) => {
+            let tls = options
+                .tls
+                .as_deref()
+                .ok_or_else(|| invalid_input("DNS TLS resources are missing"))?;
+            let body = if let Some(ip) = endpoint.ip {
+                crate::doh::exchange(
+                    &endpoint,
+                    &wire,
+                    SocketAddr::new(ip, endpoint.port),
+                    tls,
+                    dialer,
+                )
+                .await?
+            } else {
+                let resolver = options
+                    .bootstrap
+                    .as_deref()
+                    .ok_or_else(|| invalid_input("DNS bootstrap resolver is missing"))?;
+                let bootstrap = DnsBootstrap {
+                    host: &endpoint.host,
+                    resolver,
+                    slot: std::sync::Mutex::new(bootstrap_permit),
+                    result: tokio::sync::OnceCell::new(),
+                };
+                let stream: Box<dyn DnsStream> = match dialer {
+                    Some(dialer) => {
+                        dialer
+                            .connect_tcp_hostname(&endpoint.host, endpoint.port, &bootstrap)
+                            .await?
+                    }
+                    None => {
+                        let ip = bootstrap.lookup(&endpoint.host).await?;
+                        Box::new(
+                            TcpStream::connect(SocketAddr::new(ip, endpoint.port))
+                                .await
+                                .map_err(network_error)?,
+                        )
+                    }
+                };
+                crate::doh::exchange_on_stream(&endpoint, &wire, stream, tls).await?
+            };
+            response_header(&body, &request)?;
+            let message = decode_message(&body)?;
+            if message.queries != request.queries || message.truncation {
+                return Err(invalid_data(
+                    "DNS HTTPS response does not match its request",
+                ));
+            }
+            message
         }
     };
     response.metadata.id = original_id;
@@ -794,3 +962,7 @@ mod fallback_tests;
 #[cfg(test)]
 #[path = "dns_dialer_tests.rs"]
 mod dialer_tests;
+
+#[cfg(test)]
+#[path = "dns_policy_exchange_tests.rs"]
+mod policy_tests;

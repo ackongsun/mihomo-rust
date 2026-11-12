@@ -123,7 +123,14 @@ impl RuntimeSnapshot {
             let flow = identified.as_ref();
             for (index, target) in self.rule_routes.iter().enumerate() {
                 if self
-                    .rule_matches_async(index, &catalog, flow, *target, &mut resolution, false)
+                    .rule_matches_async(
+                        index,
+                        &catalog,
+                        flow,
+                        *target,
+                        &mut resolution,
+                        crate::providers::RuleResolveContext::Ordinary,
+                    )
                     .await?
                 {
                     route = self.available_route(*target, flow).ok_or_else(|| {

@@ -23,7 +23,10 @@ mod tun;
 mod ui;
 
 pub use controller::{Controller, ControllerCors, Secret};
-pub use dns::{DnsFallbackFilter, DnsTransport, DnsUpstream, FakeIpFilterMode, Profile};
+pub use dns::{
+    valid_policy_domain, DnsFallbackFilter, DnsTransport, DnsUpstream, FakeIpFilterMode,
+    NameserverPolicy, Profile,
+};
 pub use error::ConfigError;
 pub use logging::LogConfig;
 pub use model::{Config, Dns, EnhancedMode, General, ProxyGroup, ProxyNode};

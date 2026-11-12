@@ -632,3 +632,48 @@ async fn oversized_declared_handshake_is_rejected_without_waiting_for_its_payloa
         .is_err());
     assert_eq!(Arc::strong_count(&client.insecure), 1);
 }
+
+#[tokio::test]
+async fn https_tls_profile_negotiates_h2_or_http1_and_keeps_required_verification() {
+    let material = Material::new(&["proxy.test"], false);
+    let client = TlsClient::from_roots(material.roots()).unwrap();
+    for alpn in [b"h2".as_slice(), b"http/1.1".as_slice()] {
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let mut config = material.server(version, false);
+            Arc::get_mut(&mut config).unwrap().alpn_protocols = vec![alpn.to_vec()];
+            let mut server = Server::start(config).await;
+            let socket = TcpStream::connect(server.address).await.unwrap();
+            let mut stream = client
+                .connect_http_stream(socket, "proxy.test")
+                .await
+                .unwrap();
+            assert_eq!(stream.get_ref().1.alpn_protocol(), Some(alpn));
+            assert_eq!(server.metadata().await.alpn.as_deref(), Some(alpn));
+            stream.write_all(b"https-transport").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut echoed = Vec::new();
+            stream.read_to_end(&mut echoed).await.unwrap();
+            assert_eq!(echoed, b"https-transport");
+            server.finish().await.unwrap();
+        }
+    }
+    for (trusted, name) in [(true, "wrong.test"), (false, "proxy.test")] {
+        let client = TlsClient::from_roots(if trusted {
+            material.roots()
+        } else {
+            RootCertStore::empty()
+        })
+        .unwrap();
+        let mut server = Server::start(material.server(&rustls::version::TLS13, false)).await;
+        let socket = TcpStream::connect(server.address).await.unwrap();
+        assert!(client.connect_http_stream(socket, name).await.is_err());
+        assert!(server.finish().await.is_err());
+    }
+    assert!(client.verified.alpn_protocols.is_empty());
+    assert_eq!(client.http1_verified.alpn_protocols, [b"http/1.1".to_vec()]);
+    assert_eq!(
+        client.http_verified.alpn_protocols,
+        [b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
+    assert!(!client.http_verified.enable_early_data);
+}

@@ -30,7 +30,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 普通 SOCKS5/HTTP 连接在已有 TCP socket 上完成握手后返回 `TunnelStream`，HTTP 过读数据先重放；`relay_bidirectional` 对 `AsyncRead + AsyncWrite + Unpin` 泛型化，继续复用 Tokio `copy_bidirectional` 的背压和半关闭传播。
 - 各 listener 共享一个 256 连接 `Semaphore`，在创建任务前获取配额。每个 listener 用 `JoinSet` 回收任务；显式停机等待全部 handler 清理，取消服务 future 则由所有权取消子任务。
 - SOCKS 每连接 8 KiB 握手缓冲，协议探测与 SOCKS 握手共 15 秒。HTTP 每次请求头读取另限 15 秒、原始头 8 KiB/64 字段；HTTP 头观察适配约 16 KiB 堆缓冲，Hyper 自身缓冲也显式受限。10 秒总拨号期限包括按需 DNS 和代理握手；大块数据由有界中继/流式 body 承接，不按 Content-Length 分配或给整个上传强加连接建立时限。
-- 规则匹配不分配或解析文本；仅到达允许解析的目标 IP 规则时调用共享异步地址 resolver，`no-resolve` 不触发解析。同角色 DIRECT 复用选路 IP；显式独立 `direct-nameserver` 按该角色重新解析。默认 localhost hosts 在规则前映射为 127.0.0.1，自定义 hosts 明确拒绝；普通 DNS/Fake-IP 子集见下文，完整 DNS 策略与普通缓存仍未实现。
+- 规则匹配不分配或解析文本；仅到达允许解析的目标 IP 规则时调用共享异步地址 resolver，`no-resolve` 不触发解析。同角色 DIRECT 复用选路 IP；显式独立 `direct-nameserver` 按该角色重新解析。默认 localhost hosts 在规则前映射为 127.0.0.1，自定义 hosts 明确拒绝；普通 DNS/Fake-IP、DoH 与已接入的上游策略见下文，普通应答缓存、GeoSite 和其余加密 DNS 协议仍未实现。
 - 保持单一 Tokio 运行时；HTTP 数据面复用 Hyper，而非翻译 C++ Reactor/pump。`rust-toolchain.toml` 跟随 stable。协议库的 HTTP 编解码接口仍可独立测试，运行时主要由 Hyper 处理 framing，仅边界观察适配复用已有 Http1BodyFramer。
 - TCP 成功握手先于上游拨号，SOCKS5 BND 使用入站 socket 地址；HTTP 成功与认证失败均保留请求版本。REJECT 在成功握手后 EOF，REJECT-DROP 延迟 60 秒，普通 HTTP 转发则延迟后 502；等待均可被服务/客户端取消。已通过固定 Go 基线的相应用例；仍不等于全部差分或设备验收。
 
@@ -140,7 +140,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 - 锁定版本为 rustls 0.23.46、tokio-rustls 0.26.6、native-certs 0.8.5、webpki-roots 1.0.11、ring 0.17.14（以 Cargo.lock 为准）。使用 `rustls 0.23`（仅 ring/std/tls12）与 `tokio-rustls 0.26`（仅 ring/tls12），不启用默认 aws-lc、PQ、日志或第二运行时；Reality 阶段统一启用 Brotli 解压，但常规 TLS 显式不发送 certificate compression offer；显式 crypto provider，TLS 1.2/1.3，普通 profile 的 ALPN 为空（WSS 专用 HTTP/1 profile 见下文），禁用 early data 与客户端会话缓存，对齐这两个 Go adapter 的默认协议面。`ring` 含 C/汇编，musl/OpenWrt 仍需要相应交叉工具链，不能以主机构建代替目标验收。
 - 默认 roots 为 `rustls-native-certs 0.8` 导入的系统信任加 `webpki-roots 1` 内置根，近似 Go 的系统池加内嵌 CA，但根集合及平台策略不完全相同。正常启动只加载一次；纯 `-t` 不读系统资源，全部 TLS 节点都 skip-verify 时也不加载 native roots。native loader 或导入失败按固定原因向启动方传播，不静默丢弃系统自定义根；这比 Go 出错后回退内嵌 CA 更严格。
-- `TlsClient` 持有六份共享 `Arc<ClientConfig>`：普通、HTTP/1 ALPN、Vision 各有 verified/skip-verify 两份；普通与 HTTP/1 保留 TLS 1.2/1.3，Vision 仅 TLS 1.3 且不声明 ALPN。roots 经 `Arc<RootCertStore>` 共享，skip verifier 也共享，避免逐节点克隆 roots 或逐连接读取系统证书。skip-verify 仅放过链/名称/有效期检查，握手签名仍经 ring 支持算法验证。SNI 使用 HTTP sni 覆盖或 server 默认值；SOCKS5 固定 server，IP 不发送 SNI。mTLS certificate/private-key 与特殊证书链 fingerprint pin 尚不实现，启用时继续隔离。
+- `TlsClient` 持有七份共享 `Arc<ClientConfig>`：普通、HTTP/1 ALPN、Vision 各有 verified/skip-verify 两份，另有仅 verified 的 HTTPS profile，声明 `h2`/`http/1.1` 供 DoH 使用；普通、HTTP/1 与 HTTPS 保留 TLS 1.2/1.3，Vision 仅 TLS 1.3 且不声明 ALPN。roots 经 `Arc<RootCertStore>` 共享，skip verifier 也共享，避免逐节点克隆 roots 或逐连接读取系统证书。skip-verify 仅放过链/名称/有效期检查，握手签名仍经 ring 支持算法验证。SNI 使用 HTTP sni 覆盖或 server 默认值；SOCKS5 固定 server，IP 不发送 SNI。mTLS certificate/private-key 与特殊证书链 fingerprint pin 尚不实现，启用时继续隔离。
 - `ProxyStream` 在 transport 层统一 plain/TLS 的异步读写和 socket 地址，TLS 变体装箱，plain 不额外堆分配。outbound 的三个现有握手接收该 stream，保留精确读写和 HTTP 预读回放；core 的 TCP 和 SOCKS5 UDP 控制通道共用连接建立路径，原有 10 秒总建立期限、取消和半关闭仍由连接 owner 承接，无额外 watcher。
 - TLS 建立前设置 16 KiB 发送缓冲限制；这只是 rustls writer 缓冲上限，不能称为 TLS 总内存。rustls 另有 64 KiB 握手消息上限及记录/解密缓冲边界；最终 RSS 与握手峰值仍需设备测量。系统 roots 信任内容属于启动资源，不随不可信流量增长。
 - 运行时依赖许可为 MIT/Apache-2.0/ISC，根证书数据为 CDLA-Permissive-2.0，兼容项目分发要求；测试用 `rcgen 0.14`（ring/pem，MIT/Apache-2.0）临时生成 CA/证书，不提交真实凭据或私钥。Go 互通只使用 loopback TLS bridge 与临时证书，不修改系统信任。
@@ -223,12 +223,12 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 ## 普通 DNS 服务与 IPv4 Fake-IP（2026-11-08）
 
 - 新建 `mihomo-dns`，以 Hickory 0.26.3 的消息/记录/EDNS 编解码和 `Hosts` 承接 DNS 语义；Tokio 承接普通 UDP/TCP socket、截止时间和服务生命周期。网络交换隔离在 `mihomo-transport::dns_exchange`，core 只依赖最小运行时/解析接口；DNS 不依赖 core/app，不新增运行时。`lru` 当前锁定 0.18.5（manifest 最低 0.18.2），关闭默认 hashbrown 特性，使用 std HashMap，无额外运行时/系统库依赖；MIT、MSRV 1.85 满足 workspace 1.88，musl 构建与设备验收分别记录于兼容文件。
-- 配置显式提供至少一个 IP 字面量上游，支持无 scheme/`udp://`/`tcp://`；每角色最多 8 个端点。主上游用于服务和规则解析，proxy-server 上游用于代理节点域名，direct 上游用于 DIRECT；未启用规则驱动时，相同配置共享 client/resolver。独立 direct 角色会重新解析域名，不复用主角色为 IP 规则取得的地址；同角色保留原有固定结果。可识别的自身监听回环在配置阶段拒绝，不自动回退系统/公共 DNS；Fake-IP 范围内的真实解析结果过滤后报错或使用其余真实地址，避免重新解析回合成地址。
-- 全消息交换保留正/负答、CNAME、authority/additional、TTL 和 EDNS；上游 ID 使用随机值，响应核对来源端点、ID、opcode 和完整问题。UDP TC 后在同一总截止内转 TCP；每端点接收异常响应至多 16 次，每次交换限 65535B/1024 条记录。客户端普通缓存为 0，不提前宣称 Go 4096 项缓存与 stale 兼容。每 client 最多 16 个 owned jobs，三角色共用 16 个实际网络尝试；父查询内有界轮询多端点，不为每个上游新增任务，取消不能绕过额度。
+- 配置显式提供至少一个上游；普通 DNS 支持 IP 字面量的无 scheme/`udp://`/`tcp://`，新增 HTTPS 端点与域名引导见下述 DoH 合同；每角色最多 8 个端点。主上游用于服务和规则解析，proxy-server 上游用于代理节点域名，direct 上游用于 DIRECT；未启用规则驱动时，相同配置共享 client/resolver。独立 direct 角色会重新解析域名，不复用主角色为 IP 规则取得的地址；同角色保留原有固定结果。可识别的自身监听回环在配置阶段拒绝，不自动回退系统/公共 DNS；Fake-IP 范围内的真实解析结果过滤后报错或使用其余真实地址，避免重新解析回合成地址。
+- 全消息交换保留正/负答、CNAME、authority/additional、TTL 和 EDNS；普通 UDP/TCP 上游 ID 使用随机值，响应核对来源端点、ID、opcode 和完整问题；DoH 的 ID=0 与恢复语义见后节。UDP TC 后在同一总截止内转 TCP；每端点接收异常响应至多 16 次，每次交换限 65535B/1024 条记录。客户端普通缓存为 0，不提前宣称 Go 4096 项缓存与 stale 兼容。每 client 最多 16 个 owned jobs，三角色共用 16 个实际网络尝试；父查询内有界轮询多端点，不为每个上游新增任务，取消不能绕过额度。
 - 服务编码继续复用 Hickory。截断 RR 时 BinEncoder rollback 仅恢复 offset，应用在输出前调用公开 `trim()` 裁去 Vec 中的旧尾部；跨 TXT 长度及 EDNS/512/1232/4096/65535 完整 wire 消费用例先复现失败、修复后通过，不为这一边界自建 codec 或 vendor。
 - 服务同时绑定 UDP/TCP，同端口第二次绑定失败会释放第一次绑定；app 启动失败也释放已有监听。单问题 IN/QUERY 子集，消息计数先检查再由 Hickory 解码，非 IN/签名/其他 opcode 拒绝；最多 32 个请求和 16 个 TCP 客户端，任务集有硬上限且及时回收完成项。查询/写响应 5 秒、TCP 每帧读取 15 秒，完整消息使用固定上限缓冲；TCP 分片/多帧、半关闭和 UDP 应答截断由相应有界路径承接。系统 hosts 在监听前最多读取 1MiB，失败向启动方传播；自定义顶层 hosts 仍未开放。
 - DNS 合成与 core 共享同一 `Arc<FakeIpPool>`。仅 IPv4 A，默认 `198.18.0.1/16` 掩码后保留 base..base+3 和最后地址，从 base+4 顺序分配/循环；容量为 `min(1000,可用地址数)`，单域名至多 253B，正查/反查刷新同一 LRU。一个短时 Mutex 原子维护 domain→IP LRU、IP→共享字符串及 cursor，逐出同步删除反向条目，不立即复用其 IP。DNS TTL 不控制映射寿命。整个配置 CIDR 内未知地址均失败，包括 Go 另作处理的 gateway/broadcast；这是明确的拒绝策略差异。
-- `fake-ip-filter` 支持精确域名、整标签 `*`、前导 `.` 与 `+.`，blacklist/whitelist 在启动时编译；最多 1024 条、每条 253B。hosts/排除域名优先，需合成的 AAAA/HTTPS/SVCB 返回空 NOERROR，其余类型走上游，PTR 不因已有映射自动生成。`dns.ipv6` 控制真实地址解析的 AAAA 回退，不代表 IPv6 Fake-IP 或透明接管；DNSSEC 验证未实现，DO 标志可透传。普通 fallback 见下节；DoH/DoT/DoQ、域名 bootstrap、nameserver-policy 和 provider 过滤等非空未支持配置仍拒绝。
+- `fake-ip-filter` 支持精确域名、整标签 `*`、前导 `.` 与 `+.`，blacklist/whitelist 在启动时编译；最多 1024 条、每条 253B。hosts/排除域名优先，需合成的 AAAA/HTTPS/SVCB 返回空 NOERROR，其余类型走上游，PTR 不因已有映射自动生成。`dns.ipv6` 控制真实地址解析的 AAAA 回退，不代表 IPv6 Fake-IP 或透明接管；DNSSEC 验证未实现，DO 标志可透传。普通 fallback 见下节；DoH、字面根 bootstrap、nameserver-policy 及规则资源选择见新增合同，DoT/DoQ、GeoSite 和未列选项仍拒绝。
 - core 在纯路由查询、TCP 和 UDP 规则前恢复 Fake-IP 域名，保留来源和端口，去掉作为 resolved IP 的合成地址；DIRECT、SOCKS/HTTP、SS、VMess、VLESS 的实际目标使用恢复后的 flow。数字 IP 即使通过 SOCKS ATYP_DOMAIN 传入，也与 IP 地址字段执行相同的映射/拒绝策略，包含尾点和 IPv4-mapped IPv6，不能经域名分支绕过。UDP 先按真实完整目标授权，再改客户端回复别名；通道缓存键包含 response alias，DIRECT Fake-IP 使用独立 connected socket，并与代理通道共用四槽限制，避免两个域名解析到同一真实 endpoint 后互串回复。正常非 Fake-IP DIRECT 仍使用原有双栈 socket；四槽/64 来源/60 秒限制继续适用。
 - `profile.store-fake-ip` 仍使用同一有界内存池，运行目录 `fake-ip-cache` 是 Rust 版本化二进制快照，不是 Go bbolt 文件兼容。输入/输出≤512KiB，校验版本、CIDR、cursor、count、域名、重复 host/IP 与保留地址；缺失文件可新建，其余错误不静默清空。快照保存 MRU→LRU 次序，IO 期间只持有有限 Arc 克隆，状态锁释放；成功保存仅在 generation 未变化时清 dirty。
 - app 在监听前加载并执行一次原子保存以验证写权限；唯一 writer 每 5 秒合并 dirty 状态，最多一个 blocking IO 作业，同目录 create_new/Unix0600 临时文件→sync→rename→目录 sync，没有逐请求写盘或无界队列。正常停机先排空 DNS/连接/周期 writer，再最终保存，最后关闭 resolver。`-t` 仅校验配置，不读 hosts/缓存或验证文件权限；任意强杀/取消不承诺最终保存。修后主机门禁850项、Python设施34项、Release/musl、Go DNS190/190及ASan/TSan各352项通过；后者覆盖config/dns/transport/core/app，nightly重建std、匹配编译/doc flags且不加豁免。miwifi完成TCP DNS/Fake-IP/70001B/重启持久化短测，设备UDP DNS/透明/IPv6/负载长稳未验收。普通10工具992严格/15策略通过；VMess520严格/32策略仅为增加debug日志/采样后的诊断结果，调度条件不同，初轮失败根因未解，不合并成1512/47普通整轮通过。
@@ -238,7 +238,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 复用已锁定的 Hickory 完整消息/UDP-TCP codec、Tokio、futures-util、ipnet 和 maxminddb；没有新增外部 crate、TLS/HTTP 栈或运行时。`mihomo-dns` 只新增对已有 common/geodata 的单向依赖。配置、DNS服务、内部角色、共享资源与应用启动均已接线；对应主机与私有设备证据单列于兼容记录。
 - 在既有 `DnsClient` owned job 内编排 main/fallback，公开服务与 Hickory Raw provider 共用策略入口。main 具备非空且全部合格的 Answer IP 时保留整包；domain强制、无IP、任一IP拒绝或主查询失败时选择备答整包。lazy控制备查询启动时机，先到的备答不能抢过合格主答。两组各至多8端点，仍共用16个实际网络尝试及原始5秒总截止，不逐attempt新增任务。
 - DNS过滤通过最小纯匹配trait与transport分离，国家/CIDR/domain编译留在DNS层。Hickory的域名显示转义与固定Go不同，因此只从已解析Name生成有界Go匹配key，不自行解析DNS wire。规则和DNS共享同一 `Arc<CountryMatcher>`；按规则或活动fallback的需求在监听前准备一次，不复制64MiB数据库。LAN判断复用common，DNS先canonicalize映射地址而规则保留原raw分类。
-- fallback为空时不解析过滤语义、不新增GeoIP资源；默认活动GeoIP为CN，LAN国家特例免数据库。显式proxy/direct上游即使与main相同也不得继承其fallback；省略时才继承。core/app入口的disabled-inert和服务IN-only仍是明确Rust策略，坏数据库记录传播错误也不伪装成Go的unknown-country结果。公共低层构造器直接接收disabled配置的既有行为不在这一惰性承诺内。DoH/bootstrap/policy/GeoSite/provider/cache和Nikki接管不在这一批。
+- fallback为空时不解析过滤语义、不新增GeoIP资源；默认活动GeoIP为CN，LAN国家特例免数据库。显式proxy/direct上游即使与main相同也不得继承其fallback；省略时才继承。core/app入口的disabled-inert和服务IN-only仍是明确Rust策略，坏数据库记录传播错误也不伪装成Go的unknown-country结果。公共低层构造器直接接收disabled配置的既有行为不在这一惰性承诺内。该 fallback 批次未扩展协议与策略；后续 DoH/bootstrap/policy 接线见下节，GeoSite、普通应答缓存与 Nikki 接管仍另列。
 - YAML别名展开可超过原始文档大小，因此fallback字段在复制字符串前累计解码后预算：端点与过滤元数据合计4MiB，固定默认CN计2B；未知filter只保留key与Null占位，值由Serde忽略，程序化非Null额外值拒绝。禁用/空fallback也执行存储预算，但不执行活动1024条限制或CIDR/domain语义。domain模式单份归一化字符串加常量元数据，借用分段匹配，避免宽模式逐标签分配。
 
 ## DNS redir-host 真实地址映射（2026-11-08）
@@ -250,11 +250,27 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## DNS 规则驱动上游连接（2026-11-08）
 
-- `dns.respect-rules` 默认 false。开启后，主上游及 fallback 的网络连接使用 core 的现有选路与出站实现；匹配元数据为上游 IP/端口及 TCP/UDP，而非 DNS 问题域名。DNS 内部连接没有入站客户端 source tuple 或 process identity，因此来源/进程规则不会借用发起 DNS 请求的客户端身份。规则、direct/global 模式、自动组和拒绝路径沿用既有数据面语义；UDP 路径无可用代理能力时失败或拒绝，不回退直连。
+- `dns.respect-rules` 默认 false。开启后，主上游及 fallback 的网络连接使用 core 的现有选路与出站实现；普通端点的匹配元数据为上游 IP/端口及 TCP/UDP，而非 DNS 问题域名；HTTPS 域名端点的原始主机身份和惰性引导见下节。DNS 内部连接没有入站客户端 source tuple 或 process identity，因此来源/进程规则不会借用发起 DNS 请求的客户端身份。规则、direct/global 模式、自动组和拒绝路径沿用既有数据面语义；UDP 路径无可用代理能力时失败或拒绝，不回退直连。
 - 开启时必须配置非空 `proxy-server-nameserver`。该角色始终使用直连 DNS client，为代理服务器域名和 SOCKS BND 域名引导；即使端点与主上游完全相同，也不复用规则驱动 client。显式 `direct-nameserver` 保持直连且独立于主角色，省略时才继承主角色。显式 direct 和 proxy 可共享相同的直连 client/resolver。
 - `mihomo-transport::dns_exchange` 定义对象安全的 `DnsDialer`、`DnsStream`、`DnsDatagram`，仍由 Hickory 处理 DNS wire、随机 ID、来源/问题核验、65535B/1024记录及16次丢弃上限。core 的 dialer 只持 `Weak<RuntimeSnapshot>`，DNS 不依赖 core/app，避免 snapshot→DNS→dialer 的强引用环。core 与 app 共用 UDP 通道实现，不新增协议编解码器、外部 crate 或运行时。UDP TC 在原有5秒总截止内重新调用 TCP dialer，允许按 TCP 能力和规则选择不同的路径。
 - 仍共享16项实际网络尝试预算，每 client 最多16个owned parent jobs；规则驱动尝试额外共享8项上限，许可随整个尝试持有，避免所有16项同时被等待代理域名引导的连接占满。引导和其他直连角色共用剩余总额度，满额立即 WouldBlock，无额外等待队列。取消、超时、关闭和失败回收沿用现有 DNS 作业/尝试生命周期。
-- app 在监听前通过 `initialize_dns_with_router` 注入弱引用 dialer；无路由器的低层初始化遇到开启的 respect-rules 必须失败。`-t` 只校验配置、上游边界和所需引导配置，不拨号。该能力不扩展 DNS 上游支持的协议：仍限 IP 字面量 UDP/TCP，DoH/DoT/DoQ、域名 bootstrap、nameserver-policy 等另列。
+- app 在监听前通过 `initialize_dns_with_router` 注入弱引用 dialer；无路由器的低层初始化遇到开启的 respect-rules 必须失败。`-t` 只校验配置、上游边界和所需引导配置，不拨号。原有 UDP/TCP 行为保持；新增 DoH、域名 bootstrap 与 nameserver-policy 接线及预算见下节，DoT/DoQ 仍未支持。
+
+## DNS HTTPS、独立引导与有序上游策略（2026-11-13）
+
+- `mihomo-config` 拥有端点与有序策略的类型、解码预算和静态校验；`mihomo-dns::policy` 编译策略并通过最小 `PolicyRuleSets` trait 读取规则资源；`mihomo-transport::dns_endpoint`、`dns_exchange`、`doh` 拥有网络身份、准入、TLS/HTTP 与完整消息交换。core 注入弱引用 `DnsDialer` 和只持注册表 Reader 的 policy backend，DNS 不依赖 core/app，不新增运行时或反向强引用环。`DnsEndpoint` 是可克隆的 Plain/HTTPS 枚举，HTTPS 计划共享 `Arc`；域名与实际 IP 分离，不用占位 IP 表示待引导地址。
+- DoH 复用已有 Hyper HTTP/1、Tokio、rustls，并直接使用 `h2 =0.4.16` 的低层 client。未直接采用 Hickory 0.26.3 的 DoH client：它只支持 HTTP/2，连接内部 `tokio::spawn` driver，且不能通过其公开 builder 完整配置本项目的头部和窗口预算；其 65535B body 限制本身可复用，但不足以满足连接所有权合同。Hyper HTTP/2 即使由调用者轮询公开 Connection，也会通过 executor 派生内部 driver/发送任务；直接使用 `TokioExecutor` 不能保证查询取消后全部回收。此处使用成熟 HTTP codec，补齐的是查询生命周期与容量编排，不自行实现 HTTP/2 或 TLS。
+- 仅开放 `https://`，默认端口443，保留路径（空路径归一为 `/`）、原 authority 和 TLS 身份。配置 URL 最多4096B，域名最多253B，拒绝零端口、坏 URL、userinfo、原 query、非空 fragment 及其他未支持选项；错误和 Debug 不输出主机、路径或 URL 原文。`http://`、DoT、DoQ、HTTP/3 与 GeoSite selector 继续拒绝，不将认证、协议或 DNS 路由字段静默忽略。
+- 请求采用固定 Go 一致的 GET：`path?dns=<URL_SAFE_NO_PAD(wire)>`，空 body，Accept 为 `application/dns-message`；发送前将 DNS ID 置0，完成完整 header/opcode/question 核验后恢复调用者 ID。HTTP 必须返回200，无重定向、自动重试、压缩或连接池；响应 Content-Type 不作额外门禁，仍以严格 DNS 解码、完整问题和无 TC 为准。HTTP/TLS 失败不隐式降为明文或 DIRECT；正常 main/fallback 只有按用户显式配置的既有 fallback 语义才可选择另一组端点。
+- TLS 使用 verified-only HTTPS profile，ALPN 提供 `h2` 与 `http/1.1`；协商 h2 时进入低层 h2，http/1.1 或未声明 ALPN 时使用 HTTP/1，未知协议失败。CA、名称、有效期和握手签名仍由 rustls 验证，DNS 入口没有 skip-verify profile。H1 的 connection 与 response/body、H2 的 connection 与 request/RecvStream 都由同一查询 future 轮询，无游离 driver；成功、错误、总期限或关闭时按所有权释放连接，不等待无界的池或 graceful close。
+- 请求与累计响应 DNS wire 各最多65535B。GET URI 构造前检查最多128KiB，单一有界 String 直接追加 base64，再转为 HTTP URI；临时 URI 是独立于正文和 TLS 状态的有限内存，不能省略于容量估算。响应头加 trailers 合计最多8KiB/32字段，Content-Length 先检查但不据此预分配，正文逐块检查实际累计长度。H1 显式设置读缓冲、头部字节和字段上限；H2 禁用 push，header list 8KiB、HPACK table 4KiB、frame 16KiB、stream/connection 接收窗口各65535B、发送缓冲16KiB，并限制 reset 状态。消费 DATA 后及时 release_capacity；GET 没有请求 DATA 队列。引导、路由、TCP、TLS、HTTP、消息校验共用原始5秒总截止，不给每阶段重置一份期限。
+- HTTPS 主机为域名时，必须显式配置非空 `default-nameserver`：最多8个字面 IP UDP/TCP 根端点，与其余角色共享全局预算，但不继承 policy、respect-rules、hosts 或 Fake-IP 合成，也不回退系统 resolver 或公共 DNS。启用 Fake-IP 时，该根的真实解析结果同样禁止落入合成 IPv4 范围。HTTPS 字面 IP 端点无需引导，证书按 IP SAN 验证并遵循 rustls 不发送 IP SNI 的行为。
+- `nameserver-policy` 同时作用于公开服务和内部 main 地址解析；`proxy-server-nameserver-policy` 只作用于显式 proxy 角色；显式 direct 角色默认不跟随 main policy，`direct-nameserver-follow-policy` 开启后才采用它。省略 proxy/direct 时按既有继承语义复用 main；只有端点、fallback、policy 与路由语义一致才共享 client/resolver，不能因地址相同而抹掉角色差异。显式 proxy 与 direct 保持直连连接语义，respect-rules 的 main/fallback 仍使用 core 路由。
+- 策略保持 YAML 输入顺序：连续普通域名条目编成一个 block，块内按 Go DomainTrie 的 literal、整标签 `*`、递归 suffix 分支优先级选择，可表达精确、前导 `.`、`+.` 及逗号别名；相同优先级后写覆盖。`rule-set:` 形成独立 block，普通域名与资源 block 依次求值，首个匹配且非空的端点组替换该次 main/fallback；匹配空组继续，选择或资源错误向上返回，不因错误掉回 main。每份策略最多256条、键1024B、每组8端点、每端点4096B，解码后源预算1MiB、编译保留预算4MiB；别名展开和共享 Arc 的容量分别计入，不依赖不可信 size_hint。
+- DNS policy 资源绑定仅接受已有 domain/classical provider，不接受 IPCIDR provider 或未知名称。一条查询跨所有资源 block 固定同一 catalog；匹配使用 Go host-only 元数据（TCP、端口0、无源 IP），不继承客户端/上游连接身份，不触发二次 DNS、进程查询或 GeoIP 加载。普通查询必须使用 ready catalog；仅私有 proxy/冷资源角色可先用已有 seed，并把尚未加载的资源暂作不命中，避免 provider 下载依赖自身 policy。该例外不开放普通监听流量。
+- `RuleDnsDialer` 对 HTTPS 域名先升级 Weak 快照并固定 catalog，再以原 hostname 惰性匹配规则。较早 DOMAIN REJECT、未知或已关闭的快照在发任何引导包前失败；只有实际到达需要 IP 的规则或最终需要拨号时，才通过 `DnsBootstrap` 查询独立根。同一端点尝试内的成功或失败结果保持一致，后续匹配与拨号不重新查询；新查询可重新尝试。最终实际 socket/代理目标使用引导得到的字面 IP，移除仅供选路的 hostname hint，TLS SNI 和 HTTP authority 仍保留原身份，既避免普通 DNS 递归，也不让代理自行重解析而偏离本地引导结果。
+- `DnsBudget` 继续限制所有角色共16个实际网络尝试；规则驱动外层最多8个，待解析的 HTTPS 域名中层另限4个，给嵌套链路的字面根留下4个额度。hostname slot 在引导完成（含失败）后释放，再进入可能还要引导代理节点的拨号器，不跨整条 HTTPS 连接占用；网络许可仍随实际尝试持有。满额立即失败，无无界等待队列。每 client 最多16个 owned parent jobs，父查询内轮询最多8端点；赢家确定、超时或停止会释放其余尝试，取消不能提前绕过仍在运行的 owned 作业额度。
+- 纯 `-t` 仅编译配置/静态端点与策略边界，检查所需显式根，不读取 native CA、hosts、缓存或文件资源，不拨号或绑定端口。实际 DNS 初始化绑定 policy 资源 backend、准备共享信任及独立根，必需资源失败向启动方传播。应用先完成 provider 初载和所有必需监听准备再开始服务；正常停止先结束连接、DNS 服务和资源所有者，再排空 main/proxy/direct resolver 与 client，最后关闭独立 bootstrap resolver/client，不能提前关闭其他角色仍依赖的根。传统 UDP/TCP、fallback、Fake-IP、redir-host 与持久化合同保持；本节描述实现与边界，最终主机、互通及设备证据分别记录于 COMPATIBILITY.md。
 
 ## 系统地址解析与拨号资源预算（2026-11-07）
 
@@ -296,7 +312,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 | openssl（+reality_hook.patch） | TLS、加密、Reality/uTLS | `rustls` + `tokio-rustls` + `ring`；Reality 单独定制包 | 常规 TLS 已接入；Reality 为独立包与受限指纹，验收范围见兼容记录 |
 | blake3 | 内容散列、SS2022 密钥派生 | `blake3 1.8.7` | rule-provider 已发布内容身份使用 BLAKE3；SS2022 待接入 |
 | Linux socket/recvmsg | TPROXY、REDIR与原始目标 | `socket2 0.6.5` + `nix 0.30.1` | 既有safe API；TPROXY旧11/80项及REDIR本批私有内核对照通过，具体范围见兼容记录；LAN/veth/Nikki待验 |
-| cares | 异步 DNS 解析 | `hickory-resolver` + `mihomo-dns` | 普通 UDP/TCP/IPv4 Fake-IP 主机门禁与 Go DNS 通过；设备 TCP 短测通过，UDP DNS 待验，普通 cache/加密 DNS 待实现 |
+| cares | 异步 DNS 解析 | `hickory-resolver` + `mihomo-dns` + `hyper`/`h2`/`rustls` | 普通 UDP/TCP、IPv4 Fake-IP/redir-host、角色、DoH、字面根引导与上游策略已接线；普通应答缓存、DoT/DoQ、GeoSite 未实现，验证范围见兼容记录 |
 | maxminddb | GeoIP MMDB | `maxminddb 0.29` + `mihomo-geodata`，隔离 vendor 解码预算补丁 | 本地 GeoIP2/sing/Meta 库及 GEOIP 规则已接线；MRS 规则资源由独立内容 crate 承接，GeoSite/GeoIP.dat 待实现 |
 | miniz / zlib / zstd | 压缩、ZIP（provider/geo 下载） | `zstd 0.13.3`；其他压缩沿用既有 crate 或按需选型 | MRS 有界 Zstd 解码已接入；ZIP/geo 下载待实现 |
 | re2 | 正则规则 | `regex` | 未接入 |
@@ -313,7 +329,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `common` | FlowMetadata、有界缓冲、通用类型 | `mihomo-common` | ✅ 首批已实现+测试 |
 | `config` | YAML schema、默认值、语义校验、快照构建 | `mihomo-config` | 🟡 子集已实现+测试 |
 | `app` | 进程入口、启动/关闭编排 | `mihomo`（bin + lib） | 🟡 TCP 监听、TCP-owned SOCKS5 UDP、Linux TPROXY/REDIR TCP/UDP、TUN及统一快照/认证/选路/停机已接线，私有loopback-uid路径已验，LAN/Nikki待验 |
-| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | 🟡 TCP 切片已实现+测试（双向中继 `copy_bidirectional` 半关闭传播+字节计数、目标感知拨号（IP 直连/域名 resolver、禁 port 0）、有界并发 accept 循环（满额即关、handler panic 隔离））；常规 TLS 已接入；SOCKS5 DIRECT/代理 UDP 在 app/core 组装；Linux TPROXY/REDIR socket边界已接线并验私有内核路径；TUN由独立crate承接，生产接管待验 |
+| `transport` | TCP/UDP relay、拨号、listener、TUN | `mihomo-transport` | 🟡 TCP 切片已实现+测试（双向中继 `copy_bidirectional` 半关闭传播+字节计数、目标感知拨号（IP 直连/域名 resolver、禁 port 0）、有界并发 accept 循环（满额即关、handler panic 隔离））；常规 TLS 与请求所有的 DoH HTTP/1、HTTP/2 已接入；SOCKS5 DIRECT/代理 UDP 在 app/core 组装；Linux TPROXY/REDIR socket边界已接线并验私有内核路径；TUN由独立crate承接，生产接管待验 |
 | `transport`（TUN） | IP 包、TCP 状态机、有界收发与分片 | `mihomo-tun` | 🟡 复用 smoltcp/etherparse，app复用TCP中继、UDP FlowTable与DNS wire；私有设备MTU9000/1280基本路径通过，生产接管未验 |
 | `transport`（记录 TLS） | 精确 TLS 记录、认证握手、Vision 双向 raw 交接 | `mihomo-tls` | 🟡 普通 PKI Vision 与 Reality 共用有界引擎；认证策略由 transport/Reality 配置，TLS 验证保留 rustls；未新增运行时 |
 | `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 + SOCKS4/4a + HTTP CONNECT 服务端握手、mixed 首字节协议分类已实现+测试（认证复用 `mihomo-auth`、wire 解析复用 `mihomo-protocol`、HTTP 解析用 `httparse`，值语义增量状态机；8 KiB/64 头上限、authority 先于认证校验、407/403/200 认证状态对齐 cpp）；运行时 HTTP forward/CONNECT 由 Hyper 接管，Linux TPROXY/REDIR在app/transport直接接入原始流，无代理握手；TUN在app/mihomo-tun从包层进入，三者私有验收范围单列 |
@@ -322,7 +338,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `outbound`（SS 适配） | 经典 AEAD TCP、UDP 密码边界与重放 | `mihomo-shadowsocks` | 🟡 复用成熟生态三种 cipher，TCP 首写与 UDP checked 解析边界独立测试；AEAD2022/插件待接入 |
 | `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` + core/provider 内容接口 | 🟡 基础规则、GEOIP/LAN、PROCESS-NAME、RULE-SET 已接线；资源规则保留外层身份与内部顺序，GEOSITE/其他PROCESS规则/正则/sub-rules 待接入 |
 | `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | 🟡 有界组图、手动 select、静态 url-test/fallback/load-balance 与能力过滤已接线并定向受测；proxy-provider动态成员未接入 |
-| `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` + transport 上游交换 | 🟡 普通 UDP/TCP、显式角色、IPv4 Fake-IP/filter/快照主机及 Go 验收通过；设备 TCP 短测通过，普通缓存/加密 DNS 待实现 |
+| `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` + transport 上游交换 | 🟡 普通 UDP/TCP、显式角色、IPv4 Fake-IP/filter/快照及 redir-host 已接线；DoH/字面根 bootstrap/有序 policy 与 RULE-SET 选择已接线；普通缓存、DoT/DoQ、GeoSite 未实现，分平台证据见兼容记录 |
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-rule-provider` 内容/注册表；core 选路；app 文件/HTTP/调度 | 🟡 file/http/inline rule-provider、MRS、初载/刷新/原子缓存发布及控制 API 已接线；proxy-provider 动态成员待实现 |
 | `controller` | HTTP REST、认证/CORS、公共视图与选择 | `mihomo-api` | 🟡 REST/本地 UI 与规则资源库存/更新已接线；WS/遥测/重载待实现 |
 | `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT/SOCKS5 UDP 决策与节点隔离已接线；连接跟踪/原子重载待接入 |
@@ -339,7 +355,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 1. 配置模型、`FlowMetadata`、运行时快照与差分测试框架。**（进行中：首个 mixed/HTTP CONNECT/SOCKS4/5 → 规则/select → DIRECT/普通 SOCKS5/HTTP 的 TCP 运行时已接线；基础模块和本地端到端测试已集中回归）**
 2. OpenWrt 必需入口：mixed、redir、TPROXY、TUN，补齐 TCP/UDP 和认证。
 3. 常用出站：SOCKS5、HTTP、Shadowsocks、VMess、VLESS、Trojan，并建立协议互操作测试。
-4. 根据 miwifi 已下载订阅，在当前 REST/手动选择持久化/主动探测已验子集上继续补 UI/重载与Nikki集成、实际DNS/IPv6接管、加密 DNS/策略、proxy-provider 动态成员、自动组/规则资源的后续兼容范围与其他进程规则。TPROXY/REDIR与基本TUN已验各自私有loopback-uid路径，LAN/Nikki仍需单独验收；gRPC/H2 因实际订阅未使用而后排。
+4. 根据 miwifi 已下载订阅，在当前 REST/手动选择持久化/主动探测已验子集上继续补 UI/重载与Nikki集成、实际DNS/IPv6接管、DoH/策略的后续兼容范围与 DoT/DoQ、proxy-provider 动态成员、自动组/规则资源的后续兼容范围与其他进程规则。TPROXY/REDIR与基本TUN已验各自私有loopback-uid路径，LAN/Nikki仍需单独验收；gRPC/H2 代理传输因实际订阅未使用而后排。
 5. 补齐控制面的热更新、连接跟踪、外部 UI、日志/流量 WebSocket 与 Nikki 服务集成。
 6. 长尾协议、server listener；在目标路由器执行 RSS、吞吐、延迟和长稳测试。
 

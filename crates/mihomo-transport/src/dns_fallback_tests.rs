@@ -195,13 +195,13 @@ fn fallback_constructor_bounds_each_group_independently_without_expanding_shared
         filter: Arc::new(Filter::default()),
     };
     for (main, fallback) in [
-        (vec![], vec![endpoint]),
-        (vec![endpoint], vec![]),
-        (vec![endpoint; 9], vec![endpoint]),
-        (vec![endpoint], vec![endpoint; 9]),
+        (vec![], vec![endpoint.clone()]),
+        (vec![endpoint.clone()], vec![]),
+        (vec![endpoint.clone(); 9], vec![endpoint.clone()]),
+        (vec![endpoint.clone()], vec![endpoint.clone(); 9]),
         (
-            vec![endpoint],
-            vec![DnsEndpoint {
+            vec![endpoint.clone()],
+            vec![DnsEndpoint::Plain {
                 address: "127.0.0.1:0".parse().unwrap(),
                 protocol: DnsProtocol::Udp,
             }],
@@ -215,8 +215,8 @@ fn fallback_constructor_bounds_each_group_independently_without_expanding_shared
         );
     }
     let _owner = DnsClient::with_fallback(
-        vec![endpoint; 8],
-        options(vec![endpoint; 8]),
+        vec![endpoint.clone(); 8],
+        options(vec![endpoint.clone(); 8]),
         budget.clone(),
     )
     .unwrap();
@@ -328,8 +328,8 @@ async fn domain_matches_use_only_fallback_for_in_a_aaaa_cname_and_bypass_other_q
             ..Filter::default()
         });
         let owner = client(
-            vec![main.endpoint],
-            vec![fallback.endpoint],
+            vec![main.endpoint.clone()],
+            vec![fallback.endpoint.clone()],
             false,
             filter.clone(),
             Arc::new(DnsBudget::new()),
@@ -383,8 +383,8 @@ async fn no_answer_ip_negative_and_cname_only_main_packets_select_fallback_witho
                 let fallback = Peer::udp(|request| rich_answer(request, FALLBACK_IP)).await;
                 let filter = Arc::new(Filter::default());
                 let owner = client(
-                    vec![main.endpoint],
-                    vec![fallback.endpoint],
+                    vec![main.endpoint.clone()],
+                    vec![fallback.endpoint.clone()],
                     true,
                     filter.clone(),
                     Arc::new(DnsBudget::new()),
@@ -426,8 +426,8 @@ async fn fallback_negative_and_nodata_packets_return_unchanged_without_a_second_
                 ..Filter::default()
             });
             let owner = client(
-                vec![main.endpoint],
-                vec![fallback.endpoint],
+                vec![main.endpoint.clone()],
+                vec![fallback.endpoint.clone()],
                 true,
                 filter.clone(),
                 Arc::new(DnsBudget::new()),
@@ -452,8 +452,8 @@ async fn first_negative_main_packet_selects_fallback_without_waiting_for_another
         let fallback = Peer::udp(|request| rich_answer(request, FALLBACK_IP)).await;
         let budget = Arc::new(DnsBudget::new());
         let owner = client(
-            vec![negative.endpoint, udp_endpoint(&silent)],
-            vec![fallback.endpoint],
+            vec![negative.endpoint.clone(), udp_endpoint(&silent)],
+            vec![fallback.endpoint.clone()],
             false,
             Arc::new(Filter::default()),
             budget.clone(),
@@ -492,8 +492,8 @@ async fn every_answer_ip_is_checked_across_families_and_ipv4_mapped_addresses_ar
             ..Filter::default()
         });
         let owner = client(
-            vec![main.endpoint],
-            vec![fallback.endpoint],
+            vec![main.endpoint.clone()],
+            vec![fallback.endpoint.clone()],
             true,
             filter.clone(),
             Arc::new(DnsBudget::new()),
@@ -527,8 +527,8 @@ async fn a_qualified_cname_chain_with_an_answer_ip_stays_main() {
         .await;
         let fallback = Peer::udp(|request| rich_answer(request, FALLBACK_IP)).await;
         let owner = client(
-            vec![main.endpoint],
-            vec![fallback.endpoint],
+            vec![main.endpoint.clone()],
+            vec![fallback.endpoint.clone()],
             true,
             Arc::new(Filter::default()),
             Arc::new(DnsBudget::new()),
@@ -554,8 +554,8 @@ async fn main_servfail_refused_and_transport_errors_use_fallback_but_fallback_er
             let main = Peer::udp(move |request| empty_answer(request, code)).await;
             let fallback = Peer::udp(|request| rich_answer(request, FALLBACK_IP)).await;
             let owner = client(
-                vec![main.endpoint],
-                vec![fallback.endpoint],
+                vec![main.endpoint.clone()],
+                vec![fallback.endpoint.clone()],
                 true,
                 Arc::new(Filter::default()),
                 Arc::new(DnsBudget::new()),
@@ -579,7 +579,7 @@ async fn main_servfail_refused_and_transport_errors_use_fallback_but_fallback_er
         let fallback = Peer::udp(|request| rich_answer(request, FALLBACK_IP)).await;
         let owner = client(
             vec![main_endpoint],
-            vec![fallback.endpoint],
+            vec![fallback.endpoint.clone()],
             true,
             Arc::new(Filter::default()),
             Arc::new(DnsBudget::new()),
@@ -594,8 +594,8 @@ async fn main_servfail_refused_and_transport_errors_use_fallback_but_fallback_er
         let fallback = Peer::udp(|request| empty_answer(request, ResponseCode::ServFail)).await;
         let budget = Arc::new(DnsBudget::new());
         let owner = client(
-            vec![main.endpoint],
-            vec![fallback.endpoint],
+            vec![main.endpoint.clone()],
+            vec![fallback.endpoint.clone()],
             true,
             Arc::new(Filter::default()),
             budget.clone(),
@@ -884,9 +884,9 @@ async fn assert_wire_domain_key(labels: &[&[u8]], expected: String) {
         observed: StdMutex::new(Vec::new()),
     });
     let owner = DnsClient::with_fallback(
-        vec![main.endpoint],
+        vec![main.endpoint.clone()],
         DnsFallback {
-            endpoints: vec![fallback.endpoint],
+            endpoints: vec![fallback.endpoint.clone()],
             lazy: true,
             filter: filter.clone(),
         },
@@ -985,9 +985,9 @@ async fn root_question_has_no_domain_key_and_cannot_be_forced_to_fallback() {
             observed: StdMutex::new(Vec::new()),
         });
         let owner = DnsClient::with_fallback(
-            vec![main.endpoint],
+            vec![main.endpoint.clone()],
             DnsFallback {
-                endpoints: vec![fallback.endpoint],
+                endpoints: vec![fallback.endpoint.clone()],
                 lazy: true,
                 filter: filter.clone(),
             },

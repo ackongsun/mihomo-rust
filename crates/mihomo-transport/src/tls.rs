@@ -1,7 +1,8 @@
 //! Shared Rustls configuration and owned TLS streams for proxy endpoints.
 //!
 //! TLS 1.2/1.3 use ring, with no session cache or early data. Ordinary profiles
-//! omit ALPN; the HTTP/1 profile offers only http/1.1 for WebSocket. The 16 KiB
+//! omit ALPN; HTTP/1 offers http/1.1 for WebSocket, and verified HTTPS offers
+//! h2/http/1.1 for DNS. The 16 KiB
 //! writer limit bounds pending application writes, not total TLS memory: rustls
 //! independently limits handshake reassembly/certificate messages to 64 KiB and
 //! TLS records to their protocol limits. No task, thread or queue is spawned.
@@ -23,13 +24,15 @@ pub use crate::proxy_stream::ProxyStream;
 
 /// Shared immutable configurations: ordinary verification, and explicit
 /// chain/name/expiry bypass which still verifies the peer's handshake signature.
-/// Each policy has ordinary and HTTP/1 ALPN profiles sharing its verifier.
+/// Each policy has ordinary and HTTP/1 ALPN profiles sharing its verifier;
+/// the additional HTTPS profile always verifies the peer.
 #[derive(Clone)]
 pub struct TlsClient {
     verified: Arc<ClientConfig>,
     insecure: Arc<ClientConfig>,
     http1_verified: Arc<ClientConfig>,
     http1_insecure: Arc<ClientConfig>,
+    http_verified: Arc<ClientConfig>,
     vision_verified: Arc<ClientConfig>,
     vision_insecure: Arc<ClientConfig>,
 }
@@ -100,11 +103,14 @@ impl TlsClient {
         for config in [&mut http1_verified, &mut http1_insecure] {
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
         }
+        let mut http_verified = verified.clone();
+        http_verified.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(Self {
             verified: Arc::new(verified),
             insecure: Arc::new(insecure),
             http1_verified: Arc::new(http1_verified),
             http1_insecure: Arc::new(http1_insecure),
+            http_verified: Arc::new(http_verified),
             vision_verified: Arc::new(vision_verified),
             vision_insecure: Arc::new(vision_insecure),
         })
@@ -157,6 +163,26 @@ impl TlsClient {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?
             .to_owned();
         TlsConnector::from(self.http1_verified.clone())
+            .connect_with(name, stream, |connection| {
+                connection.set_buffer_limit(Some(WRITE_BUFFER_LIMIT));
+            })
+            .await
+    }
+
+    /// Authenticate HTTPS over caller-owned IO and negotiate HTTP/2 or HTTP/1.
+    /// DNS identity and certificate verification remain mandatory for this profile.
+    pub async fn connect_http_stream<S>(
+        &self,
+        stream: S,
+        server_name: &str,
+    ) -> io::Result<tokio_rustls::client::TlsStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let name = ServerName::try_from(server_name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?
+            .to_owned();
+        TlsConnector::from(self.http_verified.clone())
             .connect_with(name, stream, |connection| {
                 connection.set_buffer_limit(Some(WRITE_BUFFER_LIMIT));
             })

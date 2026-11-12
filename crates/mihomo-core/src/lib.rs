@@ -30,6 +30,7 @@ mod automatic_group_tests;
 mod automatic_groups;
 mod control;
 mod dns;
+mod dns_policy;
 #[cfg(test)]
 mod dns_respect_tests;
 mod dns_routing;
@@ -170,6 +171,25 @@ impl RuntimeSnapshot {
         }
         let rules = RuleSet::from_strings(&config.rules)?;
         let providers = providers::RuleProviders::compile(config, &rules)?;
+        if config.dns.enable {
+            let backend = Arc::new(dns_policy::DnsRuleSetBackend::new(
+                &providers.plans,
+                providers.reader.clone(),
+            ));
+            for policy in [
+                &config.dns.nameserver_policy,
+                &config.dns.proxy_server_nameserver_policy,
+            ] {
+                mihomo_dns::policy::CompiledPolicy::new(policy, Some(backend.clone())).map_err(
+                    |_| {
+                        CoreError::Config(ConfigError::Unsupported(
+                            "DNS nameserver policy has invalid selectors, providers or endpoints"
+                                .into(),
+                        ))
+                    },
+                )?;
+            }
+        }
         let mut names: Vec<&str> = mihomo_outbound::BUILTIN_NAMES.into_iter().collect();
         names.extend(config.proxies.iter().map(|node| node.name.as_str()));
         names.sort_unstable();
@@ -486,14 +506,15 @@ impl RuntimeSnapshot {
         flow: &FlowMetadata,
     ) -> io::Result<(RouteId, Option<IpAddr>)> {
         let catalog = self.pin_rule_providers()?;
-        self.tcp_decision_catalog(flow, &catalog, false).await
+        self.tcp_decision_catalog(flow, &catalog, providers::RuleResolveContext::Ordinary)
+            .await
     }
 
     async fn tcp_decision_catalog(
         &self,
         flow: &FlowMetadata,
         catalog: &mihomo_rule_provider::Catalog,
-        bootstrap: bool,
+        bootstrap: providers::RuleResolveContext<'_>,
     ) -> io::Result<(RouteId, Option<IpAddr>)> {
         if flow.network != Network::Tcp {
             return Err(io::Error::new(
@@ -1167,3 +1188,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod dns_advanced_tests;

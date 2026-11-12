@@ -1,8 +1,16 @@
 # miwifi 已下载订阅与 Rust 迁移缺口
 
-核对时间：2026-11-08。最新已验阶段：普通DNS fallback（musl产物`980959…`）；本地UI、REDIR及TUN/Reality功能基线单列保留；原始逐文件审计基线：`ab54ebf`。以下首节记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
+原文审计核对时间：2026-11-08。最新功能验收见2026-11-13的DNS HTTPS/策略及规则资源记录；本地UI、REDIR及TUN/Reality功能基线单列保留；原始逐文件审计基线：`ab54ebf`。以下首节记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
 
 
+
+## 2026-11-13：DNS HTTPS、独立引导与上游策略私有验收
+
+已接入 HTTPS DoH（HTTP/1、HTTP/2）、显式 `default-nameserver` 字面 UDP/TCP 独立根、`nameserver-policy` 的域名和 domain/classical `rule-set:` 选择、代理域名独立策略及 direct 跟随开关。域名 HTTPS 上游必须有显式根，证书验证失败不降为明文/DIRECT；main policy 命中后失败不转回 main/fallback。上个规则资源批次也已接通 RULE-SET、inline/file/http、YAML/text/MRS，历史表中的这两类实现缺口不再代表当前状态。
+
+当前 ARM64 静态产物 **11,205,496B（约10.69MiB）**，SHA256 `5656b9248fe05f98fa0f1d52792e66273b03d96d5e4a151e797c8c36bae8ad2e`。miwifi 私有 namespace **133项DNS相关库测试通过**；另有H1/H2各HTTP与SOCKS内部域名解析、错误CA拒绝、纯校验不读CA及正常TERM的独立CLI验证，精确DoH/源站ledger和清理检查通过。生产PID13785、执行链接、配置SHA及宿主网络保持不变，未切换Nikki；主机、sanitizer与Go对照完整结果见 COMPATIBILITY.md 本批记录。
+
+本批没有重新读取或启动5份真实订阅，不能据此声称原文全部可用。历史重复YAML键、缺失节点/成员引用属于数据问题，继续严格拒绝；GeoSite、普通DNS缓存/stale、DoT/DoQ、未列URL选项、proxy-provider动态成员、配置重载及完整Nikki/LAN/DNS/IPv6接管仍需后续迁移。设备CLI只覆盖literal-IP DoH与内部解析，hostname-bootstrap及客户端DNS服务wire的端到端对照属于主机证据，不能冒充该设备CLI已验。
 
 ## 2026-11-13：网络/端口规则私有验收
 

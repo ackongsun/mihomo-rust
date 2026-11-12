@@ -4,11 +4,12 @@
 mod fakeip;
 mod fallback;
 mod filter;
+pub mod policy;
 mod redir_host;
 mod runtime;
 mod server;
 pub mod wire;
 
 pub use fakeip::FakeIpPool;
-pub use runtime::DnsRuntime;
+pub use runtime::{DnsRuntime, DnsRuntimeResources};
 pub use server::DnsServer;

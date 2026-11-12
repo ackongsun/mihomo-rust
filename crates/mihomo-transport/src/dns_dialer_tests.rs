@@ -18,11 +18,12 @@ fn routed_attempts_reserve_shared_capacity_for_proxy_bootstrap() {
     let budget = DnsBudget::new();
     let endpoint = DnsEndpoint::parse("127.0.0.1:53").unwrap();
     let routed = (0..MAX_ROUTED_WORK)
-        .map(|_| admit_one(endpoint, &budget, true).unwrap())
+        .map(|_| admit_one(endpoint.clone(), &budget, true).unwrap())
         .collect::<Vec<_>>();
-    assert!(admit_one(endpoint, &budget, true).is_none());
+    assert!(admit_one(endpoint.clone(), &budget, true).is_none());
     assert_eq!(budget.available_work(), MAX_WORK - MAX_ROUTED_WORK);
-    let bootstrap = admit(&[endpoint; MAX_WORK], &budget, false);
+    let endpoints = vec![endpoint; MAX_WORK];
+    let bootstrap = admit(&endpoints, &budget, false);
     assert_eq!(bootstrap.len(), MAX_WORK - MAX_ROUTED_WORK);
     assert_eq!(budget.available_work(), 0);
     drop((bootstrap, routed));

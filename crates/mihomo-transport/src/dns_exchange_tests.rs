@@ -71,7 +71,7 @@ fn client(address: SocketAddr, protocol: DnsProtocol) -> Arc<DnsClient> {
 }
 
 #[test]
-fn endpoint_parser_accepts_only_literal_udp_tcp_and_enforces_endpoint_limits() {
+fn plain_endpoint_parsing_and_client_resource_limits_remain_strict() {
     for (text, address, protocol) in [
         ("192.0.2.1", "192.0.2.1:53", DnsProtocol::Udp),
         ("udp://192.0.2.1:5353", "192.0.2.1:5353", DnsProtocol::Udp),
@@ -84,7 +84,7 @@ fn endpoint_parser_accepts_only_literal_udp_tcp_and_enforces_endpoint_limits() {
     ] {
         assert_eq!(
             DnsEndpoint::parse(text).unwrap(),
-            DnsEndpoint {
+            DnsEndpoint::Plain {
                 address: address.parse().unwrap(),
                 protocol
             }
@@ -93,7 +93,7 @@ fn endpoint_parser_accepts_only_literal_udp_tcp_and_enforces_endpoint_limits() {
     for text in [
         "",
         "dns.test",
-        "https://192.0.2.1/dns-query",
+        "https://192.0.2.1/dns-query#proxy",
         "tls://192.0.2.1",
         "udp://192.0.2.1:0",
         "udp://192.0.2.1#proxy",
@@ -104,7 +104,7 @@ fn endpoint_parser_accepts_only_literal_udp_tcp_and_enforces_endpoint_limits() {
     let budget = Arc::new(DnsBudget::new());
     assert!(DnsClient::new(vec![], budget.clone()).is_err());
     assert!(DnsClient::new(
-        vec![DnsEndpoint {
+        vec![DnsEndpoint::Plain {
             address: "127.0.0.1:0".parse().unwrap(),
             protocol: DnsProtocol::Udp
         }],
@@ -381,8 +381,8 @@ async fn cancelled_callers_cannot_release_owned_work_and_shared_roles_cannot_exc
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let endpoint = DnsEndpoint::new(silent.local_addr().unwrap(), DnsProtocol::Udp).unwrap();
         let budget = Arc::new(DnsBudget::new());
-        let owner = Arc::new(DnsClient::new(vec![endpoint], budget.clone()).unwrap());
-        let other_role = DnsClient::new(vec![endpoint], budget.clone()).unwrap();
+        let owner = Arc::new(DnsClient::new(vec![endpoint.clone()], budget.clone()).unwrap());
+        let other_role = DnsClient::new(vec![endpoint.clone()], budget.clone()).unwrap();
         let mut callers = Vec::new();
         for _ in 0..16 {
             let owner = owner.clone();

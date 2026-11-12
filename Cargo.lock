@@ -886,6 +886,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1060,6 +1066,25 @@ checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
 dependencies = [
  "opaque-debug",
  "polyval",
+]
+
+[[package]]
+name = "h2"
+version = "0.4.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9f37a958b41b3b19ee2707c06439c0e9e547e847223eb791ecb0cb821c65e27"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -1900,8 +1925,12 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "getrandom 0.3.4",
+ "h2",
  "hickory-resolver",
+ "http-body-util",
  "httparse",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "mihomo-common",
  "mihomo-shadowsocks",
@@ -1914,6 +1943,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tungstenite",
+ "url",
  "webpki-roots",
 ]
 
@@ -3185,6 +3215,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

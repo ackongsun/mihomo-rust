@@ -44,8 +44,13 @@ fn upstream_literals_have_typed_transport_family_port_and_no_dns_bootstrap() {
         ),
     ] {
         let endpoint = DnsUpstream::parse(value).unwrap();
-        assert_eq!(endpoint.transport, transport);
-        assert_eq!(endpoint.address.to_string(), expected);
+        assert_eq!(
+            endpoint,
+            DnsUpstream::Plain {
+                transport,
+                address: expected.parse().unwrap()
+            }
+        );
     }
     for value in [
         "",
@@ -188,10 +193,9 @@ fn fake_ip_filters_accept_go_patterns_and_reject_unimplemented_matchers() {
 #[test]
 fn unsupported_effective_dns_options_are_fixed_errors_and_defaults_are_harmless() {
     for options in [
-        ", default-nameserver: [127.0.0.1]",
-        ", nameserver-policy: {private: [127.0.0.1]}",
-        ", proxy-server-nameserver-policy: {private: [127.0.0.1]}",
-        ", direct-nameserver-follow-policy: true",
+        ", default-nameserver: ['https://127.0.0.1/dns-query']",
+        ", nameserver-policy: {'geosite:private': [127.0.0.1]}",
+        ", proxy-server-nameserver-policy: {'geosite:private': [127.0.0.1]}",
         ", respect-rules: true",
         ", fake-ip-range6: 'fd00::/64'",
         ", cache-algorithm: arc",
