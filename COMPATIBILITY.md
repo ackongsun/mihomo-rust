@@ -518,6 +518,10 @@ CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=target/protocol-tsan \
 
 本次**29项暂存/迟到写入及33项完整编排烟测通过**，涵盖核心与worker双SHA、部分上传拒绝、迟到begin不误删、准备/发布/快照回包丢失、身份变化阻止上传、同请求恢复回收旧partial、非法快照拒绝与发布校验失败不重试；证据`target/deploy-upload-isolation-smoke.log`、`target/deploy-staged-orchestration-smoke.log`。同组场景在dash执行远端逻辑也通过；bash/sh语法及diff检查通过。使用临时文件与SSH/SCP替身，未新增常驻脚本测试，未连接或重启生产Nikki；不代表真实网络切换验收，未触发Rust全量验证。
 
+补齐停核心后的离线重启：设备Nikki的远程优先订阅会在restart停止核心后在线下载，下载可能依赖已停止的代理。worker现于切换前生成私有UCI视图，仅临时将所选订阅prefer改为local，激活和回滚复用已有缓存，其他配置包保持可读，持久UCI不变。缓存缺失/为空/不可读或默认delta会覆盖本地选择、重复应用列表时，切换前拒绝；切换和启动前复核缓存SHA。正常结束清理私有视图，回滚失败保留恢复现场。LAUNCH入口也立即忽略HUP，缩小启动前的SSH挂断窗口。
+
+验证：本地33项断连编排烟测、miwifi私有目录11项真实UCI/初始化库烟测、5项完整worker事务场景通过；后者覆盖成功、候选启动失败后恢复旧链接和服务、缓存缺失不切换、回滚失败保留现场及相同健康SHA不重启。使用合成配置、临时假服务和本地文件，没有新增常驻部署测试，没有重启或切换生产Nikki。bash/sh/dash语法及diff检查通过，独立审查未发现阻塞；未重跑Rust全量门禁，也不代表真实WAN、LAN转发或无损切换已验收。证据为`target/deploy-offline-{orchestration-smoke,restart-device-smoke,transaction-device-smoke}.log`。
+
 ## 2026-11-13：NETWORK 与端口规则完整入口接线
 
 实现 `NETWORK`、`SRC-PORT`、`DST-PORT`、`IN-PORT`，支持纯匹配、TCP/UDP数据面、显式HTTP/SOCKS、透明入口、TUN和`GET /rules`展示。端口表达式编译为最多28个闭区间，支持`/`联合及倒序；热路径不分配、不解析、不触发DNS。修复SOCKS UDP仅带source IP而丢失实际发送方端口的问题，来源验证与端口锁定保持不变。Fake-IP/redir-host恢复保留三个端口身份，HTTP复用请求/CONNECT/101保留接受连接的身份。没有新增依赖或任务/队列，原有预算和半关闭生命周期保持。

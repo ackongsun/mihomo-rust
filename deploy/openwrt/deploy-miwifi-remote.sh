@@ -23,6 +23,10 @@ restart_pid=''
 restart_group=''
 recovery_failed=0
 finishing=0
+restart_config=''
+restart_config_owned=0
+restart_source=''
+restart_source_sha=''
 
 [ "$#" -eq 3 ] || exit 1
 sha=$1
@@ -130,22 +134,74 @@ restore_restart_trap() {
     trap 'exit 1' INT TERM
   fi
 }
+
+# Nikki normally stops the core before downloading a remote-preferred
+# subscription. That download can itself need the stopped proxy. Give only
+# this restart a private UCI view that selects the existing local cache.
+prepare_restart_config() {
+  restart_config="$work/restart-config"
+  [ ! -e "$restart_config" ] && [ ! -L "$restart_config" ] || return 1
+  mkdir -m 700 "$restart_config" || return 1
+  restart_config_owned=1
+  mkdir -m 700 "$restart_config/delta" || return 1
+  # Init helpers (including cron) must still be able to read other packages.
+  for config_file in /etc/config/*; do
+    [ -f "$config_file" ] || continue
+    [ "${config_file##*/}" != nikki ] || continue
+    ln -s "$config_file" "$restart_config/${config_file##*/}" || return 1
+  done
+  # Export includes pending changes. Never print configuration or UCI errors.
+  uci -q export nikki >"$restart_config/delta/export" 2>/dev/null || return 1
+  uci -q -c "$restart_config" -t "$restart_config/delta" import nikki \
+    <"$restart_config/delta/export" >/dev/null 2>&1 || return 1
+  restart_profile=$(uci -q -c "$restart_config" -t "$restart_config/delta" get nikki.config.profile 2>/dev/null) || return 1
+  case "$restart_profile" in
+    subscription:*)
+      subscription_id=${restart_profile#subscription:}
+      case "$subscription_id" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac
+      restart_source="/etc/nikki/subscriptions/$subscription_id.yaml"
+      uci -q -c "$restart_config" -t "$restart_config/delta" \
+        set "nikki.$subscription_id.prefer=local" >/dev/null 2>&1 || return 1
+      ;;
+    file:*) restart_source="/etc/nikki/profiles/${restart_profile#file:}" ;;
+    *) return 1 ;;
+  esac
+  [ -f "$restart_source" ] && [ -s "$restart_source" ] && [ -r "$restart_source" ] || return 1
+  restart_source_sha=$(digest "$restart_source") || return 1
+  uci -q -c "$restart_config" -t "$restart_config/delta" commit nikki >/dev/null 2>&1 || return 1
+  # Match the init script's default delta lookup too. Pending changes must
+  # neither re-enable downloads nor apply lists/anonymous sections twice.
+  uci -q -c "$restart_config" -t "$restart_config/delta" export nikki \
+    >"$restart_config/delta/expected" 2>/dev/null || return 1
+  uci -q -c "$restart_config" export nikki \
+    >"$restart_config/delta/actual" 2>/dev/null || return 1
+  [ "$(digest "$restart_config/delta/expected")" = "$(digest "$restart_config/delta/actual")" ] || return 1
+  rm -f "$restart_config/delta/export" "$restart_config/delta/expected" "$restart_config/delta/actual"
+}
+
+check_restart_source() {
+  [ -n "$restart_config" ] && [ -f "$restart_source" ] &&
+    [ -s "$restart_source" ] && [ -r "$restart_source" ] &&
+    [ "$(digest "$restart_source")" = "$restart_source_sha" ]
+}
+
 restart_service() {
   [ -z "$restart_pid" ] || return 1
+  check_restart_source || return 1
   rm -f "$work/restart.pid" "$work/restart.result" "$work/restart.result.next"
   restart_interrupted=0
   # Defer TERM across launch/PID capture so cleanup always knows its child.
   trap 'restart_interrupted=1' INT TERM
   setsid /bin/sh -c '
     printf "%s\n" "$$" >"$2/restart.pid" || exit 1
-    "$1" restart </dev/null >/dev/null 2>&1 &
+    UCI_CONFIG_DIR="$3" "$1" restart </dev/null >/dev/null 2>&1 &
     restart_child=$!
     wait "$restart_child"
     restart_code=$?
     printf "%s\n" "$restart_code" >"$2/restart.result.next" &&
       mv -f "$2/restart.result.next" "$2/restart.result" || exit 1
     while :; do sleep 1; done
-  ' sh "$service" "$work" </dev/null >/dev/null 2>&1 &
+  ' sh "$service" "$work" "$restart_config" </dev/null >/dev/null 2>&1 &
   restart_pid=$!
   if [ "$restart_interrupted" -eq 1 ]; then
     stop_restart || recovery_failed=1
@@ -268,6 +324,7 @@ finish() {
   rm -f "$work/artifact" "$work/version" "$work/status.next"
   if [ "$recovery_failed" -eq 0 ]; then
     rm -f "$work/rollback.bin" "$work/restart.pid" "$work/restart.result" "$work/restart.result.next"
+    [ "$restart_config_owned" -eq 0 ] || rm -rf "$restart_config"
   else
     printf 'recovery=retained phase=%s\n' "$phase" >&2
   fi
@@ -320,6 +377,8 @@ set_phase config-check
 if [ "$old_sha" = "$sha" ]; then
   set_phase health
   if ! healthy "$old_binary"; then
+    set_phase prepare-restart
+    prepare_restart_config
     set_phase restart
     restart_service
     set_phase health
@@ -327,6 +386,12 @@ if [ "$old_sha" = "$sha" ]; then
   wait_healthy "$old_binary"
   committed=1
   exit 0
+fi
+
+set_phase prepare-restart
+if ! prepare_restart_config; then
+  printf 'restart preparation failed; a readable cached profile and an offline UCI view are required; service unchanged\n' >&2
+  exit 1
 fi
 
 set_phase install
@@ -360,6 +425,7 @@ chmod 0755 "$work/rollback.bin"
 [ ! -e "$next" ] && [ ! -L "$next" ] || exit 1
 ln -s "mihomo-rust-$release_id" "$next"
 next_owned=1
+check_restart_source
 # Set before the atomic move: TERM between the move and the next statement
 # must still restore the old target and service.
 activated=1

@@ -30,6 +30,8 @@ aarch64-unknown-linux-musl/release/mihomo.
 Preparation and transfers retry after temporary network loss. Service switching
 also reconnects for up to 600 seconds; MIHOMO_DEPLOY_WAIT_SECONDS sets 1..3600
 seconds for each of these two stages.
+Restarts use the router's cached profile without changing its saved UCI policy.
+Missing cache is rejected before stopping the service.
 --wait resumes observation without uploading or switching the core.
 If an unstarted preparation outlasts the network wait, rerun the recovery
 command printed by the script. MIHOMO_DEPLOY_REQUEST_TOKEN must match the
@@ -774,6 +776,7 @@ retry_transport '部署脚本上传' 2 upload_prepared "$WORKER" worker.sh "$wor
 launch_remote() {
   ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$old_sha" "$work_inode" <<'LAUNCH'
 set -eu
+trap '' HUP
 work=/tmp/mihomo-rust-deploy
 [ "$(id -u)" = 0 ]
 [ -d "$work" ] && [ ! -L "$work" ] || exit 1
