@@ -4,12 +4,12 @@
 //! flows. The serving lifecycle calls finish only after those flows stop.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
 use mihomo_config::Config;
-use mihomo_core::RuntimeSnapshot;
+use mihomo_core::{GenerationCommitError, RuntimeGeneration, RuntimeGenerations, RuntimeSnapshot};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -17,10 +17,19 @@ use crate::preparation::check_stopped;
 
 pub(crate) struct GenerationResources {
     snapshot: Arc<RuntimeSnapshot>,
+    directory: PathBuf,
     providers: Option<crate::rule_providers::Prepared>,
     health: Option<crate::group_health::Prepared>,
     persistence: Option<Arc<mihomo_dns::DnsRuntime>>,
     selected: bool,
+}
+
+/// Internal publication request. The serving coordinator must retain and
+/// await start through completion; dropping it is not a cancellation barrier.
+pub(crate) struct GenerationCommit {
+    pub(crate) generations: RuntimeGenerations,
+    pub(crate) previous: Arc<RuntimeGeneration>,
+    pub(crate) candidate: Arc<RuntimeGeneration>,
 }
 
 pub(crate) struct RunningGenerationResources {
@@ -134,8 +143,8 @@ impl GenerationResources {
                 .initialize_geoip(&path)
                 .context("initializing GEOIP resources")?;
             check_stopped(&initializing_stop)?;
-            match previous {
-                Some(previous) => initializing.initialize_dns_with_router_from(&previous, &path),
+            match previous.as_ref() {
+                Some(previous) => initializing.initialize_dns_with_router_from(previous, &path),
                 None => initializing.initialize_dns_with_router(&path),
             }
             .context("initializing DNS resources")?;
@@ -152,10 +161,16 @@ impl GenerationResources {
                 hook()?;
             }
             check_stopped(&initializing_stop)?;
-            if selected && !initializing.rule_provider_plans().is_empty() {
-                initializing
-                    .restore_selected_for_resources(&path)
-                    .context("restoring selected routes for rule-provider initialization")?;
+            if selected {
+                if let Some(previous) = previous.as_ref() {
+                    initializing
+                        .initialize_selected_from(previous, &path)
+                        .context("inheriting selected routes for rule-provider initialization")?;
+                } else if !initializing.rule_provider_plans().is_empty() {
+                    initializing
+                        .restore_selected_for_resources(&path)
+                        .context("restoring selected routes for rule-provider initialization")?;
+                }
             }
             check_stopped(&initializing_stop)?;
             Ok(())
@@ -197,6 +212,7 @@ impl GenerationResources {
         check_stopped(&stopped)?;
         Ok(Self {
             snapshot,
+            directory: directory.to_path_buf(),
             providers,
             health,
             persistence,
@@ -214,15 +230,131 @@ impl GenerationResources {
         Ok(())
     }
 
-    pub(crate) async fn start(mut self) -> io::Result<RunningGenerationResources> {
-        self.snapshot.resource_epoch().with_current(|| Ok(()))?;
-        // Candidate preparation leaves provider downloads in private staging.
-        // Complete its fallible activation before spawning any periodic task.
-        // This is still per-file activation, not a reload commit transaction.
-        if let Some(providers) = &mut self.providers {
-            providers.activate_staged().await?;
+    pub(crate) async fn start(
+        self,
+        commit: Option<GenerationCommit>,
+    ) -> io::Result<RunningGenerationResources> {
+        #[cfg(test)]
+        {
+            self.start_impl(commit, None).await
         }
-        self.snapshot.resource_epoch().with_current(|| Ok(()))?;
+        #[cfg(not(test))]
+        {
+            self.start_impl(commit).await
+        }
+    }
+
+    async fn start_impl(
+        self,
+        commit: Option<GenerationCommit>,
+        #[cfg(test)] hook: Option<Box<dyn FnOnce() + Send>>,
+    ) -> io::Result<RunningGenerationResources> {
+        let snapshot = self.snapshot.clone();
+        // The blocking owner covers the complete cache transaction, runtime
+        // publication, bookkeeping and cleanup. Never cancel this admitted job.
+        let job = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook();
+            }
+            let mut resources = self;
+            let result = resources.activate(commit);
+            (resources, result)
+        });
+        let (resources, result) = match job.await {
+            Ok(result) => result,
+            Err(_) => {
+                snapshot.shutdown_resolver().await;
+                return Err(io::Error::other("runtime activation worker failed"));
+            }
+        };
+        if let Err(error) = result {
+            // A rejected stale/foreign request must not close the serving
+            // resolver. Only dispose an unpublished candidate we still own.
+            if snapshot.resource_epoch().is_unpublished() {
+                snapshot.shutdown_resolver().await;
+            }
+            return Err(error);
+        }
+        Ok(resources.start_tasks())
+    }
+
+    fn activate(&mut self, commit: Option<GenerationCommit>) -> io::Result<()> {
+        if commit
+            .as_ref()
+            .is_some_and(|commit| !Arc::ptr_eq(&self.snapshot, commit.candidate.snapshot()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "runtime activation candidate does not own these resources",
+            ));
+        }
+        let plan = match &self.providers {
+            Some(providers) => providers.activation_plan()?,
+            None => crate::rule_providers::ActivationPlan::empty(&self.directory),
+        };
+        let epoch = self.snapshot.resource_epoch().clone();
+        let mut activation = None;
+        let mut activate = |selected: Option<&mihomo_core::SelectedPersistence>| {
+            if plan.is_empty() && selected.is_none() {
+                if let Some(providers) = &mut self.providers {
+                    providers.mark_activated(&[])?;
+                }
+                return Ok(());
+            }
+            let mut batch = plan.prepare(selected.map(|value| (value.path(), value.bytes())))?;
+            batch.apply()?;
+            if let Some(providers) = &mut self.providers {
+                if let Err(error) = providers.mark_activated(batch.stamps()) {
+                    batch.rollback()?;
+                    return Err(error);
+                }
+            }
+            activation = Some(batch);
+            Ok(())
+        };
+        if let Some(commit) = commit {
+            let mut activation_error = None;
+            let result = commit.generations.try_commit_with(
+                &commit.previous,
+                commit.candidate,
+                |selected| {
+                    activate(selected).map_err(|error| {
+                        let kind = if crate::provider_store::is_recovery_required(&error) {
+                            GenerationCommitError::RecoveryRequired
+                        } else {
+                            GenerationCommitError::ActivationFailed
+                        };
+                        activation_error = Some(error);
+                        kind
+                    })
+                },
+            );
+            if let Err(error) = result {
+                return Err(activation_error.unwrap_or_else(|| io::Error::other(error)));
+            }
+        } else {
+            epoch.with_current(|| {
+                let result = activate(None);
+                if result
+                    .as_ref()
+                    .is_err_and(crate::provider_store::is_recovery_required)
+                {
+                    epoch.block_writes();
+                }
+                result
+            })?;
+        }
+        if let Some(activation) = activation {
+            // Once publication succeeds, backup cleanup cannot revoke it.
+            if let Err(error) = activation.finish() {
+                tracing::warn!(kind = ?error.kind(), "runtime cache activation committed with pending backup cleanup");
+            }
+        }
+        Ok(())
+    }
+
+    fn start_tasks(self) -> RunningGenerationResources {
         let (stop, stopped) = watch::channel(false);
         let mut tasks = JoinSet::new();
         if let Some(providers) = self.providers {
@@ -240,12 +372,12 @@ impl GenerationResources {
         if let Some(runtime) = self.persistence {
             tasks.spawn(runtime.serve_persistence(stopped));
         }
-        Ok(RunningGenerationResources {
+        RunningGenerationResources {
             snapshot: self.snapshot,
             selected: self.selected,
             stop,
             tasks,
-        })
+        }
     }
 }
 
@@ -328,3 +460,7 @@ mod tests;
 #[cfg(test)]
 #[path = "generation_prepare_cancel_tests.rs"]
 mod prepare_cancel_tests;
+
+#[cfg(all(test, unix))]
+#[path = "generation_commit_tests.rs"]
+mod commit_tests;

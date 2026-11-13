@@ -40,6 +40,62 @@ pub(crate) struct Prepared {
     staging: Option<Arc<Staging>>,
 }
 
+/// An owned bounded plan can move to a blocking worker while keeping private
+/// staged files alive. The final selected image is borrowed only during IO.
+pub(crate) struct ActivationPlan {
+    root: PathBuf,
+    staging: Option<Arc<Staging>>,
+    replacements: Vec<provider_store::Replacement<'static>>,
+}
+
+impl ActivationPlan {
+    pub(crate) fn empty(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            staging: None,
+            replacements: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.replacements.is_empty()
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        selected: Option<(&Path, &[u8])>,
+    ) -> io::Result<provider_store::Activation> {
+        let mut replacements: Vec<provider_store::Replacement<'_>> = self.replacements.clone();
+        if let Some((path, bytes)) = selected {
+            // Resolve the configured root spelling (/var vs /private/var or
+            // a user alias), never the leaf: it may be absent or a symlink
+            // that the no-follow transaction must reject.
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let absolute = parent.canonicalize()?.join(
+                path.file_name()
+                    .ok_or_else(|| failed(io::ErrorKind::InvalidInput))?,
+            );
+            let root = self.root.canonicalize()?;
+            let target = absolute
+                .strip_prefix(&root)
+                .map_err(|_| failed(io::ErrorKind::InvalidInput))?
+                .to_path_buf();
+            replacements.push(provider_store::Replacement {
+                source: provider_store::ReplacementSource::Bytes(bytes),
+                target,
+            });
+        }
+        let staging_root = self
+            .staging
+            .as_ref()
+            .map_or(self.root.as_path(), |staging| staging.root.as_path());
+        provider_store::Activation::prepare(&self.root, staging_root, &replacements)
+    }
+}
+
 // Reuse nix/mkdtemp's atomic 0700 creation rather than retaining downloaded
 // raw sources in memory. Blocking jobs keep the private directory alive even
 // if their awaiting preparation future is cancelled.
@@ -400,47 +456,92 @@ impl Prepared {
         Ok(Some(prepared))
     }
 
-    /// Save staged sources only after the epoch is active. Each cache is
-    /// guarded independently; this is not a multi-file reload transaction.
-    pub(crate) async fn activate_staged(&mut self) -> io::Result<()> {
-        self.snapshot.resource_epoch().with_current(|| Ok(()))?;
-        let Some(staging) = self.staging.clone() else {
-            return Ok(());
-        };
-        for index in 0..self.states.len() {
-            if !self.states[index].staged {
+    /// Prepare all staged caches and the optional selected cache together.
+    /// This performs blocking IO but never changes a live target. The caller
+    /// applies/rolls back under the same fence as Core publication.
+    pub(crate) fn activation_plan(&self) -> io::Result<ActivationPlan> {
+        let mut replacements = Vec::new();
+        for (index, state) in self.states.iter().enumerate() {
+            if state.staged {
+                replacements.push(provider_store::Replacement {
+                    source: provider_store::ReplacementSource::File {
+                        path: Staging::source_path(index),
+                        hash: state
+                            .hash
+                            .ok_or_else(|| failed(io::ErrorKind::InvalidData))?,
+                        limit: source_limit(&self.snapshot.rule_provider_plans()[index].1),
+                    },
+                    target: state.path.clone().expect("HTTP cache"),
+                });
+            }
+        }
+        Ok(ActivationPlan {
+            root: self.root.clone(),
+            staging: self.staging.clone(),
+            replacements,
+        })
+    }
+
+    /// Update owner bookkeeping only after the complete cache batch and Core
+    /// publication succeed. A selected-cache stamp, if present, is last.
+    pub(crate) fn mark_activated(&mut self, stamps: &[FileStamp]) -> io::Result<()> {
+        let count = self.states.iter().filter(|state| state.staged).count();
+        if stamps.len() < count || stamps.len() > count + 1 {
+            return Err(failed(io::ErrorKind::InvalidInput));
+        }
+        let mut stamps = stamps.iter();
+        for (index, state) in self.states.iter_mut().enumerate() {
+            if !state.staged {
                 continue;
             }
-            let snapshot = self.snapshot.clone();
-            let root = self.root.clone();
-            let staging = staging.clone();
-            let path = self.states[index].path.clone().expect("HTTP cache");
-            let expected = self.states[index].hash;
-            let stamp = tokio::task::spawn_blocking(move || {
-                let plan = &snapshot.rule_provider_plans()[index].1;
-                let source = provider_store::read(
-                    &staging.root,
-                    &Staging::source_path(index),
-                    source_limit(plan),
-                )?;
-                if Some(*blake3::hash(&source.bytes).as_bytes()) != expected {
-                    return Err(failed(io::ErrorKind::InvalidData));
-                }
-                snapshot
-                    .resource_epoch()
-                    .with_current(|| provider_store::write(&root, &path, &source.bytes))
-            })
-            .await
-            .map_err(|_| failed(io::ErrorKind::Other))??;
-            self.states[index].stamp = Some(stamp);
-            self.states[index].observed_stamp = Some(stamp);
-            self.states[index].due = next_due(
+            let stamp = *stamps.next().expect("validated staged stamp count");
+            state.stamp = Some(stamp);
+            state.observed_stamp = Some(stamp);
+            state.due = next_due(
                 &self.snapshot.rule_provider_plans()[index].1,
                 Some(stamp.modified),
             );
-            self.states[index].staged = false;
+            state.staged = false;
         }
         self.staging = None;
+        Ok(())
+    }
+
+    /// Active startup also installs the whole cache batch under one fence.
+    pub(crate) async fn activate_staged(&mut self) -> io::Result<()> {
+        if !self.states.iter().any(|state| state.staged) {
+            self.snapshot.resource_epoch().with_current(|| Ok(()))?;
+            self.staging = None;
+            return Ok(());
+        }
+        // Move owned plans and the staging guard into the admitted job, so
+        // cancellation cannot unlink its sources or split the live batch.
+        let plan = self.activation_plan()?;
+        let snapshot = self.snapshot.clone();
+        let (stamps, cleanup) = tokio::task::spawn_blocking(move || {
+            let mut activation = plan.prepare(None)?;
+            snapshot.resource_epoch().with_current(|| {
+                let result = activation.apply();
+                if result
+                    .as_ref()
+                    .is_err_and(provider_store::is_recovery_required)
+                {
+                    snapshot.resource_epoch().block_writes();
+                }
+                result
+            })?;
+            let stamps = activation.stamps().to_vec();
+            let cleanup = activation.finish();
+            Ok::<_, io::Error>((stamps, cleanup))
+        })
+        .await
+        .map_err(|_| failed(io::ErrorKind::Other))??;
+        self.mark_activated(&stamps)?;
+        // Leftover backups do not invalidate the installed batch or stop a
+        // runtime whose caches have already committed successfully.
+        if let Err(error) = cleanup {
+            tracing::warn!(kind = ?error.kind(), "provider cache activation committed with pending backup cleanup");
+        }
         Ok(())
     }
 
@@ -472,10 +573,7 @@ impl Prepared {
         let path = self.states[index].path.clone();
         let staging = self.staging.clone();
         let job = tokio::task::spawn_blocking(move || {
-            let result = (|| {
-                if staging.is_none() {
-                    snapshot.resource_epoch().with_current(|| Ok(()))?;
-                }
+            let publish = || {
                 let plan = &snapshot.rule_provider_plans()[index].1;
                 let mut stamp = None;
                 let mut hash = None;
@@ -514,7 +612,10 @@ impl Prepared {
                                 )?;
                                 let digest: [u8; 32] = *blake3::hash(&file.bytes).as_bytes();
                                 if digest != expected {
-                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "conditional provider cache no longer matches its published version"));
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "conditional provider cache no longer matches its published version",
+                                    ));
                                 }
                                 write = true;
                                 file.bytes
@@ -561,31 +662,28 @@ impl Prepared {
                                 staged: write && staging.is_some(),
                             })
                         };
-                        return if staging.is_some() {
-                            commit()
-                        } else {
-                            snapshot.resource_epoch().with_current(commit)
-                        };
+                        return commit();
                     }
                 };
                 snapshot.preflight_rule_provider(&data, &root)?;
                 let candidate = writer
                     .prepare_update(index, data, updated)
                     .map_err(rule_provider_error)?;
-                let commit = || {
-                    candidate.commit();
-                    Ok(Published {
-                        stamp,
-                        hash,
-                        staged: false,
-                    })
-                };
-                if staging.is_some() {
-                    commit()
-                } else {
-                    snapshot.resource_epoch().with_current(commit)
-                }
-            })();
+                candidate.commit();
+                Ok(Published {
+                    stamp,
+                    hash,
+                    staged: false,
+                })
+            };
+            // Cover reads and decoding as well as the final write: an old
+            // owner must never compile a transient cache from a failed reload
+            // and publish it after that reload restores the old live files.
+            let result = if staging.is_some() {
+                publish()
+            } else {
+                snapshot.resource_epoch().with_current(publish)
+            };
             (writer, result)
         });
         let (writer, result) = job.await.map_err(|_| failed(io::ErrorKind::Other))?;

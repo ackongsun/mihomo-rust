@@ -164,7 +164,7 @@ async fn invalid_inheritance_is_rejected_before_cancellation_without_closing_cur
         1
     );
     drop(stop);
-    resources.start().await.unwrap().finish().await.unwrap();
+    resources.start(None).await.unwrap().finish().await.unwrap();
 }
 
 #[tokio::test]
@@ -281,7 +281,7 @@ async fn cancelled_candidate_discards_staging_and_does_not_close_or_write_curren
         .file_name()
         .to_string_lossy()
         .starts_with(".mihomo-provider-candidate-")));
-    resources.start().await.unwrap().finish().await.unwrap();
+    resources.start(None).await.unwrap().finish().await.unwrap();
 }
 
 struct Release(Option<std::sync::mpsc::Sender<io::Result<()>>>);

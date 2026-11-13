@@ -102,6 +102,9 @@ fn candidate_defaults_are_deferred_until_publication_with_or_without_an_existing
         assert_eq!(fs::read(directory.cache()).ok(), before);
 
         drop(runtime.try_commit(&old, candidate.clone()).unwrap());
+        // Commit activates the image before publishing, including defaults.
+        assert!(!candidate.snapshot().selected_dirty());
+        assert!(directory.cache().is_file());
         candidate.snapshot().flush_selected().unwrap();
         assert!(!candidate.snapshot().selected_dirty());
         let entries: BTreeMap<_, _> = load(&directory.cache()).unwrap().into_iter().collect();
@@ -162,7 +165,12 @@ fn a_writer_started_before_publication_cannot_replace_the_new_generation_cache()
     candidate.snapshot().flush_selected().unwrap();
     let committed = fs::read(directory.cache()).unwrap();
     let entries: BTreeMap<_, _> = decode(&committed).unwrap().into_iter().collect();
-    assert_eq!(entries.get("chosen").map(String::as_str), Some("DIRECT"));
+    // The final handoff includes the predecessor's accepted, unflushed PUT.
+    assert_eq!(entries.get("chosen").map(String::as_str), Some("REJECT"));
+    assert_eq!(
+        candidate.snapshot().proxy_info("chosen").unwrap().now,
+        Some("REJECT")
+    );
     assert!(entries.contains_key("added"));
 
     drop(waiting);

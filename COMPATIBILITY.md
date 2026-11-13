@@ -834,3 +834,20 @@ TSan首报在File::open失败后、实际读取errno前插入__tsan_read4；两�
 最终汇总`target/reload-cancel-acceptance.json`，独立产物及原始证据保存在`target/accepted-reload-cancel-a48d47e5e15f/`。包括原始门禁、Python、首轮/修正后流量对照、三版本单次诊断、ASan/TSan、纯std errno复现、Release/ELF、两份冻结输入及三轮设备记录；临时设施源码与构建命令保留，target/真实配置/凭据未纳入提交。
 
 本批只保证明确保留并等待的合作取消路径。丢弃prepare/start/serve/finish future仍不保证异步排空，完整协调器必须监督并保留句柄；慢文件系统不承诺硬停止期限。UI准备内部既有timeout会丢弃Tokio FS future，不纳入本批“全部UI工作已join”的保证。活跃选择继承、文件激活事务/回滚、所有监听/HTTP/UDP/DNS/TUN/API/日志切换及公开Go/OpenWrt重载验收仍待完成。
+
+## 2026-11-13：内部运行代缓存事务与活跃选择交接
+
+候选准备现在继承现役尚未落盘的手动选择供 provider 下载使用，提交时再次同步最后一次选择。新图按组名和直接成员名恢复，成员消失时使用新图默认值并保留期望名称，显式 PUT 可以替换该历史名称。覆盖存储开关矩阵、嵌套组、未初始化持久化的连续提交；交接期间 PUT 快速返回409，失败后旧选择重新可改。
+
+内部 owner 的提交路径在同一个资源写栅栏内激活最多64份 provider 缓存和最终 selected-cache，然后发布 Core 快照。后续替换失败会逆序恢复旧 inode、内容、权限与 mtime，并移除原先不存在的目标及新建空目录；恢复失败保留私有 journal/backup，阻断后续持久写入和发布。活跃 provider 的读取、解码及 catalog 发布也被同一栅栏覆盖。文件不是在文件系统层面同时原子可见，未实现跨进程提交或崩溃后自动恢复。
+
+- 集中 `./build.sh check` 最终退出0：fmt、Clippy `-D warnings`、**1735项 Rust**通过，53个 suite，0失败/忽略；比上一批增加29项测试。包括两个本地HTTP provider与最终选择提交，三个替换位置逐一失败、rollback失败阻断、旧catalog pin隔离、过期候选和配置根软链接。初轮因生产构建丢弃测试用索引触发 `unused_enumerate_index`，门禁退出101、尚未运行测试；移除冗余枚举并使用已完成替换数作注入位置后，完整门禁通过。没有修改断言、跳过测试或扩大豁免。
+- 主机 workspace Release 和 ARM64 musl 主程序均构建通过。主机 **12,482,928B**，SHA256 `26923fe3c17f6594f0b03c78ced37926aee3c33d92bdb8feb25e3fd155369e8d`；musl **12,494,816B（约11.92MiB）**，SHA256 `dacf737952ac40a157640c6da7798c3545d566a51d6232dfdf68cb922ea204b7`，ELF64/AArch64，无 INTERP/NEEDED。496份最终Rust/manifest/build输入在门禁、Release、互通及sanitizer后逐文件一致。
+- 仅相关 `mihomo-common`、`mihomo-core`、`mihomo` 三包 library 的 **ASan/TSan各540项通过**，两轮退出0，0失败/忽略，本次无对应sanitizer诊断。nightly重建std，RUSTFLAGS/RUSTDOCFLAGS一致；TSan使用 `--no-fail-fast`，未新增suppression、降低并发或失败重试。范围不是全workspace、第三方C/汇编全插桩或设备sanitizer；此前十一包TSan的errno告警和失败记录仍保留，不能据本次较小范围通过宣称已修复。
+- 固定Go基线仍为 Go1.27.3、revision `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`、modified=false。新Release本地合成回归 **444项严格检查、19项策略检查通过**，四个工具全部退出0：TCP176、controller176、provider TCP68（34组两端共同用例）、provider UDP24（12组两端共同用例）。选择重启持久化、禁用存储不读写、失效成员回退均通过；UDP旧association在资源更新后的Go缓存行为和Rust逐包新选路按既定策略分列。本批没有改工具或自动重试功能请求，不把这些既有功能回归算作新公开重载互通。
+
+默认 Core 单文件提交还补齐了 rename 后目录同步失败的分类：此时磁盘已改变，返回 `RecoveryRequired` 并保留旧运行代、阻断后续写入；rename 前失败仍可修复后重试。同步错误未被吞掉，错误文本不含资源路径或凭据。新 owner 多文件路径使用完整回滚，清理已提交备份失败仅报告待清理，不反悔已发布配置。
+
+公开 `PUT /configs` 仍为501，受监督的完整重载协调器、取消后排空、监听/HTTP/UDP/DNS/TUN/API/日志切换及实际Go公开重载互通仍待实现。本批未做OpenWrt设备功能验收、切换Nikki、修改UCI或防火墙、读取真实订阅或连接真实代理节点。部署脚本断网修复另行提交为 `2d92c72`；其本地超时/重连模拟不等于设备切换验收。
+
+验收汇总为 `target/reload-activation-acceptance.json`，独立产物和原始日志归档于 `target/accepted-reload-activation-dacf737952ac/`；首轮Clippy失败、最终门禁、四份互通日志、sanitizer及输入清单均保留。构建产物、真实配置和凭据不纳入提交。

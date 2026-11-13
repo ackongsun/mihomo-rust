@@ -450,6 +450,7 @@ async fn select(State(state): State<ApiState>, Path(name): Path<String>, bytes: 
         }
         Err(SelectionError::UnknownGroup) => error(StatusCode::NOT_FOUND, "Resource not found"),
         Err(SelectionError::NotSelector) => error(StatusCode::BAD_REQUEST, "Must be a Selector"),
+        Err(SelectionError::Unavailable) => error(StatusCode::CONFLICT, "Selection unavailable"),
         Err(SelectionError::UnknownMember) => error(
             StatusCode::BAD_REQUEST,
             "Selector update error: proxy not exist",

@@ -121,7 +121,7 @@ async fn stopped_before_first_poll_starts_no_probe_or_periodic_cache_write() {
 
     // The current-thread runtime cannot poll the spawned owners before stop
     // publishes its signal. Every owner starts with an already-true receiver.
-    let mut running = resources.start().await.unwrap();
+    let mut running = resources.start(None).await.unwrap();
     timeout(WAIT, running.stop()).await.unwrap().unwrap();
     assert!(running.is_empty());
     assert!(timeout(Duration::from_millis(100), origin.accept())
@@ -153,7 +153,7 @@ async fn stopping_background_owners_preserves_dns_and_an_established_tunnel() {
         let flow = FlowMetadata::new(Network::Tcp, Destination::Ip(target.ip()), target.port());
         let mut tunnel = snapshot.connect_tcp(&flow).await.unwrap();
         let (mut socket, _) = origin.accept().await.unwrap();
-        let mut running = resources.start().await.unwrap();
+        let mut running = resources.start(None).await.unwrap();
         running.stop().await.unwrap();
 
         let dns = snapshot.dns_runtime().unwrap().unwrap();
@@ -194,7 +194,7 @@ async fn finish_flushes_pending_choices_and_fake_ips_before_closing_resolvers() 
         .unwrap()
         .allocate("saved-at-finish.test")
         .unwrap();
-    let running = resources.start().await.unwrap();
+    let running = resources.start(None).await.unwrap();
     timeout(WAIT, running.finish()).await.unwrap().unwrap();
     assert!(!snapshot.selected_dirty());
     assert!(!dns.pool().unwrap().is_dirty());
@@ -233,7 +233,7 @@ async fn finish_attempts_remaining_cleanup_after_a_cache_flush_error() {
     dns.pool().unwrap().allocate("flush-failure.test").unwrap();
     std::fs::remove_file(directory.0.join("fake-ip-cache")).unwrap();
     std::fs::create_dir(directory.0.join("fake-ip-cache")).unwrap();
-    let running = resources.start().await.unwrap();
+    let running = resources.start(None).await.unwrap();
     assert!(timeout(WAIT, running.finish()).await.unwrap().is_err());
     assert!(!snapshot.selected_dirty(), "choice cleanup must still run");
     assert_eq!(
@@ -249,7 +249,7 @@ async fn finish_attempts_remaining_cleanup_after_a_cache_flush_error() {
 async fn a_background_failure_remains_primary_while_finish_closes_resolvers() {
     let directory = Directory::new();
     let (resources, snapshot) = prepared(&config(""), &directory).await;
-    let mut running = resources.start().await.unwrap();
+    let mut running = resources.start(None).await.unwrap();
     running.tasks.spawn(async {
         Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
@@ -338,7 +338,7 @@ async fn inheritance_rejects_current_and_foreign_owners_without_closing_current_
             .len(),
         1
     );
-    resources.start().await.unwrap().finish().await.unwrap();
+    resources.start(None).await.unwrap().finish().await.unwrap();
 }
 
 #[tokio::test]
@@ -364,7 +364,7 @@ async fn unpublished_and_retired_resources_cannot_start_background_work() {
     .unwrap();
     assert_eq!(
         prepared
-            .start()
+            .start(None)
             .await
             .err()
             .expect("unpublished start")
@@ -377,7 +377,12 @@ async fn unpublished_and_retired_resources_cannot_start_background_work() {
     );
     drop(generations.try_commit(&current, candidate.clone()).unwrap());
     assert_eq!(
-        resources.start().await.err().expect("retired start").kind(),
+        resources
+            .start(None)
+            .await
+            .err()
+            .expect("retired start")
+            .kind(),
         io::ErrorKind::Interrupted
     );
     // No async disposal is implied by dropping a prepared owner. These test
@@ -397,7 +402,7 @@ async fn inherited_owner_keeps_live_fake_ips_when_retired_resources_finish() {
             .await
             .unwrap();
     resources.initialize_selected(&directory.0).unwrap();
-    let mut old_running = resources.start().await.unwrap();
+    let mut old_running = resources.start(None).await.unwrap();
     old_running.stop().await.unwrap();
     let old_dns = old.snapshot().dns_runtime().unwrap().unwrap();
     let address = old_dns
@@ -451,7 +456,7 @@ async fn inherited_owner_keeps_live_fake_ips_when_retired_resources_finish() {
     );
 
     drop(generations.try_commit(&old, candidate.clone()).unwrap());
-    let mut new_running = resources.start().await.unwrap();
+    let mut new_running = resources.start(None).await.unwrap();
     new_running.stop().await.unwrap();
     // Model a previously admitted writer reporting its epoch rejection while
     // retirement drains; this must not turn normal retirement into failure.
@@ -508,7 +513,7 @@ async fn candidate_provider_staging_is_activated_before_background_work_starts()
         .await
         .unwrap();
         old.initialize_selected(&directory.0).unwrap();
-        let mut old = old.start().await.unwrap();
+        let mut old = old.start(None).await.unwrap();
         old.stop().await.unwrap();
         let source = b"+.candidate.test\n";
         let mut origin = None;
@@ -561,8 +566,14 @@ async fn candidate_provider_staging_is_activated_before_background_work_starts()
             origin.await.unwrap();
             assert!(!directory.0.join("provider.txt").exists());
         }
-        drop(generations.try_commit(&previous, candidate).unwrap());
-        let mut running = resources.start().await.unwrap();
+        let mut running = resources
+            .start(Some(GenerationCommit {
+                generations: generations.clone(),
+                previous: previous.clone(),
+                candidate,
+            }))
+            .await
+            .unwrap();
         timeout(WAIT, running.stop()).await.unwrap().unwrap();
         assert!(!std::fs::read_dir(&directory.0).unwrap().any(|entry| {
             entry

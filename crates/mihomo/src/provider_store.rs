@@ -7,6 +7,41 @@ use mihomo_config::{RuleProviderConfig, RuleProviderType};
 
 const MAXIMUM_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Sources are relative to the private staging root; targets are relative to
+/// the live configuration root. Neither path may traverse a symlink.
+#[derive(Clone)]
+pub(crate) struct Replacement<'a> {
+    pub source: ReplacementSource<'a>,
+    pub target: PathBuf,
+}
+
+#[derive(Clone)]
+pub(crate) enum ReplacementSource<'a> {
+    File {
+        path: PathBuf,
+        hash: [u8; 32],
+        limit: usize,
+    },
+    Bytes(&'a [u8]),
+}
+
+#[derive(Debug)]
+struct RecoveryRequired;
+
+impl std::fmt::Display for RecoveryRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("provider cache recovery required; further writes must stop")
+    }
+}
+
+impl std::error::Error for RecoveryRequired {}
+
+pub(crate) fn is_recovery_required(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|error| error.is::<RecoveryRequired>())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     pub modified: SystemTime,
@@ -69,7 +104,7 @@ use std::ffi::CString;
 #[cfg(unix)]
 use std::fs::{File, Metadata, OpenOptions};
 #[cfg(unix)]
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::{
     ffi::OsStrExt,
@@ -332,6 +367,663 @@ thread_local! {
 #[cfg(all(test, unix))]
 pub(crate) fn fail_next_commit() {
     FAIL_NEXT_COMMIT.with(|failure| failure.set(true));
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivationState {
+    Prepared,
+    Applying,
+    Applied,
+    RolledBack,
+    RecoveryRequired,
+    Finished,
+}
+
+#[cfg(unix)]
+struct ReplacementFile {
+    path: PathBuf,
+    directory: File,
+    leaf: CString,
+    temporary: CString,
+    backup: CString,
+    original: Option<FileStamp>,
+    replacement: Option<FileStamp>,
+    old_moved: bool,
+    installed: bool,
+}
+
+#[cfg(unix)]
+struct CreatedDirectory {
+    parent: File,
+    name: CString,
+    identity: (u64, u64),
+}
+
+/// All live renames are explicit and synchronous. The caller must hold its
+/// publication fence through apply and, if publication fails, rollback.
+/// Dropping an applied transaction preserves its recovery material rather
+/// than silently changing live files after the caller releases that fence.
+#[cfg(unix)]
+pub(crate) struct Activation {
+    root: PathBuf,
+    recovery: PathBuf,
+    files: Vec<ReplacementFile>,
+    created: Vec<CreatedDirectory>,
+    stamps: Vec<FileStamp>,
+    state: ActivationState,
+}
+
+#[cfg(unix)]
+fn identity(file: &File) -> io::Result<(u64, u64)> {
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(unix)]
+fn target_stamp(directory: &File, leaf: &CString) -> io::Result<Option<FileStamp>> {
+    match open_at(
+        directory,
+        leaf,
+        OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(file) => FileStamp::from_metadata(&file.metadata()?).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn activation_slot(directory: &File, suffix: &str) -> io::Result<(CString, File)> {
+    for _ in 0..64 {
+        let name = CString::new(format!(
+            ".mihomo-rule-provider-{}-{}.{suffix}",
+            std::process::id(),
+            NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+        ))
+        .expect("generated ASCII temporary name");
+        match open_at(
+            directory,
+            &name,
+            OFlag::O_WRONLY
+                | OFlag::O_CREAT
+                | OFlag::O_EXCL
+                | OFlag::O_NONBLOCK
+                | OFlag::O_NOFOLLOW,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        ) {
+            Ok(file) => return Ok((name, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "provider temporary-file slots exhausted",
+    ))
+}
+
+#[cfg(unix)]
+fn verify_source(
+    source: &mut File,
+    expected: FileStamp,
+    limit: usize,
+    expected_hash: &[u8; 32],
+    mut output: Option<&mut File>,
+) -> io::Result<()> {
+    source.seek(SeekFrom::Start(0))?;
+    if FileStamp::from_metadata(&source.metadata()?)? != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "staged provider source changed",
+        ));
+    }
+    let mut hash = blake3::Hasher::new();
+    let mut total = 0;
+    let mut block = [0; 8192];
+    loop {
+        let count = source.read(&mut block)?;
+        if count == 0 {
+            break;
+        }
+        total += count;
+        if total > limit {
+            return Err(invalid("provider source exceeds the byte limit"));
+        }
+        hash.update(&block[..count]);
+        if let Some(output) = output.as_mut() {
+            output.write_all(&block[..count])?;
+        }
+    }
+    if expected.len != total as u64
+        || FileStamp::from_metadata(&source.metadata()?)? != expected
+        || hash.finalize().as_bytes() != expected_hash
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staged provider source verification failed",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+impl Activation {
+    pub(crate) fn prepare(
+        root: &Path,
+        staging_root: &Path,
+        plans: &[Replacement<'_>],
+    ) -> io::Result<Self> {
+        // 64 providers, each at most 4 MiB. Old caches are renamed, never
+        // copied or retained in memory, and need not satisfy the new limit.
+        if plans.len() > 65 {
+            return Err(invalid("too many provider cache replacements"));
+        }
+        let mut total = 0_u64;
+        let mut files = 0;
+        let mut byte_sources = 0;
+        let mut sources = Vec::with_capacity(plans.len());
+        for plan in plans {
+            components(&plan.target)?;
+            match &plan.source {
+                ReplacementSource::File { path, hash, limit } => {
+                    files += 1;
+                    if files > 64 || *limit == 0 || *limit > MAXIMUM_SOURCE_BYTES {
+                        return Err(invalid("invalid provider activation source limit"));
+                    }
+                    let (mut source, stamp) = open_source(staging_root, path)?;
+                    if stamp.len > *limit as u64 {
+                        return Err(invalid("provider source exceeds the byte limit"));
+                    }
+                    total = total
+                        .checked_add(stamp.len)
+                        .filter(|total| *total <= 64 * MAXIMUM_SOURCE_BYTES as u64)
+                        .ok_or_else(|| invalid("provider activation exceeds the byte limit"))?;
+                    verify_source(&mut source, stamp, *limit, hash, None)?;
+                    sources.push(Some((source, stamp)));
+                }
+                ReplacementSource::Bytes(bytes) => {
+                    byte_sources += 1;
+                    if byte_sources > 1 || bytes.len() > 512 * 1024 {
+                        return Err(invalid("selected cache exceeds the byte limit"));
+                    }
+                    sources.push(None);
+                }
+            }
+        }
+        let root = root.canonicalize()?;
+        let recovery = nix::unistd::mkdtemp(&root.join(".mihomo-provider-activation-XXXXXX"))?;
+        let mut activation = Self {
+            root,
+            recovery,
+            files: Vec::with_capacity(plans.len()),
+            created: Vec::new(),
+            stamps: Vec::with_capacity(plans.len()),
+            state: ActivationState::Prepared,
+        };
+        let mut targets = std::collections::HashSet::new();
+        for (plan, source) in plans.iter().zip(sources) {
+            let (directory, leaf) = activation.parent(&plan.target)?;
+            let directory_identity = identity(&directory)?;
+            if !targets.insert((directory_identity, leaf.clone())) {
+                return Err(invalid("duplicate provider cache target"));
+            }
+            let original = target_stamp(&directory, &leaf)?;
+            let (temporary, mut output) = activation_slot(&directory, "new")?;
+            let (backup, _) = match activation_slot(&directory, "backup") {
+                Ok(slot) => slot,
+                Err(error) => {
+                    let _ = unlinkat(&directory, temporary.as_c_str(), UnlinkatFlags::NoRemoveDir);
+                    return Err(error);
+                }
+            };
+            activation.files.push(ReplacementFile {
+                path: plan.target.clone(),
+                directory,
+                leaf,
+                temporary,
+                backup,
+                original,
+                replacement: None,
+                old_moved: false,
+                installed: false,
+            });
+            match (&plan.source, source) {
+                (ReplacementSource::File { hash, limit, .. }, Some((mut source, stamp))) => {
+                    verify_source(&mut source, stamp, *limit, hash, Some(&mut output))?;
+                }
+                (ReplacementSource::Bytes(bytes), None) => output.write_all(bytes)?,
+                _ => unreachable!("preflight source matches replacement"),
+            }
+            output.sync_all()?;
+            activation
+                .files
+                .last_mut()
+                .expect("inserted replacement")
+                .replacement = Some(FileStamp::from_metadata(&output.metadata()?)?);
+        }
+        activation.journal("prepared")?;
+        Ok(activation)
+    }
+
+    fn parent(&mut self, relative: &Path) -> io::Result<(File, CString)> {
+        let mut parts = components(relative)?;
+        let leaf = parts.pop().expect("validated nonempty components");
+        let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+        let mut directory = OpenOptions::new()
+            .read(true)
+            .custom_flags((flags | OFlag::O_CLOEXEC).bits())
+            .open(&self.root)?;
+        for component in parts {
+            directory = match open_at(
+                &directory,
+                &component,
+                flags | OFlag::O_RDONLY,
+                Mode::empty(),
+            ) {
+                Ok(next) => next,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    // Reserve cleanup ownership before mkdir: descriptor
+                    // exhaustion must not leave an untracked live directory.
+                    let cleanup_parent = directory.try_clone()?;
+                    let created = match mkdirat(&directory, component.as_c_str(), Mode::S_IRWXU) {
+                        Ok(()) => true,
+                        Err(Errno::EEXIST) => false,
+                        Err(error) => return Err(error.into()),
+                    };
+                    let opened = (|| {
+                        #[cfg(test)]
+                        if created
+                            && FAIL_ACTIVATION.with(|failure| {
+                                let mut failure = failure.borrow_mut();
+                                match &mut failure.directory {
+                                    Some(0) => {
+                                        failure.directory = None;
+                                        true
+                                    }
+                                    Some(remaining) => {
+                                        *remaining -= 1;
+                                        false
+                                    }
+                                    None => false,
+                                }
+                            })
+                        {
+                            return Err(io::Error::other(
+                                "synthetic provider directory-open failure",
+                            ));
+                        }
+                        let next = open_at(
+                            &directory,
+                            &component,
+                            flags | OFlag::O_RDONLY,
+                            Mode::empty(),
+                        )?;
+                        let identity = identity(&next)?;
+                        Ok((next, identity))
+                    })();
+                    let (next, identity) = match opened {
+                        Ok(opened) => opened,
+                        Err(error) => {
+                            if created {
+                                let _ = unlinkat(
+                                    &cleanup_parent,
+                                    component.as_c_str(),
+                                    UnlinkatFlags::RemoveDir,
+                                );
+                            }
+                            return Err(error);
+                        }
+                    };
+                    if created {
+                        self.created.push(CreatedDirectory {
+                            parent: cleanup_parent,
+                            name: component,
+                            identity,
+                        });
+                    }
+                    next
+                }
+                Err(error) => return Err(error),
+            };
+        }
+        Ok((directory, leaf))
+    }
+
+    fn journal(&self, state: &str) -> io::Result<()> {
+        // Preserve the last complete recovery plan if rewriting the status
+        // fails part-way through (e.g. ENOSPC during rollback).
+        let temporary = self.recovery.join("journal.tmp");
+        let mut journal = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC).bits())
+            .open(&temporary)?;
+        writeln!(journal, "provider-cache-activation-v1 {state}")?;
+        for file in &self.files {
+            writeln!(
+                journal,
+                "{}\t{}\t{}\t{}",
+                file.path.display(),
+                file.temporary.to_string_lossy(),
+                file.backup.to_string_lossy(),
+                if file.original.is_some() {
+                    "existing"
+                } else {
+                    "absent"
+                },
+            )?;
+        }
+        journal.sync_all()?;
+        std::fs::rename(temporary, self.recovery.join("journal"))
+    }
+
+    pub(crate) fn apply(&mut self) -> io::Result<()> {
+        if self.state != ActivationState::Prepared {
+            return Err(invalid("provider activation is not prepared"));
+        }
+        // Check all targets and their pinned parents before the first live
+        // mutation, including absent targets and aliases through renamed dirs.
+        for file in &self.files {
+            let (directory, _) = parent(&self.root, &file.path, false)?;
+            if identity(&directory)? != identity(&file.directory)?
+                || target_stamp(&file.directory, &file.leaf)? != file.original
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "provider cache changed before activation",
+                ));
+            }
+        }
+        self.state = ActivationState::Applying;
+        let result = self.apply_files();
+        if let Err(error) = result {
+            self.rollback()?;
+            return Err(error);
+        }
+        self.state = ActivationState::Applied;
+        Ok(())
+    }
+
+    fn apply_files(&mut self) -> io::Result<()> {
+        for file in &mut self.files {
+            if file.original.is_some() {
+                renameat(
+                    &file.directory,
+                    file.leaf.as_c_str(),
+                    &file.directory,
+                    file.backup.as_c_str(),
+                )?;
+                file.old_moved = true;
+            }
+            #[cfg(test)]
+            if FAIL_ACTIVATION.with(|failure| {
+                failure
+                    .borrow_mut()
+                    .apply
+                    .take_if(|at| *at == self.stamps.len())
+                    .is_some()
+            }) {
+                return Err(io::Error::other("synthetic provider activation failure"));
+            }
+            renameat(
+                &file.directory,
+                file.temporary.as_c_str(),
+                &file.directory,
+                file.leaf.as_c_str(),
+            )?;
+            file.installed = true;
+            let stamp = target_stamp(&file.directory, &file.leaf)?
+                .ok_or_else(|| io::Error::other("provider replacement disappeared"))?;
+            let expected = file.replacement.expect("prepared replacement");
+            if (stamp.dev, stamp.ino) != (expected.dev, expected.ino) {
+                return Err(io::Error::other(
+                    "provider replacement changed during activation",
+                ));
+            }
+            self.stamps.push(stamp);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback(&mut self) -> io::Result<()> {
+        if self.state == ActivationState::Finished {
+            return Err(invalid(
+                "committed provider activation cannot be rolled back",
+            ));
+        }
+        let mut failed = false;
+        for file in self.files.iter_mut().rev() {
+            if !file.old_moved && !file.installed {
+                continue;
+            }
+            #[cfg(test)]
+            if FAIL_ACTIVATION.with(|failure| std::mem::take(&mut failure.borrow_mut().rollback)) {
+                failed = true;
+                continue;
+            }
+            let result = if file.old_moved {
+                // A backup is the original inode, not a copied approximation
+                // of its data, permissions or timestamps. Rename changes ctime.
+                target_stamp(&file.directory, &file.backup).and_then(|stamp| {
+                    let original = file.original.expect("moved original");
+                    if stamp
+                        .is_none_or(|stamp| (stamp.dev, stamp.ino) != (original.dev, original.ino))
+                    {
+                        return Err(io::Error::other("provider backup identity changed"));
+                    }
+                    renameat(
+                        &file.directory,
+                        file.backup.as_c_str(),
+                        &file.directory,
+                        file.leaf.as_c_str(),
+                    )
+                    .map_err(io::Error::from)
+                })
+            } else {
+                unlinkat(
+                    &file.directory,
+                    file.leaf.as_c_str(),
+                    UnlinkatFlags::NoRemoveDir,
+                )
+                .map_err(io::Error::from)
+            };
+            if result.is_err() {
+                failed = true;
+            } else {
+                file.old_moved = false;
+                file.installed = false;
+            }
+        }
+        self.stamps.clear();
+        if failed {
+            self.state = ActivationState::RecoveryRequired;
+            // The prepared journal was synced before any live rename. Keep it
+            // even when refreshing its status also fails (e.g. disk full).
+            let _ = self.journal("recovery-required");
+            Err(io::Error::other(RecoveryRequired))
+        } else {
+            self.state = ActivationState::RolledBack;
+            Ok(())
+        }
+    }
+
+    pub(crate) fn stamps(&self) -> &[FileStamp] {
+        &self.stamps
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recovery_required(&self) -> bool {
+        self.state == ActivationState::RecoveryRequired
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recovery_path(&self) -> &Path {
+        &self.recovery
+    }
+
+    /// Call only after Core publication succeeds. Cleanup failures describe
+    /// committed files with remaining recovery material; they never roll back.
+    pub(crate) fn finish(mut self) -> io::Result<()> {
+        if self.state != ActivationState::Applied {
+            return Err(invalid("provider activation is not applied"));
+        }
+        self.journal("committed")?;
+        #[cfg(test)]
+        if FAIL_ACTIVATION.with(|failure| std::mem::take(&mut failure.borrow_mut().cleanup)) {
+            return Err(io::Error::other(
+                "synthetic provider activation cleanup failure",
+            ));
+        }
+        self.cleanup_files()?;
+        std::fs::remove_file(self.recovery.join("journal"))?;
+        match std::fs::remove_file(self.recovery.join("journal.tmp")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        std::fs::remove_dir(&self.recovery)?;
+        self.state = ActivationState::Finished;
+        Ok(())
+    }
+
+    fn cleanup_files(&self) -> io::Result<()> {
+        let mut failure = None;
+        for file in &self.files {
+            for name in [&file.temporary, &file.backup] {
+                if let Err(error) =
+                    unlinkat(&file.directory, name.as_c_str(), UnlinkatFlags::NoRemoveDir)
+                {
+                    if error != Errno::ENOENT {
+                        failure.get_or_insert(io::Error::from(error));
+                    }
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Activation {
+    fn drop(&mut self) {
+        if !matches!(
+            self.state,
+            ActivationState::Prepared | ActivationState::RolledBack
+        ) {
+            return;
+        }
+        if self.cleanup_files().is_err() {
+            return;
+        }
+        for directory in self.created.iter().rev() {
+            let current = open_at(
+                &directory.parent,
+                &directory.name,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+                Mode::empty(),
+            );
+            if current
+                .and_then(|file| identity(&file))
+                .is_ok_and(|identity| identity == directory.identity)
+            {
+                let _ = unlinkat(
+                    &directory.parent,
+                    directory.name.as_c_str(),
+                    UnlinkatFlags::RemoveDir,
+                );
+            }
+        }
+        let _ = std::fs::remove_file(self.recovery.join("journal"));
+        let _ = std::fs::remove_file(self.recovery.join("journal.tmp"));
+        let _ = std::fs::remove_dir(&self.recovery);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[derive(Default)]
+struct ActivationFailure {
+    apply: Option<usize>,
+    rollback: bool,
+    cleanup: bool,
+    directory: Option<usize>,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_ACTIVATION: std::cell::RefCell<ActivationFailure> = const {
+        std::cell::RefCell::new(ActivationFailure { apply: None, rollback: false, cleanup: false, directory: None })
+    };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn fail_activation(apply: Option<usize>, rollback: bool, cleanup: bool) {
+    FAIL_ACTIVATION.with(|failure| {
+        *failure.borrow_mut() = ActivationFailure {
+            apply,
+            rollback,
+            cleanup,
+            directory: None,
+        };
+    });
+}
+
+#[cfg(all(test, unix))]
+fn fail_activation_directory(index: usize) {
+    FAIL_ACTIVATION.with(|failure| failure.borrow_mut().directory = Some(index));
+}
+
+#[cfg(all(test, unix))]
+#[path = "provider_activation_tests.rs"]
+mod activation_tests;
+
+#[cfg(not(unix))]
+pub(crate) struct Activation;
+
+#[cfg(not(unix))]
+impl Activation {
+    pub(crate) fn prepare(
+        _root: &Path,
+        _staging_root: &Path,
+        _plans: &[Replacement<'_>],
+    ) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "provider filesystem storage requires Unix",
+        ))
+    }
+
+    pub(crate) fn apply(&mut self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "provider filesystem storage requires Unix",
+        ))
+    }
+
+    pub(crate) fn rollback(&mut self) -> io::Result<()> {
+        self.apply()
+    }
+
+    pub(crate) fn stamps(&self) -> &[FileStamp] {
+        &[]
+    }
+    #[cfg(test)]
+    pub(crate) fn recovery_required(&self) -> bool {
+        false
+    }
+    #[cfg(test)]
+    pub(crate) fn recovery_path(&self) -> &Path {
+        Path::new("")
+    }
+    pub(crate) fn finish(self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "provider filesystem storage requires Unix",
+        ))
+    }
 }
 
 #[cfg(not(unix))]

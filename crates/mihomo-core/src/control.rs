@@ -52,6 +52,8 @@ pub enum SelectionError {
     NotSelector,
     #[error("proxy is not a direct member of this selector")]
     UnknownMember,
+    #[error("runtime selection is temporarily unavailable")]
+    Unavailable,
 }
 
 impl RuntimeSnapshot {
@@ -168,6 +170,16 @@ impl RuntimeSnapshot {
     /// Publish a live selection without disk IO. Failed persistence cannot
     /// roll back an accepted change; the owner's periodic writer retains dirty.
     pub fn try_select_group(&self, group: &str, member: &str) -> Result<(), SelectionError> {
+        let mut state = self
+            .selected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.quiescing
+            || (!self.resource_epoch().is_unpublished()
+                && !self.resource_epoch().is_current().unwrap_or(false))
+        {
+            return Err(SelectionError::Unavailable);
+        }
         let route = self
             .routes
             .lookup(group)
@@ -182,10 +194,6 @@ impl RuntimeSnapshot {
         }) {
             return Err(SelectionError::UnknownMember);
         }
-        let mut state = self
-            .selected
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let changed = self.routes.selected(group) != Some(member);
         if changed {
             // Immutable graph validation above makes publication infallible.

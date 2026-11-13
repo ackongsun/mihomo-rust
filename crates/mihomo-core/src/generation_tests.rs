@@ -162,18 +162,26 @@ fn concurrent_publishers_with_one_expected_value_have_exactly_one_commit() {
         .compile_candidate(&config("global", "second"))
         .unwrap();
     let start = std::sync::Barrier::new(3);
+    let activations = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let one = scope.spawn(|| {
             start.wait();
-            runtime.try_commit(&expected, first)
+            runtime.try_commit_with(&expected, first, |_| {
+                activations.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
         });
         let two = scope.spawn(|| {
             start.wait();
-            runtime.try_commit(&expected, second)
+            runtime.try_commit_with(&expected, second, |_| {
+                activations.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
         });
         start.wait();
         let results = [one.join().unwrap(), two.join().unwrap()];
         assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(activations.load(Ordering::Relaxed), 1);
         assert_eq!(
             results
                 .iter()
@@ -396,4 +404,220 @@ async fn dns_initialization_automatically_defers_candidate_cache_writes() {
     );
     old.snapshot().shutdown_resolver().await;
     candidate.snapshot().shutdown_resolver().await;
+}
+
+struct SelectedDirectory(std::path::PathBuf);
+impl SelectedDirectory {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "mihomo-generation-selected-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn cache(&self) -> std::path::PathBuf {
+        self.0.join("selected-cache")
+    }
+}
+impl Drop for SelectedDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn selected_config(mode: &str, password: &str) -> Config {
+    parse_config_str(&format!(
+        "mode: {mode}\nauthentication: ['fixture:{password}']\nprofile: {{store-selected: true}}\nproxy-groups: [{{name: chosen, type: select, proxies: [DIRECT, REJECT]}}]"
+    )).unwrap()
+}
+
+#[test]
+fn activation_failure_keeps_current_files_authentication_and_reopens_live_choices() {
+    use crate::SelectionError;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let directory = SelectedDirectory::new();
+    let runtime = RuntimeGenerations::from_config(&selected_config("rule", "original")).unwrap();
+    let old = runtime.pin().unwrap();
+    old.snapshot().initialize_selected(&directory.0).unwrap();
+    old.snapshot().try_select_group("chosen", "REJECT").unwrap();
+    let before = std::fs::read(directory.cache()).unwrap();
+    let candidate = runtime
+        .compile_candidate(&selected_config("direct", "replacement"))
+        .unwrap();
+    candidate
+        .snapshot()
+        .initialize_selected_from(old.snapshot(), &directory.0)
+        .unwrap();
+    let (entered, inside) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let (observed, observations) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let publisher = runtime.clone();
+        let expected = old.clone();
+        let next = candidate.clone();
+        let commit = scope.spawn(move || {
+            publisher.try_commit_with(&expected, next, |selected| {
+                assert!(selected.is_some());
+                entered.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(3)).unwrap();
+                Err(GenerationCommitError::ActivationFailed)
+            })
+        });
+        inside.recv_timeout(Duration::from_secs(3)).unwrap();
+        scope.spawn(|| {
+            let pinned = runtime.pin().unwrap();
+            let selection = pinned.snapshot().try_select_group("chosen", "DIRECT");
+            observed
+                .send((Arc::ptr_eq(&pinned, &old), selection))
+                .unwrap();
+        });
+        assert_eq!(
+            observations.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (true, Err(SelectionError::Unavailable))
+        );
+        release.send(()).unwrap();
+        assert!(matches!(
+            commit.join().unwrap(),
+            Err(GenerationCommitError::ActivationFailed)
+        ));
+    });
+    assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &old));
+    assert!(old.snapshot().resource_epoch().is_current().unwrap());
+    assert!(!candidate.snapshot().resource_epoch().is_current().unwrap());
+    assert!(candidate.snapshot().resource_epoch().is_unpublished());
+    assert_eq!(std::fs::read(directory.cache()).unwrap(), before);
+    assert_eq!(
+        old.snapshot().proxy_info("chosen").unwrap().now,
+        Some("REJECT")
+    );
+    assert_eq!(old.snapshot().mode(), RoutingMode::Rule);
+    assert!(old.authenticator().authenticate("fixture", "original"));
+    assert!(!old.authenticator().authenticate("fixture", "replacement"));
+    old.snapshot().try_select_group("chosen", "DIRECT").unwrap();
+    old.snapshot().try_select_group("chosen", "REJECT").unwrap();
+    drop(runtime.try_commit(&old, candidate.clone()).unwrap());
+    assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &candidate));
+    let restored = RuntimeSnapshot::from_config(&selected_config("direct", "replacement")).unwrap();
+    restored.initialize_selected(&directory.0).unwrap();
+    assert_eq!(restored.proxy_info("chosen").unwrap().now, Some("REJECT"));
+}
+
+#[test]
+fn successful_activation_publishes_the_final_live_choice_and_exact_selected_image() {
+    use crate::SelectionError;
+    let directory = SelectedDirectory::new();
+    let runtime = RuntimeGenerations::from_config(&selected_config("rule", "old")).unwrap();
+    let old = runtime.pin().unwrap();
+    old.snapshot().initialize_selected(&directory.0).unwrap();
+    let candidate = runtime
+        .compile_candidate(&selected_config("direct", "new"))
+        .unwrap();
+    candidate
+        .snapshot()
+        .initialize_selected_from(old.snapshot(), &directory.0)
+        .unwrap();
+    old.snapshot().try_select_group("chosen", "REJECT").unwrap();
+    let mut image = Vec::new();
+    let retired = runtime
+        .try_commit_with(&old, candidate.clone(), |selected| {
+            let selected = selected.unwrap();
+            assert_eq!(selected.path(), directory.cache());
+            assert!(selected.bytes().len() <= 512 * 1024);
+            assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &old));
+            assert!(old.snapshot().resource_epoch().is_current().unwrap());
+            assert!(!candidate.snapshot().resource_epoch().is_current().unwrap());
+            assert_eq!(
+                candidate.snapshot().proxy_info("chosen").unwrap().now,
+                Some("REJECT")
+            );
+            image = selected.bytes().to_vec();
+            selected
+                .persist()
+                .map_err(|_| GenerationCommitError::ActivationFailed)
+        })
+        .unwrap();
+    assert!(Arc::ptr_eq(&retired, &old));
+    assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &candidate));
+    assert_eq!(std::fs::read(directory.cache()).unwrap(), image);
+    assert_eq!(
+        candidate.snapshot().proxy_info("chosen").unwrap().now,
+        Some("REJECT")
+    );
+    assert!(!candidate.snapshot().selected_dirty());
+    assert_eq!(
+        old.snapshot().try_select_group("chosen", "DIRECT"),
+        Err(SelectionError::Unavailable)
+    );
+    let restored = RuntimeSnapshot::from_config(&selected_config("direct", "new")).unwrap();
+    restored.initialize_selected(&directory.0).unwrap();
+    assert_eq!(restored.proxy_info("chosen").unwrap().now, Some("REJECT"));
+    assert_eq!(candidate.snapshot().mode(), RoutingMode::Direct);
+    assert!(candidate.authenticator().authenticate("fixture", "new"));
+    assert!(!candidate.authenticator().authenticate("fixture", "old"));
+}
+
+#[test]
+fn failed_cache_recovery_keeps_old_reads_but_blocks_choices_writers_and_further_publication() {
+    use crate::SelectionError;
+    let directory = SelectedDirectory::new();
+    let runtime = RuntimeGenerations::from_config(&selected_config("rule", "old")).unwrap();
+    let old = runtime.pin().unwrap();
+    old.snapshot().initialize_selected(&directory.0).unwrap();
+    old.snapshot().try_select_group("chosen", "REJECT").unwrap();
+    let before = std::fs::read(directory.cache()).unwrap();
+    let candidate = runtime
+        .compile_candidate(&selected_config("direct", "new"))
+        .unwrap();
+    candidate
+        .snapshot()
+        .initialize_selected_from(old.snapshot(), &directory.0)
+        .unwrap();
+    assert!(matches!(
+        runtime.try_commit_with(&old, candidate.clone(), |selected| {
+            assert!(selected.is_some());
+            Err(GenerationCommitError::RecoveryRequired)
+        }),
+        Err(GenerationCommitError::RecoveryRequired)
+    ));
+    assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &old));
+    assert_eq!(old.snapshot().mode(), RoutingMode::Rule);
+    assert!(old.authenticator().authenticate("fixture", "old"));
+    assert_eq!(
+        old.snapshot().proxy_info("chosen").unwrap().now,
+        Some("REJECT")
+    );
+    assert!(old.snapshot().resource_epoch().is_current().is_err());
+    assert!(candidate.snapshot().resource_epoch().is_current().is_err());
+    assert!(candidate.snapshot().resource_epoch().is_unpublished());
+    assert_eq!(
+        old.snapshot().try_select_group("chosen", "DIRECT"),
+        Err(SelectionError::Unavailable)
+    );
+    assert!(old.snapshot().flush_selected().is_err());
+    assert!(candidate.snapshot().flush_selected().is_err());
+    assert!(old.snapshot().initialize_selected(&directory.0).is_err());
+    assert!(old
+        .snapshot()
+        .resource_epoch()
+        .with_current(|| -> io::Result<()> { panic!("blocked writer ran") })
+        .is_err());
+    assert!(matches!(
+        runtime.try_commit_with(&old, candidate.clone(), |_| panic!(
+            "blocked activation ran"
+        )),
+        Err(GenerationCommitError::Unavailable)
+    ));
+    let later = runtime
+        .compile_candidate(&selected_config("global", "later"))
+        .unwrap();
+    assert!(matches!(
+        runtime.try_commit_with(&old, later, |_| panic!("later activation ran")),
+        Err(GenerationCommitError::Unavailable)
+    ));
+    assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &old));
+    assert_eq!(std::fs::read(directory.cache()).unwrap(), before);
+    assert!(old.snapshot().selected_dirty());
 }

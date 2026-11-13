@@ -16,6 +16,7 @@ struct Identity {
 pub struct ResourceEpoch {
     current: Arc<Mutex<Weak<Identity>>>,
     identity: Arc<Identity>,
+    writes_blocked: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for ResourceEpoch {
@@ -35,12 +36,14 @@ impl ResourceEpoch {
         Self {
             current: Arc::new(Mutex::new(Arc::downgrade(&identity))),
             identity,
+            writes_blocked: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn candidate(&self) -> Self {
         Self {
             current: self.current.clone(),
+            writes_blocked: self.writes_blocked.clone(),
             identity: Arc::new(Identity {
                 active: AtomicBool::new(false),
                 published: AtomicBool::new(false),
@@ -51,7 +54,18 @@ impl ResourceEpoch {
     /// A nonblocking hint for preparation. Actual writes must still use
     /// with_current, which checks identity again while holding the fence.
     pub fn is_current(&self) -> io::Result<bool> {
+        if self.writes_blocked.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
         Ok(self.identity.active.load(Ordering::Acquire))
+    }
+
+    /// Fail closed after a cache rollback cannot restore its predecessor.
+    /// Call inside the publication/write fence; this never reacquires it.
+    /// Existing snapshots and flows remain usable, but all persistent writers
+    /// and later publications require operator recovery and a fresh runtime.
+    pub fn block_writes(&self) {
+        self.writes_blocked.store(true, Ordering::Release);
     }
 
     /// A preparation hint distinguishing an unpublished candidate from a
@@ -72,6 +86,9 @@ impl ResourceEpoch {
     /// Callbacks must not recursively acquire this same fence.
     pub fn with_current<T>(&self, write: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         let current = self.current.lock().map_err(|_| unavailable())?;
+        if self.writes_blocked.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
         if !current.ptr_eq(&Arc::downgrade(&self.identity)) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -89,6 +106,9 @@ impl ResourceEpoch {
         commit: impl FnOnce() -> Result<T, E>,
     ) -> io::Result<Result<T, E>> {
         let mut current = self.current.lock().map_err(|_| unavailable())?;
+        if self.writes_blocked.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
         if self.identity.published.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,

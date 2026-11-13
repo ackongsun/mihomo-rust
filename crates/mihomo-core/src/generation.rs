@@ -9,6 +9,7 @@ use mihomo_auth::Authenticator;
 use mihomo_common::ResourceEpoch;
 use mihomo_config::{Config, ConfigError, General, LogConfig, RuntimeOptions};
 
+use crate::selected::{SelectedHandoff, SelectedPersistence};
 use crate::{ConnectionRegistry, CoreError, RuntimeSnapshot};
 
 // Keep old connections alive without allowing repeated changes to retain an
@@ -116,6 +117,10 @@ pub enum GenerationCommitError {
     AlreadyPublished,
     #[error("runtime generation publication is unavailable")]
     Unavailable,
+    #[error("runtime resource activation failed")]
+    ActivationFailed,
+    #[error("runtime resource recovery is required before further writes")]
+    RecoveryRequired,
 }
 
 impl RuntimeGenerations {
@@ -171,6 +176,32 @@ impl RuntimeGenerations {
         expected: &Arc<RuntimeGeneration>,
         candidate: Arc<RuntimeGeneration>,
     ) -> Result<Arc<RuntimeGeneration>, GenerationCommitError> {
+        self.try_commit_with(expected, candidate, |selected| {
+            if let Some(selected) = selected {
+                selected.persist().map_err(|error| {
+                    if crate::selected::recovery_required(&error) {
+                        GenerationCommitError::RecoveryRequired
+                    } else {
+                        GenerationCommitError::ActivationFailed
+                    }
+                })?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Activate prepared files and the latest bounded selected image before
+    /// publishing either the generation or its resource epoch. On error, the
+    /// callback must restore every live file before returning. Report failed
+    /// restoration as RecoveryRequired to block subsequent resource writers.
+    /// Callback success is followed only by infallible in-memory publication;
+    /// post-commit backup cleanup belongs to the caller after this returns.
+    pub fn try_commit_with(
+        &self,
+        expected: &Arc<RuntimeGeneration>,
+        candidate: Arc<RuntimeGeneration>,
+        activate: impl FnOnce(Option<&SelectedPersistence>) -> Result<(), GenerationCommitError>,
+    ) -> Result<Arc<RuntimeGeneration>, GenerationCommitError> {
         if !Arc::ptr_eq(candidate.snapshot.connections(), &self.shared.connections) {
             return Err(GenerationCommitError::ForeignConnections);
         }
@@ -183,7 +214,28 @@ impl RuntimeGenerations {
             Self::validate(&mut state, expected, &candidate)?;
         }
         let epoch = candidate.snapshot.resource_epoch().clone();
-        match epoch.publish_after(|| self.commit_current(expected, candidate)) {
+        match epoch.publish_after(|| {
+            {
+                let mut state = self
+                    .shared
+                    .published
+                    .lock()
+                    .map_err(|_| GenerationCommitError::Unavailable)?;
+                Self::validate(&mut state, expected, &candidate)?;
+            }
+            let handoff =
+                SelectedHandoff::begin(expected.snapshot.clone(), candidate.snapshot.clone())
+                    .map_err(|_| GenerationCommitError::ActivationFailed)?;
+            if let Err(error) = activate(handoff.persistence()) {
+                if error == GenerationCommitError::RecoveryRequired {
+                    epoch.block_writes();
+                }
+                return Err(error);
+            }
+            let previous = self.commit_validated(candidate);
+            handoff.commit();
+            Ok(previous)
+        }) {
             Ok(result) => result,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 let state = self
@@ -224,17 +276,16 @@ impl RuntimeGenerations {
         Ok(())
     }
 
-    fn commit_current(
-        &self,
-        expected: &Arc<RuntimeGeneration>,
-        candidate: Arc<RuntimeGeneration>,
-    ) -> Result<Arc<RuntimeGeneration>, GenerationCommitError> {
+    fn commit_validated(&self, candidate: Arc<RuntimeGeneration>) -> Arc<RuntimeGeneration> {
+        // Validation and callback ran under the shared epoch fence. No other
+        // publisher can change current or consume retired capacity here. Keep
+        // the pin lock short, and never report a new fallible step after file
+        // activation succeeded. Ordinary pinning executes no user callbacks.
         let mut state = self
             .shared
             .published
             .lock()
-            .map_err(|_| GenerationCommitError::Unavailable)?;
-        Self::validate(&mut state, expected, &candidate)?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Publication is serialized by this store. A generation can never be
         // published twice, preventing A -> B -> A from accepting a stale pin.
         // Cloning a component Arc must not bypass the capacity bound, even
@@ -245,7 +296,7 @@ impl RuntimeGenerations {
         };
         state.retired.push(retired);
         candidate.ever_published.store(true, Ordering::Relaxed);
-        Ok(std::mem::replace(&mut state.current, candidate))
+        std::mem::replace(&mut state.current, candidate)
     }
 }
 

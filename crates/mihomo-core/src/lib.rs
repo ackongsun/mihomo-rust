@@ -57,6 +57,7 @@ mod redir_host_tests;
 #[cfg(test)]
 mod reload_registry_tests;
 mod selected;
+pub use selected::SelectedPersistence;
 mod ss;
 mod udp;
 pub mod udp_channel;

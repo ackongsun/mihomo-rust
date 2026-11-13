@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use mihomo_routing::GroupKind;
 
@@ -16,6 +17,30 @@ const MAX_CACHE_BYTES: usize = 512 * 1024;
 const MAGIC: &[u8; 8] = b"MHSELECT";
 const VERSION: u8 = 1;
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_SELECTED_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Rename has installed the new image, but directory durability is unknown.
+// Keep this typed marker credential-free through the normal save wrapper.
+#[derive(Debug)]
+struct SelectedRecoveryRequired;
+
+impl std::fmt::Display for SelectedRecoveryRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("cannot save selected cache")
+    }
+}
+
+impl std::error::Error for SelectedRecoveryRequired {}
+
+pub(super) fn recovery_required(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<SelectedRecoveryRequired>())
+}
+
 #[derive(Default)]
 pub(super) struct SelectedState {
     path: Option<PathBuf>,
@@ -24,15 +49,19 @@ pub(super) struct SelectedState {
     entries: BTreeMap<String, String>,
     pub(super) generation: u64,
     pub(super) dirty: bool,
+    pub(super) quiescing: bool,
 }
 
 impl SelectedState {
     pub(super) fn record_choice(&mut self, group: &str, member: &str) -> bool {
-        if self.path.is_none() || self.entries.get(group).is_some_and(|old| old == member) {
+        if (self.path.is_none() && !self.entries.contains_key(group))
+            || self.entries.get(group).is_some_and(|old| old == member)
+        {
             return false;
         }
-        // Initialization reserves an entry for every active manual selector;
-        // an immutable graph's explicit updates only replace existing keys.
+        // Initialization or inheritance reserves active selectors. A pure
+        // core commit can inherit entries before a cache path is configured;
+        // later explicit choices must update those retained desired names too.
         self.entries.insert(group.to_string(), member.to_string());
         true
     }
@@ -78,6 +107,18 @@ impl RuntimeSnapshot {
             .selected_io
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.resource_epoch().is_current()? {
+            // Publication takes epoch -> selected; never hold selected while
+            // waiting for the fence, including startup initialization.
+            self.resource_epoch()
+                .with_current(|| self.initialize_selected_inner(directory, true))
+                .map_err(save_error)
+        } else {
+            self.initialize_selected_inner(directory, false)
+        }
+    }
+
+    fn initialize_selected_inner(&self, directory: &Path, writable: bool) -> io::Result<()> {
         let mut state = self
             .selected
             .lock()
@@ -113,12 +154,8 @@ impl RuntimeSnapshot {
             .map(|(group, member)| (group.clone(), member.clone()))
             .collect();
         let bytes = encode_entries(&entries)?;
-        if self.resource_epoch().is_current()? {
-            // The epoch is checked again under the write guard, so retirement
-            // between the initial check and file replacement cannot write late.
-            self.resource_epoch()
-                .with_current(|| atomic_replace(&path, &bytes))
-                .map_err(save_error)?;
+        if writable {
+            atomic_replace(&path, &bytes).map_err(save_error)?;
             dirty = false;
         }
         for (group, _) in &active {
@@ -132,6 +169,110 @@ impl RuntimeSnapshot {
         state.path = Some(path);
         state.dirty = dirty;
         Ok(())
+    }
+
+    /// Initialize a private reload candidate and restore live desired choices
+    /// for provider/resource routing. This never writes the active cache.
+    pub fn initialize_selected_from(
+        &self,
+        previous: &RuntimeSnapshot,
+        directory: &Path,
+    ) -> io::Result<()> {
+        self.validate_selected_predecessor(previous)?;
+        self.initialize_selected(directory)?;
+        self.inherit_selected(previous)
+    }
+
+    fn validate_selected_predecessor(&self, previous: &RuntimeSnapshot) -> io::Result<()> {
+        if !self.resource_epoch().is_unpublished()
+            || !previous.resource_epoch().is_current()?
+            || !self
+                .resource_epoch()
+                .shares_fence(previous.resource_epoch())
+            || !Arc::ptr_eq(self.connections(), previous.connections())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "selection handoff requires an unpublished candidate and its current predecessor",
+            ));
+        }
+        Ok(())
+    }
+
+    fn inherit_selected(&self, previous: &RuntimeSnapshot) -> io::Result<()> {
+        if !self.store_selected || !previous.store_selected {
+            return Ok(());
+        }
+        let mut retained = {
+            let state = previous
+                .selected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut retained = state.entries.clone();
+            // Pure core users can select before enabling persistence. Preserve
+            // their direct edges too, without replacing stale desired names.
+            for (group, member) in previous.active_selections() {
+                retained.entry(group).or_insert(member);
+            }
+            retained
+        };
+        let active = self.default_selections();
+        let names: HashSet<_> = active.iter().map(|(group, _)| group.as_str()).collect();
+        for (group, member) in &active {
+            if retained.contains_key(group) {
+                continue;
+            }
+            if retained.len() == MAX_GROUPS {
+                let stale = retained
+                    .keys()
+                    .find(|name| !names.contains(name.as_str()))
+                    .cloned()
+                    .ok_or_else(invalid_cache)?;
+                retained.remove(&stale);
+            }
+            retained.insert(group.clone(), member.clone());
+        }
+        // Complete bounded validation before changing even the private graph.
+        encode_entries(
+            &retained
+                .iter()
+                .map(|(g, m)| (g.clone(), m.clone()))
+                .collect::<Vec<_>>(),
+        )?;
+        let mut state = self
+            .selected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (group, fallback) in &active {
+            let member = retained.get(group).unwrap_or(fallback);
+            if !self.routes.select(group, member) {
+                // Final synchronization may invalidate an earlier inherited
+                // choice; fall back within the new graph, never an old RouteId.
+                self.routes.select(group, fallback);
+            }
+        }
+        if state.entries != retained {
+            state.entries = retained;
+            state.generation = state.generation.wrapping_add(1);
+            state.dirty = state.path.is_some();
+        }
+        Ok(())
+    }
+
+    fn default_selections(&self) -> Vec<(String, String)> {
+        self.routes
+            .names()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, group)| {
+                let id = index as mihomo_outbound::RouteId;
+                if self.routes.group_kind(id) != Some(GroupKind::Select) {
+                    return None;
+                }
+                let member = self.routes.group_member_at(id, 0)?;
+                Some((group.clone(), self.routes.names()[member as usize].clone()))
+            })
+            .collect()
     }
 
     pub fn selected_dirty(&self) -> bool {
@@ -193,6 +334,128 @@ impl RuntimeSnapshot {
                 Some((group.clone(), self.routes.names()[member as usize].clone()))
             })
             .collect()
+    }
+}
+
+/// An immutable bounded cache image. The caller must own the publication
+/// fence before persisting; this method deliberately never reacquires it.
+pub struct SelectedPersistence {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    generation: u64,
+}
+
+impl SelectedPersistence {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn persist(&self) -> io::Result<()> {
+        atomic_replace(&self.path, &self.bytes).map_err(save_error)
+    }
+}
+
+/// Quiesces only selector mutations while the coordinator activates files.
+/// Dropping a failed handoff reopens the predecessor; no selected lock spans IO.
+pub struct SelectedHandoff {
+    previous: Arc<RuntimeSnapshot>,
+    candidate: Arc<RuntimeSnapshot>,
+    persistence: Option<SelectedPersistence>,
+    candidate_saved: bool,
+    committed: bool,
+}
+
+impl SelectedHandoff {
+    /// Called after publication validation, inside the shared epoch fence.
+    pub fn begin(
+        previous: Arc<RuntimeSnapshot>,
+        candidate: Arc<RuntimeSnapshot>,
+    ) -> io::Result<Self> {
+        candidate.validate_selected_predecessor(&previous)?;
+        {
+            let mut state = previous
+                .selected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.quiescing {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "selection handoff is in progress",
+                ));
+            }
+            state.quiescing = true;
+        }
+        let mut handoff = Self {
+            previous,
+            candidate,
+            persistence: None,
+            candidate_saved: false,
+            committed: false,
+        };
+        handoff.candidate.inherit_selected(&handoff.previous)?;
+        let source = if handoff.candidate.store_selected {
+            handoff.candidate_saved = true;
+            &handoff.candidate
+        } else {
+            &handoff.previous
+        };
+        let state = source
+            .selected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(path) = state
+            .path
+            .as_ref()
+            .filter(|_| handoff.candidate_saved || state.dirty)
+        {
+            let entries = state
+                .entries
+                .iter()
+                .map(|(g, m)| (g.clone(), m.clone()))
+                .collect::<Vec<_>>();
+            handoff.persistence = Some(SelectedPersistence {
+                path: path.clone(),
+                bytes: encode_entries(&entries)?,
+                generation: state.generation,
+            });
+        }
+        drop(state);
+        Ok(handoff)
+    }
+
+    pub fn persistence(&self) -> Option<&SelectedPersistence> {
+        self.persistence.as_ref()
+    }
+
+    /// Called only after file activation and runtime publication succeeded.
+    pub fn commit(mut self) {
+        if self.candidate_saved {
+            if let Some(plan) = &self.persistence {
+                self.candidate
+                    .selected
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mark_saved(plan.generation);
+            }
+        }
+        self.committed = true;
+    }
+}
+
+impl Drop for SelectedHandoff {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.previous
+                .selected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .quiescing = false;
+        }
     }
 }
 
@@ -330,7 +593,15 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         drop(file);
         fs::rename(&temporary_path, path)?;
         #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
+        {
+            #[cfg(test)]
+            if FAIL_SELECTED_DIRECTORY_SYNC.with(|failure| failure.replace(false)) {
+                return Err(io::Error::other(SelectedRecoveryRequired));
+            }
+            File::open(parent)
+                .and_then(|parent| parent.sync_all())
+                .map_err(|error| io::Error::new(error.kind(), SelectedRecoveryRequired))?;
+        }
         Ok(())
     })();
     let _ = fs::remove_file(temporary_path);
@@ -343,7 +614,11 @@ fn read_error(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), "cannot read selected cache")
 }
 fn save_error(error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), "cannot save selected cache")
+    if recovery_required(&error) {
+        error
+    } else {
+        io::Error::new(error.kind(), "cannot save selected cache")
+    }
 }
 
 #[cfg(test)]
@@ -354,3 +629,7 @@ mod tests {
 #[cfg(test)]
 #[path = "selected_epoch_tests.rs"]
 mod epoch_tests;
+
+#[cfg(test)]
+#[path = "selected_handoff_tests.rs"]
+mod handoff_tests;

@@ -411,7 +411,7 @@ impl ProxyServer {
     /// terminate that connection without traffic-triggered log amplification.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let mut listeners = JoinSet::new();
-        let mut resources = self.resources.start().await?;
+        let mut resources = self.resources.start(None).await?;
         let budget = self.tcp_budget.clone();
         let udp_budget = self.udp_budget.clone();
         let (stop, stopped) = watch::channel(false);

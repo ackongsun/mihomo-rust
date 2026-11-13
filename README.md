@@ -1,5 +1,7 @@
 # mihomo-rust
 
+运行代缓存事务与活跃选择继承已接到内部 owner：provider 缓存与最终手动选择一起激活，失败回滚，恢复失败阻断后续写入；准备期间的选择变更会在提交时再次同步。**1735 项 Rust**、相关三包 **ASan/TSan 各540 项**和本地 Go/Rust **444 项严格检查、19 项策略检查**通过；主机 Release 与 ARM64 musl 构建通过，静态路由器主程序 **12,494,816B（约11.92MiB）**。公开重载协调器仍待接线，`PUT /configs`继续501；本批未做 OpenWrt 设备验收或切换生产 Nikki，验收边界见[兼容记录](COMPATIBILITY.md)。
+
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
 启动准备已支持SIGINT/SIGTERM合作取消：停止订阅下载，等待已开始的资源IO及清理，取消时正常退出且不初始化日志。1706项Rust、404项Python、十一包ASan1186项、现有Go/Rust513项严格检查及19项Rust策略通过；miwifi分阶段完成108项库测试与11项CLI检查。TSan为1185通过/1失败并有2项errno告警，已用无依赖标准库程序复现错误码污染；首轮设备端口冲突等原始记录另行保留，详见[兼容记录](COMPATIBILITY.md)。ARM64静态主程序 **11,886,624B（约11.34MiB）**。完整重载协调器仍待接线，`PUT /configs`继续501，未切换生产Nikki。
