@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::Request;
 use axum::http::{header, StatusCode, Uri};
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
@@ -126,11 +126,17 @@ pub(crate) fn reservation(request: &Request) -> Option<usize> {
     }
 }
 
-pub(crate) async fn traffic(State(state): State<ApiState>, request: Request) -> Response {
+pub(crate) async fn traffic(
+    router::RequestState(state): router::RequestState,
+    request: Request,
+) -> Response {
     open(state, request, Kind::Traffic)
 }
 
-pub(crate) async fn memory(State(state): State<ApiState>, request: Request) -> Response {
+pub(crate) async fn memory(
+    router::RequestState(state): router::RequestState,
+    request: Request,
+) -> Response {
     open(state, request, Kind::Memory)
 }
 
@@ -296,7 +302,8 @@ impl Subscription {
 }
 
 struct OutputStream {
-    state: ApiState,
+    registry: Arc<mihomo_core::ConnectionRegistry>,
+    statistics: Arc<crate::statistics::Statistics>,
     kind: Kind,
     ticks: tokio::time::Interval,
     first: bool,
@@ -312,7 +319,8 @@ impl OutputStream {
         let mut ticks = tokio::time::interval_at(first_tick, period);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         Self {
-            state,
+            registry: state.snapshot.connections().clone(),
+            statistics: state.statistics.clone(),
             kind,
             ticks,
             first: true,
@@ -323,8 +331,8 @@ impl OutputStream {
     fn frame(&mut self) -> io::Result<Vec<u8>> {
         let mut bytes = match self.kind {
             Kind::Logs => return Err(io::Error::other("invalid periodic stream kind")),
-            Kind::Connections => connections::snapshot_bytes(&self.state, RESPONSE_LIMIT - 1)?,
-            Kind::Traffic => router::serialized_json(&self.state.statistics.current(), 1023)?,
+            Kind::Connections => connections::snapshot_bytes(&self.registry, RESPONSE_LIMIT - 1)?,
+            Kind::Traffic => router::serialized_json(&self.statistics.current(), 1023)?,
             Kind::Memory => {
                 #[derive(serde::Serialize)]
                 struct Memory {
@@ -334,7 +342,7 @@ impl OutputStream {
                 let inuse = if self.first {
                     0
                 } else {
-                    self.state.snapshot.connections().memory_usage()
+                    self.registry.memory_usage()
                 };
                 router::serialized_json(&Memory { inuse, oslimit: 0 }, 1023)?
             }

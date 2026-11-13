@@ -56,7 +56,7 @@ async fn authenticated_provider_put_can_finish_after_the_ordinary_connection_dea
             crate::PreparedUi::disabled(),
         )
         .unwrap();
-        let budget = server.state.output_budget.clone();
+        let budget = server.state.output_budget();
         let address = server.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
         let mut jobs = JoinSet::new();
@@ -143,7 +143,7 @@ fn linux_server(ip: std::net::IpAddr, only_v6: bool) -> ApiServer {
     socket.listen(1).unwrap();
     ApiServer {
         listener: TcpListener::from_std(socket.into()).unwrap(),
-        state: state(),
+        state: ApiSource::Static(state()),
     }
 }
 

@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::generation_source::SnapshotSource;
 use crate::udp_channel::{UdpChannel, DATAGRAM_CAPACITY};
 
 const MAX_FLOWS: usize = 64;
@@ -85,7 +86,7 @@ struct Packet {
 // grow retained packet buffers. Read buffers are allocated only by live flows.
 // Steady-state packets reuse buffers; cancellation returns allocation permits.
 pub(crate) struct FlowTable<B> {
-    snapshot: Arc<RuntimeSnapshot>,
+    snapshot: SnapshotSource,
     budget: Arc<Semaphore>,
     inbound_port: Option<u16>,
     context: ConnectionContext,
@@ -104,7 +105,7 @@ where
     S: ReplySink + Send + 'static,
 {
     pub(crate) fn new(
-        snapshot: Arc<RuntimeSnapshot>,
+        snapshot: impl Into<SnapshotSource>,
         budget: Arc<Semaphore>,
         inbound_port: Option<u16>,
         bind_reply: B,
@@ -113,7 +114,7 @@ where
         let mut context = ConnectionContext::new("Tun", None);
         context.inbound_name = "DEFAULT-TUN".into();
         Self {
-            snapshot,
+            snapshot: snapshot.into(),
             budget,
             inbound_port,
             context,
@@ -128,7 +129,7 @@ where
     }
 
     pub(crate) fn with_context(
-        snapshot: Arc<RuntimeSnapshot>,
+        snapshot: impl Into<SnapshotSource>,
         budget: Arc<Semaphore>,
         context: ConnectionContext,
         bind_reply: B,
@@ -198,7 +199,13 @@ where
             let (sender, receiver) = mpsc::channel(1);
             self.generation = self.generation.wrapping_add(1);
             let generation = self.generation;
-            let snapshot = self.snapshot.clone();
+            let snapshot = match self.snapshot.pin() {
+                Ok(snapshot) => snapshot,
+                Err(_) => {
+                    let _ = self.recycle.try_send(packet);
+                    return false;
+                }
+            };
             let recycle = self.recycle.clone();
             let bind_reply = self.bind_reply.clone();
             let inbound_port = self.inbound_port;
@@ -498,3 +505,7 @@ async fn cancelled_connection(cancellation: Option<ConnectionCancellation>) {
 #[cfg(test)]
 #[path = "udp_flow_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "udp_generation_tests.rs"]
+mod generation_tests;

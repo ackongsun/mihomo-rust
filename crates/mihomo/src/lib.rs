@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod connection_api_tests;
 mod generation_resources;
+mod generation_source;
 mod group_health;
 mod http_compat_io;
 mod http_forward;

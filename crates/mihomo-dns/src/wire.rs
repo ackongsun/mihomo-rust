@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::runtime::{add_edns_if_missing, empty_answer};
-use crate::DnsRuntime;
+use crate::{DnsRuntime, DnsRuntimeSource};
 use hickory_resolver::proto::op::{Header, Message, MessageType, OpCode, ResponseCode};
 use hickory_resolver::proto::serialize::binary::{
     BinDecodable, BinDecoder, BinEncodable, BinEncoder,
@@ -45,13 +45,33 @@ pub fn prepare_udp(bytes: &[u8]) -> io::Result<PreparedUdp> {
 }
 
 impl PreparedUdp {
+    /// Protocol errors and ignored packets need no runtime or generation pin.
+    pub fn needs_runtime(&self) -> bool {
+        matches!(self.request, Request::Query(_))
+    }
+
     /// Resolve this prepared query within the same UDP deadline and wire limit
     /// used by the socket listener. Admission remains owned by the caller.
     pub async fn answer(self, runtime: &DnsRuntime) -> io::Result<Option<Vec<u8>>> {
+        self.answer_with_runtime(Some(runtime)).await
+    }
+
+    /// Answer a protocol rejection without requiring a runtime. A validated
+    /// query with no pinned runtime fails closed instead of using a fallback.
+    pub async fn answer_with_runtime(
+        self,
+        runtime: Option<&DnsRuntime>,
+    ) -> io::Result<Option<Vec<u8>>> {
         match self.request {
             Request::Ignore => Ok(None),
             Request::Reject(reply) => encode(&reply, 512).map(Some),
             Request::Query(message) => {
+                let runtime = runtime.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "DNS runtime source is unavailable",
+                    )
+                })?;
                 let limit = message
                     .edns
                     .as_ref()
@@ -69,12 +89,26 @@ impl PreparedUdp {
 /// Serve framed DNS on a caller-owned stream. Client admission and cancellation
 /// belong to the owner; valid queries share its bounded request semaphore.
 pub async fn serve_tcp<S>(
-    mut socket: S,
+    socket: S,
     runtime: Arc<DnsRuntime>,
     work: Arc<Semaphore>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+{
+    serve_tcp_with_source(socket, runtime, work).await
+}
+
+/// Pin the source only after a complete valid query has arrived, and retain
+/// that lease through its response. TCP keepalive never pins a retired runtime.
+pub async fn serve_tcp_with_source<S, R>(
+    mut socket: S,
+    source: R,
+    work: Arc<Semaphore>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: DnsRuntimeSource,
 {
     let mut buffer = vec![0; WIRE_LIMIT];
     loop {
@@ -102,14 +136,18 @@ where
             },
             Err(_) => return Err(io::ErrorKind::TimedOut.into()),
         };
+        let mut admitted = None;
         let reply = match parse_request(&buffer[..length]) {
             Request::Ignore => continue,
             Request::Reject(reply) => reply,
             Request::Query(message) => {
-                let _permit = work.clone().try_acquire_owned().map_err(|_| {
+                let permit = work.clone().try_acquire_owned().map_err(|_| {
                     io::Error::new(io::ErrorKind::WouldBlock, "DNS request capacity exhausted")
                 })?;
-                tokio::time::timeout(REQUEST_TIMEOUT, answer(&runtime, message))
+                let lease = source.pin()?;
+                admitted = Some((permit, lease));
+                let runtime = admitted.as_ref().expect("admitted query").1.as_ref();
+                tokio::time::timeout(REQUEST_TIMEOUT, answer(runtime, message))
                     .await
                     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
             }
@@ -122,6 +160,7 @@ where
         })
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        drop(admitted);
     }
 }
 

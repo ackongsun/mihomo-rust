@@ -1,5 +1,7 @@
 # mihomo-rust
 
+DNS、透明UDP、TUN与controller已绑定入口改为按请求/新流取得当前运行代，旧流保持原代，活动统计流不再阻止旧snapshot释放。**1756项Rust**、相关三包**ASan511项**、既有Go/Rust**703项严格检查及19项策略**通过；TSan为510通过/1失败并报告1项既有特征的Darwin errno告警，完整记录见[兼容记录](COMPATIBILITY.md)。主机Release及ARM64静态构建通过，musl主程序**12,486,984B（约11.91MiB）**。受监督重载协调器及重绑/日志切换仍待接线，`PUT /configs`继续501，本批未做OpenWrt设备验收或切换Nikki。
+
 运行代缓存事务与活跃选择继承已接到内部 owner：provider 缓存与最终手动选择一起激活，失败回滚，恢复失败阻断后续写入；准备期间的选择变更会在提交时再次同步。**1735 项 Rust**、相关三包 **ASan/TSan 各540 项**和本地 Go/Rust **444 项严格检查、19 项策略检查**通过；主机 Release 与 ARM64 musl 构建通过，静态路由器主程序 **12,494,816B（约11.92MiB）**。公开重载协调器仍待接线，`PUT /configs`继续501；本批未做 OpenWrt 设备验收或切换生产 Nikki，验收边界见[兼容记录](COMPATIBILITY.md)。
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。

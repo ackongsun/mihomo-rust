@@ -9,17 +9,17 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use mihomo_config::Config;
-use mihomo_core::RuntimeSnapshot;
+use mihomo_core::{RuntimeGenerations, RuntimeSnapshot};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tower::ServiceExt;
 
-use crate::router::{router, HealthConnection};
+use crate::router::{router, router_with_source, HealthConnection};
 use crate::streaming::StreamConnection;
 use crate::write_timeout::WriteTimeoutIo;
-use crate::{ApiState, PreparedUi};
+use crate::{ApiSource, ApiState, PreparedUi};
 
 const MAX_CONNECTIONS: usize = 32;
 const HEADER_BYTES: usize = 8192;
@@ -29,7 +29,7 @@ const MAX_HEADERS: usize = 64;
 /// binds its socket before startup succeeds; it starts no separate runtime.
 pub struct ApiServer {
     listener: TcpListener,
-    state: ApiState,
+    state: ApiSource,
 }
 
 impl ApiServer {
@@ -39,7 +39,27 @@ impl ApiServer {
         config: &Config,
         ui: PreparedUi,
     ) -> io::Result<Self> {
-        let state = ApiState::new(snapshot, config, ui)?;
+        Self::bind_source(
+            address,
+            ApiSource::Static(ApiState::new(snapshot, config, ui)?),
+        )
+    }
+
+    /// Reuse the controller listener and static controller policy while each
+    /// HTTP request pins the current runtime generation independently.
+    pub fn bind_with_generations(
+        address: SocketAddr,
+        generations: RuntimeGenerations,
+        config: &Config,
+        ui: PreparedUi,
+    ) -> io::Result<Self> {
+        Self::bind_source(
+            address,
+            ApiSource::with_generations(generations, config, ui)?,
+        )
+    }
+
+    fn bind_source(address: SocketAddr, state: ApiSource) -> io::Result<Self> {
         let socket = if address.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
@@ -66,12 +86,15 @@ impl ApiServer {
     /// Authenticated streams keep their owner until close or shutdown. All
     /// active connections are aborted and joined on shutdown or accept failure.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
-        let ui = self.state.ui.clone();
+        let ui = self.state.ui();
         let stopping_ui = ui.clone();
         let mut sampler = JoinSet::new();
-        sampler.spawn(self.state.statistics.clone().run());
+        sampler.spawn(self.state.statistics().run());
         let mut sampling_error = None;
-        let app = router(self.state);
+        let app = match self.state {
+            ApiSource::Static(state) => router(state),
+            source => router_with_source(source),
+        };
         let result = mihomo_transport::serve_with_shutdown(
             self.listener,
             Arc::new(Semaphore::new(MAX_CONNECTIONS)),
@@ -160,3 +183,7 @@ mod streaming_tests;
 #[cfg(test)]
 #[path = "log_stream_tests.rs"]
 mod log_stream_tests;
+
+#[cfg(test)]
+#[path = "generation_tests.rs"]
+mod generation_tests;

@@ -851,3 +851,20 @@ TSan首报在File::open失败后、实际读取errno前插入__tsan_read4；两�
 公开 `PUT /configs` 仍为501，受监督的完整重载协调器、取消后排空、监听/HTTP/UDP/DNS/TUN/API/日志切换及实际Go公开重载互通仍待实现。本批未做OpenWrt设备功能验收、切换Nikki、修改UCI或防火墙、读取真实订阅或连接真实代理节点。部署脚本断网修复另行提交为 `2d92c72`；其本地超时/重连模拟不等于设备切换验收。
 
 验收汇总为 `target/reload-activation-acceptance.json`，独立产物和原始日志归档于 `target/accepted-reload-activation-dacf737952ac/`；首轮Clippy失败、最终门禁、四份互通日志、sanitizer及输入清单均保留。构建产物、真实配置和凭据不纳入提交。
+
+## 2026-11-13：已绑定入口的运行代读取与请求Lease
+
+解除长期listener对启动snapshot的硬绑定：普通DNS UDP每条查询、TCP同一连接的每帧查询各自取得当前Lease；TUN DNS复用相同实现，TUN数据TCP及透明/TUN UDP的新flow取得当前snapshot，旧flow继续使用原代。DNS Lease同时持snapshot和raw DNS runtime，保护Weak dialer和退休判定。controller按HTTP请求固定一次运行代，重用静态路由表、TLS、统计与输出预算；health缓存固定最多5代且仅Weak身份，活动统计流不固定旧代。API secret/CORS/UI按绑定时设置保持，对齐参考Go HTTP PUT不重建ExternalController的合同。
+
+- `./build.sh check`最终退出0，fmt、Clippy `-D warnings`与workspace **1756项Rust通过**，53个suite，0失败/忽略。新增21项：DNS source7、API运行代7、app source/UDP/TUN/真实listener7。覆盖在途旧query完成、同TCP下一帧用新代、回复背压/timeout/取消释放Lease及额度、!Sync Lease可用、动态API视图/选择/health/provider更新、活动traffic流释放旧snapshot、新UDP/TUN流改路由和旧流半关闭。真实ProxyServer构造/serve路径验证DNS及API在内部提交后读取新代。首轮编译因测试夹具使用旧Hickory Record.data()接口退出101，未运行测试；改为当前data字段后完整门禁通过，无放宽断言或跳过用例。
+- 主机workspace Release及ARM64 musl主程序构建退出0。主机 **12,466,624B**，SHA256 `3b6541ff286df92d436ff5951543cc9bd995be53f7e9b4a341bf3fc8e57a7bf9`；musl **12,486,984B（约11.91MiB）**，SHA256 `fe232498e5f1de4b89baa6be83445eada9109065f76cc60471e52fc430947b0e`，ELF64/AArch64，无INTERP/NEEDED。501份最终Rust/manifest/build输入在门禁、Release、sanitizer及互通后逐文件一致。
+- 相关`mihomo-dns`、`mihomo-api`、`mihomo`三包library的 **ASan511项通过**，退出0、无诊断。TSan使用`--no-fail-fast`，**510通过、1失败、1份errno/TLS报告，退出101**；其中本批新增21项均通过，不能据此把整个TSan记为全绿。nightly重建std，RUSTFLAGS/RUSTDOCFLAGS匹配，无新增suppression、降低并发、跳测试或失败重试；范围不包括全workspace、第三方C/汇编全插桩或设备sanitizer。
+- 固定Go1.27.3基线（revision `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`，modified=false）对新Release的九工具本地合成回归 **703项严格检查、19项Rust策略通过**：TCP176、HTTP30、TCP connection20、controller176、streaming16、log18、DNS190、UDP61、UDP connection16。各工具首轮退出0，无修改设施或功能重试。选择持久化、日志和周期流、connections关闭及`PUT /configs`=501仍通过。这是既有公开功能回归，不是新公开reload的Go互通。
+
+TSan唯一断言失败是既有`cancelled_candidate_discards_staging_and_does_not_close_or_write_current_resources`在初次DNS资源准备中得到`cannot read Fake-IP cache`。报告同时显示blocking线程T24的std::errno/File::open/FakeIpPool::load读取与已经结束的T8线程std::set_errno/ReadDir/remove_dir_all写入同一地址冲突。该指纹与此前无依赖纯std小项目已独立复现的Darwin errno污染一致，支持外部sanitizer生命周期问题的解释；本批没有重新运行那个复现，项目包装仍未保留raw errno，不能断言本事件实际也是ENOTTY/25。保留全部栈和非零退出，不通过容忍坏缓存或重跑绿色关闭历史问题。
+
+本轮UDP 24000B超大报文受宿主`EMSGSIZE`限制，工具明确记录`oversize_exercised=false`；两端8192B基线通过，不能将受限路径计为超大报文验收。Go日志无订阅确认，trigger前quiet等待仍仅为观察；旧HTTP/UDP策略差异及DNS缓存观察分别记录，不计入严格断言。
+
+本批未进行OpenWrt设备功能验收、生产Nikki切换、UCI/防火墙修改或真实订阅/节点访问。仅完成入口的代读取和Lease，尚未实现完整请求监督、提交取消、旧后台退休及resolver最终排空；端口/地址/TUN栈/预算/日志切换也未接线。公开PUT仍501。Go合同核查另确认payload优先于path、force仅严格字符串true、传统监听force=false时保留、HTTP PUT不重建controller；这些是后续协调器的参考合同，不能写成Rust已支持。
+
+验收汇总`target/reload-readers-acceptance.json`及独立产物/原始日志归档`target/accepted-reload-readers-fe232498e5f1/`保留首轮编译失败、最终门禁、九份互通、ASan/失败TSan、输入清单与两个产物。构建产物、真实配置和凭据不纳入提交。

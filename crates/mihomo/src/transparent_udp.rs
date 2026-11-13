@@ -5,13 +5,14 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use mihomo_core::{ConnectionContext, RuntimeSnapshot};
+use mihomo_core::ConnectionContext;
 use mihomo_transport::transparent::{
     bind_tproxy_udp_reply, local_ip_addresses, TransparentUdpSocket,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
 
+use crate::generation_source::SnapshotSource;
 use crate::udp_channel::DATAGRAM_CAPACITY;
 use crate::udp_flow::{FlowTable, ReplySink};
 
@@ -50,7 +51,7 @@ impl TransparentUdpServer {
 
     pub(crate) async fn serve(
         self,
-        snapshot: Arc<RuntimeSnapshot>,
+        snapshot: impl Into<SnapshotSource>,
         budget: Arc<Semaphore>,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {

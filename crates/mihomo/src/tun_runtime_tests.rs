@@ -1,4 +1,5 @@
 use super::*;
+use mihomo_core::RuntimeSnapshot;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
@@ -22,8 +23,7 @@ fn context(yaml: &str) -> Arc<InboundContext> {
     snapshot.initialize_dns(std::path::Path::new(".")).unwrap();
     snapshot.initialize_resolver().unwrap();
     Arc::new(InboundContext {
-        dns: snapshot.dns_runtime().unwrap().cloned(),
-        snapshot,
+        snapshot: snapshot.into(),
         targets: config
             .tun
             .resolved_dns_hijack(&config.dns, config.general.ipv6)
@@ -88,7 +88,7 @@ async fn dns_udp_intercepts_before_fake_guard_and_routing_and_preserves_original
     assert_eq!(response.answers.len(), 1);
     bounded(jobs.join_next()).await.unwrap().unwrap();
     assert_eq!(context.dns_work.available_permits(), 1);
-    context.snapshot.shutdown_resolver().await;
+    context.snapshot.pin().unwrap().shutdown_resolver().await;
 }
 
 #[tokio::test]
@@ -108,7 +108,14 @@ async fn dns_udp_work_exhaustion_and_missing_runtime_drop_without_fallback() {
         assert!(jobs.is_empty());
         assert!(received.recv().await.is_none());
         drop(permit);
-        if context.dns.is_none() {
+        if context
+            .snapshot
+            .pin()
+            .unwrap()
+            .dns_runtime()
+            .unwrap()
+            .is_none()
+        {
             let (sender, mut received) = mpsc::channel(1);
             spawn_dns(
                 "192.0.2.7:32123".parse().unwrap(),
@@ -122,7 +129,7 @@ async fn dns_udp_work_exhaustion_and_missing_runtime_drop_without_fallback() {
             assert!(received.recv().await.is_none());
         }
         assert_eq!(context.dns_work.available_permits(), 1);
-        context.snapshot.shutdown_resolver().await;
+        context.snapshot.pin().unwrap().shutdown_resolver().await;
     }
 }
 
@@ -169,7 +176,7 @@ async fn cancelling_blocked_dns_udp_send_releases_job_and_shared_work() {
     bounded(jobs.shutdown()).await;
     assert_eq!(context.dns_work.available_permits(), 1);
     assert_eq!(live.load(Ordering::Relaxed), 0);
-    context.snapshot.shutdown_resolver().await;
+    context.snapshot.pin().unwrap().shutdown_resolver().await;
 }
 
 #[tokio::test]
@@ -209,7 +216,7 @@ async fn dns_tcp_uses_shared_client_budget_and_keeps_fin_for_the_framed_response
     bounded(owner).await.unwrap().unwrap();
     assert_eq!(context.dns_clients.available_permits(), 1);
     assert_eq!(context.dns_work.available_permits(), 1);
-    context.snapshot.shutdown_resolver().await;
+    context.snapshot.pin().unwrap().shutdown_resolver().await;
 }
 
 #[tokio::test]
@@ -238,7 +245,7 @@ async fn data_tcp_preserves_source_rules_and_abort_cancels_upstream() {
     bounded(owner).await.unwrap().unwrap();
     assert_eq!(bounded(client.read(&mut [0])).await.unwrap(), 0);
     assert_eq!(bounded(upstream.read(&mut [0])).await.unwrap(), 0);
-    context.snapshot.shutdown_resolver().await;
+    context.snapshot.pin().unwrap().shutdown_resolver().await;
 }
 
 struct Device {
@@ -297,7 +304,7 @@ async fn runtime_supervisor_shutdown_and_driver_failure_join_all_subsystems() {
         assert_eq!(context.dns_clients.available_permits(), 1);
         assert!(!context.dns_work.is_closed());
         assert!(!context.dns_clients.is_closed());
-        context.snapshot.shutdown_resolver().await;
+        context.snapshot.pin().unwrap().shutdown_resolver().await;
     }
 }
 
@@ -341,7 +348,7 @@ async fn dns_dispatch_recycles_ingress_owner_before_polling_query_or_packet_outp
     assert_eq!(Message::from_vec(&bytes).unwrap().answers.len(), 1);
     bounded(jobs.join_next()).await.unwrap().unwrap();
     assert_eq!(context.dns_work.available_permits(), 1);
-    context.snapshot.shutdown_resolver().await;
+    context.snapshot.pin().unwrap().shutdown_resolver().await;
 }
 
 struct ChannelDevice {
@@ -479,7 +486,7 @@ async fn packet_driver_dns_hijack_uses_shared_wire_service_and_original_fake_rep
     assert_eq!(tcp_budget.available_permits(), 1);
     assert_eq!(udp_budget.available_permits(), 1);
     assert_eq!(context.dns_work.available_permits(), 1);
-    context.snapshot.shutdown_resolver().await;
+    context.snapshot.pin().unwrap().shutdown_resolver().await;
 }
 
 #[tokio::test]
@@ -519,7 +526,7 @@ async fn packet_driver_udp_reuses_flow_routing_and_cancels_live_channel_on_shutd
     bounded(running).await.unwrap().unwrap();
     assert_eq!(tcp_budget.available_permits(), 1);
     assert_eq!(udp_budget.available_permits(), 1);
-    context.snapshot.shutdown_resolver().await;
+    context.snapshot.pin().unwrap().shutdown_resolver().await;
 }
 
 fn dns_tcp_packet(
@@ -761,7 +768,7 @@ async fn packet_driver_dns_tcp_client_fin_returns_complete_response_and_server_f
         stop.send(()).unwrap();
         bounded(running).await.unwrap().unwrap();
         assert_eq!(udp_budget.available_permits(), 1);
-        context.snapshot.shutdown_resolver().await;
+        context.snapshot.pin().unwrap().shutdown_resolver().await;
     }
 }
 
@@ -789,5 +796,161 @@ async fn tun_tcp_has_no_fabricated_inbound_port() {
     client.shutdown().await.unwrap();
     upstream.shutdown().await.unwrap();
     bounded(owner).await.unwrap().unwrap();
-    context.snapshot.shutdown_resolver().await;
+    context.snapshot.pin().unwrap().shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn dynamic_tcp_plan_changes_new_flows_while_an_established_tunnel_survives() {
+    bounded(async {
+        let config =
+            parse_config_str("profile: {store-selected: false}\nrules: ['MATCH,DIRECT']").unwrap();
+        let generations = mihomo_core::RuntimeGenerations::from_config(&config).unwrap();
+        let previous = generations.pin().unwrap();
+        previous
+            .snapshot()
+            .initialize_dns(std::path::Path::new("."))
+            .unwrap();
+        let weak = Arc::downgrade(previous.snapshot());
+        let context = Arc::new(InboundContext {
+            snapshot: generations.clone().into(),
+            targets: Arc::from([]),
+            dns_work: Arc::new(Semaphore::new(1)),
+            dns_clients: Arc::new(Semaphore::new(1)),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let (mut client, socket) = tokio::io::duplex(64);
+        let old_job = tokio::spawn(serve_connection(
+            socket,
+            "192.0.2.7:32123".parse().unwrap(),
+            target,
+            context.clone(),
+            std::future::pending(),
+        ));
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        client.write_all(b"before").await.unwrap();
+        let mut bytes = [0; 6];
+        upstream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"before");
+        let next =
+            parse_config_str("profile: {store-selected: false}\nrules: ['MATCH,REJECT']").unwrap();
+        let candidate = generations.compile_candidate(&next).unwrap();
+        candidate
+            .snapshot()
+            .initialize_dns(std::path::Path::new("."))
+            .unwrap();
+        drop(generations.try_commit(&previous, candidate).unwrap());
+        drop(previous);
+        assert!(weak.upgrade().is_some());
+        client.write_all(b"after!").await.unwrap();
+        upstream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"after!");
+        let (mut rejected, socket) = tokio::io::duplex(64);
+        let new_job = tokio::spawn(serve_connection(
+            socket,
+            "192.0.2.7:32124".parse().unwrap(),
+            target,
+            context,
+            std::future::pending(),
+        ));
+        assert_eq!(rejected.read(&mut [0; 1]).await.unwrap(), 0);
+        new_job.await.unwrap().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        client.shutdown().await.unwrap();
+        assert_eq!(upstream.read(&mut [0; 1]).await.unwrap(), 0);
+        upstream.write_all(b"tail").await.unwrap();
+        upstream.shutdown().await.unwrap();
+        let mut tail = Vec::new();
+        client.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"tail");
+        old_job.await.unwrap().unwrap();
+        assert!(weak.upgrade().is_none());
+        generations
+            .pin()
+            .unwrap()
+            .snapshot()
+            .shutdown_resolver()
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dynamic_tun_dns_uses_current_runtime_for_udp_and_each_frame_on_one_tcp_stream() {
+    bounded(async {
+        use hickory_resolver::proto::rr::{rdata::A, RData, Record};
+        use std::net::Ipv4Addr;
+        let mut addresses = Vec::new();
+        let mut origins = JoinSet::new();
+        for ip in [Ipv4Addr::new(192, 0, 2, 11), Ipv4Addr::new(192, 0, 2, 22)] {
+            let origin = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            addresses.push(origin.local_addr().unwrap());
+            origins.spawn(async move {
+                for _ in 0..2 {
+                    let mut bytes = [0; 2048];
+                    let (length, peer) = origin.recv_from(&mut bytes).await.unwrap();
+                    let query = Message::from_vec(&bytes[..length]).unwrap();
+                    let mut reply = Message::response(query.id, query.op_code);
+                    reply.queries = query.queries.clone();
+                    reply.add_answer(Record::from_rdata(query.queries[0].name().clone(), 0, RData::A(A(ip))));
+                    origin.send_to(&reply.to_vec().unwrap(), peer).await.unwrap();
+                }
+            });
+        }
+        let config = |address| parse_config_str(&format!("profile: {{store-selected: false}}\ndns: {{enable: true, enhanced-mode: redir-host, use-hosts: false, use-system-hosts: false, nameserver: ['{address}']}}\nrules: ['MATCH,REJECT']")).unwrap();
+        let initial = config(addresses[0]);
+        let generations = mihomo_core::RuntimeGenerations::from_config(&initial).unwrap();
+        let previous = generations.pin().unwrap();
+        previous.snapshot().initialize_dns_with_router(std::path::Path::new(".")).unwrap();
+        let old_weak = Arc::downgrade(previous.snapshot());
+        let context = Arc::new(InboundContext {
+            snapshot: generations.clone().into(),
+            targets: Arc::from([TunDnsHijack::Any(53)]),
+            dns_work: Arc::new(Semaphore::new(2)),
+            dns_clients: Arc::new(Semaphore::new(1)),
+        });
+        let source = "192.0.2.7:32123".parse().unwrap();
+        let target = "198.18.0.99:53".parse().unwrap();
+        let (mut client, socket) = tokio::io::duplex(2048);
+        let tcp = tokio::spawn(serve_connection(socket, source, target, context.clone(), std::future::pending()));
+        for (index, last) in [11_u8, 22].into_iter().enumerate() {
+            if index == 1 {
+                let candidate = generations.compile_candidate(&config(addresses[1])).unwrap();
+                candidate.snapshot().initialize_dns_with_router_from(previous.snapshot(), std::path::Path::new(".")).unwrap();
+                drop(generations.try_commit(&previous, candidate).unwrap());
+            }
+            let expected = Ipv4Addr::new(192, 0, 2, last);
+            let (sink, mut replies) = mpsc::channel(1);
+            let mut jobs = JoinSet::new();
+            spawn_dns(source, target, query(), RecordingSink(sink), context.clone(), &mut jobs);
+            let bytes = replies.recv().await.unwrap().2;
+            let response = Message::from_vec(&bytes).unwrap();
+            assert_eq!(&response.answers[0].data, &RData::A(A(expected)));
+            jobs.join_next().await.unwrap().unwrap();
+            client.write_u16(query().len() as u16).await.unwrap();
+            client.write_all(&query()).await.unwrap();
+            let length = client.read_u16().await.unwrap();
+            let mut bytes = vec![0; usize::from(length)];
+            client.read_exact(&mut bytes).await.unwrap();
+            let response = Message::from_vec(&bytes).unwrap();
+            assert_eq!(&response.answers[0].data, &RData::A(A(expected)));
+        }
+        previous.snapshot().shutdown_resolver().await;
+        drop(previous);
+        for _ in 0..1000 {
+            if old_weak.upgrade().is_none() { break; }
+            tokio::task::yield_now().await;
+        }
+        assert!(old_weak.upgrade().is_none(), "idle DNS TCP connection must release its old runtime");
+        client.shutdown().await.unwrap();
+        tcp.await.unwrap().unwrap();
+        while let Some(result) = origins.join_next().await { result.unwrap(); }
+        assert_eq!(context.dns_work.available_permits(), 2);
+        assert_eq!(context.dns_clients.available_permits(), 1);
+        generations.pin().unwrap().snapshot().shutdown_resolver().await;
+    }).await;
 }

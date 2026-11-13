@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     io,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -121,8 +121,36 @@ pub(crate) struct HealthState {
     snapshot: Arc<RuntimeSnapshot>,
     tls: TlsClient,
     budget: Arc<Semaphore>,
-    groups: Semaphore,
-    histories: Mutex<HistoryStore>,
+    groups: Arc<Semaphore>,
+    histories: Arc<Mutex<HistoryStore>>,
+}
+
+/// Cached history contains no strong runtime pin. A request restores a health
+/// state around its own coherent snapshot without loading native trust again.
+pub(crate) struct CachedHealth {
+    snapshot: Weak<RuntimeSnapshot>,
+    tls: TlsClient,
+    budget: Arc<Semaphore>,
+    groups: Arc<Semaphore>,
+    histories: Arc<Mutex<HistoryStore>>,
+}
+
+impl CachedHealth {
+    pub(crate) fn is_live(&self) -> bool {
+        self.snapshot.strong_count() != 0
+    }
+    pub(crate) fn matches(&self, snapshot: &Arc<RuntimeSnapshot>) -> bool {
+        self.snapshot.ptr_eq(&Arc::downgrade(snapshot))
+    }
+    pub(crate) fn restore(&self, snapshot: Arc<RuntimeSnapshot>) -> HealthState {
+        HealthState {
+            snapshot,
+            tls: self.tls.clone(),
+            budget: self.budget.clone(),
+            groups: self.groups.clone(),
+            histories: self.histories.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -169,8 +197,26 @@ impl HealthState {
             budget: snapshot.health_probe_budget(),
             snapshot,
             tls,
-            groups: Semaphore::new(2),
-            histories: Mutex::new(HistoryStore::default()),
+            groups: Arc::new(Semaphore::new(2)),
+            histories: Arc::new(Mutex::new(HistoryStore::default())),
+        }
+    }
+
+    pub(crate) fn for_generation(snapshot: Arc<RuntimeSnapshot>, tls: TlsClient) -> Self {
+        Self::with_tls(snapshot, tls)
+    }
+
+    pub(crate) fn tls_client(&self) -> TlsClient {
+        self.tls.clone()
+    }
+
+    pub(crate) fn cached(&self) -> CachedHealth {
+        CachedHealth {
+            snapshot: Arc::downgrade(&self.snapshot),
+            tls: self.tls.clone(),
+            budget: self.budget.clone(),
+            groups: self.groups.clone(),
+            histories: self.histories.clone(),
         }
     }
 

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body, Bytes};
-use axum::extract::{MatchedPath, Path, Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::extract::{FromRequestParts, MatchedPath, Path, Request, State};
+use axum::http::{header, request::Parts, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -21,13 +21,58 @@ use tokio::sync::OwnedSemaphorePermit;
 use tower::ServiceExt;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-use crate::{auth, health, views, ApiState, BODY_LIMIT, RESPONSE_LIMIT, RULES_RESPONSE_LIMIT};
+use crate::{
+    auth, health, views, ApiSource, ApiState, BODY_LIMIT, RESPONSE_LIMIT, RULES_RESPONSE_LIMIT,
+};
 
 #[derive(Clone)]
 pub(crate) struct HealthConnection(pub(crate) Arc<AtomicBool>);
 
 pub(crate) fn router(state: ApiState) -> Router {
-    let origins = &state.cors.allow_origins;
+    router_with_source(ApiSource::Static(state))
+}
+
+pub(crate) struct RequestState(pub(crate) ApiState);
+
+impl<S: Send + Sync> FromRequestParts<S> for RequestState {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<ApiState>()
+            .cloned()
+            .map(Self)
+            .ok_or_else(|| {
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Runtime generation unavailable",
+                )
+            })
+    }
+}
+
+async fn pin_request(
+    State(source): State<ApiSource>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    match source.request_state() {
+        Ok(state) => {
+            request.extensions_mut().insert(state);
+            next.run(request).await
+        }
+        Err(_) => close(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Runtime generation unavailable",
+        )),
+    }
+}
+
+pub(crate) fn router_with_source(source: ApiSource) -> Router {
+    let cors_config = source.cors();
+    let ui = source.ui();
+    let origins = &cors_config.allow_origins;
     let origin = if origins.iter().any(|origin| origin == "*") {
         AllowOrigin::any()
     } else {
@@ -47,7 +92,7 @@ pub(crate) fn router(state: ApiState) -> Router {
             Method::DELETE,
         ])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
-        .allow_private_network(state.cors.allow_private_network)
+        .allow_private_network(cors_config.allow_private_network)
         .max_age(Duration::from_secs(300));
     let app = Router::new()
         .route("/", get(|| async { json(value!({"hello":"mihomo"})) }))
@@ -58,11 +103,11 @@ pub(crate) fn router(state: ApiState) -> Router {
         .route("/proxies", get(proxies))
         .route("/proxies/", get(proxies))
         .route("/proxies/{name}", get(proxy).put(select).delete(unfix))
-        .route("/proxies/{name}/delay", get(health::proxy_delay))
+        .route("/proxies/{name}/delay", get(proxy_delay))
         .route("/group", get(groups))
         .route("/group/", get(groups))
         .route("/group/{name}", get(group))
-        .route("/group/{name}/delay", get(health::group_delay))
+        .route("/group/{name}/delay", get(group_delay))
         .route("/rules", get(rules))
         .route("/rules/", get(rules))
         .route(
@@ -87,7 +132,7 @@ pub(crate) fn router(state: ApiState) -> Router {
         .route("/providers/rules/{name}/", axum::routing::put(update_rule_provider))
         .route("/traffic", get(crate::streaming::traffic))
         .route("/memory", get(crate::streaming::memory))
-        .route("/logs", get(crate::logs::subscribe))
+        .route("/logs", get(logs))
         .route("/connections", get(crate::connections::snapshot).delete(crate::connections::close_all))
         .route("/connections/", get(crate::connections::snapshot).delete(crate::connections::close_all))
         .route("/connections/{id}", axum::routing::delete(crate::connections::close_one))
@@ -103,7 +148,7 @@ pub(crate) fn router(state: ApiState) -> Router {
             error(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed")
         })
 ;
-    let app = if state.ui.enabled() {
+    let app = if ui.enabled() {
         app
     } else {
         app.route("/ui", get(unsupported))
@@ -111,15 +156,35 @@ pub(crate) fn router(state: ApiState) -> Router {
             .route("/ui/{*path}", get(unsupported))
     };
     let app = app
-        .layer(middleware::from_fn_with_state(state.clone(), boundary))
-        .with_state(state.clone())
-        .merge(crate::ui::router(state.ui.clone()));
+        .layer(middleware::from_fn(boundary))
+        .merge(crate::ui::router(ui));
     let options = OrdinaryOptions {
         app: app.clone(),
-        origins: state.cors.allow_origins.clone(),
+        origins: cors_config.allow_origins.clone(),
     };
     app.layer(cors)
         .layer(middleware::from_fn_with_state(options, ordinary_options))
+        .layer(middleware::from_fn_with_state(source, pin_request))
+}
+
+async fn proxy_delay(
+    RequestState(state): RequestState,
+    path: Path<String>,
+    request: Request,
+) -> Response {
+    health::proxy_delay(State(state), path, request).await
+}
+
+async fn group_delay(
+    RequestState(state): RequestState,
+    path: Path<String>,
+    request: Request,
+) -> Response {
+    health::group_delay(State(state), path, request).await
+}
+
+async fn logs(RequestState(state): RequestState, request: Request) -> Response {
+    crate::logs::subscribe(State(state), request).await
 }
 
 #[derive(Clone)]
@@ -181,7 +246,7 @@ impl AsRef<[u8]> for OutputOwner {
     }
 }
 
-async fn boundary(State(state): State<ApiState>, mut request: Request, next: Next) -> Response {
+async fn boundary(RequestState(state): RequestState, mut request: Request, next: Next) -> Response {
     // Go resolves unmatched methods before entering route authentication.
     if request.method() == Method::OPTIONS {
         return if request.extensions().get::<MatchedPath>().is_some() {
@@ -408,22 +473,22 @@ async fn unsupported() -> Response {
     error(StatusCode::NOT_IMPLEMENTED, "Not implemented")
 }
 
-async fn proxies(State(state): State<ApiState>) -> Response {
+async fn proxies(RequestState(state): RequestState) -> Response {
     json_serialized(&views::Inventory(&state), RESPONSE_LIMIT)
 }
 
-async fn proxy(State(state): State<ApiState>, Path(name): Path<String>) -> Response {
+async fn proxy(RequestState(state): RequestState, Path(name): Path<String>) -> Response {
     match views::Proxy::new(&state, &name) {
         Some(proxy) => json_serialized(&proxy, RESPONSE_LIMIT),
         None => error(StatusCode::NOT_FOUND, "Resource not found"),
     }
 }
 
-async fn groups(State(state): State<ApiState>) -> Response {
+async fn groups(RequestState(state): RequestState) -> Response {
     json_serialized(&views::Groups(&state), RESPONSE_LIMIT)
 }
 
-async fn group(State(state): State<ApiState>, Path(name): Path<String>) -> Response {
+async fn group(RequestState(state): RequestState, Path(name): Path<String>) -> Response {
     match views::Proxy::new(&state, &name).filter(views::Proxy::is_group) {
         Some(proxy) => json_serialized(&proxy, RESPONSE_LIMIT),
         None => error(StatusCode::NOT_FOUND, "Resource not found"),
@@ -436,7 +501,11 @@ struct Selection {
     name: String,
 }
 
-async fn select(State(state): State<ApiState>, Path(name): Path<String>, bytes: Bytes) -> Response {
+async fn select(
+    RequestState(state): RequestState,
+    Path(name): Path<String>,
+    bytes: Bytes,
+) -> Response {
     if state.snapshot.proxy_info(&name).is_none() {
         return error(StatusCode::NOT_FOUND, "Resource not found");
     }
@@ -458,7 +527,7 @@ async fn select(State(state): State<ApiState>, Path(name): Path<String>, bytes: 
     }
 }
 
-async fn unfix(State(state): State<ApiState>, Path(name): Path<String>) -> Response {
+async fn unfix(RequestState(state): RequestState, Path(name): Path<String>) -> Response {
     if state.snapshot.proxy_info(&name).is_none() {
         error(StatusCode::NOT_FOUND, "Resource not found")
     } else {
@@ -468,7 +537,7 @@ async fn unfix(State(state): State<ApiState>, Path(name): Path<String>) -> Respo
     }
 }
 
-async fn configs(State(state): State<ApiState>) -> Response {
+async fn configs(RequestState(state): RequestState) -> Response {
     let mut value =
         serde_json::to_value(state.config.as_ref()).expect("public config fields serialize");
     value["mode"] = value!(match state.snapshot.mode() {
@@ -502,7 +571,7 @@ impl<'de> Deserialize<'de> for Patch {
     }
 }
 
-async fn patch_configs(State(state): State<ApiState>, bytes: Bytes) -> Response {
+async fn patch_configs(RequestState(state): RequestState, bytes: Bytes) -> Response {
     let Ok(Patch(values)) = serde_json::from_slice::<Patch>(&bytes) else {
         return error(StatusCode::BAD_REQUEST, "Body invalid");
     };
@@ -526,7 +595,7 @@ async fn patch_configs(State(state): State<ApiState>, bytes: Bytes) -> Response 
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn rules(State(state): State<ApiState>) -> Response {
+async fn rules(RequestState(state): RequestState) -> Response {
     json_serialized(&views::Rules(state.snapshot.rules()), RULES_RESPONSE_LIMIT)
 }
 
@@ -585,7 +654,7 @@ fn provider_time(value: Option<std::time::SystemTime>) -> Result<String, ()> {
         .map_err(|_| ())
 }
 
-async fn rule_providers(State(state): State<ApiState>) -> Response {
+async fn rule_providers(RequestState(state): RequestState) -> Response {
     let infos = state.snapshot.rule_provider_infos();
     json_serialized(
         &RuleProviders {
@@ -595,7 +664,10 @@ async fn rule_providers(State(state): State<ApiState>) -> Response {
     )
 }
 
-async fn update_rule_provider(State(state): State<ApiState>, Path(name): Path<String>) -> Response {
+async fn update_rule_provider(
+    RequestState(state): RequestState,
+    Path(name): Path<String>,
+) -> Response {
     match state.snapshot.update_rule_provider(&name).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

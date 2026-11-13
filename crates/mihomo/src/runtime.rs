@@ -46,7 +46,7 @@ pub struct ProxyServer {
     listeners: Vec<(TcpListener, ListenerKind)>,
     snapshot: Arc<RuntimeSnapshot>,
     generations: RuntimeGenerations,
-    dns: Option<mihomo_dns::DnsServer>,
+    dns: Option<mihomo_dns::DnsServer<crate::generation_source::SnapshotSource>>,
     tproxy_udp: Vec<crate::transparent_udp::TransparentUdpServer>,
     redir_udp: Vec<crate::transparent_udp::TransparentUdpServer>,
     transparent_local_ips: Arc<[IpAddr]>,
@@ -164,7 +164,7 @@ impl ProxyServer {
             Some(
                 crate::tun_runtime::TunRuntime::bind(
                     config,
-                    snapshot.clone(),
+                    generations.clone(),
                     tcp_budget.clone(),
                     udp_budget.clone(),
                     dns_work.clone(),
@@ -271,12 +271,12 @@ impl ProxyServer {
             }
         }
         check_stopped(stopped)?;
-        let dns = if let Some(runtime) = snapshot.dns_runtime()? {
+        let dns = if snapshot.dns_runtime()?.is_some() {
             match config.dns.listen_address()? {
                 Some(address) => Some(
-                    mihomo_dns::DnsServer::bind_with_limits(
+                    mihomo_dns::DnsServer::bind_with_source_limits(
                         address,
-                        runtime.clone(),
+                        crate::generation_source::SnapshotSource::from(generations.clone()),
                         dns_work,
                         dns_clients,
                     )
@@ -295,8 +295,13 @@ impl ProxyServer {
         check_stopped(stopped)?;
         let controller = match config.controller.address {
             Some(address) => Some(
-                mihomo_api::ApiServer::bind(address, snapshot.clone(), config, ui)
-                    .context("binding the required controller listener")?,
+                mihomo_api::ApiServer::bind_with_generations(
+                    address,
+                    generations.clone(),
+                    config,
+                    ui,
+                )
+                .context("binding the required controller listener")?,
             ),
             None => None,
         };
@@ -412,6 +417,9 @@ impl ProxyServer {
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let mut listeners = JoinSet::new();
         let mut resources = self.resources.start(None).await?;
+        // Long-lived listeners obtain a current pin per request/flow. This
+        // startup-only owner must not keep the initial generation alive.
+        drop(self.snapshot);
         let budget = self.tcp_budget.clone();
         let udp_budget = self.udp_budget.clone();
         let (stop, stopped) = watch::channel(false);
@@ -434,10 +442,10 @@ impl ProxyServer {
             }));
         }
         for listener in self.tproxy_udp.into_iter().chain(self.redir_udp) {
-            let snapshot = self.snapshot.clone();
+            let snapshots = self.generations.clone();
             let budget = udp_budget.clone();
             let mut stopped = stopped.clone();
-            listeners.spawn(listener.serve(snapshot, budget, async move {
+            listeners.spawn(listener.serve(snapshots, budget, async move {
                 let _ = stopped.changed().await;
             }));
         }

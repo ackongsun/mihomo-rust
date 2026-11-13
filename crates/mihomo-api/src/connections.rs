@@ -1,6 +1,6 @@
 //! Client connection snapshots and owner-directed cancellation.
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mihomo_core::{ConnectionInfo, ConnectionSnapshot};
@@ -8,9 +8,12 @@ use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use time::format_description::well_known::Rfc3339;
 
-use crate::{router, ApiState, RESPONSE_LIMIT};
+use crate::{router, RESPONSE_LIMIT};
 
-pub(crate) async fn snapshot(State(state): State<ApiState>, request: Request) -> Response {
+pub(crate) async fn snapshot(
+    router::RequestState(state): router::RequestState,
+    request: Request,
+) -> Response {
     if crate::streaming::is_websocket(&request) {
         return crate::streaming::open(state, request, crate::streaming::Kind::Connections);
     }
@@ -27,20 +30,23 @@ pub(crate) async fn snapshot(State(state): State<ApiState>, request: Request) ->
     }
 }
 
-pub(crate) fn snapshot_bytes(state: &ApiState, limit: usize) -> std::io::Result<Vec<u8>> {
-    let snapshot = state
-        .snapshot
-        .connections()
-        .snapshot_limited(RESPONSE_LIMIT / 2)?;
+pub(crate) fn snapshot_bytes(
+    registry: &mihomo_core::ConnectionRegistry,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let snapshot = registry.snapshot_limited(RESPONSE_LIMIT / 2)?;
     router::serialized_json(&Snapshot(&snapshot), limit)
 }
 
-pub(crate) async fn close_one(State(state): State<ApiState>, Path(id): Path<String>) -> Response {
+pub(crate) async fn close_one(
+    router::RequestState(state): router::RequestState,
+    Path(id): Path<String>,
+) -> Response {
     state.snapshot.connections().close(&id);
     StatusCode::NO_CONTENT.into_response()
 }
 
-pub(crate) async fn close_all(State(state): State<ApiState>) -> Response {
+pub(crate) async fn close_all(router::RequestState(state): router::RequestState) -> Response {
     state.snapshot.connections().close_all();
     StatusCode::NO_CONTENT.into_response()
 }

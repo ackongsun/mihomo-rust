@@ -24,7 +24,7 @@ mod listener_address_tests {
         DnsServer {
             tcp,
             udp,
-            runtime: runtime(),
+            source: runtime(),
             work: Arc::new(Semaphore::new(REQUESTS)),
             clients: Arc::new(Semaphore::new(TCP_CLIENTS)),
         }

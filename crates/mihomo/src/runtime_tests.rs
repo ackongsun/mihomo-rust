@@ -8,6 +8,9 @@ mod fallback;
 #[path = "port_metadata_tests.rs"]
 mod port_metadata;
 
+#[path = "runtime_reader_tests.rs"]
+mod readers;
+
 async fn ui_runtime_ports<const N: usize>() -> [SocketAddr; N] {
     let mut reservations = Vec::new();
     for _ in 0..N {

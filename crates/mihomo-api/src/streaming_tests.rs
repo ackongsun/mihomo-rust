@@ -48,8 +48,8 @@ impl Fixture {
         )
         .unwrap();
         let address = server.local_addr().unwrap();
-        let budget = server.state.output_budget.clone();
-        let statistics = server.state.statistics.clone();
+        let budget = server.state.output_budget();
+        let statistics = server.state.statistics();
         let (stop, stopped) = oneshot::channel();
         let mut jobs = JoinSet::new();
         let started = Instant::now();

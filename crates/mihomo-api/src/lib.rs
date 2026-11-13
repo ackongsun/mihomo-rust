@@ -3,10 +3,10 @@
 //! never enter public views, access logs or error responses.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use mihomo_config::{Config, ControllerCors};
-use mihomo_core::RuntimeSnapshot;
+use mihomo_config::{Config, ControllerCors, General, LogConfig, RuntimeOptions};
+use mihomo_core::{RuntimeGeneration, RuntimeGenerations, RuntimeSnapshot};
 use tokio::sync::Semaphore;
 
 mod auth;
@@ -30,10 +30,12 @@ const BODY_LIMIT: usize = 64 * 1024;
 const RESPONSE_LIMIT: usize = 1024 * 1024;
 const RULES_RESPONSE_LIMIT: usize = 4 * RESPONSE_LIMIT;
 const OUTPUT_BUDGET: usize = 8 * RESPONSE_LIMIT;
+const HEALTH_GENERATIONS: usize = 5;
 
 #[derive(Clone)]
 pub(crate) struct ApiState {
     pub(crate) snapshot: Arc<RuntimeSnapshot>,
+    _generation: Option<Arc<RuntimeGeneration>>,
     pub(crate) health: Arc<health::HealthState>,
     pub(crate) statistics: Arc<statistics::Statistics>,
     pub(crate) logs: mihomo_log::LogBus,
@@ -70,29 +72,157 @@ impl ApiState {
         let statistics = Arc::new(statistics::Statistics::new(snapshot.connections().clone())?);
         Ok(Self {
             snapshot,
+            _generation: None,
             health,
             statistics,
             logs: mihomo_log::LogBus::global(),
-            config: Arc::new(ConfigView {
-                runtime: config.runtime.clone(),
-                port: config.general.port.unwrap_or(0),
-                socks_port: config.general.socks_port.unwrap_or(0),
-                mixed_port: config.general.mixed_port.unwrap_or(0),
-                redir_port: config.general.redir_port.unwrap_or(0),
-                tproxy_port: config.general.tproxy_port.unwrap_or(0),
-                allow_lan: config.general.allow_lan,
-                bind_address: config.general.bind_address.clone(),
-                log_level: config
-                    .log
-                    .log_level
-                    .clone()
-                    .unwrap_or_else(|| "info".into()),
-            }),
+            config: Arc::new(ConfigView::new(
+                &config.general,
+                &config.runtime,
+                &config.log,
+            )),
             secret: Arc::from(config.controller.secret.as_bytes()),
             cors: config.controller.cors.clone(),
             output_budget: Arc::new(Semaphore::new(OUTPUT_BUDGET)),
             ui,
         })
+    }
+}
+
+impl ConfigView {
+    fn new(general: &General, runtime: &RuntimeOptions, log: &LogConfig) -> Self {
+        Self {
+            runtime: runtime.clone(),
+            port: general.port.unwrap_or(0),
+            socks_port: general.socks_port.unwrap_or(0),
+            mixed_port: general.mixed_port.unwrap_or(0),
+            redir_port: general.redir_port.unwrap_or(0),
+            tproxy_port: general.tproxy_port.unwrap_or(0),
+            allow_lan: general.allow_lan,
+            bind_address: general.bind_address.clone(),
+            log_level: log.log_level.clone().unwrap_or_else(|| "info".into()),
+        }
+    }
+}
+
+/// Listener-lifetime settings do not own a runtime snapshot. Only request
+/// states hold generation leases; telemetry and capacity remain process-wide.
+pub(crate) struct GenerationApi {
+    generations: RuntimeGenerations,
+    statistics: Arc<statistics::Statistics>,
+    logs: mihomo_log::LogBus,
+    secret: Arc<[u8]>,
+    cors: ControllerCors,
+    output_budget: Arc<Semaphore>,
+    ui: PreparedUi,
+    tls: mihomo_transport::TlsClient,
+    health: Mutex<Vec<health::CachedHealth>>,
+}
+
+#[derive(Clone)]
+pub(crate) enum ApiSource {
+    Static(ApiState),
+    Generations(Arc<GenerationApi>),
+}
+
+impl ApiSource {
+    fn with_generations(
+        generations: RuntimeGenerations,
+        config: &Config,
+        ui: PreparedUi,
+    ) -> io::Result<Self> {
+        let initial = generations.pin()?;
+        let state = ApiState::new(initial.snapshot().clone(), config, ui)?;
+        let cached = state.health.cached();
+        Ok(Self::Generations(Arc::new(GenerationApi {
+            generations,
+            tls: state.health.tls_client(),
+            health: Mutex::new(vec![cached]),
+            statistics: state.statistics,
+            logs: state.logs,
+            secret: state.secret,
+            cors: state.cors,
+            output_budget: state.output_budget,
+            ui: state.ui,
+        })))
+    }
+
+    fn request_state(&self) -> io::Result<ApiState> {
+        match self {
+            Self::Static(state) => Ok(state.clone()),
+            Self::Generations(shared) => {
+                let generation = shared.generations.pin()?;
+                let snapshot = generation.snapshot().clone();
+                let health = {
+                    let mut cache = shared
+                        .health
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cache.retain(health::CachedHealth::is_live);
+                    if let Some(cached) = cache.iter().find(|cached| cached.matches(&snapshot)) {
+                        Arc::new(cached.restore(snapshot.clone()))
+                    } else {
+                        let health = health::HealthState::for_generation(
+                            snapshot.clone(),
+                            shared.tls.clone(),
+                        );
+                        // Core permits four retained generations plus current.
+                        // Eviction drops history only; in-flight requests keep
+                        // their own data, probe budgets and generation leases.
+                        if cache.len() == HEALTH_GENERATIONS {
+                            cache.remove(0);
+                        }
+                        cache.push(health.cached());
+                        Arc::new(health)
+                    }
+                };
+                Ok(ApiState {
+                    config: Arc::new(ConfigView::new(
+                        generation.general(),
+                        generation.runtime_options(),
+                        generation.log_config(),
+                    )),
+                    snapshot,
+                    _generation: Some(generation),
+                    health,
+                    statistics: shared.statistics.clone(),
+                    logs: shared.logs.clone(),
+                    secret: shared.secret.clone(),
+                    cors: shared.cors.clone(),
+                    output_budget: shared.output_budget.clone(),
+                    ui: shared.ui.clone(),
+                })
+            }
+        }
+    }
+
+    fn ui(&self) -> PreparedUi {
+        match self {
+            Self::Static(state) => state.ui.clone(),
+            Self::Generations(state) => state.ui.clone(),
+        }
+    }
+
+    fn cors(&self) -> &ControllerCors {
+        match self {
+            Self::Static(state) => &state.cors,
+            Self::Generations(state) => &state.cors,
+        }
+    }
+
+    fn statistics(&self) -> Arc<statistics::Statistics> {
+        match self {
+            Self::Static(state) => state.statistics.clone(),
+            Self::Generations(state) => state.statistics.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    fn output_budget(&self) -> Arc<Semaphore> {
+        match self {
+            Self::Static(state) => state.output_budget.clone(),
+            Self::Generations(state) => state.output_budget.clone(),
+        }
     }
 }
 

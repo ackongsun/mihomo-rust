@@ -46,12 +46,15 @@ impl Fixture {
         )
         .unwrap();
         let logs = LogBus::new();
-        server.state.logs = logs.clone();
+        let crate::ApiSource::Static(state) = &mut server.state else {
+            panic!("log fixture requires a static controller");
+        };
+        state.logs = logs.clone();
         let dispatch = tracing::Dispatch::new(
             tracing_subscriber::registry().with(mihomo_log::layer(logs.clone())),
         );
         let address = server.local_addr().unwrap();
-        let budget = server.state.output_budget.clone();
+        let budget = server.state.output_budget();
         let (stop, stopped) = oneshot::channel();
         let mut jobs = JoinSet::new();
         jobs.spawn(server.serve(async {

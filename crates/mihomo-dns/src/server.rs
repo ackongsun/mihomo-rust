@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::wire::{prepare_udp, serve_tcp};
+use crate::wire::{prepare_udp, serve_tcp_with_source};
 use crate::DnsRuntime;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{watch, Semaphore};
@@ -15,10 +15,27 @@ const REQUESTS: usize = 32;
 const TCP_CLIENTS: usize = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub struct DnsServer {
+/// Pin one coherent runtime for a single validated DNS query. A source may
+/// follow configuration publication; its lease keeps the chosen resources
+/// alive until the response, timeout or cancellation has completed.
+pub trait DnsRuntimeSource: Clone + Send + Sync + 'static {
+    type Lease: AsRef<DnsRuntime> + Send + 'static;
+
+    fn pin(&self) -> io::Result<Self::Lease>;
+}
+
+impl DnsRuntimeSource for Arc<DnsRuntime> {
+    type Lease = Self;
+
+    fn pin(&self) -> io::Result<Self::Lease> {
+        Ok(self.clone())
+    }
+}
+
+pub struct DnsServer<S = Arc<DnsRuntime>> {
     udp: UdpSocket,
     tcp: TcpListener,
-    runtime: Arc<DnsRuntime>,
+    source: S,
     work: Arc<Semaphore>,
     clients: Arc<Semaphore>,
 }
@@ -53,12 +70,25 @@ impl DnsServer {
         work: Arc<Semaphore>,
         clients: Arc<Semaphore>,
     ) -> io::Result<Self> {
+        Self::bind_with_source_limits(address, runtime, work, clients).await
+    }
+}
+
+impl<S: DnsRuntimeSource> DnsServer<S> {
+    /// Bind both protocols with a source pinned separately for every query.
+    /// Neither listener nor an idle TCP session retains a runtime lease.
+    pub async fn bind_with_source_limits(
+        address: SocketAddr,
+        source: S,
+        work: Arc<Semaphore>,
+        clients: Arc<Semaphore>,
+    ) -> io::Result<Self> {
         let udp = UdpSocket::bind(address).await?;
         let tcp = TcpListener::bind(udp.local_addr()?).await?;
         Ok(Self {
             udp,
             tcp,
-            runtime,
+            source,
             work,
             clients,
         })
@@ -97,11 +127,17 @@ impl DnsServer {
                     if tasks.len()>=REQUESTS+TCP_CLIENTS {continue;}
                     let Ok(permit)=work.clone().try_acquire_owned() else {continue;};
                     let prepared=match prepare_udp(&buffer[..length]) {Ok(prepared)=>prepared,Err(_)=>continue};
-                    let socket=udp.clone();let runtime=self.runtime.clone();
+                    let lease=if prepared.needs_runtime() {
+                        match self.source.pin() {Ok(lease)=>Some(lease),Err(_)=>continue}
+                    } else {None};
+                    let socket=udp.clone();
                     tasks.spawn(async move {
                         let _permit=permit;
-                        let _=tokio::time::timeout(REQUEST_TIMEOUT,async {
-                            if let Ok(Some(bytes))=prepared.answer(&runtime).await {let _=socket.send_to(&bytes,peer).await;}
+                        let _=tokio::time::timeout(REQUEST_TIMEOUT,async move {
+                            if let Ok(Some(bytes))=prepared.answer_with_runtime(lease.as_ref().map(AsRef::as_ref)).await {let _=socket.send_to(&bytes,peer).await;}
+                            // Keep the generation through response transmission,
+                            // including a blocked send, timeout and task abort.
+                            drop(lease);
                         }).await;
                     });
                 },
@@ -109,10 +145,10 @@ impl DnsServer {
                     let (socket,_)=match connection {Ok(value)=>value,Err(error)=>break Err(error)};
                     if tasks.len()>=REQUESTS+TCP_CLIENTS {drop(socket);continue;}
                     let Ok(permit)=clients.clone().try_acquire_owned() else {drop(socket);continue;};
-                    let runtime=self.runtime.clone();let work=work.clone();let mut stopped=stopped.clone();
+                    let source=self.source.clone();let work=work.clone();let mut stopped=stopped.clone();
                     tasks.spawn(async move {
                         let _permit=permit;
-                        tokio::select! {_=serve_tcp(socket,runtime,work)=>{},_=stopped.changed()=>{}}
+                        tokio::select! {_=serve_tcp_with_source(socket,source,work)=>{},_=stopped.changed()=>{}}
                     });
                 }
             }

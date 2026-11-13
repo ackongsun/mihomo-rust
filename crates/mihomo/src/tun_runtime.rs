@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mihomo_config::{Config, TunDnsHijack};
-use mihomo_core::RuntimeSnapshot;
-use mihomo_dns::DnsRuntime;
+use mihomo_dns::DnsRuntimeSource;
 use mihomo_tun::{Stack, StackOptions, TcpListener, UdpReceiver, UdpSender};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::generation_source::SnapshotSource;
 use crate::tun_device::TunDevice;
 use crate::udp_flow::{FlowTable, ReplySink};
 
@@ -23,8 +23,7 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 type StackParts = (Stack, TcpListener, UdpReceiver, UdpSender);
 
 struct InboundContext {
-    snapshot: Arc<RuntimeSnapshot>,
-    dns: Option<Arc<DnsRuntime>>,
+    snapshot: SnapshotSource,
     targets: Arc<[TunDnsHijack]>,
     dns_work: Arc<Semaphore>,
     dns_clients: Arc<Semaphore>,
@@ -50,7 +49,7 @@ impl TunRuntime {
     /// successful startup step after every required listener has been bound.
     pub(crate) fn bind(
         config: &Config,
-        snapshot: Arc<RuntimeSnapshot>,
+        snapshot: impl Into<SnapshotSource>,
         tcp_budget: Arc<Semaphore>,
         udp_budget: Arc<Semaphore>,
         dns_work: Arc<Semaphore>,
@@ -64,7 +63,8 @@ impl TunRuntime {
             .tun
             .resolved_dns_hijack(&config.dns, config.general.ipv6)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TUN DNS targets"))?;
-        let dns = snapshot.dns_runtime()?.cloned();
+        let snapshot = snapshot.into();
+        snapshot.pin()?.dns_runtime()?;
         let parts = mihomo_tun::stack(
             StackOptions {
                 addresses: addresses.clone(),
@@ -79,7 +79,6 @@ impl TunRuntime {
             parts,
             context: Arc::new(InboundContext {
                 snapshot,
-                dns,
                 targets: targets.into(),
                 dns_work,
                 dns_clients,
@@ -198,20 +197,22 @@ where
 {
     let serve = async {
         if context.hijacks(destination) {
-            let Some(dns) = &context.dns else {
-                return Ok(());
-            };
             let Ok(_permit) = context.dns_clients.clone().try_acquire_owned() else {
                 return Ok(());
             };
-            mihomo_dns::wire::serve_tcp(socket, dns.clone(), context.dns_work.clone()).await
+            mihomo_dns::wire::serve_tcp_with_source(
+                socket,
+                context.snapshot.clone(),
+                context.dns_work.clone(),
+            )
+            .await
         } else {
             crate::transparent_tcp::serve_stream(
                 socket,
                 source,
                 destination,
                 None,
-                context.snapshot.clone(),
+                context.snapshot.pin()?,
             )
             .await
         }
@@ -246,9 +247,6 @@ fn spawn_dns<P, S>(
     P: AsRef<[u8]>,
     S: ReplySink + Send + 'static,
 {
-    let Some(dns) = context.dns.clone() else {
-        return;
-    };
     if jobs.len() >= MAX_DNS_JOBS {
         return;
     }
@@ -262,15 +260,26 @@ fn spawn_dns<P, S>(
     let Ok(prepared) = prepared else {
         return;
     };
+    let lease = if prepared.needs_runtime() {
+        match DnsRuntimeSource::pin(&context.snapshot) {
+            Ok(lease) => Some(lease),
+            Err(_) => return,
+        }
+    } else {
+        None
+    };
     jobs.spawn(async move {
         let _permit = permit;
         let _ = tokio::time::timeout(DNS_TIMEOUT, async {
-            let response = prepared.answer(&dns).await;
+            let response = prepared
+                .answer_with_runtime(lease.as_ref().map(AsRef::as_ref))
+                .await;
             if let Ok(Some(bytes)) = response {
                 let _ = sink.send(destination, source, &bytes).await;
             }
         })
         .await;
+        drop(lease);
     });
 }
 

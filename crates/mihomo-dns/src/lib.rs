@@ -12,4 +12,7 @@ pub mod wire;
 
 pub use fakeip::FakeIpPool;
 pub use runtime::{DnsRuntime, DnsRuntimeResources};
-pub use server::DnsServer;
+pub use server::{DnsRuntimeSource, DnsServer};
+
+#[cfg(test)]
+mod runtime_source_tests;

@@ -487,3 +487,14 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 - 文件事务复用 `std::fs`、既有 `nix` 和 `blake3`：最多64个 provider、每个最多4MiB，加一份最多512KiB的选择缓存；每次流式核验使用固定缓冲，不把全部源复制进内存。先校验全部源，再在目标目录写独占临时文件；通过目录 fd 和 no-follow 检查目标，拒绝别名、符号链接和非普通文件。原目标 inode 重命名为备份，后续失败按逆序恢复；原先不存在的目标及本事务建立的空父目录一并清理。回滚保留原 inode、内容、权限与 mtime，rename 会改变 ctime。
 - 激活日志和备份仅供失败诊断及人工恢复，不是已实现的崩溃后自动恢复协调器，也不宣称多文件在文件系统层面原子可见。活跃 provider 的读取、解码、缓存写入和 catalog 发布均进入同一栅栏，避免读取失败事务的中间文件后迟到发布；普通数据流 pin 不等待该磁盘栅栏。磁盘准备和激活可能耗时，选择 PUT 在交接期间返回409，而不是等待 IO。
 - 这些是内部 owner 和提交边界。调用方必须保留并等待 start future，不能用 abort/drop 代替排空；公开重载的受监督协调器、监听/HTTP/UDP/DNS/TUN/API/日志切换仍待接线，`PUT /configs` 保持501。内部用例不代表公开 Go 重载互通或 OpenWrt/Nikki 验收。
+
+## 按请求与新流取得运行代（2026-11-13）
+
+- 普通DNS监听复用原UDP/TCP sockets和共享32请求/16 TCP client预算。`DnsRuntimeSource`是无Core依赖的泛型接口，关联Lease只要求`AsRef<DnsRuntime> + Send`，无需Sync；原`Arc<DnsRuntime>`构造保留为静态适配。每条完整合法query独立pin，Lease保留至响应写入/flush结束、超时或取消，空闲DNS TCP连接不保留旧代；FORMERR/忽略报文不取得运行代。source不可用时拒绝请求，不回退系统解析或直连。
+- app的`SnapshotSource`支持既有静态fixture及进程`RuntimeGenerations`。DNS Lease同时持有snapshot与raw DNS runtime：仅持后者不能保护其Weak路由dialer，也不能让旧owner准确判断业务pin是否结束。TUN DNS使用相同wire/source接口，TCP每帧、UDP每条查询独立取得Lease，原数据报slab、work/client预算与取消路径保持。
+- TUN数据TCP在处理流时pin；透明/TUN UDP在dispatch新flow、启动任务前同步pin，既有flow继续持自己的snapshot。长期FlowTable和listener不再固定启动snapshot。普通TCP既有认证/路由pin合同保持；所有入口复用原连接任务、预算与背压，不增加运行时或每请求后台任务。`ProxyServer::serve`显式释放启动时的冗余snapshot引用。
+- controller新增`bind_with_generations`，保留静态`bind`供既有嵌入。单次构造路由表，外层middleware每请求pin并注入request state，自定义extractor复用该pin；视图、选择、mode、provider更新和health均使用同一代。配置视图的general/runtime/log取自该代；secret、CORS、controller地址与UI继续沿用绑定时设置，对齐Go HTTP PUT并不重新Apply ExternalController的合同。
+- controller TLS信任只在bind准备一次，Statistics、日志总线和8MiB输出预算跨代共享。health历史缓存最多5代，缓存只有Weak snapshot身份及有界历史/额度，真正health请求持强pin至结束。traffic/connections流只持共享registry/statistics及原输出permit，活动流不因长寿命保留旧snapshot；不为每请求创建路由表、采样任务或重读native CA。
+- 上述接线只解决已绑定入口的运行代读取与业务Lease，不改变端口、TUN地址/MTU/hijack目标、实际信号量容量或日志过滤器。受监督reload请求协调器、准备/提交取消、旧后台退休和最终resolver排空、需要重绑的入口切换仍待实现，公开`PUT /configs`继续501。未来退休必须先停止旧后台并释放协调器多余pin，再用消耗式`Arc::try_unwrap`确定没有业务pin；单独观察strong_count后关闭存在Weak升级竞态，不能作为所有权屏障。
+
+后续协调器的所有权约束：单个监督任务持当前owner、至多4个已停止后台的旧owner、容量1的请求通道和至多1个在途准备/提交。响应断开只丢回复，不丢已接纳的事务；准备阶段停止时发watch后继续等待原future，提交开始后完整等待apply/rollback并接管成功返回的新owner。成功后才停止旧后台，失败不让旧代失去后台。服务停止时先拒绝新重载并排空在途工作，再停止/join全部监听与流，最后finish当前/旧owner；共享ConnectionRegistry数量不能代替按代业务pin判定。上述是待实现约束，不是本批已有的监督保证。
