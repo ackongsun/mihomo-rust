@@ -54,6 +54,19 @@ impl ResourceEpoch {
         Ok(self.identity.active.load(Ordering::Acquire))
     }
 
+    /// A preparation hint distinguishing an unpublished candidate from a
+    /// retired owner. The coordinator must serialize setup with publication.
+    pub fn is_unpublished(&self) -> bool {
+        !self.identity.published.load(Ordering::Acquire)
+    }
+
+    /// Live mutable resources may only be inherited by owners whose writes
+    /// and publication use the same fence. A shared connection registry alone
+    /// does not establish that relationship.
+    pub fn shares_fence(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.current, &other.current)
+    }
+
     /// Run a complete write/publication operation on a blocking worker. A
     /// retired or unpublished capability never invokes the callback.
     /// Callbacks must not recursively acquire this same fence.
@@ -109,6 +122,10 @@ mod tests {
     fn unpublished_and_retired_capabilities_never_run_a_write_callback() {
         let initial = ResourceEpoch::active();
         let candidate = initial.candidate();
+        assert!(!initial.is_unpublished());
+        assert!(candidate.is_unpublished());
+        assert!(initial.shares_fence(&candidate));
+        assert!(!initial.shares_fence(&ResourceEpoch::active()));
         assert!(!candidate.is_current().unwrap());
         assert_eq!(
             candidate
@@ -123,6 +140,8 @@ mod tests {
             .unwrap();
         assert!(!initial.is_current().unwrap());
         assert!(candidate.is_current().unwrap());
+        assert!(!initial.is_unpublished());
+        assert!(!candidate.is_unpublished());
         assert_eq!(
             initial
                 .with_current::<()>(|| panic!("retired write ran"))

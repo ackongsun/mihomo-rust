@@ -257,6 +257,16 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - activate_staged只在epoch已激活时逐文件校验hash/长度并保存暂存，成功后清理；未显式激活的候选owner不能serve。它不是事务：中途失败不保证之前已激活文件回滚，损坏暂存拒绝也不恢复已经内部发布的运行代。完整协调器还需全量预检/提交日志/回滚、未落盘Fake-IP继承、所有任务和阻塞工作的关闭排空，再连HTTP/UDP/DNS/TUN/API。公共PUT仍501，不能将缓存隔离测试写成完整热重载验收。
 - 本批新增28项测试；1664项workspace、十一包ASan及最终TSan各1145项、现有功能Go/Rust513项严格检查及19项Rust策略、miwifi私有环境67项库测试与9项CLI检查通过。首轮TSan的errno告警已在无项目代码的安全std/nix程序中复现，失败及Darwin ARM64 TLS跟踪限制单独记录；不以一次补跑绿色抹去原始报告。产物、冻结输入及完整边界见COMPATIBILITY.md。
 
+## 运行代后台所有权与活跃 Fake-IP 继承（2026-11-13）
+
+- app的GenerationResources统一启动及候选的GeoIP、DNS、TLS、resolver、provider、健康检查与持久化准备；真实ProxyServer启动使用该路径。后台任务有独立JoinSet及stop，入口/连接另有JoinSet及stop。全进程关闭先同时通知两类任务，排空入口/流后再完成后台、最终保存及resolver关闭；代后台单独stop不关闭旧流仍需要的resolver。
+- RunningGenerationResources持有任务句柄，stop等待已开始的后台工作，finish继续执行剩余保存/关闭并保留首个错误。退休代不做最终缓存写入；写权限因退休而拒绝的Interrupted按预期消费，其他IO错误和panic仍传播。后台启动前必须验证当前写权限、完成provider暂存激活并重新验证权限，未发布/退休代不创建周期任务。provider激活仍逐文件执行，不是完整提交事务。
+- DNS候选使用inherited_fake_ip_pool直接复用现役Arc<FakeIpPool>，共享有界LRU、双向索引及分配游标，包含准备开始后的迟到分配；不拷贝状态或用磁盘覆盖活跃映射。各代的过滤、TTL、DNS client/resolver仍独立，关闭旧resolver不关闭共享池。池的容量、淘汰和地址绕回策略保持原语义，不承诺映射永久保留。
+- CIDR规范化相同才能继承；改变范围、关闭DNS或退出fake-ip模式时明确拒绝该继承路径，等待后续迁移事务。过滤及上游策略变化保留已有反查，同时只影响新代应答策略。写入继续通过同一ResourceEpoch栅栏，延后候选持久化；是否可写仍由完整提交预检负责。
+- Core的initialize_dns_with_router_from仅允许未发布候选从当前前驱继承，要求同ConnectionRegistry及同ResourceEpoch栅栏；仅共用连接注册表不能证明写入互斥。已有独立池时拒绝，OnceLock初始化竞争结束后再次核对实际pool身份。prepare/commit由未来协调器串行调度，提示位检查不代替并发事务。
+- 本批仍不是完整重载协调器：丢弃prepare/start/serve/finish future不等于异步排空，取消需要独立监督任务及blocking句柄；选择的活跃未落盘状态继承、文件激活事务/回滚、所有监听/HTTP/UDP/DNS/TUN/API与日志切换尚未接线。公共PUT继续501，不将内部owner测试当作公开重载验收。
+- 新增23项测试；1687项workspace、十一包ASan1168项、现有Go/Rust513项严格检查及19项Rust策略、miwifi私有环境90项库测试与9项CLI检查通过。TSan全部1168项断言完成，但命令因1项与既有独立复现相同的Darwin errno/TLS告警退出101，未记为全绿，未新增豁免或盲重跑。provider启动暂存漏激活由新增用例明确复现后修复；完整证据及剩余边界见COMPATIBILITY.md。
+
 ## HTTP 生态选型与兼容边界（2026-11-07）
 
 - 采用 `hyper`（仅 `client/server/http1`）、`hyper-util`（仅 `tokio`）和 `http-body-util`，均为 MIT 许可生态组件，兼容项目 GPL；不启用 HTTP/2、TLS、legacy client pool 或第二运行时。当前锁定版本分别为 1.12.0、0.1.21、0.1.5；以 Cargo.lock 为准。

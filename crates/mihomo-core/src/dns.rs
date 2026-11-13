@@ -12,19 +12,93 @@ use mihomo_transport::AddressResolver;
 
 impl RuntimeSnapshot {
     pub fn initialize_dns(&self, directory: &Path) -> io::Result<()> {
-        self.initialize_dns_impl(directory, None)
+        self.initialize_dns_impl(directory, None, None)
     }
 
     /// Install rule-driven upstream routing without retaining this snapshot.
     pub fn initialize_dns_with_router(self: &Arc<Self>, directory: &Path) -> io::Result<()> {
         let dialer = Arc::new(crate::dns_routing::RuleDnsDialer(Arc::downgrade(self)));
-        self.initialize_dns_impl(directory, Some(dialer))
+        self.initialize_dns_impl(directory, Some(dialer), None)
+    }
+
+    /// Prepare an unpublished generation using the live Fake-IP allocation
+    /// domain. Sharing the pool also includes allocations made after this
+    /// call; copying a saved or in-memory snapshot would race those updates.
+    /// Incompatible mode/range changes need a separate migration transaction.
+    /// The previous owner must be current, and the caller must serialize this
+    /// preparation with generation publication.
+    pub fn initialize_dns_with_router_from(
+        self: &Arc<Self>,
+        previous: &Self,
+        directory: &Path,
+    ) -> io::Result<()> {
+        if !self.resource_epoch().is_unpublished()
+            || !Arc::ptr_eq(self.connections(), previous.connections())
+            || !self
+                .resource_epoch()
+                .shares_fence(previous.resource_epoch())
+            || !previous.resource_epoch().is_current()?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DNS inheritance requires an unpublished related generation",
+            ));
+        }
+        let inherited = previous
+            .dns_runtime()?
+            .and_then(|runtime| runtime.pool())
+            .cloned();
+        if let Some(pool) = &inherited {
+            let compatible = self.dns_config.as_ref().is_some_and(|(config, _)| {
+                matches!(
+                    config.resolved_enhanced_mode(),
+                    Ok(Some(EnhancedMode::FakeIp))
+                ) && config
+                    .fake_ip_network()
+                    .is_ok_and(|range| range == pool.range())
+            });
+            if !compatible {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "incompatible live Fake-IP pool for DNS runtime",
+                ));
+            }
+            if let Some(Ok(runtime)) = self.dns.get() {
+                if !runtime
+                    .pool()
+                    .is_some_and(|current| Arc::ptr_eq(current, pool))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "DNS runtime was initialized without the inherited Fake-IP pool",
+                    ));
+                }
+            }
+        }
+        let dialer = Arc::new(crate::dns_routing::RuleDnsDialer(Arc::downgrade(self)));
+        self.initialize_dns_impl(directory, Some(dialer), inherited.clone())?;
+        // A different initializer may have won OnceLock after the precheck.
+        // Never acknowledge inheritance unless the installed pool is shared.
+        if let Some(pool) = inherited {
+            if !self
+                .dns_runtime()?
+                .and_then(|runtime| runtime.pool())
+                .is_some_and(|current| Arc::ptr_eq(current, &pool))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "DNS runtime was initialized without the inherited Fake-IP pool",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn initialize_dns_impl(
         &self,
         directory: &Path,
         dialer: Option<Arc<dyn mihomo_transport::dns_exchange::DnsDialer>>,
+        inherited_fake_ip_pool: Option<Arc<mihomo_dns::FakeIpPool>>,
     ) -> io::Result<()> {
         let Some((config, profile)) = &self.dns_config else {
             return Ok(());
@@ -62,6 +136,7 @@ impl RuntimeSnapshot {
                         dialer,
                         rule_sets: Some(rule_sets),
                         tls: None,
+                        inherited_fake_ip_pool,
                         resource_epoch: Some(self.resource_epoch().clone()),
                         defer_persistence: !self.resource_epoch().is_current()?,
                     },
@@ -218,3 +293,7 @@ fn destination_ip(destination: &Destination) -> Option<IpAddr> {
         Destination::Domain(host) => host.trim_end_matches('.').parse().ok(),
     }
 }
+
+#[cfg(test)]
+#[path = "dns_handoff_tests.rs"]
+mod handoff_tests;

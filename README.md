@@ -2,6 +2,8 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
+运行代后台已与监听/连接任务分离，兼容候选直接共享活跃Fake-IP映射及游标，退休后台不关闭旧流所需resolver。1687项Rust、十一包ASan1168项、既有Go/Rust513项严格检查及19项Rust策略、miwifi私有环境90项库测试与9项CLI检查通过；TSan因已独立复现的Darwin errno/TLS告警非零退出，未记为全绿。ARM64静态主程序 **11,824,904B（约11.28MiB）**。完整提交/取消协调器及公开重载仍待接线，`PUT /configs`继续501；证据与限制见[兼容记录](COMPATIBILITY.md)，未切换生产Nikki。
+
 重载候选的缓存写入隔离已落地：选择、Fake-IP及规则资源在候选准备时不覆盖现役缓存，发布后拒绝旧代迟到写入；规则下载使用私有暂存目录。1664项Rust通过，十一包ASan及最终TSan各1145项通过；首轮TSan的errno告警已独立复现并保留，详见[兼容记录](COMPATIBILITY.md)。现有功能Go/Rust回归513项严格检查及19项Rust策略、miwifi私有环境67项库测试与9项CLI检查通过。ARM64静态主程序 **11,806,680B（约11.26MiB）**。多文件激活事务、活跃Fake-IP继承及完整资源协调器仍待接线，`PUT /configs`继续501；未切换生产Nikki。
 
 配置热重载的运行代基础已落地：共享进程级连接记录/累计量，原子发布认证与路由快照，旧隧道继续传输；退休代有界，并拒绝过期候选与旧对象重新发布。1636项Rust、十包ASan/TSan各1104项通过，现有功能Go/Rust回归513项严格检查通过；另有5组Go-only重载合同观察，不能当作Rust公开重载互通。miwifi私有环境43项库测试与9项CLI检查通过，ARM64静态主程序 **11,775,840B（约11.23MiB）**。完整资源协调器尚未接线，`PUT /configs`仍返回501；范围及证据见[兼容记录](COMPATIBILITY.md)，未切换生产Nikki。

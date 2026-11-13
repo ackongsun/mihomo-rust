@@ -794,3 +794,21 @@ workspace Release、ARM64 musl Release及设备库harness构建通过。主机�
 最终汇总`target/reload-epoch-acceptance.json`，独立产物及原始证据保存在`target/accepted-reload-epoch-8b3b664d25d2/`。其中包含首轮失败、ASan、首轮/最终TSan、errno独立小项目及日志、冻结输入、Release/ELF、设备结果和全部互通JSONL/stderr；未将target、真实配置或凭据纳入提交。
 
 仍需完整app协调器：provider的activate_staged是逐文件验证/写入，中途失败不回滚已保存文件或已内部发布的代；候选选择只读成功不证明最终路径可写；Fake-IP目前只恢复已保存缓存，未继承现役未落盘映射。完整多文件激活事务/回滚、活跃状态继承、所有后台owner及blocking任务的取消/排空、HTTP/UDP/DNS/TUN/API切换仍待实现。只有这些接线及Go/OpenWrt验收完成后才能开放公开重载，不能用本批缓存隔离绿色替代。
+
+## 2026-11-13：运行代后台所有权与活跃 Fake-IP 继承
+
+本批把启动路径的GeoIP、DNS、TLS、resolver、provider、健康检查及持久化准备统一到GenerationResources，真实ProxyServer复用该路径。后台有独立JoinSet/stop；单独停止后台不关闭旧流使用的resolver，整体退出同时通知入口与后台、排空入口/流，再最终保存和关闭。finish保留首个错误并继续其他清理，退休代跳过最终写入、按预期消费退休写权限拒绝的Interrupted，其他IO错误/panic仍传播。**这不是完整重载协调器，公开`PUT /configs`继续501。**
+
+候选DNS显式注入现役Arc<FakeIpPool>，同规范化CIDR共享有界LRU、双向索引和游标，包含未落盘及准备后的迟到分配；各代过滤、TTL、client/resolver独立。关闭旧DNS不关闭共享池；mode/范围不兼容及关闭DNS时拒绝该继承路径。Core只允许同连接注册表、同写入栅栏的未发布候选从当前前驱继承，OnceLock竞争后核对实际pool身份；已初始化独立池、异栅栏、非当前前驱均拒绝。
+
+- 最终`./build.sh check`的fmt、Clippy `-D warnings`及workspace **1687项Rust通过**，53个suite、0失败/忽略。新增23项：DNS7、Core桥接6、app owner10；另在既有common测试中验证同栅栏与未发布/退休区别。覆盖未落盘/迟到/并发分配、过滤/TTL变化、规范化CIDR、非法前驱/候选、OnceLock已有独立池、失败清理、后台停止保留隧道半关闭、最终保存/首错、跨代关闭隔离及provider激活。Python工具源码未变，396项沿用既有记录，本批未重跑。
+- workspace Release、ARM64 musl主程序及八包Linux库harness构建通过，542份冻结输入与两个主程序的SHA在验证后逐文件核对。主机 **11,817,072B**，SHA256 `22863a16e70176f09c8d214ea9d5319ff265152f95fa196a7473b83adeb1ebe6`；ARM64 musl **11,824,904B（约11.28MiB）**，SHA256 `620ee177474d66f0a260d0b902103c637c078e4086c847e80125a356b66046fd`，ELF64/AArch64、无INTERP/NEEDED。
+- common/config/dns/rule-provider/transport/routing/outbound/core/api/app/log十一包 **ASan1168项通过**、命令退出0，无诊断。TSan使用`--no-fail-fast`完成相同十一包 **1168项断言、0失败/忽略/筛选**，但app报告1项errno告警并中止，最终命令退出101，**不能记作TSan全绿**。告警仅为新blocking线程T111的nix Errno::last_raw/openat/provider读取与已结束T107的std::set_errno/ReadDir/remove_dir_all在同一errno地址冲突；与前批无项目代码独立复现及当前Darwin ARM64空TLS跟踪区间一致，归类外部sanitizer生命周期限制并保留报告。其余十包退出正常，无其他类型诊断；未新增suppression、降低并发、跳用例或盲重跑取绿。nightly重建std，RUSTFLAGS/RUSTDOCFLAGS匹配；不宣称全workspace、第三方C/汇编全插桩或设备sanitizer覆盖。
+- 新Release既有功能Go/Rust回归 **513项严格检查及19项Rust策略通过**，八工具均退出0；日志18、周期流16、TCP连接20、UDP连接16、普通TCP176、HTTP30、controller176、UDP61。验证现有行为不回归，不是Rust公开reload或本批新内部owner的Go互通。
+- miwifi私有namespace **90项库测试、9项CLI检查通过**，覆盖全部23项新增及既有epoch/运行代/连接/日志回归。CLI验证合成配置、connections GET/DELETE、非法日志级别400/未授权401、两种日志流及PUT configs为501；普通/structured各单次触发三条debug/debug/info，文件silent为0B，structured发送时间与设备独立date一致。私有资源清理完成，生产PID13785及`/usr/libexec/mihomo-rust-8d6cb156f312`、宿主网络前后不变；没有切换Nikki、修改UCI/宿主防火墙路由、读取真实订阅或连接真实节点。
+
+首次完整门禁1686项通过后，独立审查发现候选provider虽已准备但后台start未执行activate_staged，会立即NotConnected。补充的完整候选owner测试先明确失败（exit101），再将start改为权限检查、异步激活、二次权限检查后创建后台任务；新用例迭代file/inline/http，HTTP验证准备不写现役cache、启动后正确落盘并清理暂存，后续完整1687项通过。没有放宽断言、跳过测试或把首次绿色当成未覆盖行为的证明。继承审查还补齐同registry异写栅栏与同栅栏非当前前驱的拒绝，避免从独立候选空池丢失现役映射。
+
+最终汇总`target/reload-owner-acceptance.json`，独立产物及原始证据保存在`target/accepted-reload-owner-620ee177474d/`；包括首次1686项记录、provider新用例红测、最终门禁、ASan/TSan、Release/ELF、冻结输入、互通JSONL及设备结果。前批独立errno小项目与失败日志一并保留，明确它是沿用的诊断证据，本批未重新运行该复现。构建产物、真实配置与凭据均未纳入提交。
+
+仍需受监督的完整协调器：丢弃prepare/start/serve/finish future不能保证异步排空；取消必须保留并等待后台及blocking句柄。provider激活仍逐文件且发生在内部Core发布后，失败不保证回滚文件/运行代；候选选择仍需活跃未落盘状态继承及最终可写性预检。监听复用/变更、HTTP/UDP/DNS/TUN/API/日志切换、资源预算与退休旧流的完整生命周期、Go公开重载及OpenWrt生产验收尚未完成。本批未切换生产服务，也不把上述内部测试写成公开热重载支持。

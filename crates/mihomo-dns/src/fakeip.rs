@@ -168,6 +168,11 @@ impl FakeIpPool {
         self.state().generation
     }
 
+    /// The normalized address range shared by both lookup indices and cursor.
+    pub fn range(&self) -> Ipv4Net {
+        self.range
+    }
+
     /// Save one bounded snapshot with same-directory atomic replacement.
     /// Flush calls must be serialized by the owning writer; allocations and
     /// lookups can continue during IO. A failed save leaves the pool dirty.

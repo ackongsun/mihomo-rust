@@ -36,6 +36,11 @@ pub struct DnsRuntimeResources {
     /// Read and validate persistence during preparation without creating or
     /// replacing the shared file. The owner starts writes after publication.
     pub defer_persistence: bool,
+    /// Share live mappings and the allocation cursor across compatible runtime
+    /// generations. The owner must also share its resource epoch chain, defer
+    /// persistence until publication, and stop retired persistence writers.
+    /// Filters and upstream clients remain private to each DNS runtime.
+    pub inherited_fake_ip_pool: Option<Arc<FakeIpPool>>,
 }
 
 fn upstream_texts(config: &Dns) -> impl Iterator<Item = &String> {
@@ -155,6 +160,24 @@ impl DnsRuntime {
         mut resources: DnsRuntimeResources,
     ) -> io::Result<Arc<Self>> {
         Self::validate(config)?;
+        let inherited_fake_ip_pool = resources.inherited_fake_ip_pool.take();
+        if let Some(pool) = &inherited_fake_ip_pool {
+            let fake = matches!(
+                config
+                    .resolved_enhanced_mode()
+                    .map_err(|_| invalid_options())?,
+                Some(EnhancedMode::FakeIp)
+            );
+            if !config.enable
+                || !fake
+                || config.fake_ip_network().map_err(|_| invalid_options())? != pool.range()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "incompatible live Fake-IP pool for DNS runtime",
+                ));
+            }
+        }
         let resource_epoch = resources
             .resource_epoch
             .take()
@@ -351,10 +374,13 @@ impl DnsRuntime {
         let persistence = (fake && profile.store_fake_ip).then(|| directory.join("fake-ip-cache"));
         let pool = if fake {
             let range = config.fake_ip_network().map_err(|_| invalid_options())?;
-            let pool = Arc::new(match &persistence {
-                Some(path) => FakeIpPool::load(range, path)?,
-                None => FakeIpPool::new(range)?,
-            });
+            let pool = match inherited_fake_ip_pool {
+                Some(pool) => pool,
+                None => Arc::new(match &persistence {
+                    Some(path) => FakeIpPool::load(range, path)?,
+                    None => FakeIpPool::new(range)?,
+                }),
+            };
             if let Some(path) = persistence.as_ref().filter(|_| !defer_persistence) {
                 resource_epoch.with_current(|| pool.flush(path))?;
             }
@@ -619,3 +645,7 @@ mod advanced_roles_tests;
 #[cfg(test)]
 #[path = "runtime_epoch_tests.rs"]
 mod epoch_tests;
+
+#[cfg(test)]
+#[path = "runtime_handoff_tests.rs"]
+mod handoff_tests;

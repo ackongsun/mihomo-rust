@@ -52,9 +52,7 @@ pub struct ProxyServer {
     transparent_local_ips: Arc<[IpAddr]>,
     transparent_targets: Arc<[SocketAddr]>,
     controller: Option<mihomo_api::ApiServer>,
-    group_health: Option<crate::group_health::Prepared>,
-    rule_providers: Option<crate::rule_providers::Prepared>,
-    selected_persistence: bool,
+    resources: crate::generation_resources::GenerationResources,
     tun: Option<crate::tun_runtime::TunRuntime>,
     tcp_budget: Arc<Semaphore>,
     udp_budget: Arc<Semaphore>,
@@ -93,40 +91,13 @@ impl ProxyServer {
         generations: RuntimeGenerations,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
-        snapshot
-            .initialize_geoip(directory)
-            .context("initializing GEOIP resources")?;
-        snapshot
-            .initialize_dns_with_router(directory)
-            .context("initializing DNS resources")?;
-        snapshot
-            .initialize_tls()
-            .context("initializing TLS trust resources")?;
-        snapshot
-            .initialize_resolver()
-            .context("initializing the system address resolver")?;
-        let selected_persistence =
-            config.controller.address.is_some() && config.profile.store_selected;
-        if selected_persistence && !snapshot.rule_provider_plans().is_empty() {
-            snapshot
-                .restore_selected_for_resources(directory)
-                .context("restoring selected routes for rule-provider initialization")?;
-        }
-        let rule_providers = crate::rule_providers::Prepared::prepare(
-            snapshot.clone(),
+        let resources = crate::generation_resources::GenerationResources::prepare(
+            config,
             directory,
-            &config.resolved_log_file(directory),
+            snapshot.clone(),
+            None,
         )
-        .await
-        .context("initializing required rule providers")?;
-        let group_health = if snapshot.automatic_group_plans().is_empty() {
-            None
-        } else {
-            Some(
-                crate::group_health::Prepared::new(snapshot.clone())
-                    .context("initializing automatic group health checks")?,
-            )
-        };
+        .await?;
         let tcp_budget = Arc::new(Semaphore::new(config.runtime.tcp_max_connections));
         let udp_budget = Arc::new(Semaphore::new(config.runtime.udp_max_connections));
         let dns_work = Arc::new(Semaphore::new(32));
@@ -298,11 +269,7 @@ impl ProxyServer {
         }
         // No task is serving yet. Publish restored choices only after every
         // listener has bound, so a busy controller cannot overwrite a cache.
-        if selected_persistence {
-            snapshot
-                .initialize_selected(directory)
-                .context("initializing selected-group persistence")?;
-        }
+        resources.initialize_selected(directory)?;
         Ok(Self {
             listeners,
             snapshot,
@@ -313,9 +280,7 @@ impl ProxyServer {
             transparent_local_ips,
             transparent_targets,
             controller,
-            group_health,
-            rule_providers,
-            selected_persistence,
+            resources,
             tun,
             tcp_budget,
             udp_budget,
@@ -373,15 +338,10 @@ impl ProxyServer {
     /// terminate that connection without traffic-triggered log amplification.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let mut listeners = JoinSet::new();
+        let mut resources = self.resources.start().await?;
         let budget = self.tcp_budget.clone();
         let udp_budget = self.udp_budget.clone();
         let (stop, stopped) = watch::channel(false);
-        if let Some(providers) = self.rule_providers {
-            listeners.spawn(providers.serve(stopped.clone()));
-        }
-        if let Some(health) = self.group_health {
-            listeners.spawn(health.serve(stopped.clone()));
-        }
         if let Some(tun) = self.tun {
             let mut stopped = stopped.clone();
             listeners.spawn(tun.serve(async move {
@@ -394,24 +354,11 @@ impl ProxyServer {
                 let _ = stopped.changed().await;
             }));
         }
-        if self.selected_persistence {
-            listeners.spawn(crate::selected_persistence::serve(
-                self.snapshot.clone(),
-                stopped.clone(),
-            ));
-        }
         if let Some(dns) = self.dns {
             let mut stopped = stopped.clone();
             listeners.spawn(dns.serve(async move {
                 let _ = stopped.changed().await;
             }));
-        }
-        if let Some(runtime) = self
-            .snapshot
-            .dns_runtime()?
-            .filter(|runtime| runtime.has_persistence())
-        {
-            listeners.spawn(runtime.clone().serve_persistence(stopped.clone()));
         }
         for listener in self.tproxy_udp.into_iter().chain(self.redir_udp) {
             let snapshot = self.snapshot.clone();
@@ -461,8 +408,10 @@ impl ProxyServer {
                 Some(Err(_)) => Err(io::Error::other("TCP listener task failed")),
                 None => Ok(()),
             },
+            result = resources.join_next(), if !resources.is_empty() => result.unwrap_or(Ok(())),
         };
         let _ = stop.send(true);
+        resources.request_stop();
         while let Some(stopped) = listeners.join_next().await {
             if result.is_ok() {
                 result = match stopped {
@@ -471,19 +420,10 @@ impl ProxyServer {
                 };
             }
         }
-        if let Some(runtime) = self.snapshot.dns_runtime()? {
-            let saved = runtime.flush_final().await;
-            if result.is_ok() {
-                result = saved;
-            }
+        let finished = resources.finish().await;
+        if result.is_ok() {
+            result = finished;
         }
-        if self.selected_persistence {
-            let saved = crate::selected_persistence::flush(self.snapshot.clone()).await;
-            if result.is_ok() {
-                result = saved;
-            }
-        }
-        self.snapshot.shutdown_resolver().await;
         result
     }
 }
