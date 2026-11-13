@@ -14,9 +14,9 @@ impl RuntimeSnapshot {
         if !self.rules.needs_geoip()
             && !self.providers.inline_needs_geoip()
             && !self
-                .dns_config
+                .dns_plan
                 .as_ref()
-                .is_some_and(|(config, _)| config.fallback_needs_geoip())
+                .is_some_and(|(config, _)| config.config().fallback_needs_geoip())
         {
             return Ok(());
         }

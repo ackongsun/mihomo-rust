@@ -709,7 +709,7 @@ Go固定ac017cdd的transport/trojan与adapter/outbound/trojan.go为主要合同�
 保留现有配置→纯编译→资源准备→发布/退休的分层，不增加通用插件或任务框架。后续按实际收益评估：
 
 1. 明确嵌入调用方必须发出 shutdown 并等待 `ProxyServer::serve`，直接丢弃 future 不承诺有序 drain；CLI 已遵守。若确需可取消的嵌入接口，再引入应用拥有的 shutdown/join handle。私有重载闸门可用少量方法集中 CAS 和 admission/receipt 顺序，保留现有提交算法。
-2. 内部准备链多次校验 DNS、重建策略并解析端点；可逐步保留候选的纯编译产物，让资源阶段只绑定 catalog/dialer。公开入口仍各自严格校验，不为去重引入绕过校验的公共 API 或通用 pipeline。
+DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独立严格校验，不为去重引入绕过校验的公共 API 或通用 pipeline。
 
 节点隔离已有固定报告；安全降级的 effective 摘要可作为更低优先级改进。它应仅含静态原因、索引与计数，不输出节点身份或原始配置值，不逐节点放大日志。
 
@@ -734,3 +734,11 @@ Go固定ac017cdd的transport/trojan与adapter/outbound/trojan.go为主要合同�
 - 规则内容和发布预算沿既有provider owner/reader，不复制数据、不加订阅或决策缓存。每次新答包重查过滤，真实DNS cache仍在其后按既有合同工作；过滤改变不主动删除旧reverse，兼容重载复用活跃pool和cursor，而filter/backend/cache按运行代隔离。
 - 新工具的独立Go预跑发现store-fake-ip:false内存池重载只复制LRU，不迁移cursor；后续分配实际复用了198.18.0.4并使旧地址进入MISS（零DNS）。原完整26通过/1失败、两次单案诊断均保留。原‘Go也保cursor’共同前提已纠正：共同范围限新过滤生效及新分配前反查；Rust原非碰撞断言保留，另强制分配后旧HIT/新MISS；Go重用/MISS为单独固定观察，不计共同通过。不外推持久化true或把参考实现未改变的性质说成已修。
 - paired工具必须验证独立完整Go基线的binary SHA、合同版本、全部labels、包含truth表/文件哈希及源码的oracle摘要，并核对三组Go观察；缺失/失败的Rust策略或Go观察均非零退出。设施只用合成owned端点，无新依赖或运行时后台任务。
+
+
+## DNS 纯编译产物与资源绑定（2026-11-14）
+
+- `mihomo-dns::CompiledDns` 拥有对应 DNS 定义的不可变副本、已解析上游端点、两个有序 policy、活动 Fake-IP 与 fallback 的纯匹配结构，以及 GeoSite/TLS 需求。编译不接收目录、Profile、trust store、catalog 或 backend，不创建 client、cache、pool、epoch、任务或线程。core 在纯编译阶段保留该产物，并仅验证 provider 定义；初始化与重载准备使用同一产物绑定资源，不再重建并丢弃 policy 或重新解析这些端点与过滤器。
+- `DnsRuntime::from_compiled_with_resources` 不再接收第二份 raw DNS；修改原始配置不能使 plan 与绑定配置错配。policy 的 compiled blocks、filter patterns/selectors/provider names 和 fallback CIDR 通过 Arc 共享不可变存储；backend/catalog 每次绑定分别验证，动态 serving pin 仍只在查询期获取。clients、应答缓存、预算、停止状态和默认 pool 每实例独立，只有显式 inherited pool 可共享活跃映射与游标。全部活动资源绑定继续先于 hosts/pool/persistence IO。
+- 独立 `from_config*` 入口自行编译后绑定，不能绕过校验。`DnsRuntime::validate` 保留既有轻量校验合同，与完整编译区分；core 对 disabled DNS 不建立计划。normal/redir 仍校验 Fake-IP 语法而不绑定其资源或活动64引用限制；disabled standalone 构造仍解析其实际使用的 main/proxy/direct/bootstrap，而不解析惰性 fallback。完整编译先应用 client 的端点数量容量限制，避免 disabled 的独立入口在失败前保留无界端点列表。
+- policy 的两种公开构造仍保留 GeoSite 预绑定要求的区别；条目、原文和 retained storage 预算不放宽。无新增依赖、配置字段或协议支持。本批减少重复构造的代码路径，不宣称已测得启动延迟、峰值 RSS 或证明历史访问慢的根因。Fake-IP rule mode 继续拒绝，留给后续迁移批次。

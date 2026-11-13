@@ -12,18 +12,21 @@ use crate::policy::PolicyRuleSets;
 /// Compiled Clash DNS wildcard labels. A bare '*' matches one label; the '+.'
 /// prefix includes the apex and any number of labels. No regex engine or
 /// per-request pattern compilation is needed.
+#[derive(Clone)]
 pub(super) struct DomainFilter {
-    patterns: Vec<Pattern>,
+    patterns: Arc<[Pattern]>,
     whitelist: bool,
     geosite: Option<GeoSiteFilter>,
     rule_sets: Option<RuleSetFilter>,
 }
+#[derive(Clone)]
 struct GeoSiteFilter {
-    selectors: Vec<String>,
+    selectors: Arc<[String]>,
     catalog: Arc<GeoSiteCatalog>,
 }
+#[derive(Clone)]
 struct RuleSetFilter {
-    names: Vec<String>,
+    names: Arc<[String]>,
     backend: Arc<dyn PolicyRuleSets>,
 }
 struct Pattern {
@@ -48,7 +51,7 @@ impl DomainFilter {
                 "invalid DNS fallback domain filter",
             )
         })?;
-        let patterns = patterns
+        let patterns: Vec<_> = patterns
             .iter()
             .map(|raw| {
                 let (text, apex, recursive) = pattern_parts(raw);
@@ -62,7 +65,7 @@ impl DomainFilter {
             })
             .collect();
         Ok(Self {
-            patterns,
+            patterns: patterns.into(),
             whitelist: false,
             geosite: None,
             rule_sets: None,
@@ -80,6 +83,7 @@ impl DomainFilter {
         self.matches_name(&normalized, true)
     }
 
+    #[cfg(test)]
     pub(super) fn new(patterns: &[String], whitelist: bool) -> io::Result<Self> {
         Self::new_with_geosite(patterns, whitelist, None)
     }
@@ -125,6 +129,7 @@ impl DomainFilter {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn new_with_geosite(
         source: &[String],
         whitelist: bool,
@@ -133,66 +138,14 @@ impl DomainFilter {
         Self::new_with_resources(source, whitelist, catalog, None)
     }
 
+    #[cfg(test)]
     pub(super) fn new_with_resources(
         source: &[String],
         whitelist: bool,
         catalog: Option<Arc<GeoSiteCatalog>>,
         backend: Option<Arc<dyn PolicyRuleSets>>,
     ) -> io::Result<Self> {
-        Self::validate_fake(source)?;
-        let names = fake_ip_rule_set_names(source).map_err(|_| invalid_fake())?;
-        let rule_sets = if names.is_empty() {
-            None
-        } else {
-            let backend = backend.ok_or_else(invalid_fake)?;
-            backend.validate(&names)?;
-            Some(RuleSetFilter { names, backend })
-        };
-        let mut patterns = Vec::new();
-        let mut selectors = Vec::<String>::new();
-        for raw in source {
-            if fake_ip_rule_set_payload(raw).is_some() {
-                continue;
-            }
-            if let Some(payload) = fake_ip_geosite_payload(raw) {
-                for selector in payload.split(',') {
-                    if !selectors.iter().any(|value| value == selector) {
-                        if selectors.len() == 64 {
-                            return Err(invalid_fake());
-                        }
-                        selectors.push(selector.to_owned());
-                    }
-                }
-            } else {
-                let (text, apex, recursive) = pattern_parts(raw);
-                patterns.push(Pattern {
-                    suffix: text.to_ascii_lowercase(),
-                    minimum_bytes: minimum_pattern_bytes(text),
-                    apex,
-                    recursive,
-                });
-            }
-        }
-        let geosite = if selectors.is_empty() {
-            None
-        } else {
-            let catalog = catalog.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "DNS fake-IP GeoSite database is required",
-                )
-            })?;
-            for selector in &selectors {
-                catalog.matches(selector, "")?;
-            }
-            Some(GeoSiteFilter { selectors, catalog })
-        };
-        Ok(Self {
-            patterns,
-            whitelist,
-            geosite,
-            rule_sets,
-        })
+        FakeFilterPlan::compile(source, whitelist)?.bind(catalog, backend)
     }
     /// True means this name receives a synthetic address.
     pub(super) fn should_fake(&self, name: &str) -> io::Result<bool> {
@@ -253,6 +206,102 @@ impl DomainFilter {
     }
 }
 
+/// Pure, bounded Fake-IP syntax. Binding never reparses source text and
+/// shares only immutable patterns, selectors and provider names.
+pub(super) struct FakeFilterPlan {
+    patterns: Arc<[Pattern]>,
+    whitelist: bool,
+    selectors: Arc<[String]>,
+    names: Arc<[String]>,
+}
+
+impl FakeFilterPlan {
+    pub(super) fn compile(source: &[String], whitelist: bool) -> io::Result<Self> {
+        DomainFilter::validate_fake(source)?;
+        let names = fake_ip_rule_set_names(source).map_err(|_| invalid_fake())?;
+        let mut patterns = Vec::new();
+        let mut selectors = Vec::<String>::new();
+        for raw in source {
+            if fake_ip_rule_set_payload(raw).is_some() {
+                continue;
+            }
+            if let Some(payload) = fake_ip_geosite_payload(raw) {
+                for selector in payload.split(',') {
+                    if !selectors.iter().any(|value| value == selector) {
+                        if selectors.len() == 64 {
+                            return Err(invalid_fake());
+                        }
+                        selectors.push(selector.to_owned());
+                    }
+                }
+            } else {
+                let (text, apex, recursive) = pattern_parts(raw);
+                patterns.push(Pattern {
+                    suffix: text.to_ascii_lowercase(),
+                    minimum_bytes: minimum_pattern_bytes(text),
+                    apex,
+                    recursive,
+                });
+            }
+        }
+        Ok(Self {
+            patterns: patterns.into(),
+            whitelist,
+            selectors: selectors.into(),
+            names: names.into(),
+        })
+    }
+
+    pub(super) fn validate_rule_sets(
+        &self,
+        backend: Option<&dyn PolicyRuleSets>,
+    ) -> io::Result<()> {
+        if !self.names.is_empty() {
+            backend.ok_or_else(invalid_fake)?.validate(&self.names)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind(
+        &self,
+        catalog: Option<Arc<GeoSiteCatalog>>,
+        backend: Option<Arc<dyn PolicyRuleSets>>,
+    ) -> io::Result<DomainFilter> {
+        self.validate_rule_sets(backend.as_deref())?;
+        let rule_sets = if self.names.is_empty() {
+            None
+        } else {
+            Some(RuleSetFilter {
+                names: self.names.clone(),
+                backend: backend.ok_or_else(invalid_fake)?,
+            })
+        };
+        let geosite = if self.selectors.is_empty() {
+            None
+        } else {
+            let catalog = catalog.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "DNS fake-IP GeoSite database is required",
+                )
+            })?;
+            for selector in self.selectors.iter() {
+                catalog.matches(selector, "")?;
+            }
+            Some(GeoSiteFilter {
+                selectors: self.selectors.clone(),
+                catalog,
+            })
+        };
+        Ok(DomainFilter {
+            patterns: self.patterns.clone(),
+            whitelist: self.whitelist,
+            geosite,
+            rule_sets,
+        })
+    }
+}
+
 fn invalid_fake() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS fake-IP filter")
 }
@@ -286,6 +335,41 @@ mod tests {
     use std::sync::Arc;
 
     use mihomo_geodata::geosite::GeoSiteCatalog;
+
+    #[test]
+    fn fake_filter_plan_is_unbound_and_can_bind_distinct_catalogs() {
+        let plan = FakeFilterPlan::compile(&["geosite:full".into()], false).unwrap();
+        assert!(plan.bind(None, None).is_err());
+        let first = catalog(&["full"]);
+        let second = catalog(&["full"]);
+        let first_filter = plan.bind(Some(first.clone()), None).unwrap();
+        let second_filter = plan.bind(Some(second.clone()), None).unwrap();
+        assert!(Arc::ptr_eq(
+            &first_filter.geosite.as_ref().unwrap().catalog,
+            &first
+        ));
+        assert!(Arc::ptr_eq(
+            &second_filter.geosite.as_ref().unwrap().catalog,
+            &second
+        ));
+        assert!(Arc::ptr_eq(&first_filter.patterns, &second_filter.patterns));
+        assert!(plan.bind(None, None).is_err());
+    }
+
+    #[test]
+    fn fake_filter_plan_owns_its_syntax_and_compiles_active_bounds() {
+        let mut source = vec!["+.real.test".into()];
+        let plan = FakeFilterPlan::compile(&source, false).unwrap();
+        source[0] = "+.other.test".into();
+        let filter = plan.bind(None, None).unwrap();
+        assert!(!filter.should_fake("a.real.test").unwrap());
+        assert!(filter.should_fake("a.other.test").unwrap());
+        let many = (0..65)
+            .map(|i| format!("geosite:category{i}"))
+            .collect::<Vec<_>>();
+        DomainFilter::validate_fake(&many).unwrap();
+        assert!(FakeFilterPlan::compile(&many, false).is_err());
+    }
 
     fn field(tag: u8, value: &[u8]) -> Vec<u8> {
         let mut bytes = vec![tag];

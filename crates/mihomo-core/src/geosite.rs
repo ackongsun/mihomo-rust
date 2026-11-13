@@ -4,13 +4,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mihomo_common::FlowMetadata;
-use mihomo_config::{ConfigError, Dns};
+use mihomo_config::ConfigError;
 use mihomo_geodata::geosite::GeoSiteCatalog;
 use mihomo_rules::{Rule, RuleSet};
 
 use crate::RuntimeSnapshot;
 
-pub(super) fn selectors(rules: &RuleSet, dns: &Dns) -> Result<Vec<String>, ConfigError> {
+pub(super) fn selectors(
+    rules: &RuleSet,
+    dns_selectors: &[String],
+) -> Result<Vec<String>, ConfigError> {
     let mut selectors = Vec::new();
     let mut retain = |value: &str| {
         if !selectors.iter().any(|previous| previous == value) {
@@ -29,8 +32,8 @@ pub(super) fn selectors(rules: &RuleSet, dns: &Dns) -> Result<Vec<String>, Confi
             retain(category)?;
         }
     }
-    for value in dns.geosite_selectors()? {
-        retain(&value)?;
+    for value in dns_selectors {
+        retain(value)?;
     }
     Ok(selectors)
 }

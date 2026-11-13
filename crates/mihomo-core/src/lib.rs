@@ -195,7 +195,7 @@ pub struct RuntimeSnapshot {
     geoip: OnceLock<io::Result<std::sync::Arc<CountryMatcher>>>,
     geosite_selectors: Vec<String>,
     geosite: OnceLock<Arc<mihomo_geodata::geosite::GeoSiteCatalog>>,
-    dns_config: Option<(mihomo_config::Dns, mihomo_config::Profile)>,
+    dns_plan: Option<(mihomo_dns::CompiledDns, mihomo_config::Profile)>,
     dns: OnceLock<io::Result<std::sync::Arc<mihomo_dns::DnsRuntime>>>,
 }
 
@@ -236,45 +236,31 @@ impl RuntimeSnapshot {
         health_probe_budget: Arc<mihomo_budget::Budget>,
     ) -> Result<Self, CoreError> {
         config.validate()?;
-        if config.dns.enable {
-            mihomo_dns::DnsRuntime::validate(&config.dns).map_err(|_| {
+        let compiled_dns = if config.dns.enable {
+            Some(mihomo_dns::CompiledDns::compile(&config.dns).map_err(|_| {
                 CoreError::Config(ConfigError::Unsupported(
                     "DNS runtime options are invalid or unsupported".into(),
                 ))
-            })?;
-        }
+            })?)
+        } else {
+            None
+        };
         let rules = RuleSet::from_strings(&config.rules)?;
-        let geosite_selectors = geosite::selectors(&rules, &config.dns)?;
+        let geosite_selectors = geosite::selectors(
+            &rules,
+            compiled_dns
+                .as_ref()
+                .map_or(&[], |dns| dns.geosite_selectors()),
+        )?;
         let providers = providers::RuleProviders::compile(config, &rules)?;
-        if config.dns.enable {
-            let backend = Arc::new(dns_policy::DnsRuleSetBackend::new(
-                &providers.plans,
-                providers.reader.clone(),
-            ));
-            for policy in [
-                &config.dns.nameserver_policy,
-                &config.dns.proxy_server_nameserver_policy,
-            ] {
-                mihomo_dns::policy::CompiledPolicy::new(policy, Some(backend.clone())).map_err(
-                    |_| {
-                        CoreError::Config(ConfigError::Unsupported(
-                            "DNS nameserver policy has invalid selectors, providers or endpoints"
-                                .into(),
-                        ))
-                    },
-                )?;
-            }
-            if config.dns.resolved_enhanced_mode()? == Some(mihomo_config::EnhancedMode::FakeIp) {
-                let names = mihomo_config::fake_ip_rule_set_names(&config.dns.fake_ip_filter)?;
-                mihomo_dns::policy::PolicyRuleSets::validate(backend.as_ref(), &names).map_err(
-                    |_| {
-                        CoreError::Config(ConfigError::Unsupported(
-                            "DNS fake-IP filter requires existing domain or classical rule providers"
-                                .into(),
-                        ))
-                    },
-                )?;
-            }
+        if let Some(dns) = &compiled_dns {
+            let backend =
+                dns_policy::DnsRuleSetBackend::new(&providers.plans, providers.reader.clone());
+            dns.validate_rule_sets(&backend).map_err(|_| {
+                CoreError::Config(ConfigError::Unsupported(
+                    "DNS policy or fake-IP filter requires existing domain or classical rule providers".into(),
+                ))
+            })?;
         }
         let mut names: Vec<&str> = mihomo_outbound::BUILTIN_NAMES.into_iter().collect();
         names.extend(config.proxies.iter().map(|node| node.name.as_str()));
@@ -401,10 +387,7 @@ impl RuntimeSnapshot {
             geoip: OnceLock::new(),
             geosite_selectors,
             geosite: OnceLock::new(),
-            dns_config: config
-                .dns
-                .enable
-                .then(|| (config.dns.clone(), config.profile.clone())),
+            dns_plan: compiled_dns.map(|dns| (dns, config.profile.clone())),
             dns: OnceLock::new(),
         })
     }
@@ -455,9 +438,9 @@ impl RuntimeSnapshot {
 
     fn tls_requirement(&self) -> Option<bool> {
         if self
-            .dns_config
+            .dns_plan
             .as_ref()
-            .is_some_and(|(config, _)| mihomo_dns::DnsRuntime::requires_tls(config))
+            .is_some_and(|(config, _)| config.requires_tls())
         {
             return Some(true);
         }

@@ -1240,3 +1240,34 @@ TLS工具的CA及OpenSSL材料仅在临时目录中合成，受控SSL_CERT_FILE/
 证据为 `target/fakeip-ruleset-stage-*`：原始RED、inactive-limit-red、Go preflight失败及两次diagnostic、源码/合同审查、focused-final/gate/python/release/asan/tsan/cross、七工具native-summary、CLI及acceptance；归档 `target/accepted-fakeip-ruleset-605563138bd8/`。
 
 **范围限制**：当前修正后所选合同通过，原Go更强前提的失败和既有历史TSan/SS2022/TUN helper.pid未被抹去或关闭。无SSH、部署、Nikki切换、真实订阅/节点或OpenWrt运行验收。rule模式、IPv6 Fake-IP、动态代理成员、地理库下载及完整生产接管仍需后续迁移/验收，目标保持active。
+
+
+## DNS 纯编译计划复用（2026-11-14）
+
+core 保留 `CompiledDns`，资源准备直接绑定同一计划；已解析端点、policy、Fake-IP 与 fallback 匹配结构可复用，clients/cache/budget/停止状态仍按实例独立。保留独立公开入口校验、disabled fallback 惰性、normal/redir 活动资源边界、全局 GeoSite64与原 policy 存储预算。无新增配置、协议支持、依赖或后台任务；rule filter mode 继续拒绝。
+
+新增17组测试：12组完整计划/绑定，3组policy分层，2组filter纯计划。初版定向DNS/core为464通过；最终 `./build.sh check` **2253通过/61套件/0失败忽略**，fmt与Clippy通过。首轮全量在编译阶段遇ENOSPC且退出记录也无法写入；确认Cargo结束后仅清理可重建debug incremental和最旧rcgu.o对象，保留源码、二进制、日志和归档，原输入恢复门禁通过。独立审查随后补强同一角色缓存测试的右侧proxy/direct查询及关闭后新查询，最终源码再次通过门禁；前版输入、测试与日志分别留存。冻结最终682项Rust/manifest/tool输入。没有宣称新增API在旧实现上运行过RED。
+
+Release和ARM64 musl构建通过，ASan为DNS/core/app三库 **945通过/0失败/无报告**。**完整同范围TSan未通过：944通过/1失败/1处errno竞争报告**；失败为既有 `geoip_resources_are_loaded_from_explicit_directory_and_shared_by_runtime` 在日志路径验证阶段返回错误，报告涉及std metadata读取errno与另一测试目录清理时set_errno。原始IO kind未在panic中保留，不能据此认定误报、具体泄漏或与历史报告同根因。保存原始失败二进制与日志；同一二进制的单个exact诊断1通过/480过滤，只证明单跑未复现，不关闭完整失败。未增加抑制、放宽断言、降低完整验证并行或用重试覆盖原结果。
+
+额外 std-only 诊断使用同一nightly、真实 `-Zbuild-std` 插桩与原TSan选项，固定8 lanes×256轮；无mihomo或第三方crate依赖。live线程的8个errno地址不同、sentinel异常0，但文件系统线程轮换复现3处errno/set_errno报告及1次missing metadata被分类为Uncategorized/errno25，原进程signal6（记录exit -6）。同源码、同nightly build-std及相同参数的无sanitizer对照单次退出0、异常0。它证明项目代码并非独立复现该签名和实际错误分类所必需；不能据此称误报、判定具体toolchain/runtime组件、证明仅TSan触发、证明原GeoIP失败与其同因或关闭历史报告。复现源码、Cargo manifest/lock、原始日志、两个诊断二进制、stdlib errno源码与工具链身份一并保存，诊断未改动生产实现。
+
+| 本地原生工具 | 本轮数量与单位 |
+| --- | --- |
+| Fake-IP rule-set | 27组共同/54项逐端；另5组启动拒绝/10项逐端及1项Rust强策略 |
+| Fake-IP GeoSite | 88组共同场景 |
+| provider TCP | 34组共同/68项逐端；另4项策略（Go2/Rust2） |
+| provider UDP | 12组共同/24项逐端；另2项Rust策略 |
+| 普通DNS | 190项逐端严格检查 |
+| DNS reload | 6组共同/12项逐端；另3项Rust策略 |
+| HTTP reload | 9组共同/18项逐端；另6项Rust策略 |
+| DoT | 9组共同/18项逐端 |
+| DoH | 10组共同/20项逐端 |
+
+九工具全部退出0；CLI另3项检查安全重载诊断、旧服务继续可用及TERM。临时编排汇总器将DoT结果字段误写为common_strict_groups，原DoT已退出0；保留KeyError及原脚本，按真实common_strict_cases9/strict18核对并采用原结果，仅继续未执行的DoH与CLI，没有重跑成功工具。Go rule-set memory cursor与原noncollision=false观察沿用前批独立完整Go基线，未改判共同成功。Python设施未改动、未重跑，不重复计入旧636项。
+
+主机Release 14,033,920B，SHA256 `fbc82dc8291a980543f983e840c678b81ab95249d5d9667b8db73657f19de403`；ARM64 musl **13,893,264B（约13.25MiB）**，SHA256 `dccc9b41b4bf860f011977121fd92c0f45482bd112209a292a93b193ac9e18e5`，ELF machine183、无PT_INTERP/PT_DYNAMIC。比前批musl增加4,560B，不据此推导运行内存或启动延迟收益。
+
+证据前缀为 `target/dns-compile-stage-*`，包含原ENOSPC日志、v1与最终输入/门禁、source/native独立审计、原TSan失败及exact诊断、九工具原始结果、CLI和二进制身份。**本批不标为全绿**；历史TSan、SS2022 Go fixture及TUN helper.pid问题仍未关闭。没有部署、SSH、Nikki切换、真实订阅/节点或OpenWrt运行验收，完整迁移目标保持active。
+
+本批归档为 `target/staged-dns-compile-dccc9b41b4bf/`；使用 staged 名称明确保留 TSan 未通过状态，非全绿验收归档。

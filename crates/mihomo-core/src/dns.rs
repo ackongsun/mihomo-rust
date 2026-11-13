@@ -49,14 +49,10 @@ impl RuntimeSnapshot {
             .and_then(|runtime| runtime.pool())
             .cloned();
         if let Some(pool) = &inherited {
-            let compatible = self.dns_config.as_ref().is_some_and(|(config, _)| {
-                matches!(
-                    config.resolved_enhanced_mode(),
-                    Ok(Some(EnhancedMode::FakeIp))
-                ) && config
-                    .fake_ip_network()
-                    .is_ok_and(|range| range == pool.range())
-            });
+            let compatible = self
+                .dns_plan
+                .as_ref()
+                .is_some_and(|(plan, _)| plan.fake_ip_range() == Some(pool.range()));
             if !compatible {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -100,9 +96,10 @@ impl RuntimeSnapshot {
         dialer: Option<Arc<dyn mihomo_transport::dns_exchange::DnsDialer>>,
         inherited_fake_ip_pool: Option<Arc<mihomo_dns::FakeIpPool>>,
     ) -> io::Result<()> {
-        let Some((config, profile)) = &self.dns_config else {
+        let Some((compiled, profile)) = &self.dns_plan else {
             return Ok(());
         };
+        let config = compiled.config();
         self.initialize_geosite(directory)?;
         self.dns
             .get_or_init(|| {
@@ -128,8 +125,8 @@ impl RuntimeSnapshot {
                     self.rule_provider_plans(),
                     self.rule_provider_reader(),
                 ));
-                DnsRuntime::from_config_with_resources(
-                    config,
+                DnsRuntime::from_compiled_with_resources(
+                    compiled,
                     profile,
                     directory,
                     mihomo_dns::DnsRuntimeResources {
@@ -137,7 +134,7 @@ impl RuntimeSnapshot {
                         geosite: self.geosite.get().cloned(),
                         dialer,
                         rule_sets: Some(rule_sets),
-                        tls: if DnsRuntime::requires_tls(config) {
+                        tls: if compiled.requires_tls() {
                             Some(Arc::new(self.tls_client()?.clone()))
                         } else {
                             None
@@ -153,7 +150,7 @@ impl RuntimeSnapshot {
             .map_err(copy_error)
     }
     pub fn dns_runtime(&self) -> io::Result<Option<&Arc<DnsRuntime>>> {
-        if self.dns_config.is_none() {
+        if self.dns_plan.is_none() {
             return Ok(None);
         }
         self.dns
@@ -207,12 +204,10 @@ impl RuntimeSnapshot {
         let Some(ip) = destination_ip(&flow.destination) else {
             return Ok(Cow::Borrowed(flow));
         };
-        let redir_host = self.dns_config.as_ref().is_some_and(|(config, _)| {
-            matches!(
-                config.resolved_enhanced_mode(),
-                Ok(Some(EnhancedMode::RedirHost))
-            )
-        });
+        let redir_host = self
+            .dns_plan
+            .as_ref()
+            .is_some_and(|(plan, _)| matches!(plan.enhanced_mode(), Some(EnhancedMode::RedirHost)));
         if redir_host {
             let runtime = self.dns_runtime()?.ok_or_else(|| {
                 io::Error::new(
@@ -228,12 +223,10 @@ impl RuntimeSnapshot {
             }
             return Ok(Cow::Borrowed(flow));
         }
-        let fake = self.dns_config.as_ref().is_some_and(|(config, _)| {
-            matches!(
-                config.resolved_enhanced_mode(),
-                Ok(Some(EnhancedMode::FakeIp))
-            )
-        });
+        let fake = self
+            .dns_plan
+            .as_ref()
+            .is_some_and(|(plan, _)| matches!(plan.enhanced_mode(), Some(EnhancedMode::FakeIp)));
         if !fake {
             return Ok(Cow::Borrowed(flow));
         }
@@ -262,12 +255,11 @@ impl RuntimeSnapshot {
         &self,
         flow: &'a FlowMetadata,
     ) -> io::Result<Cow<'a, FlowMetadata>> {
-        if self.dns_config.as_ref().is_some_and(|(config, _)| {
-            matches!(
-                config.resolved_enhanced_mode(),
-                Ok(Some(EnhancedMode::FakeIp))
-            )
-        }) {
+        if self
+            .dns_plan
+            .as_ref()
+            .is_some_and(|(plan, _)| matches!(plan.enhanced_mode(), Some(EnhancedMode::FakeIp)))
+        {
             self.restore_fake_destination(flow)
         } else {
             Ok(Cow::Borrowed(flow))

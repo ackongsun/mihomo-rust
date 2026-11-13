@@ -9,7 +9,7 @@ use hickory_resolver::proto::op::{Edns, Message, Query};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
 use hickory_resolver::Hosts;
 use mihomo_common::ResourceEpoch;
-use mihomo_config::{Dns, EnhancedMode, FakeIpFilterMode, Profile};
+use mihomo_config::{Dns, EnhancedMode, Profile};
 use mihomo_transport::dns_exchange::{
     DnsBudget, DnsCacheBudget, DnsCacheOptions, DnsClient, DnsClientOptions, DnsDialer,
     DnsEndpoint, DnsFallback, DnsPolicy,
@@ -18,11 +18,10 @@ use mihomo_transport::AddressResolver;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::fallback::FallbackFilter;
 use crate::filter::DomainFilter;
-use crate::policy::{CompiledPolicy, PolicyRuleSets};
+use crate::policy::PolicyRuleSets;
 use crate::redir_host::RedirHostCache;
-use crate::FakeIpPool;
+use crate::{CompiledDns, FakeIpPool};
 
 #[derive(Default)]
 pub struct DnsRuntimeResources {
@@ -69,7 +68,7 @@ fn upstream_texts(config: &Dns) -> impl Iterator<Item = &String> {
 }
 
 pub struct DnsRuntime {
-    config: Dns,
+    config: Arc<Dns>,
     main: Arc<DnsClient>,
     proxy: Arc<DnsClient>,
     direct: Arc<DnsClient>,
@@ -107,19 +106,7 @@ impl DnsRuntime {
         }
         if let Some(listen) = config.listen_address().map_err(|_| invalid_options())? {
             for endpoint in upstream_texts(config) {
-                let Some(address) = DnsEndpoint::parse(endpoint)?.literal_address() else {
-                    continue;
-                };
-                if address.port() == listen.port()
-                    && (address.ip().to_canonical() == listen.ip().to_canonical()
-                        || listen.ip().is_unspecified()
-                            && (address.ip().is_loopback() || address.ip().is_unspecified()))
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "DNS upstream refers to its own listener",
-                    ));
-                }
+                crate::compiled::validate_listener(&DnsEndpoint::parse(endpoint)?, listen)?;
             }
         }
         DomainFilter::validate_fake(&config.fake_ip_filter)?;
@@ -158,33 +145,32 @@ impl DnsRuntime {
         config: &Dns,
         profile: &Profile,
         directory: &Path,
+        resources: DnsRuntimeResources,
+    ) -> io::Result<Arc<Self>> {
+        let compiled = CompiledDns::compile(config)?;
+        Self::from_compiled_with_resources(&compiled, profile, directory, resources)
+    }
+
+    /// Bind resources to the exact definitions retained by pure compilation.
+    /// Mutable clients, caches, budgets and lifecycle state belong to this new
+    /// runtime; the plan retains none of the supplied resource owners.
+    pub fn from_compiled_with_resources(
+        compiled: &CompiledDns,
+        profile: &Profile,
+        directory: &Path,
         mut resources: DnsRuntimeResources,
     ) -> io::Result<Arc<Self>> {
-        Self::validate(config)?;
-        let mode = config
-            .resolved_enhanced_mode()
-            .map_err(|_| invalid_options())?;
-        let fake = config.enable && matches!(mode, Some(EnhancedMode::FakeIp));
+        let config = compiled.config();
+        let mode = compiled.mode;
+        let fake = compiled.fake_range.is_some();
         // Bind immutable filter resources before any pool/persistence IO. A
         // failed replacement must not flush the inherited live mapping pool.
-        let filter = if fake {
-            DomainFilter::new_with_resources(
-                &config.fake_ip_filter,
-                matches!(
-                    config
-                        .resolved_filter_mode()
-                        .map_err(|_| invalid_options())?,
-                    FakeIpFilterMode::Whitelist
-                ),
-                resources.geosite.clone(),
-                resources.rule_sets.clone(),
-            )?
-        } else {
-            DomainFilter::new(&[], false)?
-        };
+        let filter = compiled
+            .filter
+            .bind(resources.geosite.clone(), resources.rule_sets.clone())?;
         let inherited_fake_ip_pool = resources.inherited_fake_ip_pool.take();
         if let Some(pool) = &inherited_fake_ip_pool {
-            if !fake || config.fake_ip_network().map_err(|_| invalid_options())? != pool.range() {
+            if compiled.fake_range != Some(pool.range()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "incompatible live Fake-IP pool for DNS runtime",
@@ -196,50 +182,36 @@ impl DnsRuntime {
             .take()
             .unwrap_or_else(ResourceEpoch::active);
         let defer_persistence = resources.defer_persistence;
-        let empty_policy = mihomo_config::NameserverPolicy::default();
-        let policy = Arc::new(CompiledPolicy::new_with_geosite(
-            if config.enable {
-                &config.nameserver_policy
-            } else {
-                &empty_policy
-            },
+        let policy = Arc::new(compiled.policy.bind(
             resources.rule_sets.clone(),
             resources.geosite.clone(),
+            true,
         )?);
-        let proxy_policy = Arc::new(CompiledPolicy::new_with_geosite(
-            if config.enable {
-                &config.proxy_server_nameserver_policy
-            } else {
-                &empty_policy
-            },
+        let proxy_policy = Arc::new(compiled.proxy_policy.bind(
             resources.rule_sets,
             resources.geosite.clone(),
+            true,
         )?);
-        let fallback_filter = if config.enable && !config.fallback.is_empty() {
-            Some(Arc::new(FallbackFilter::new_with_geosite(
-                &config.fallback_filter,
-                resources.geoip,
-                resources.geosite,
-            )?))
-        } else {
-            None
-        };
+        let fallback_filter = compiled
+            .fallback_filter
+            .as_ref()
+            .map(|filter| {
+                filter
+                    .bind(resources.geoip, resources.geosite)
+                    .map(Arc::new)
+            })
+            .transpose()?;
         let budget = Arc::new(DnsBudget::new());
         let cache = DnsCacheOptions {
             capacity: config.cache_capacity(),
             budget: Arc::new(DnsCacheBudget::new()),
-        };
-        let endpoints = |list: &[String]| {
-            list.iter()
-                .map(|text| DnsEndpoint::parse(text))
-                .collect::<io::Result<Vec<_>>>()
         };
         // A literal-only root can never inherit policy, routing, hosts or Fake-IP.
         let bootstrap = if config.default_nameserver.is_empty() {
             None
         } else {
             let client = Arc::new(DnsClient::with_options(
-                endpoints(&config.default_nameserver)?,
+                compiled.bootstrap.clone(),
                 None,
                 budget.clone(),
                 None,
@@ -253,17 +225,12 @@ impl DnsRuntime {
                 Arc::new(Hosts::default()),
                 config.ipv6,
             )?;
-            if matches!(
-                config
-                    .resolved_enhanced_mode()
-                    .map_err(|_| invalid_options())?,
-                Some(EnhancedMode::FakeIp)
-            ) {
-                resolver.forbid_fake_ipv4(config.fake_ip_network().map_err(|_| invalid_options())?);
+            if let Some(range) = compiled.bootstrap_forbidden_range {
+                resolver.forbid_fake_ipv4(range);
             }
             Some((client, Arc::new(resolver)))
         };
-        let tls = if Self::requires_tls(config) {
+        let tls = if compiled.requires_tls() {
             Some(match resources.tls.take() {
                 Some(tls) => tls,
                 None => Arc::new(mihomo_transport::TlsClient::from_system(true)?),
@@ -278,11 +245,11 @@ impl DnsRuntime {
             cache: Some(cache.clone()),
         };
         let main_policy = (!policy.is_empty()).then(|| policy.clone() as Arc<dyn DnsPolicy>);
-        let main_endpoints = endpoints(&config.nameserver)?;
+        let main_endpoints = compiled.main.clone();
         let fallback = fallback_filter
             .map(|filter| -> io::Result<DnsFallback> {
                 Ok(DnsFallback {
-                    endpoints: endpoints(&config.fallback)?,
+                    endpoints: compiled.fallback.clone(),
                     lazy: config.fallback_lazy_query,
                     filter,
                 })
@@ -329,7 +296,7 @@ impl DnsRuntime {
                 Some(proxy_policy.clone() as Arc<dyn DnsPolicy>)
             };
             Arc::new(DnsClient::with_options(
-                endpoints(&config.proxy_server_nameserver)?,
+                compiled.proxy.clone(),
                 None,
                 budget.clone(),
                 None,
@@ -341,7 +308,7 @@ impl DnsRuntime {
             main.clone()
         } else {
             Arc::new(DnsClient::with_options(
-                endpoints(&config.direct_nameserver)?,
+                compiled.direct.clone(),
                 None,
                 budget,
                 None,
@@ -366,11 +333,7 @@ impl DnsRuntime {
         }
         let hosts = Arc::new(hosts);
         let mapping = matches!(mode, Some(EnhancedMode::RedirHost)).then(RedirHostCache::new);
-        let fake_range = if fake {
-            Some(config.fake_ip_network().map_err(|_| invalid_options())?)
-        } else {
-            None
-        };
+        let fake_range = compiled.fake_range;
         let resolver_for = |client: Arc<DnsClient>| -> io::Result<Arc<AddressResolver>> {
             let mut resolver =
                 AddressResolver::from_dns_client_with_hosts(client, hosts.clone(), config.ipv6)?;
@@ -394,7 +357,9 @@ impl DnsRuntime {
         };
         let persistence = (fake && profile.store_fake_ip).then(|| directory.join("fake-ip-cache"));
         let pool = if fake {
-            let range = config.fake_ip_network().map_err(|_| invalid_options())?;
+            let range = compiled
+                .fake_range
+                .expect("active Fake-IP plan has a range");
             let pool = match inherited_fake_ip_pool {
                 Some(pool) => pool,
                 None => Arc::new(match &persistence {
@@ -410,7 +375,7 @@ impl DnsRuntime {
             None
         };
         Ok(Arc::new(Self {
-            config: config.clone(),
+            config: compiled.config.clone(),
             main,
             proxy,
             direct,

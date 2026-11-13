@@ -60,6 +60,10 @@ struct Compiled {
     has_rule_sets: bool,
 }
 
+pub(super) struct PolicyPlan {
+    compiled: Arc<Compiled>,
+}
+
 pub struct CompiledPolicy {
     compiled: Arc<Compiled>,
     backend: Option<Arc<dyn PolicyRuleSets>>,
@@ -79,6 +83,19 @@ fn missing_geosite() -> io::Error {
         io::ErrorKind::NotFound,
         "DNS policy GeoSite database is required",
     )
+}
+
+fn validate_rule_set_names(
+    names: &[String],
+    backend: Option<&dyn PolicyRuleSets>,
+) -> io::Result<()> {
+    let backend = backend.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "DNS policy rule-set backend is required",
+        )
+    })?;
+    backend.validate(names)
 }
 
 fn charge(used: &mut usize, amount: usize, limit: usize) -> io::Result<()> {
@@ -109,7 +126,7 @@ impl CompiledPolicy {
         policy: &NameserverPolicy,
         backend: Option<Arc<dyn PolicyRuleSets>>,
     ) -> io::Result<Self> {
-        Self::compile(policy, backend, None, false)
+        PolicyPlan::compile(policy)?.bind(backend, None, false)
     }
 
     pub fn new_with_geosite(
@@ -117,15 +134,12 @@ impl CompiledPolicy {
         backend: Option<Arc<dyn PolicyRuleSets>>,
         geosite: Option<Arc<GeoSiteCatalog>>,
     ) -> io::Result<Self> {
-        Self::compile(policy, backend, geosite, true)
+        PolicyPlan::compile(policy)?.bind(backend, geosite, true)
     }
+}
 
-    fn compile(
-        policy: &NameserverPolicy,
-        backend: Option<Arc<dyn PolicyRuleSets>>,
-        geosite: Option<Arc<GeoSiteCatalog>>,
-        require_geosite: bool,
-    ) -> io::Result<Self> {
+impl PolicyPlan {
+    pub(super) fn compile(policy: &NameserverPolicy) -> io::Result<Self> {
         if policy.0.len() > MAX_ENTRIES {
             return Err(invalid());
         }
@@ -148,7 +162,8 @@ impl CompiledPolicy {
         // Count owned retained storage, including Arc allocation headers and
         // String capacity. Builder temporaries and the externally owned rule
         // registry are not retained by the compiled representation.
-        let mut compiled_bytes = size_of::<Self>() + ARC_HEADER_BYTES + size_of::<Compiled>();
+        let mut compiled_bytes =
+            size_of::<CompiledPolicy>() + ARC_HEADER_BYTES + size_of::<Compiled>();
         let mut blocks = Vec::new();
         let mut patterns = Vec::new();
         let mut has_rule_sets = false;
@@ -191,12 +206,6 @@ impl CompiledPolicy {
                 let selectors: Box<[String]> = key[8..].split(',').map(str::to_owned).collect();
                 for selector in &selectors {
                     validate_selector(selector)?;
-                    if require_geosite {
-                        geosite
-                            .as_ref()
-                            .ok_or_else(missing_geosite)?
-                            .matches(selector, "")?;
-                    }
                 }
                 charge(
                     &mut compiled_bytes,
@@ -221,13 +230,6 @@ impl CompiledPolicy {
                 if names.iter().any(String::is_empty) {
                     return Err(invalid());
                 }
-                let backend = backend.as_ref().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "DNS policy rule-set backend is required",
-                    )
-                })?;
-                backend.validate(&names)?;
                 charge(
                     &mut compiled_bytes,
                     size_of::<Block>()
@@ -286,12 +288,68 @@ impl CompiledPolicy {
                 blocks: blocks.into_boxed_slice(),
                 has_rule_sets,
             }),
+        })
+    }
+
+    pub(super) fn endpoints(&self) -> impl Iterator<Item = &DnsEndpoint> {
+        self.compiled.blocks.iter().flat_map(|block| {
+            let (patterns, endpoints): (&[Pattern], &[DnsEndpoint]) = match block {
+                Block::Domains(patterns) => (patterns.as_ref(), &[]),
+                Block::GeoSites { endpoints, .. } | Block::RuleSets { endpoints, .. } => {
+                    (&[], endpoints.as_ref())
+                }
+            };
+            patterns
+                .iter()
+                .flat_map(|pattern| pattern.endpoints.iter())
+                .chain(endpoints)
+        })
+    }
+
+    pub(super) fn validate_rule_sets(
+        &self,
+        backend: Option<&dyn PolicyRuleSets>,
+    ) -> io::Result<()> {
+        for block in self.compiled.blocks.iter() {
+            if let Block::RuleSets { names, .. } = block {
+                validate_rule_set_names(names, backend)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind(
+        &self,
+        backend: Option<Arc<dyn PolicyRuleSets>>,
+        geosite: Option<Arc<GeoSiteCatalog>>,
+        require_geosite: bool,
+    ) -> io::Result<CompiledPolicy> {
+        // Keep resource validation in policy order; no serving catalog is
+        // pinned until a query actually reaches a rule-set block.
+        for block in self.compiled.blocks.iter() {
+            match block {
+                Block::GeoSites { selectors, .. } if require_geosite => {
+                    let catalog = geosite.as_ref().ok_or_else(missing_geosite)?;
+                    for selector in selectors {
+                        catalog.matches(selector, "")?;
+                    }
+                }
+                Block::RuleSets { names, .. } => {
+                    validate_rule_set_names(names, backend.as_deref())?;
+                }
+                _ => {}
+            }
+        }
+        Ok(CompiledPolicy {
+            compiled: self.compiled.clone(),
             backend,
             geosite,
             initial: false,
         })
     }
+}
 
+impl CompiledPolicy {
     pub fn is_empty(&self) -> bool {
         self.compiled.blocks.is_empty()
     }
@@ -422,3 +480,226 @@ impl DnsPolicy for CompiledPolicy {
 #[cfg(test)]
 #[path = "policy_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct Backend {
+        valid: AtomicBool,
+        validations: AtomicUsize,
+        pins: AtomicUsize,
+    }
+
+    impl Backend {
+        fn new(valid: bool) -> Arc<Self> {
+            Arc::new(Self {
+                valid: AtomicBool::new(valid),
+                validations: AtomicUsize::new(0),
+                pins: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    struct Pinned;
+
+    impl PinnedPolicyRuleSets for Pinned {
+        fn matches(&self, names: &[String]) -> bool {
+            names.iter().any(|name| name == "match")
+        }
+    }
+
+    impl PolicyRuleSets for Backend {
+        fn validate(&self, _: &[String]) -> io::Result<()> {
+            self.validations.fetch_add(1, Ordering::Relaxed);
+            if self.valid.load(Ordering::Relaxed) {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "synthetic provider is unavailable",
+                ))
+            }
+        }
+
+        fn pin(&self, _: &str, _: bool) -> io::Result<Box<dyn PinnedPolicyRuleSets>> {
+            self.pins.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(Pinned))
+        }
+    }
+
+    fn source(entries: &[(&str, &str)]) -> NameserverPolicy {
+        NameserverPolicy(
+            entries
+                .iter()
+                .map(|(name, endpoint)| ((*name).into(), vec![(*endpoint).into()]))
+                .collect(),
+        )
+    }
+
+    fn catalog(host: &str) -> Arc<GeoSiteCatalog> {
+        catalog_for("fixture", host)
+    }
+
+    fn catalog_for(category: &str, host: &str) -> Arc<GeoSiteCatalog> {
+        fn field(tag: u8, value: &[u8]) -> Vec<u8> {
+            assert!(value.len() < 128);
+            let mut bytes = vec![tag, value.len() as u8];
+            bytes.extend(value);
+            bytes
+        }
+        let mut domain = vec![8, 3];
+        domain.extend(field(18, host.as_bytes()));
+        let mut site = field(10, category.as_bytes());
+        site.extend(field(18, &domain));
+        Arc::new(GeoSiteCatalog::from_bytes(&field(10, &site), &[category.into()]).unwrap())
+    }
+
+    fn selected(policy: &CompiledPolicy, host: &str) -> Arc<[DnsEndpoint]> {
+        policy.select(host).unwrap().unwrap()
+    }
+
+    #[test]
+    fn pure_plan_reuses_compilation_while_binding_each_owners_resources_and_order() {
+        let plan = PolicyPlan::compile(&source(&[
+            ("first.test", "127.0.0.1"),
+            ("geosite:fixture", "127.0.0.2"),
+            ("rule-set:match", "127.0.0.3"),
+            ("late.test", "127.0.0.4"),
+        ]))
+        .unwrap();
+        let first_backend = Backend::new(true);
+        let second_backend = Backend::new(true);
+        let first = plan
+            .bind(
+                Some(first_backend.clone()),
+                Some(catalog("alpha.test")),
+                true,
+            )
+            .unwrap();
+        let second = plan
+            .bind(
+                Some(second_backend.clone()),
+                Some(catalog("beta.test")),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            plan.endpoints().cloned().collect::<Vec<_>>(),
+            [
+                DnsEndpoint::parse("127.0.0.1").unwrap(),
+                DnsEndpoint::parse("127.0.0.2").unwrap(),
+                DnsEndpoint::parse("127.0.0.3").unwrap(),
+                DnsEndpoint::parse("127.0.0.4").unwrap(),
+            ]
+        );
+        assert!(Arc::ptr_eq(&plan.compiled, &first.compiled));
+        assert!(Arc::ptr_eq(&first.compiled, &second.compiled));
+        for backend in [&first_backend, &second_backend] {
+            assert_eq!(backend.validations.load(Ordering::Relaxed), 1);
+            assert_eq!(backend.pins.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(
+            selected(&first, "first.test").as_ref(),
+            &[DnsEndpoint::parse("127.0.0.1").unwrap()]
+        );
+        assert_eq!(
+            selected(&first, "alpha.test").as_ref(),
+            &[DnsEndpoint::parse("127.0.0.2").unwrap()]
+        );
+        assert_eq!(
+            selected(&second, "beta.test").as_ref(),
+            &[DnsEndpoint::parse("127.0.0.2").unwrap()]
+        );
+        assert_eq!(
+            selected(&second, "alpha.test").as_ref(),
+            &[DnsEndpoint::parse("127.0.0.3").unwrap()]
+        );
+        assert_eq!(
+            selected(&first, "late.test").as_ref(),
+            &[DnsEndpoint::parse("127.0.0.3").unwrap()]
+        );
+        assert_eq!(first_backend.pins.load(Ordering::Relaxed), 1);
+        assert_eq!(second_backend.pins.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn every_bind_rechecks_required_definitions_and_catalog_without_query_pins() {
+        let plan = PolicyPlan::compile(&source(&[
+            ("rule-set:match", "127.0.0.1"),
+            ("geosite:fixture", "127.0.0.2"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            plan.validate_rule_sets(None).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let backend = Backend::new(true);
+        plan.validate_rule_sets(Some(backend.as_ref())).unwrap();
+        let bound = plan
+            .bind(Some(backend.clone()), Some(catalog("alpha.test")), true)
+            .unwrap();
+        backend.valid.store(false, Ordering::Relaxed);
+        assert_eq!(
+            plan.bind(Some(backend.clone()), Some(catalog("alpha.test")), true)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        backend.valid.store(true, Ordering::Relaxed);
+        assert_eq!(
+            plan.bind(Some(backend.clone()), None, true)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(plan
+            .bind(
+                Some(backend.clone()),
+                Some(catalog_for("other", "other.test")),
+                true
+            )
+            .is_err());
+        assert_eq!(backend.pins.load(Ordering::Relaxed), 0);
+        assert!(Arc::ptr_eq(&plan.compiled, &bound.compiled));
+
+        let lazy = plan.bind(Some(backend.clone()), None, false).unwrap();
+        assert!(lazy.geosite.is_none());
+        assert!(!lazy.initial);
+        assert_eq!(backend.pins.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pure_compile_keeps_syntax_and_source_limits_without_requiring_bindings() {
+        for policy in [
+            source(&[("rule-set:", "127.0.0.1")]),
+            source(&[("geosite:!", "127.0.0.1")]),
+            source(&[("rule-set:match", "ftp://invalid.test")]),
+            source(&[("same.test", "127.0.0.1"), ("same.test", "127.0.0.2")]),
+            source(&[(&"x".repeat(MAX_KEY_BYTES + 1), "127.0.0.1")]),
+        ] {
+            assert!(PolicyPlan::compile(&policy).is_err());
+        }
+        let entries = NameserverPolicy(
+            (0..=MAX_ENTRIES)
+                .map(|index| (format!("{index}.test"), vec!["127.0.0.1".into()]))
+                .collect(),
+        );
+        assert!(PolicyPlan::compile(&entries).is_err());
+        assert!(PolicyPlan::compile(&source(&[
+            ("geosite:fixture", "127.0.0.1"),
+            ("rule-set:unbound", "127.0.0.2")
+        ]))
+        .is_ok());
+        assert!(CompiledPolicy::new(&source(&[("rule-set:match", "127.0.0.1")]), None).is_err());
+        assert!(CompiledPolicy::new_with_geosite(
+            &source(&[("geosite:fixture", "127.0.0.1")]),
+            None,
+            None
+        )
+        .is_err());
+    }
+}

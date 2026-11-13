@@ -12,9 +12,9 @@ use crate::filter::{go_lower, DomainFilter};
 pub(super) struct FallbackFilter {
     domains: DomainFilter,
     geoip: GeoIpFilter,
-    cidrs: Vec<IpNet>,
+    cidrs: Arc<[IpNet]>,
     geosite: Option<Arc<GeoSiteCatalog>>,
-    selectors: Vec<String>,
+    selectors: Arc<[String]>,
 }
 
 enum GeoIpFilter {
@@ -32,11 +32,26 @@ impl FallbackFilter {
         Self::new_with_geosite(options, geoip, None)
     }
 
+    #[cfg(test)]
     pub(super) fn new_with_geosite(
         options: &Options,
         geoip: Option<Arc<CountryMatcher>>,
         geosite: Option<Arc<GeoSiteCatalog>>,
     ) -> io::Result<Self> {
+        FallbackPlan::compile(options)?.bind(geoip, geosite)
+    }
+}
+
+/// Fallback syntax and immutable match data without runtime resource owners.
+pub(super) struct FallbackPlan {
+    domains: DomainFilter,
+    geoip_code: Option<String>,
+    cidrs: Arc<[IpNet]>,
+    selectors: Arc<[String]>,
+}
+
+impl FallbackPlan {
+    pub(super) fn compile(options: &Options) -> io::Result<Self> {
         options.validate().map_err(|error| {
             io::Error::new(
                 if matches!(error, ConfigError::Unsupported(_)) {
@@ -47,35 +62,6 @@ impl FallbackFilter {
                 "invalid or unsupported DNS fallback filter",
             )
         })?;
-        if !options.geosite.is_empty() {
-            let catalog = geosite.as_ref().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "DNS fallback GeoSite database is required",
-                )
-            })?;
-            for selector in &options.geosite {
-                catalog.matches(selector, "")?;
-            }
-        }
-        let geoip = if !options.geoip {
-            GeoIpFilter::Disabled
-        } else {
-            let code = go_lower(&options.geoip_code);
-            if code == "lan" {
-                GeoIpFilter::Lan
-            } else {
-                GeoIpFilter::Country {
-                    code,
-                    matcher: geoip.ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "DNS fallback GeoIP database is required",
-                        )
-                    })?,
-                }
-            }
-        };
         let cidrs = options
             .ipcidr
             .iter()
@@ -87,10 +73,47 @@ impl FallbackFilter {
             .collect::<io::Result<Vec<_>>>()?;
         Ok(Self {
             domains: DomainFilter::new_fallback(&options.domain)?,
+            geoip_code: options.geoip.then(|| go_lower(&options.geoip_code)),
+            cidrs: cidrs.into(),
+            selectors: options.geosite.clone().into(),
+        })
+    }
+
+    pub(super) fn bind(
+        &self,
+        geoip: Option<Arc<CountryMatcher>>,
+        geosite: Option<Arc<GeoSiteCatalog>>,
+    ) -> io::Result<FallbackFilter> {
+        if !self.selectors.is_empty() {
+            let catalog = geosite.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "DNS fallback GeoSite database is required",
+                )
+            })?;
+            for selector in self.selectors.iter() {
+                catalog.matches(selector, "")?;
+            }
+        }
+        let geoip = match &self.geoip_code {
+            None => GeoIpFilter::Disabled,
+            Some(code) if code == "lan" => GeoIpFilter::Lan,
+            Some(code) => GeoIpFilter::Country {
+                code: code.clone(),
+                matcher: geoip.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "DNS fallback GeoIP database is required",
+                    )
+                })?,
+            },
+        };
+        Ok(FallbackFilter {
+            domains: self.domains.clone(),
             geoip,
-            cidrs,
+            cidrs: self.cidrs.clone(),
             geosite,
-            selectors: options.geosite.clone(),
+            selectors: self.selectors.clone(),
         })
     }
 }
