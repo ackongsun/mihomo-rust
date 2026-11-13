@@ -67,9 +67,9 @@ impl RuntimeSnapshot {
         Ok(())
     }
 
-    /// Explicit startup initialization. Disabled storage does not inspect the
-    /// path. No-controller library snapshots can select normally without ever
-    /// initializing this subsystem or creating a cache in the working directory.
+    /// Restore and prepare persistence. Active startup validates a writable
+    /// cache; an unpublished candidate only reads it and defers new defaults.
+    /// Disabled storage never inspects the path.
     pub fn initialize_selected(&self, directory: &Path) -> io::Result<()> {
         if !self.store_selected {
             return Ok(());
@@ -87,6 +87,7 @@ impl RuntimeSnapshot {
         }
         let path = directory.join("selected-cache");
         let mut retained: BTreeMap<_, _> = load(&path)?.into_iter().collect();
+        let mut dirty = false;
         let active = self.active_selections();
         let active_names: HashSet<_> = active.iter().map(|(group, _)| group.as_str()).collect();
         for (group, member) in &active {
@@ -105,14 +106,21 @@ impl RuntimeSnapshot {
                 retained.remove(&stale);
             }
             retained.insert(group.clone(), member.clone());
+            dirty = true;
         }
         let entries: Vec<_> = retained
             .iter()
             .map(|(group, member)| (group.clone(), member.clone()))
             .collect();
-        // Validate writable persistence before publishing restored choices or
-        // serving bound listeners. A malformed cache is never silently replaced.
-        atomic_replace(&path, &encode_entries(&entries)?).map_err(save_error)?;
+        let bytes = encode_entries(&entries)?;
+        if self.resource_epoch().is_current()? {
+            // The epoch is checked again under the write guard, so retirement
+            // between the initial check and file replacement cannot write late.
+            self.resource_epoch()
+                .with_current(|| atomic_replace(&path, &bytes))
+                .map_err(save_error)?;
+            dirty = false;
+        }
         for (group, _) in &active {
             if let Some(member) = retained.get(group) {
                 // A stale member fails to select and leaves the live default;
@@ -122,7 +130,7 @@ impl RuntimeSnapshot {
         }
         state.entries = retained;
         state.path = Some(path);
-        state.dirty = false;
+        state.dirty = dirty;
         Ok(())
     }
 
@@ -160,7 +168,10 @@ impl RuntimeSnapshot {
                     .collect::<Vec<_>>(),
             )
         };
-        atomic_replace(&path, &encode_entries(&entries)?).map_err(save_error)?;
+        let bytes = encode_entries(&entries)?;
+        self.resource_epoch()
+            .with_current(|| atomic_replace(&path, &bytes))
+            .map_err(save_error)?;
         self.selected
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -339,3 +350,7 @@ fn save_error(error: io::Error) -> io::Error {
 mod tests {
     include!("selected_tests.rs");
 }
+
+#[cfg(test)]
+#[path = "selected_epoch_tests.rs"]
+mod epoch_tests;

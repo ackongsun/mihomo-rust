@@ -774,3 +774,23 @@ workspace Release、ARM64 musl Release及设备库harness构建通过。主机�
 最终汇总`target/reload-generation-acceptance.json`，独立产物`target/accepted-runtime-generations-b42c8b1566d3/`。原始证据包括`target/reload-generation-{first,check-final,release,cross,asan,tsan,device-acceptance}.log`、`target/reload-generation-{frozen-inputs,artifacts,regressions-summary,device-summary}.json`及各互通JSONL/stderr；Go合同在`target/reload-go-generation-oracle{.py,-first.jsonl,-first.stderr}`，未把target或真实配置纳入提交。
 
 后续仍需完整app重载协调器：当前HTTP会话与UDP ASSOCIATE仍固定原快照，DNS/TUN/provider/API、自动组及持久化任务仍属于启动资源，TERM也只回收启动resolver；测试手工清理候选不是生产生命周期接线。应完成候选资源预检与隔离、force监听复用/更换且保留已accept流、DNS/Fake-IP继承、全局预算/统计、持久化代际隔离、并发/取消/TERM及退休资源排空，再开放PUT并进行完整Go/OpenWrt验收。Go HTTP旧认证/上游池、来源UDP NAT和Fake-IP克隆的具体差异不能被“所有请求固定整代”替代。内部DNS/资源连接展示、完整Nikki/LAN/IPv6接管及负载长稳仍未完成；历史未归因失败继续保留。
+
+## 2026-11-13：重载候选的缓存写入隔离
+
+本批完成候选资源准备的持久化边界，**公开`PUT /configs`仍501**。common新增ResourceEpoch，复用Arc/Weak、原子位及独立Mutex；候选与现役共享写入栅栏，未发布/退休权限在执行写闭包前拒绝。Core采用短锁预检、释放锁等待IO栅栏、短锁二次校验发布；pin不等待文件IO，提交失败不消费候选。app未来必须由受监督blocking worker执行可能等待IO的提交，不能阻塞Tokio连接handler。
+
+选择候选初始化只读恢复，将新增默认选择标dirty，实际替换在权限内复核；Fake-IP候选自动延后持久化，初始/周期/最终flush均受权限保护，拒绝不清dirty。规则资源候选下载进入0700私有暂存目录，catalog仅更新候选内存；复用已有nix的mkdtemp，无新增crate。取消等待后blocking工作继续持有Arc暂存所有者，最后释放时清理。正常规则缓存替换与catalog提交在同一权限内，避免退休代迟到写入。
+
+- 最终`./build.sh check`的fmt、严格Clippy及workspace **1664项Rust通过**，53个suite、0失败/忽略。本批新增28项：common5、Core发布3、选择5、DNS8、provider7。覆盖未发布/退休拒绝、失败可重试、慢IO不阻塞pin、真实Fake-IP桥接、候选只读/延后flush、下载暂存/取消/损坏拒绝。Python工具源码未变，396项沿用既有记录，本批未重跑。
+- workspace Release、ARM64 musl主程序及八包Linux库harness构建通过。538份源码/manifest/工具输入在验证后逐文件SHA核对未变。主机 **11,800,368B**，SHA256 `d3e61278bdb5d6f32c6713e355b6bb9b51b7b0b8fdf1c3be9066ada678685dd9`；ARM64 musl **11,806,680B（约11.26MiB）**，SHA256 `8b3b664d25d27c51defcf5a1049b3d118805d11e80481dd213d26e0a1dd1ad10`，ELF64/AArch64、无INTERP/NEEDED。
+- common/config/dns/rule-provider/transport/routing/outbound/core/api/app/log十一包 **ASan1145项通过**，退出0；最终完整 **TSan1145项通过**，退出0，无诊断。nightly重建std，RUSTFLAGS/RUSTDOCFLAGS一致，不新增suppression、不降低并发、不跳用例。首轮TSan另有告警，详见下段；不宣称第三方C/汇编全插桩、全workspace或设备sanitizer覆盖。
+- 新Release的既有功能Go/Rust回归 **513项严格检查、19项Rust策略检查通过**，八工具均退出0；日志18、周期流16、TCP连接20、UDP连接16、普通TCP176、HTTP30、controller176、UDP61。它们验证已实现功能不回归，不是公开reload互通，也不是本批新内部权限的Go对照。
+- miwifi私有namespace **67项库测试、9项CLI检查通过**，覆盖全部28项新增、旧运行代/连接API、日志流/本地时钟；CLI明确检查PUT configs为501。两种日志各单次触发debug/debug/info、文件silent仍0B。私有资源清理完成，生产PID13785及`/usr/libexec/mihomo-rust-8d6cb156f312`、宿主网络前后不变；没有切换Nikki、修改UCI/宿主防火墙路由、读取真实订阅或连接真实节点。
+
+首轮门禁app为228通过/3失败，均为新增provider夹具：有效缓存优先使预期下载/取消未发生；带空格域名并非既有DomainSet语义的非法源；unsafe路径已在Core编译阶段被正确拒绝，helper却提前unwrap。修正只改测试：保留合法现役cache，以缺失的候选路径触发网络；非法下载用确定无效UTF-8；在真实Core边界断言非法路径；取消连接接受EOF或ConnectionReset。未放宽超时、改变缓存优先语义或跳过失败用例，定向provider7、generation12及后续完整门禁通过。原始失败保存在`target/reload-epoch-check-first.log`。
+
+首轮TSan app的231项断言全部通过，但报告1项`nix::Errno::last_raw/openat`与已结束线程`std::set_errno/ReadDir::next`在同一errno地址上的冲突，进程SIGABRT、Cargo退出101；其余十包当时未运行。独立安全Rust最小程序不含项目依赖，只共享只读Arc目录/File及Relaxed完成计数，在2048个独立短命线程中执行std目录读取和nix缺失文件openat，也出现2项同类errno告警并退出134。只读复核未发现共享可变非原子数据或UB；当前Darwin ARM64 TSan runtime的TlsSize返回0、TLS begin/end相同，证据支持线程局部errno地址复用的外部sanitizer生命周期限制。原始项目报告和最小复现完整保留，不把首轮记作通过。随后使用`--no-fail-fast`执行完整十一包，默认测试并发及相同插桩参数，1145项全部通过、退出0；一次绿色也不证明项目不存在其他竞争。
+
+最终汇总`target/reload-epoch-acceptance.json`，独立产物及原始证据保存在`target/accepted-reload-epoch-8b3b664d25d2/`。其中包含首轮失败、ASan、首轮/最终TSan、errno独立小项目及日志、冻结输入、Release/ELF、设备结果和全部互通JSONL/stderr；未将target、真实配置或凭据纳入提交。
+
+仍需完整app协调器：provider的activate_staged是逐文件验证/写入，中途失败不回滚已保存文件或已内部发布的代；候选选择只读成功不证明最终路径可写；Fake-IP目前只恢复已保存缓存，未继承现役未落盘映射。完整多文件激活事务/回滚、活跃状态继承、所有后台owner及blocking任务的取消/排空、HTTP/UDP/DNS/TUN/API切换仍待实现。只有这些接线及Go/OpenWrt验收完成后才能开放公开重载，不能用本批缓存隔离绿色替代。

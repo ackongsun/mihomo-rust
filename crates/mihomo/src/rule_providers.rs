@@ -27,6 +27,7 @@ struct SourceState {
     etag: Option<String>,
     due: Option<Instant>,
     failed: bool,
+    staged: bool,
 }
 
 pub(crate) struct Prepared {
@@ -36,6 +37,38 @@ pub(crate) struct Prepared {
     states: Vec<SourceState>,
     fetcher: Fetcher,
     requests: mpsc::Receiver<RuleProviderUpdateRequest>,
+    staging: Option<Arc<Staging>>,
+}
+
+// Reuse nix/mkdtemp's atomic 0700 creation rather than retaining downloaded
+// raw sources in memory. Blocking jobs keep the private directory alive even
+// if their awaiting preparation future is cancelled.
+struct Staging {
+    root: PathBuf,
+}
+
+impl Staging {
+    #[cfg(unix)]
+    fn new(root: &Path) -> io::Result<Self> {
+        nix::unistd::mkdtemp(&root.join(".mihomo-provider-candidate-XXXXXX"))
+            .map(|root| Self { root })
+            .map_err(io::Error::from)
+    }
+
+    #[cfg(not(unix))]
+    fn new(_root: &Path) -> io::Result<Self> {
+        Err(failed(io::ErrorKind::Unsupported))
+    }
+
+    fn source_path(index: usize) -> PathBuf {
+        PathBuf::from(format!("{index}.source"))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
 }
 
 enum Source {
@@ -48,6 +81,7 @@ enum Source {
 struct Published {
     stamp: Option<FileStamp>,
     hash: Option<[u8; 32]>,
+    staged: bool,
 }
 
 #[derive(Default)]
@@ -95,6 +129,34 @@ impl Prepared {
         directory: &Path,
         log_path: &Path,
     ) -> io::Result<Option<Self>> {
+        if !snapshot.resource_epoch().is_current()? {
+            return Self::prepare_candidate(snapshot, directory, log_path).await;
+        }
+        let mut prepared = Self::prepare_impl(snapshot, directory, log_path, false).await?;
+        if let Some(prepared) = &mut prepared {
+            // Recheck after asynchronous preparation: a retired owner must
+            // not be returned as the active startup resource.
+            prepared.activate_staged().await?;
+        }
+        Ok(prepared)
+    }
+
+    /// Initialize only the candidate catalog. Downloads go to an owned
+    /// private directory; no live cache is created, replaced or touched.
+    pub(crate) async fn prepare_candidate(
+        snapshot: Arc<RuntimeSnapshot>,
+        directory: &Path,
+        log_path: &Path,
+    ) -> io::Result<Option<Self>> {
+        Self::prepare_impl(snapshot, directory, log_path, true).await
+    }
+
+    async fn prepare_impl(
+        snapshot: Arc<RuntimeSnapshot>,
+        directory: &Path,
+        log_path: &Path,
+        candidate: bool,
+    ) -> io::Result<Option<Self>> {
         if snapshot.rule_provider_plans().is_empty() {
             return Ok(None);
         }
@@ -121,6 +183,15 @@ impl Prepared {
         for (_, plan) in snapshot.rule_provider_plans() {
             let path = provider_store::relative_path(plan);
             if let Some(path) = &path {
+                if candidate && plan.kind == RuleProviderType::Http {
+                    // Staging must not hide a cache path that the eventual
+                    // publication cannot safely open within the real root.
+                    match provider_store::inspect(&root, path) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 // Cache writes must not replace another provider's source or
                 // the running configuration/selection/GeoIP resource.
                 let normalized = path
@@ -166,6 +237,7 @@ impl Prepared {
                 etag: None,
                 due: None,
                 failed: false,
+                staged: false,
             });
         }
         let require_https = snapshot.rule_provider_plans().iter().any(|(_, plan)| {
@@ -179,6 +251,9 @@ impl Prepared {
         let fetcher = Fetcher::new(require_https)?;
         let writer = snapshot.take_rule_provider_writer()?;
         let (sender, requests) = mpsc::channel(UPDATE_QUEUE);
+        let staging = candidate
+            .then(|| Staging::new(&root).map(Arc::new))
+            .transpose()?;
         let mut prepared = Self {
             snapshot,
             root,
@@ -186,6 +261,7 @@ impl Prepared {
             states,
             fetcher,
             requests,
+            staging,
         };
         let mut missing_http = Vec::new();
         // Seed every valid file/cache before any network dependency is used.
@@ -249,6 +325,50 @@ impl Prepared {
         Ok(Some(prepared))
     }
 
+    /// Save staged sources only after the epoch is active. Each cache is
+    /// guarded independently; this is not a multi-file reload transaction.
+    pub(crate) async fn activate_staged(&mut self) -> io::Result<()> {
+        self.snapshot.resource_epoch().with_current(|| Ok(()))?;
+        let Some(staging) = self.staging.clone() else {
+            return Ok(());
+        };
+        for index in 0..self.states.len() {
+            if !self.states[index].staged {
+                continue;
+            }
+            let snapshot = self.snapshot.clone();
+            let root = self.root.clone();
+            let staging = staging.clone();
+            let path = self.states[index].path.clone().expect("HTTP cache");
+            let expected = self.states[index].hash;
+            let stamp = tokio::task::spawn_blocking(move || {
+                let plan = &snapshot.rule_provider_plans()[index].1;
+                let source = provider_store::read(
+                    &staging.root,
+                    &Staging::source_path(index),
+                    source_limit(plan),
+                )?;
+                if Some(*blake3::hash(&source.bytes).as_bytes()) != expected {
+                    return Err(failed(io::ErrorKind::InvalidData));
+                }
+                snapshot
+                    .resource_epoch()
+                    .with_current(|| provider_store::write(&root, &path, &source.bytes))
+            })
+            .await
+            .map_err(|_| failed(io::ErrorKind::Other))??;
+            self.states[index].stamp = Some(stamp);
+            self.states[index].observed_stamp = Some(stamp);
+            self.states[index].due = next_due(
+                &self.snapshot.rule_provider_plans()[index].1,
+                Some(stamp.modified),
+            );
+            self.states[index].staged = false;
+        }
+        self.staging = None;
+        Ok(())
+    }
+
     // Validate fallback resources only when fallback remains effective. A valid
     // file/cache/download may replace an obsolete GEOIP fallback completely.
     async fn preflight_retained(&self, index: usize) -> io::Result<()> {
@@ -275,8 +395,12 @@ impl Prepared {
         let snapshot = self.snapshot.clone();
         let root = self.root.clone();
         let path = self.states[index].path.clone();
+        let staging = self.staging.clone();
         let job = tokio::task::spawn_blocking(move || {
             let result = (|| {
+                if staging.is_none() {
+                    snapshot.resource_epoch().with_current(|| Ok(()))?;
+                }
                 let plan = &snapshot.rule_provider_plans()[index].1;
                 let mut stamp = None;
                 let mut hash = None;
@@ -338,23 +462,54 @@ impl Prepared {
                         let candidate = writer
                             .prepare_update(index, data, updated)
                             .map_err(rule_provider_error)?;
-                        if write {
-                            stamp = Some(provider_store::write(
-                                &root,
-                                path.as_ref().expect("HTTP cache"),
-                                &bytes,
-                            )?);
-                        }
-                        candidate.commit();
-                        return Ok(Published { stamp, hash });
+                        let commit = || {
+                            if write {
+                                if let Some(staging) = &staging {
+                                    provider_store::write(
+                                        &staging.root,
+                                        &Staging::source_path(index),
+                                        &bytes,
+                                    )?;
+                                    stamp = None;
+                                } else {
+                                    stamp = Some(provider_store::write(
+                                        &root,
+                                        path.as_ref().expect("HTTP cache"),
+                                        &bytes,
+                                    )?);
+                                }
+                            }
+                            candidate.commit();
+                            Ok(Published {
+                                stamp,
+                                hash,
+                                staged: write && staging.is_some(),
+                            })
+                        };
+                        return if staging.is_some() {
+                            commit()
+                        } else {
+                            snapshot.resource_epoch().with_current(commit)
+                        };
                     }
                 };
                 snapshot.preflight_rule_provider(&data, &root)?;
-                writer
+                let candidate = writer
                     .prepare_update(index, data, updated)
-                    .map_err(rule_provider_error)?
-                    .commit();
-                Ok(Published { stamp, hash })
+                    .map_err(rule_provider_error)?;
+                let commit = || {
+                    candidate.commit();
+                    Ok(Published {
+                        stamp,
+                        hash,
+                        staged: false,
+                    })
+                };
+                if staging.is_some() {
+                    commit()
+                } else {
+                    snapshot.resource_epoch().with_current(commit)
+                }
             })();
             (writer, result)
         });
@@ -365,6 +520,7 @@ impl Prepared {
         self.states[index].observed_stamp = published.stamp;
         self.states[index].hash = published.hash;
         self.states[index].failed = false;
+        self.states[index].staged = published.staged;
         Ok(())
     }
 
@@ -498,6 +654,9 @@ impl Prepared {
     }
 
     pub(crate) async fn serve(mut self, mut stopped: watch::Receiver<bool>) -> io::Result<()> {
+        if self.staging.is_some() {
+            return Err(failed(io::ErrorKind::NotConnected));
+        }
         let mut pending = (0..self.states.len())
             .map(|_| Pending::default())
             .collect::<Vec<_>>();
@@ -584,3 +743,7 @@ fn normalize(path: &Path) -> PathBuf {
 mod tests {
     include!("provider_scheduler_tests.rs");
 }
+
+#[cfg(test)]
+#[path = "provider_epoch_tests.rs"]
+mod epoch_tests;

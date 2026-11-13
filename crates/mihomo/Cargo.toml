@@ -11,7 +11,7 @@ mihomo-rule-provider.workspace = true
 url.workspace = true
 base64.workspace = true
 md-5.workspace = true
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs", "feature"] }
 mihomo-tun.workspace = true
 ipnet.workspace = true
 mihomo-api.workspace = true

@@ -8,6 +8,7 @@ use std::time::Duration;
 use hickory_resolver::proto::op::{Edns, Message, Query};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
 use hickory_resolver::Hosts;
+use mihomo_common::ResourceEpoch;
 use mihomo_config::{Dns, EnhancedMode, FakeIpFilterMode, Profile};
 use mihomo_transport::dns_exchange::{
     DnsBudget, DnsCacheBudget, DnsCacheOptions, DnsClient, DnsClientOptions, DnsDialer,
@@ -29,6 +30,12 @@ pub struct DnsRuntimeResources {
     pub dialer: Option<Arc<dyn DnsDialer>>,
     pub rule_sets: Option<Arc<dyn PolicyRuleSets>>,
     pub tls: Option<Arc<mihomo_transport::TlsClient>>,
+    /// Share the process write epoch when preparing a replacement runtime.
+    /// Standalone runtimes retain an independently active epoch by default.
+    pub resource_epoch: Option<ResourceEpoch>,
+    /// Read and validate persistence during preparation without creating or
+    /// replacing the shared file. The owner starts writes after publication.
+    pub defer_persistence: bool,
 }
 
 fn upstream_texts(config: &Dns) -> impl Iterator<Item = &String> {
@@ -69,6 +76,7 @@ pub struct DnsRuntime {
     pool: Option<Arc<FakeIpPool>>,
     mapping: Option<RedirHostCache>,
     persistence: Option<PathBuf>,
+    resource_epoch: ResourceEpoch,
     closed: AtomicBool,
 }
 
@@ -147,6 +155,11 @@ impl DnsRuntime {
         mut resources: DnsRuntimeResources,
     ) -> io::Result<Arc<Self>> {
         Self::validate(config)?;
+        let resource_epoch = resources
+            .resource_epoch
+            .take()
+            .unwrap_or_else(ResourceEpoch::active);
+        let defer_persistence = resources.defer_persistence;
         let policy = Arc::new(CompiledPolicy::new(
             &config.nameserver_policy,
             resources.rule_sets.clone(),
@@ -342,8 +355,8 @@ impl DnsRuntime {
                 Some(path) => FakeIpPool::load(range, path)?,
                 None => FakeIpPool::new(range)?,
             });
-            if let Some(path) = &persistence {
-                pool.flush(path)?;
+            if let Some(path) = persistence.as_ref().filter(|_| !defer_persistence) {
+                resource_epoch.with_current(|| pool.flush(path))?;
             }
             Some(pool)
         } else {
@@ -371,6 +384,7 @@ impl DnsRuntime {
             pool,
             mapping,
             persistence,
+            resource_epoch,
             closed: AtomicBool::new(false),
         }))
     }
@@ -518,7 +532,7 @@ impl DnsRuntime {
                 changed=stopped.changed()=> {if changed.is_err() || *stopped.borrow_and_update(){break;}},
                 result=writer.join_next(),if !writer.is_empty()=>{result.ok_or_else(||io::Error::other("DNS cache writer disappeared"))?.map_err(|_|io::Error::other("DNS cache writer failed"))??;},
                 _=interval.tick(),if writer.is_empty()=> {
-                    if pool.is_dirty() {let pool=pool.clone();let path=path.clone();writer.spawn_blocking(move||pool.flush(path));}
+                    if pool.is_dirty() {let pool=pool.clone();let path=path.clone();let epoch=self.resource_epoch.clone();writer.spawn_blocking(move||epoch.with_current(||pool.flush(path)));}
                 }
             }
         }
@@ -534,7 +548,8 @@ impl DnsRuntime {
         };
         let pool = pool.clone();
         let path = path.clone();
-        tokio::task::spawn_blocking(move || pool.flush(path))
+        let epoch = self.resource_epoch.clone();
+        tokio::task::spawn_blocking(move || epoch.with_current(|| pool.flush(path)))
             .await
             .map_err(|_| io::Error::other("DNS cache writer failed"))?
     }
@@ -600,3 +615,7 @@ mod fallback_tests {
 #[cfg(test)]
 #[path = "dns_roles_advanced_tests.rs"]
 mod advanced_roles_tests;
+
+#[cfg(test)]
+#[path = "runtime_epoch_tests.rs"]
+mod epoch_tests;

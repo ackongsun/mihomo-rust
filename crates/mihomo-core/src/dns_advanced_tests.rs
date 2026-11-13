@@ -326,6 +326,7 @@ async fn rejected_named_https_upstream_never_bootstraps_or_connects_and_owns_no_
                 dialer: Some(Arc::new(crate::dns_routing::RuleDnsDialer(Arc::downgrade(&snapshot)))),
                 rule_sets: None,
                 tls: Some(tls),
+                ..Default::default()
             },
         ).unwrap();
         assert!(snapshot.dns.set(Ok(runtime.clone())).is_ok());

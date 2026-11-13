@@ -62,6 +62,8 @@ impl RuntimeSnapshot {
                         dialer,
                         rule_sets: Some(rule_sets),
                         tls: None,
+                        resource_epoch: Some(self.resource_epoch().clone()),
+                        defer_persistence: !self.resource_epoch().is_current()?,
                     },
                 )
             })

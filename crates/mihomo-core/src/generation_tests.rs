@@ -255,3 +255,145 @@ fn pinned_views_survive_candidate_listener_and_budget_changes() {
     assert_eq!(candidate.runtime_options().tcp_max_connections, 3);
     assert_eq!(candidate.log_config().log_level.as_deref(), Some("debug"));
 }
+
+#[test]
+fn publication_moves_the_write_epoch_only_after_a_successful_generation_commit() {
+    let runtime = RuntimeGenerations::from_config(&config("rule", "old")).unwrap();
+    let old = runtime.pin().unwrap();
+    let first = runtime
+        .compile_candidate(&config("direct", "first"))
+        .unwrap();
+    let stale = runtime
+        .compile_candidate(&config("global", "stale"))
+        .unwrap();
+    assert!(old.snapshot().resource_epoch().is_current().unwrap());
+    assert!(!first.snapshot().resource_epoch().is_current().unwrap());
+    drop(runtime.try_commit(&old, first.clone()).unwrap());
+    assert!(!old.snapshot().resource_epoch().is_current().unwrap());
+    assert!(first.snapshot().resource_epoch().is_current().unwrap());
+    assert!(matches!(
+        runtime.try_commit(&old, stale.clone()),
+        Err(GenerationCommitError::Stale)
+    ));
+    assert!(!stale.snapshot().resource_epoch().is_current().unwrap());
+    assert_eq!(
+        old.snapshot()
+            .resource_epoch()
+            .with_current(|| Ok(()))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert!(first
+        .snapshot()
+        .resource_epoch()
+        .with_current(|| Ok(()))
+        .is_ok());
+}
+
+#[test]
+fn a_blocked_persistent_writer_does_not_block_generation_readers() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let runtime = RuntimeGenerations::from_config(&config("rule", "old")).unwrap();
+    let expected = runtime.pin().unwrap();
+    let candidate = runtime.compile_candidate(&config("direct", "new")).unwrap();
+    let (entered, inside) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let (pinned, observed_pin) = mpsc::channel();
+    let (published, observed_commit) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let epoch = expected.snapshot().resource_epoch().clone();
+        scope.spawn(move || {
+            epoch
+                .with_current(|| {
+                    entered.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Ok(())
+                })
+                .unwrap()
+        });
+        inside.recv_timeout(Duration::from_secs(3)).unwrap();
+        let reader = runtime.clone();
+        scope.spawn(move || pinned.send(reader.pin().unwrap()).unwrap());
+        let current = observed_pin.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(Arc::ptr_eq(&current, &expected));
+        let writer = runtime.clone();
+        let old = expected.clone();
+        let next = candidate.clone();
+        scope.spawn(move || {
+            let result = writer.try_commit(&old, next);
+            published.send(result.is_ok()).unwrap();
+        });
+        assert!(observed_commit
+            .recv_timeout(Duration::from_millis(30))
+            .is_err());
+        release.send(()).unwrap();
+        assert!(observed_commit
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap());
+    });
+    assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &candidate));
+}
+
+#[tokio::test]
+async fn dns_initialization_automatically_defers_candidate_cache_writes() {
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "mihomo-generation-dns-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let directory = Directory(path);
+    let config = parse_config_str("profile: {store-fake-ip: true}\ndns: {enable: true, use-hosts: false, use-system-hosts: false, enhanced-mode: fake-ip, fake-ip-range: 198.18.0.0/24, nameserver: [127.0.0.1:9]}\nrules: ['MATCH,DIRECT']").unwrap();
+    let runtime = RuntimeGenerations::from_config(&config).unwrap();
+    let old = runtime.pin().unwrap();
+    old.snapshot()
+        .initialize_dns_with_router(&directory.0)
+        .unwrap();
+    let old_dns = old.snapshot().dns_runtime().unwrap().unwrap();
+    let retained = old_dns.pool().unwrap().allocate("retained.test").unwrap();
+    old_dns.flush_final().await.unwrap();
+    let cache = directory.0.join("fake-ip-cache");
+    let bytes = std::fs::read(&cache).unwrap();
+    let candidate = runtime.compile_candidate(&config).unwrap();
+    candidate
+        .snapshot()
+        .initialize_dns_with_router(&directory.0)
+        .unwrap();
+    let next_dns = candidate.snapshot().dns_runtime().unwrap().unwrap();
+    assert_eq!(
+        next_dns.pool().unwrap().reverse(retained.into()).as_deref(),
+        Some("retained.test")
+    );
+    let new_address = next_dns.pool().unwrap().allocate("candidate.test").unwrap();
+    assert_eq!(
+        next_dns.flush_final().await.unwrap_err().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert_eq!(std::fs::read(&cache).unwrap(), bytes);
+    drop(runtime.try_commit(&old, candidate.clone()).unwrap());
+    next_dns.flush_final().await.unwrap();
+    let current = std::fs::read(&cache).unwrap();
+    old_dns.pool().unwrap().allocate("late-old.test").unwrap();
+    assert_eq!(
+        old_dns.flush_final().await.unwrap_err().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert_eq!(std::fs::read(&cache).unwrap(), current);
+    let persisted =
+        mihomo_dns::FakeIpPool::load(config.dns.fake_ip_network().unwrap(), &cache).unwrap();
+    assert_eq!(
+        persisted.reverse(new_address.into()).as_deref(),
+        Some("candidate.test")
+    );
+    old.snapshot().shutdown_resolver().await;
+    candidate.snapshot().shutdown_resolver().await;
+}

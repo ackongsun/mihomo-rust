@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use mihomo_auth::Authenticator;
+use mihomo_common::ResourceEpoch;
 use mihomo_config::{Config, ConfigError, General, LogConfig, RuntimeOptions};
 
 use crate::{ConnectionRegistry, CoreError, RuntimeSnapshot};
@@ -27,10 +28,12 @@ impl RuntimeGeneration {
     fn compile(
         config: &Config,
         connections: Arc<ConnectionRegistry>,
+        resource_epoch: ResourceEpoch,
     ) -> Result<Arc<Self>, CoreError> {
-        let snapshot = Arc::new(RuntimeSnapshot::from_config_with_connections(
+        let snapshot = Arc::new(RuntimeSnapshot::from_config_with_context(
             config,
             connections,
+            resource_epoch,
         )?);
         let authenticator = Arc::new(
             Authenticator::from_credentials(&config.authentication).map_err(|_| {
@@ -88,6 +91,7 @@ struct Retired {
 
 struct Shared {
     connections: Arc<ConnectionRegistry>,
+    resource_epoch: ResourceEpoch,
     published: Mutex<Published>,
 }
 
@@ -119,11 +123,14 @@ impl RuntimeGenerations {
     /// resources must still be initialized by their owner before serving.
     pub fn from_config(config: &Config) -> Result<Self, CoreError> {
         let connections = Arc::new(ConnectionRegistry::new());
-        let current = RuntimeGeneration::compile(config, connections.clone())?;
+        let resource_epoch = ResourceEpoch::active();
+        let current =
+            RuntimeGeneration::compile(config, connections.clone(), resource_epoch.clone())?;
         current.ever_published.store(true, Ordering::Relaxed);
         Ok(Self {
             shared: Arc::new(Shared {
                 connections,
+                resource_epoch,
                 published: Mutex::new(Published {
                     current,
                     retired: Vec::with_capacity(MAX_RETIRED_GENERATIONS),
@@ -146,13 +153,19 @@ impl RuntimeGenerations {
 
     /// Build an unpublished candidate without reading files or binding ports.
     pub fn compile_candidate(&self, config: &Config) -> Result<Arc<RuntimeGeneration>, CoreError> {
-        RuntimeGeneration::compile(config, self.shared.connections.clone())
+        RuntimeGeneration::compile(
+            config,
+            self.shared.connections.clone(),
+            self.shared.resource_epoch.candidate(),
+        )
     }
 
     /// The caller must finish resource preparation before committing. Stale or
     /// over-capacity changes leave the current value and existing pins intact.
     /// The returned old value lets the owner retire its background resources;
     /// this method neither shuts down old DNS work nor cancels connections.
+    /// This may wait for earlier persistent IO; a serving app must invoke it
+    /// on an owned blocking worker rather than blocking a Tokio worker.
     pub fn try_commit(
         &self,
         expected: &Arc<RuntimeGeneration>,
@@ -161,19 +174,44 @@ impl RuntimeGenerations {
         if !Arc::ptr_eq(candidate.snapshot.connections(), &self.shared.connections) {
             return Err(GenerationCommitError::ForeignConnections);
         }
-        let mut state = self
-            .shared
-            .published
-            .lock()
-            .map_err(|_| GenerationCommitError::Unavailable)?;
+        {
+            let mut state = self
+                .shared
+                .published
+                .lock()
+                .map_err(|_| GenerationCommitError::Unavailable)?;
+            Self::validate(&mut state, expected, &candidate)?;
+        }
+        let epoch = candidate.snapshot.resource_epoch().clone();
+        match epoch.publish_after(|| self.commit_current(expected, candidate)) {
+            Ok(result) => result,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let state = self
+                    .shared
+                    .published
+                    .lock()
+                    .map_err(|_| GenerationCommitError::Unavailable)?;
+                Err(if !Arc::ptr_eq(&state.current, expected) {
+                    GenerationCommitError::Stale
+                } else {
+                    GenerationCommitError::AlreadyPublished
+                })
+            }
+            Err(_) => Err(GenerationCommitError::Unavailable),
+        }
+    }
+
+    fn validate(
+        state: &mut Published,
+        expected: &Arc<RuntimeGeneration>,
+        candidate: &Arc<RuntimeGeneration>,
+    ) -> Result<(), GenerationCommitError> {
         if !Arc::ptr_eq(&state.current, expected) {
             return Err(GenerationCommitError::Stale);
         }
-        if Arc::ptr_eq(&state.current, &candidate) {
+        if Arc::ptr_eq(&state.current, candidate) {
             return Err(GenerationCommitError::SameGeneration);
         }
-        // Publication is serialized by this store. A generation can never be
-        // published twice, preventing A -> B -> A from accepting a stale pin.
         if candidate.ever_published.load(Ordering::Relaxed) {
             return Err(GenerationCommitError::AlreadyPublished);
         }
@@ -183,6 +221,22 @@ impl RuntimeGenerations {
         if state.retired.len() >= MAX_RETIRED_GENERATIONS {
             return Err(GenerationCommitError::RetainedLimit);
         }
+        Ok(())
+    }
+
+    fn commit_current(
+        &self,
+        expected: &Arc<RuntimeGeneration>,
+        candidate: Arc<RuntimeGeneration>,
+    ) -> Result<Arc<RuntimeGeneration>, GenerationCommitError> {
+        let mut state = self
+            .shared
+            .published
+            .lock()
+            .map_err(|_| GenerationCommitError::Unavailable)?;
+        Self::validate(&mut state, expected, &candidate)?;
+        // Publication is serialized by this store. A generation can never be
+        // published twice, preventing A -> B -> A from accepting a stale pin.
         // Cloning a component Arc must not bypass the capacity bound, even
         // after the caller releases its encompassing generation pin.
         let retired = Retired {

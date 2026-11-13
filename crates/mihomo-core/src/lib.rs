@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use mihomo_common::{Destination, FlowMetadata, Network};
+use mihomo_common::{Destination, FlowMetadata, Network, ResourceEpoch};
 use mihomo_config::{Config, ConfigError, ProxyNode};
 use mihomo_geodata::CountryMatcher;
 use mihomo_outbound::{
@@ -135,6 +135,7 @@ enum TcpAdapter {
 /// Secrets held by adapters are deliberately omitted from Debug output.
 pub struct RuntimeSnapshot {
     connections: Arc<ConnectionRegistry>,
+    resource_epoch: ResourceEpoch,
     rules: RuleSet,
     providers: providers::RuleProviders,
     rule_routes: Vec<RouteId>,
@@ -180,6 +181,14 @@ impl RuntimeSnapshot {
     pub fn from_config_with_connections(
         config: &Config,
         connections: Arc<ConnectionRegistry>,
+    ) -> Result<Self, CoreError> {
+        Self::from_config_with_context(config, connections, ResourceEpoch::active())
+    }
+
+    fn from_config_with_context(
+        config: &Config,
+        connections: Arc<ConnectionRegistry>,
+        resource_epoch: ResourceEpoch,
     ) -> Result<Self, CoreError> {
         config.validate()?;
         if config.dns.enable {
@@ -299,6 +308,7 @@ impl RuntimeSnapshot {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             connections,
+            resource_epoch,
             rules,
             providers,
             rule_routes,
@@ -330,6 +340,10 @@ impl RuntimeSnapshot {
                 .then(|| (config.dns.clone(), config.profile.clone())),
             dns: OnceLock::new(),
         })
+    }
+
+    pub fn resource_epoch(&self) -> &ResourceEpoch {
+        &self.resource_epoch
     }
 
     /// Initialize the shared resolver before binding required listeners. Pure

@@ -247,6 +247,16 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - **公共`PUT /configs`继续返回501，完整热重载未支持。** HTTP会话仍固定原快照，UDP ASSOCIATE仍在控制握手后固定快照；DNS/TUN/provider/API、自动组及持久化owner仍绑定启动快照，TERM仍只监督启动资源。测试显式清理候选resolver不代表生产退休生命周期已接线。下一阶段必须由app有界协调器统一候选资源预检、监听复用/增删、日志配置、DNS/Fake-IP继承、持久化隔离、取消及退休资源回收后，才能开放接口；不能只替换ApiState或成功返回而保留旧数据面。
 - 固定Go的合同另行记录：已dial的TCP保持旧上游；已connect但尚无协议字节不等于认证已固定。HTTP认证在会话开始固定，但路由只在新上游dial时读取当前配置，已有池连接可保留旧路线；UDP NAT按来源固定既有PacketConn；force=false保留普通监听地址但仍更新规则/认证/DNS/TUN。Go-only合同观察、Rust内部发布测试和未来公开reload互通不能混为同一份验收。
 
+## 重载候选的缓存写入隔离（2026-11-13）
+
+- common新增`ResourceEpoch`，复用Arc/Weak、原子位及独立Mutex序列化同一RuntimeGenerations链上的持久化写入与发布。active是独立运行时，candidate共享栅栏但无写权限；未发布/退休写入在调用闭包前返回Interrupted。候选只能发布一次，提交失败不消费权限。is_current仅是无阻塞准备提示，实际写入仍在栅栏内复核。这里不提供跨进程锁、回滚或多文件事务。
+- `RuntimeGenerations::try_commit`先短锁校验、释放发布锁，再等IO栅栏并二次校验；成功后一起更新当前代及写权限。先前已经进入栅栏的写入先完成，尚未进入的旧写入拒绝；pin只使用独立短锁，不等待文件IO。提交可能等待阻塞IO，app协调器必须用受监督的blocking任务调用，不能把同步等待放进Tokio连接handler。回调不得递归取得同一栅栏。
+- Snapshot默认构造及仅共享ConnectionRegistry的构造仍各自有独立active权限；通过RuntimeGenerations编译候选才共享写入代际。core将权限传给DnsRuntime，候选DNS初始化自动defer，允许读取/校验已保存Fake-IP缓存而不初始flush；初始、周期和最终flush都重新校验权限，拒绝后不清dirty。该读取还不是继承旧代未落盘映射或兼容不同Fake-IP池。
+- 选择缓存同样分离准备与写入：候选initialize_selected只读恢复，新增默认记录延后标dirty；真正atomic_replace受栅栏保护，旧代迟到flush拒绝而不改cache或清dirty。active启动保留原先写入预检。候选只读成功不证明最终路径可写，完整协调器仍要做提交前预检。
+- rule-provider统一prepare按权限分派：active保留原启动路径，inactive进入prepare_candidate；下载raw source写入0700私有目录，候选catalog只在自身内存更新。复用已有nix的fs/feature及mkdtemp，不新增tempfile或其他crate；作用域Arc所有者使取消中的blocking job仍拥有暂存目录，最后释放时清理。每个source继续受source_limit和catalog预算约束，不把所有raw bytes额外保存在Vec中。正常Download/304/File/Inline的cache替换和catalog提交在同一权限检查内，避免切换后旧操作晚到写入。
+- activate_staged只在epoch已激活时逐文件校验hash/长度并保存暂存，成功后清理；未显式激活的候选owner不能serve。它不是事务：中途失败不保证之前已激活文件回滚，损坏暂存拒绝也不恢复已经内部发布的运行代。完整协调器还需全量预检/提交日志/回滚、未落盘Fake-IP继承、所有任务和阻塞工作的关闭排空，再连HTTP/UDP/DNS/TUN/API。公共PUT仍501，不能将缓存隔离测试写成完整热重载验收。
+- 本批新增28项测试；1664项workspace、十一包ASan及最终TSan各1145项、现有功能Go/Rust513项严格检查及19项Rust策略、miwifi私有环境67项库测试与9项CLI检查通过。首轮TSan的errno告警已在无项目代码的安全std/nix程序中复现，失败及Darwin ARM64 TLS跟踪限制单独记录；不以一次补跑绿色抹去原始报告。产物、冻结输入及完整边界见COMPATIBILITY.md。
+
 ## HTTP 生态选型与兼容边界（2026-11-07）
 
 - 采用 `hyper`（仅 `client/server/http1`）、`hyper-util`（仅 `tokio`）和 `http-body-util`，均为 MIT 许可生态组件，兼容项目 GPL；不启用 HTTP/2、TLS、legacy client pool 或第二运行时。当前锁定版本分别为 1.12.0、0.1.21、0.1.5；以 Cargo.lock 为准。
