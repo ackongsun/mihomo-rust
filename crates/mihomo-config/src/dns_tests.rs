@@ -175,7 +175,6 @@ fn fake_ip_filters_accept_go_patterns_and_reject_unimplemented_matchers() {
         "*partial.test",
         "a*b.test",
         " trailing.test",
-        "geosite:private",
         "rule-set:private",
         "非.test",
         "bad/name.test",

@@ -25,8 +25,8 @@ mod ui;
 
 pub use controller::{Controller, ControllerCors, Secret};
 pub use dns::{
-    valid_policy_domain, DnsFallbackFilter, DnsTransport, DnsUpstream, FakeIpFilterMode,
-    NameserverPolicy, Profile,
+    fake_ip_geosite_payload, valid_policy_domain, DnsFallbackFilter, DnsTransport, DnsUpstream,
+    FakeIpFilterMode, NameserverPolicy, Profile,
 };
 pub use error::ConfigError;
 pub use logging::{LogConfig, LogLevel};

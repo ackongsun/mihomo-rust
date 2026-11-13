@@ -371,3 +371,304 @@ fn geosite_and_rule_set_blocks_preserve_interleaved_order() {
         assert_server(&compiled.for_initial(), "matched.test", expected);
     }
 }
+
+fn fake_config(peer: &Peer, mode: &str) -> Dns {
+    Dns {
+        enhanced_mode: Some("fake-ip".into()),
+        fake_ip_filter_mode: mode.into(),
+        fake_ip_filter: vec!["GeOsItE:fixture:ignored".into()],
+        nameserver: vec![peer.address.to_string()],
+        ipv6: true,
+        ..config()
+    }
+}
+
+fn question(
+    host: &str,
+    kind: hickory_resolver::proto::rr::RecordType,
+) -> hickory_resolver::proto::op::Message {
+    use hickory_resolver::proto::{
+        op::{Message, Query},
+        rr::Name,
+    };
+    let mut request = Message::query();
+    // Wire-decoded DNS names are absolute; mirror the service entrance so the
+    // echoed upstream question has the same FQDN identity as the request.
+    let name = Name::from_ascii(format!("{}.", host.trim_end_matches('.'))).unwrap();
+    request.add_query(Query::query(name, kind));
+    request
+}
+
+fn ipv4(answer: &hickory_resolver::proto::op::Message) -> std::net::Ipv4Addr {
+    match &answer.answers[0].data {
+        hickory_resolver::proto::rr::RData::A(value) => value.0,
+        _ => panic!("expected A answer"),
+    }
+}
+
+#[tokio::test]
+async fn fake_ip_geosite_filters_gate_each_query_type_before_upstream_and_preserve_hosts() {
+    use hickory_resolver::proto::rr::RecordType;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        for mode in ["blacklist", "whitelist"] {
+            let peer = Peer::start(41).await;
+            let mut options = fake_config(&peer, mode);
+            options.use_hosts = true;
+            let runtime = DnsRuntime::from_config_with_resources(
+                &options,
+                &Profile::default(),
+                Path::new("."),
+                DnsRuntimeResources {
+                    geosite: Some(catalog()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for host in ["matched.test", "outside.test"] {
+                let fake = (host == "matched.test") == (mode == "whitelist");
+                for kind in [
+                    RecordType::A,
+                    RecordType::AAAA,
+                    RecordType::TXT,
+                    RecordType::HTTPS,
+                    RecordType::SVCB,
+                    RecordType::PTR,
+                ] {
+                    let before = peer.hits();
+                    let answer = runtime.answer(question(host, kind)).await.unwrap();
+                    let upstream = !fake || matches!(kind, RecordType::TXT | RecordType::PTR);
+                    assert_eq!(
+                        peer.hits() - before,
+                        usize::from(upstream),
+                        "{mode}/{host}/{kind}"
+                    );
+                    if kind == RecordType::A {
+                        if fake {
+                            assert!(options.fake_ip_network().unwrap().contains(&ipv4(&answer)));
+                            assert_eq!(answer.answers[0].ttl, options.fake_ip_ttl);
+                        } else {
+                            assert_eq!(ipv4(&answer), peer.ip);
+                        }
+                    } else {
+                        assert!(answer.answers.is_empty());
+                    }
+                }
+            }
+            let before = peer.hits();
+            assert_eq!(
+                ipv4(
+                    &runtime
+                        .answer(question("localhost", RecordType::A))
+                        .await
+                        .unwrap()
+                ),
+                std::net::Ipv4Addr::LOCALHOST
+            );
+            assert_eq!(peer.hits(), before);
+            // Internal address resolution must never inherit client-facing synthesis.
+            assert_eq!(
+                runtime
+                    .route_resolver()
+                    .lookup_ip("internal.test")
+                    .await
+                    .unwrap(),
+                [std::net::IpAddr::V4(peer.ip)]
+            );
+            runtime.shutdown().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fake_ip_geosite_active_binding_is_required_but_other_modes_need_no_catalog_or_directory() {
+    let peer = Peer::start(41).await;
+    let mut options = fake_config(&peer, "blacklist");
+    DnsRuntime::validate(&options).unwrap();
+    assert!(DnsRuntime::from_config(&options, &Profile::default(), Path::new(".")).is_err());
+    for mode in ["normal", "redir-host"] {
+        options.enhanced_mode = Some(mode.into());
+        let runtime = DnsRuntime::from_config(
+            &options,
+            &Profile::default(),
+            Path::new("missing-synthetic-geosite-directory"),
+        )
+        .unwrap();
+        runtime.shutdown().await;
+    }
+    options.enable = false;
+    options.enhanced_mode = Some("fake-ip".into());
+    let runtime = DnsRuntime::from_config(
+        &options,
+        &Profile::default(),
+        Path::new("missing-synthetic-geosite-directory"),
+    )
+    .unwrap();
+    runtime.shutdown().await;
+    assert_eq!(peer.hits(), 0);
+}
+
+#[tokio::test]
+async fn fake_ip_geosite_reloads_keep_reverse_mappings_but_not_filters_or_real_answer_caches() {
+    use hickory_resolver::proto::rr::RecordType;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let peer = Peer::start(41).await;
+        let mut options = fake_config(&peer, "blacklist");
+        options.fake_ip_filter = vec!["geosite:other".into()];
+        let old = DnsRuntime::from_config_with_resources(
+            &options,
+            &Profile::default(),
+            Path::new("."),
+            DnsRuntimeResources {
+                geosite: Some(catalog()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let retained = ipv4(
+            &old.answer(question("matched.test", RecordType::A))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            ipv4(
+                &old.answer(question("other.test", RecordType::A))
+                    .await
+                    .unwrap()
+            ),
+            peer.ip
+        );
+        options.fake_ip_filter = vec!["geosite:fixture".into()];
+        let next = DnsRuntime::from_config_with_resources(
+            &options,
+            &Profile::default(),
+            Path::new("."),
+            DnsRuntimeResources {
+                geosite: Some(catalog()),
+                inherited_fake_ip_pool: old.pool().cloned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(old.pool().unwrap(), next.pool().unwrap()));
+        assert_eq!(
+            next.pool().unwrap().reverse(retained.into()).as_deref(),
+            Some("matched.test")
+        );
+        assert_eq!(
+            ipv4(
+                &next
+                    .answer(question("matched.test", RecordType::A))
+                    .await
+                    .unwrap()
+            ),
+            peer.ip
+        );
+        assert_eq!(
+            ipv4(
+                &old.answer(question("matched.test", RecordType::A))
+                    .await
+                    .unwrap()
+            ),
+            retained
+        );
+        let before = peer.hits();
+        let new_fake = ipv4(
+            &next
+                .answer(question("other.test", RecordType::A))
+                .await
+                .unwrap(),
+        );
+        assert_ne!(new_fake, peer.ip);
+        assert_ne!(new_fake, retained);
+        assert_eq!(peer.hits(), before);
+        assert_eq!(
+            next.pool().unwrap().reverse(retained.into()).as_deref(),
+            Some("matched.test")
+        );
+        // A later filter change reuses the original allocation, without deleting it.
+        options.fake_ip_filter = vec!["geosite:other".into()];
+        let later = DnsRuntime::from_config_with_resources(
+            &options,
+            &Profile::default(),
+            Path::new("."),
+            DnsRuntimeResources {
+                geosite: Some(catalog()),
+                inherited_fake_ip_pool: next.pool().cloned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ipv4(
+                &later
+                    .answer(question("matched.test", RecordType::A))
+                    .await
+                    .unwrap()
+            ),
+            retained
+        );
+        later.shutdown().await;
+        next.shutdown().await;
+        old.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_fake_ip_geosite_binding_cannot_flush_inherited_unsaved_mappings() {
+    use hickory_resolver::proto::rr::RecordType;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let directory = Directory(std::env::temp_dir().join(format!(
+        "mihomo-fakeip-geosite-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )));
+    std::fs::create_dir(&directory.0).unwrap();
+    let peer = Peer::start(41).await;
+    let mut options = fake_config(&peer, "blacklist");
+    options.fake_ip_filter.clear();
+    let profile = Profile {
+        store_fake_ip: true,
+        ..Default::default()
+    };
+    let old = DnsRuntime::from_config(&options, &profile, &directory.0).unwrap();
+    let retained = ipv4(
+        &old.answer(question("retained.test", RecordType::A))
+            .await
+            .unwrap(),
+    );
+    let pool = old.pool().unwrap();
+    let generation = pool.generation();
+    let cache = directory.0.join("fake-ip-cache");
+    let saved = std::fs::read(&cache).unwrap();
+    options.fake_ip_filter = vec!["geosite:fixture".into()];
+    assert!(DnsRuntime::from_config_with_resources(
+        &options,
+        &profile,
+        &directory.0,
+        DnsRuntimeResources {
+            inherited_fake_ip_pool: Some(pool.clone()),
+            ..Default::default()
+        }
+    )
+    .is_err());
+    assert_eq!(pool.generation(), generation);
+    assert!(pool.is_dirty());
+    assert_eq!(
+        pool.reverse(retained.into()).as_deref(),
+        Some("retained.test")
+    );
+    assert_eq!(std::fs::read(&cache).unwrap(), saved);
+    assert_eq!(peer.hits(), 0);
+    old.shutdown().await;
+}

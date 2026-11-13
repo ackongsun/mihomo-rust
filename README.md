@@ -1,8 +1,12 @@
 # mihomo-rust
 
-本批接入本地 `GeoSite.dat`：顶层 `GEOSITE` 规则、两种 DNS nameserver-policy（含 direct-follow）与活动 fallback GeoSite 过滤共享运行代内的只读 catalog，仅编译实际引用的 selector。支持 Go 默认 succinct 的四种域名类型及属性存在筛选；正则采用明确受限的 Go 公共语法子集。未引用时不读文件，`-t` 只做纯配置校验；下载/更新未实现；classical provider GEOSITE、fake-IP GeoSite filter 和 `mph` 仍明确拒绝。
+本批接入 `dns.fake-ip-filter` 的本地 GeoSite selector：复用运行代 catalog，普通域名与 GeoSite OR 后统一应用黑白名单；重载保留 Fake-IP reverse 映射，过滤器、catalog 与 DNS 应答缓存按代隔离。仅 active Fake-IP 要求资源，`-t` 保持纯配置校验。rule 模式、rule-set 过滤、IPv6 Fake-IP 与自动下载仍未接线。
 
-最终 `./build.sh check` **2143项 Rust（58 suites、0失败/忽略）**及 Release 通过。新增 GeoSite 原生 Go/Rust **146组共同对照、2项 Rust 策略**通过，覆盖 TCP45/HTTP45/UDP45/DNS11；单位为成对场景，不与旧工具逐端断言混加。Python **603项中602通过、1失败**：既有 TUN supervisor 用例在等待 helper.pid 阶段失败，原因未证实；单项诊断通过不能关闭原失败。相关八库 **ASan/TSan各1324项（无诊断）**及ARM64 musl静态构建通过，主程序 **13,716,456B（约13.08MiB）**；本批未做设备操作或运行验收。Python失败仍使本批验证并非全绿；当前证据和原始失败见[兼容记录](COMPATIBILITY.md)。
+`./build.sh check` **2169项 Rust（58 suites，0失败/忽略）**、Python **619项**、Release、相关四库 **ASan1060项**及 ARM64 musl 静态构建通过；新功能原生 Go/Rust **88组共同对照**与本地 CLI **5项检查**通过。musl 主程序 **13,717,240B（约13.08MiB）**。**整体验证仍未全绿**：TSan1058通过/2失败并报告2处errno竞争；扩展SS2022回归116严格通过/1项Go库夹具就绪前退出，原因未证实。原始失败保留，没有盲目重跑；未部署或进行本批设备功能验收。范围见[兼容记录](COMPATIBILITY.md)。
+
+前一本地 `GeoSite.dat` 批次：顶层 `GEOSITE` 规则、两种 DNS nameserver-policy（含 direct-follow）与活动 fallback GeoSite 过滤共享运行代内的只读 catalog，仅编译实际引用的 selector。支持 Go 默认 succinct 的四种域名类型及属性存在筛选；正则采用明确受限的 Go 公共语法子集。未引用时不读文件，`-t` 只做纯配置校验；下载/更新未实现；classical provider GEOSITE、fake-IP GeoSite filter 和 `mph` 仍明确拒绝。
+
+该批 `./build.sh check` **2143项 Rust（58 suites、0失败/忽略）**及 Release 通过。新增 GeoSite 原生 Go/Rust **146组共同对照、2项 Rust 策略**通过，覆盖 TCP45/HTTP45/UDP45/DNS11；单位为成对场景，不与旧工具逐端断言混加。Python **603项中602通过、1失败**：既有 TUN supervisor 用例在等待 helper.pid 阶段失败，原因未证实；单项诊断通过不能关闭原失败。相关八库 **ASan/TSan各1324项（无诊断）**及ARM64 musl静态构建通过，主程序 **13,716,456B（约13.08MiB）**；本批未做设备操作或运行验收。Python失败仍使本批验证并非全绿；当前证据和原始失败见[兼容记录](COMPATIBILITY.md)。
 
 前一批接入 SS2022 TCP/UDP 出站：支持三种 `2022-blake3-*` method，AES 支持最多 7 个 EIH，复用固定生态版本的公共 v2 crypto，并以薄 framing 限制连接缓冲和关联状态。
 
@@ -330,9 +334,9 @@ key包含原query wire（仅清零ID）及实际规则资源代号，隔离RD/CD
 
 本地 GeoSite 使用 `-d` 目录的 `GeoSite.dat`（文件名 ASCII 忽略大小写；存在多个别名时按实际名称词典序选择）。顶层规则写作 `GEOSITE,category,target`，DNS policy key 写作 `geosite:category,other@key`，逗号为 OR；`fallback-filter.geosite` 为 selector 列表。`!category@key` 反选满足属性筛选后的集合；多个 `@key` 为 AND，只检查 key 存在，值为 false 或整数0仍算存在，`@!key` 是字面属性名。类别/属性名沿 Go Unicode EqualFold；Plain/Regex 对原始 host 默认大小写敏感，Full/Domain 使用 Go 单标量小写。DNS、HTTP、SOCKS 各入口的域名规范化仍先于匹配，不能由原串 matcher 推导所有入口都保留原始大小写和尾点。
 
-顶层规则和启用 DNS 合计最多64个不同 raw selector；源文件最多64MiB、catalog 保留预算32MiB，详细正则和记录边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。正常启动/完整重载先准备所需 catalog，缺文件、缺类别、坏库或不支持正则使启动/候选失败；失败候选保留现役运行代。DNS禁用及空 fallback 不激活各自 selector；没有引用时不扫描目录或读取库。`geosite-matcher` 仅接受缺省、空或 `succinct`，`mph` 与其他 matcher 明确拒绝；不自动下载或定时更新 GeoSite，也不开放 classical provider 或 fake-IP GeoSite 过滤。
+顶层规则和启用 DNS 合计最多64个不同 raw selector；源文件最多64MiB、catalog 保留预算32MiB，详细正则和记录边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。正常启动/完整重载先准备所需 catalog，缺文件、缺类别、坏库或不支持正则使启动/候选失败；失败候选保留现役运行代。DNS禁用及空 fallback 不激活各自 selector；没有引用时不扫描目录或读取库。`geosite-matcher` 仅接受缺省、空或 `succinct`，`mph` 与其他 matcher 明确拒绝；不自动下载或定时更新 GeoSite，classical provider GEOSITE 仍不开放。启用 Fake-IP 时，`fake-ip-filter` 的 GeoSite selector 也计入同一资源预算。
 
-Fake-IP 本批仅合成 IPv4 A，默认范围 `198.18.0.1/16`，从 `.4` 顺序分配；命中合成策略的 AAAA/HTTPS/SVCB 返回空应答，其余类型及被过滤域名走真实上游。`fake-ip-filter` 支持精确域名、单标签 `*`、前导 `.` 和 `+.`，模式为 blacklist/whitelist；rule/geosite/rule-set 过滤尚未实现。池最多 1000 条且不超过网段可用地址数，正反查刷新同一 LRU，DNS TTL 不使映射过期。DNS 响应与 TCP/UDP 路由共享同一池，路由先恢复域名再匹配规则/发送；整个配置 CIDR 内的未知地址均拒绝，不能回退 DIRECT。
+Fake-IP 本批仅合成 IPv4 A，默认范围 `198.18.0.1/16`，从 `.4` 顺序分配；命中合成策略的 AAAA/HTTPS/SVCB 返回空应答，其余类型及被过滤域名走真实上游。`fake-ip-filter` 支持精确域名、单标签 `*`、前导 `.`、`+.` 和 `geosite:` selector，模式为 blacklist/whitelist；rule 模式及 rule-set 过滤尚未实现。普通域名与 GeoSite 取 OR 后统一应用黑白名单；仅启用 Fake-IP 时绑定 GeoSite 资源，normal/redir-host 不要求库。兼容 Go 的前缀大小写、逗号 OR 及第二个冒号后内容忽略规则；每条源文本最多253B、最多1024条，启用 DNS 的 malformed selector 仍严格拒绝。池最多 1000 条且不超过网段可用地址数，正反查刷新同一 LRU，DNS TTL 不使映射过期。DNS 响应与 TCP/UDP 路由共享同一池，路由先恢复域名再匹配规则/发送；整个配置 CIDR 内的未知地址均拒绝，不能回退 DIRECT。
 
 `profile.store-fake-ip: true` 将同一有界池保存到运行目录的 `fake-ip-cache`，文件限 512 KiB；启动严格加载并验证写入，缺失文件可新建，坏缓存或 IO 失败阻止启动。唯一 writer 每 5 秒合并变化，使用同目录临时文件、同步和原子替换，正常停止服务后最终保存；不逐请求写盘。`-t` 不读取 hosts/缓存或验证写权限。持久化格式为 Rust 本项目版本化快照，不读取 Go 的 bbolt 缓存文件；选择持久化见当前 controller 批次，IPv6 Fake-IP及其他未列的 DNS 缓存能力仍待实现。
 

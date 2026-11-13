@@ -104,6 +104,106 @@ fn geosite_unused_and_disabled_dns_need_no_resource_directory() {
 }
 
 #[test]
+fn fake_ip_geosite_resource_requirements_are_active_only_and_share_the_rule_budget() {
+    let directory = Directory::new();
+    let missing = directory.0.join("missing");
+    for (enabled, mode) in [(false, "fake-ip"), (true, "normal"), (true, "redir-host")] {
+        let config = parse_config_str(&format!("dns: {{enable: {enabled}, enhanced-mode: {mode}, nameserver: [127.0.0.1], fake-ip-filter: ['geosite:missing']}}\nrules: ['MATCH,DIRECT']")).unwrap();
+        let state = RuntimeSnapshot::from_config(&config).unwrap();
+        state.initialize_geosite(&missing).unwrap();
+        assert!(state.geosite.get().is_none());
+    }
+    let mut config = parse_config_str("dns: {enable: true, enhanced-mode: fake-ip, nameserver: [127.0.0.1], fake-ip-filter: ['geosite:TEST']}\nrules: ['GEOSITE,TEST,DIRECT', 'MATCH,REJECT']").unwrap();
+    assert_eq!(
+        RuntimeSnapshot::from_config(&config)
+            .unwrap()
+            .geosite_selectors,
+        ["TEST"]
+    );
+    config.rules = (0..64)
+        .map(|index| format!("GEOSITE,category{index},DIRECT"))
+        .collect();
+    assert!(RuntimeSnapshot::from_config(&config).is_err());
+}
+
+#[tokio::test]
+async fn fake_ip_geosite_resources_load_before_dns_and_failed_replacement_preserves_active_state() {
+    use hickory_resolver::proto::{
+        op::{Message, Query},
+        rr::{Name, RecordType},
+    };
+    let directory = Directory::new();
+    let path = directory.0.join("GeoSite.dat");
+    let config = parse_config_str("dns: {enable: true, enhanced-mode: fake-ip, use-hosts: false, use-system-hosts: false, nameserver: ['127.0.0.1:9'], fake-ip-filter-mode: whitelist, fake-ip-filter: ['geosite:TEST']}\nprofile: {store-fake-ip: true}\nrules: ['MATCH,DIRECT']").unwrap();
+    let old = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
+    assert!(old.initialize_dns_with_router(&directory.0).is_err());
+    assert!(old.dns.get().is_none());
+    assert!(!directory.0.join("fake-ip-cache").exists());
+    std::fs::write(&path, database("old.synthetic.invalid")).unwrap();
+    old.initialize_dns_with_router(&directory.0).unwrap();
+    let dns = old.dns_runtime().unwrap().unwrap();
+    let query = |host| {
+        let mut message = Message::query();
+        message.add_query(Query::query(Name::from_ascii(host).unwrap(), RecordType::A));
+        message
+    };
+    let old_answer = dns.answer(query("old.synthetic.invalid")).await.unwrap();
+    assert_eq!(old_answer.answers.len(), 1);
+    let generation = dns.pool().unwrap().generation();
+    let saved = std::fs::read(directory.0.join("fake-ip-cache")).unwrap();
+    std::fs::write(&path, b"malformed").unwrap();
+    let candidate = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
+    assert!(candidate.initialize_dns_with_router(&directory.0).is_err());
+    assert!(candidate.dns.get().is_none());
+    assert_eq!(dns.pool().unwrap().generation(), generation);
+    assert_eq!(
+        std::fs::read(directory.0.join("fake-ip-cache")).unwrap(),
+        saved
+    );
+    assert_eq!(
+        dns.answer(query("old.synthetic.invalid"))
+            .await
+            .unwrap()
+            .answers,
+        old_answer.answers
+    );
+    std::fs::write(&path, database("new.synthetic.invalid")).unwrap();
+    candidate.initialize_dns_with_router(&directory.0).unwrap();
+    assert!(old
+        .geosite
+        .get()
+        .unwrap()
+        .matches("TEST", "old.synthetic.invalid")
+        .unwrap());
+    assert!(!old
+        .geosite
+        .get()
+        .unwrap()
+        .matches("TEST", "new.synthetic.invalid")
+        .unwrap());
+    assert!(candidate
+        .geosite
+        .get()
+        .unwrap()
+        .matches("TEST", "new.synthetic.invalid")
+        .unwrap());
+    assert_eq!(
+        candidate
+            .dns_runtime()
+            .unwrap()
+            .unwrap()
+            .answer(query("new.synthetic.invalid"))
+            .await
+            .unwrap()
+            .answers
+            .len(),
+        1
+    );
+    candidate.dns_runtime().unwrap().unwrap().shutdown().await;
+    dns.shutdown().await;
+}
+
+#[test]
 fn geosite_uses_rule_host_and_never_matches_an_empty_host_by_inversion() {
     let directory = Directory::new();
     std::fs::write(

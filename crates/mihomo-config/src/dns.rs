@@ -946,6 +946,15 @@ impl Dns {
                 add(selector)?;
             }
         }
+        if self.resolved_enhanced_mode()? == Some(EnhancedMode::FakeIp) {
+            for pattern in &self.fake_ip_filter {
+                if let Some(payload) = fake_ip_geosite_payload(pattern) {
+                    for selector in payload.split(',') {
+                        add(selector)?;
+                    }
+                }
+            }
+        }
         Ok(selectors)
     }
 
@@ -1200,14 +1209,28 @@ fn valid_fallback_domain(domain: &str) -> bool {
     })
 }
 
+/// Extract Go parseDomain's GeoSite payload, ignoring further colon segments.
+pub fn fake_ip_geosite_payload(pattern: &str) -> Option<&str> {
+    if !pattern.get(..8)?.eq_ignore_ascii_case("geosite:") {
+        return None;
+    }
+    Some(pattern[8..].split(':').next().unwrap_or_default())
+}
+
 fn valid_filter(pattern: &str) -> bool {
-    let lower = pattern.to_ascii_lowercase();
     if pattern.is_empty()
         || pattern.len() > 253
         || pattern.trim() != pattern
         || pattern.chars().any(char::is_control)
-        || lower.starts_with("geosite:")
-        || lower.starts_with("rule-set:")
+    {
+        return false;
+    }
+    if let Some(payload) = fake_ip_geosite_payload(pattern) {
+        return payload
+            .split(',')
+            .all(|selector| validate_selector(selector).is_ok());
+    }
+    if pattern.to_ascii_lowercase().starts_with("rule-set:")
         || pattern.ends_with('.')
         || !pattern.is_ascii()
     {

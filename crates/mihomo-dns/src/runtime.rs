@@ -114,15 +114,7 @@ impl DnsRuntime {
                 }
             }
         }
-        DomainFilter::new(
-            &config.fake_ip_filter,
-            matches!(
-                config
-                    .resolved_filter_mode()
-                    .map_err(|_| invalid_options())?,
-                FakeIpFilterMode::Whitelist
-            ),
-        )?;
+        DomainFilter::validate_fake(&config.fake_ip_filter)?;
         Ok(())
     }
 
@@ -161,18 +153,29 @@ impl DnsRuntime {
         mut resources: DnsRuntimeResources,
     ) -> io::Result<Arc<Self>> {
         Self::validate(config)?;
+        let mode = config
+            .resolved_enhanced_mode()
+            .map_err(|_| invalid_options())?;
+        let fake = config.enable && matches!(mode, Some(EnhancedMode::FakeIp));
+        // Bind immutable filter resources before any pool/persistence IO. A
+        // failed replacement must not flush the inherited live mapping pool.
+        let filter = if fake {
+            DomainFilter::new_with_geosite(
+                &config.fake_ip_filter,
+                matches!(
+                    config
+                        .resolved_filter_mode()
+                        .map_err(|_| invalid_options())?,
+                    FakeIpFilterMode::Whitelist
+                ),
+                resources.geosite.clone(),
+            )?
+        } else {
+            DomainFilter::new(&[], false)?
+        };
         let inherited_fake_ip_pool = resources.inherited_fake_ip_pool.take();
         if let Some(pool) = &inherited_fake_ip_pool {
-            let fake = matches!(
-                config
-                    .resolved_enhanced_mode()
-                    .map_err(|_| invalid_options())?,
-                Some(EnhancedMode::FakeIp)
-            );
-            if !config.enable
-                || !fake
-                || config.fake_ip_network().map_err(|_| invalid_options())? != pool.range()
-            {
+            if !fake || config.fake_ip_network().map_err(|_| invalid_options())? != pool.range() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "incompatible live Fake-IP pool for DNS runtime",
@@ -355,10 +358,6 @@ impl DnsRuntime {
                 .map_err(|error| io::Error::new(error.kind(), "cannot parse DNS system hosts"))?;
         }
         let hosts = Arc::new(hosts);
-        let mode = config
-            .resolved_enhanced_mode()
-            .map_err(|_| invalid_options())?;
-        let fake = matches!(mode, Some(EnhancedMode::FakeIp));
         let mapping = matches!(mode, Some(EnhancedMode::RedirHost)).then(RedirHostCache::new);
         let fake_range = if fake {
             Some(config.fake_ip_network().map_err(|_| invalid_options())?)
@@ -413,15 +412,7 @@ impl DnsRuntime {
             direct_resolver,
             bootstrap,
             hosts,
-            filter: DomainFilter::new(
-                &config.fake_ip_filter,
-                matches!(
-                    config
-                        .resolved_filter_mode()
-                        .map_err(|_| invalid_options())?,
-                    FakeIpFilterMode::Whitelist
-                ),
-            )?,
+            filter,
             pool,
             mapping,
             persistence,

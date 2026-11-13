@@ -669,7 +669,7 @@ Go固定ac017cdd的transport/trojan与adapter/outbound/trojan.go为主要合同�
 
 ## 本地 GeoSite selector、正则预算与运行代资源（2026-11-13）
 
-本批以 `mihomo-geodata::geosite::GeoSiteCatalog` 承接本地 Go protobuf GeoSite.dat，顶层 `GEOSITE,selector,target`、DNS `nameserver-policy`、`proxy-server-nameserver-policy`（含 direct-follow）及活动 `fallback-filter.geosite` 共用运行代拥有的不可变 `Arc`。classical provider GEOSITE 仍显式拒绝：provider 更新不能绕过运行代资源准备发布额外类别；fake-IP GeoSite filter、`mph`/其他 matcher 和 GeoIP.dat 明确拒绝，自动下载/更新和可配置 loader 未实现。`geosite-matcher` 缺省/空/`succinct`采用同一实现，类型错误脱敏，其他值返回 Unsupported。
+本批以 `mihomo-geodata::geosite::GeoSiteCatalog` 承接本地 Go protobuf GeoSite.dat，顶层 `GEOSITE,selector,target`、DNS `nameserver-policy`、`proxy-server-nameserver-policy`（含 direct-follow）及活动 `fallback-filter.geosite` 共用运行代拥有的不可变 `Arc`。classical provider GEOSITE 仍显式拒绝：provider 更新不能绕过运行代资源准备发布额外类别；fake-IP GeoSite filter 由下节批次接入；`mph`/其他 matcher 和 GeoIP.dat 明确拒绝，自动下载/更新和可配置 loader 未实现。`geosite-matcher` 缺省/空/`succinct`采用同一实现，类型错误脱敏，其他值返回 Unsupported。
 
 - 选型复用 `prost =0.14.3` 的公开 protobuf 解码/未知字段跳过能力（Cargo.lock 的 `prost-derive` 为0.14.6），以及 `regex-automata =0.4.18`、`regex-syntax =0.8.11` 的AST、Unicode simple-fold表和显式PikeVM。没有新增异步运行时、后台线程、通用规则引擎或完整protobuf生成工具链；最终运行时依赖树仅Tokio1.54.1，见 `target/geosite-stage-runtime-tree.json`。借用外层wire字段边界先定位被请求类别，并在prost解码选中Domain前检查长度/属性数，避免按不可信声明长度预分配；未引用类别不保留其Domain对象。选型和固定源码审查见 `target/geosite-stage-source-review.json`，有界封装及真实互通分别验收。
 - `validate_selector`只解析文本；core把顶层与活动DNS selector按原始字符串去重，总计最多64项。类别与属性各最多256B，selector最多1024B、最多16个非空属性。首个 `!` 对筛选后的集合取反，但空host始终false；多个 `@key` 为AND，只判属性key存在，布尔false/整数0/无值均不改变存在性。`@!key`是字面key，不是属性取反；空属性段按Go忽略。类别和key用Unicode EqualFold，大小写等价的重复类别采用首个匹配条目；raw selector仍是catalog查找键，不合并不同拼写的资源身份。
@@ -680,3 +680,14 @@ Go固定ac017cdd的transport/trojan与adapter/outbound/trojan.go为主要合同�
 - DNS配置与 `DnsRuntime::validate`只校验活动语法/上界，`-t`不打开数据库；disabled DNS及空fallback不加入各自selector，既有解码资源预算仍生效。`CompiledPolicy::new`可无GeoSite资源纯编译，实际查询遇到缺catalog返回错误；运行时用 `new_with_geosite` 对每项预检catalog成员，不把缺资源当nonmatch。GeoSite与RULE-SET各自切开普通domain trie块，保持classifier交错顺序及每块内部域名优先级；`geosite:`后逗号为OR，空endpoint组继续后续块。fallback GeoSite/domain命中直接选备上游，不进入应答IP过滤；显式proxy/direct隔离、direct-follow和缓存语义沿原合同。顶层GeoSite按 `routing_host`匹配，不触发DNS；DIRECT为实际拨号创建resolver对象不代表发生DNS请求，零DNS结论由本地请求计数验证。
 
 本节陈述实现合同；主机门禁、原生Go对照、未归因Python失败、sanitizer、交叉构建与设备范围分别见COMPATIBILITY.md。资源语法受限不表示完整Go正则、全量真实GeoSite库或OpenWrt运行验收通过。
+
+
+## Fake-IP GeoSite 过滤与运行代边界（2026-11-13）
+
+复用现有 `GeoSiteCatalog`、Hickory DNS 应答及 core 运行代资源准备，没有新增 crate、下载器或后台更新任务。`fake-ip-filter` 的普通通配与所有 GeoSite selector 先取 OR，再统一应用 blacklist/whitelist。四种匹配类型、属性键存在和反选语义沿用已有 catalog；Plain/Regex 接收移除根尾点后的原始 DNS presentation host，不额外转小写。
+
+- 配置与运行时共用纯 `fake_ip_geosite_payload` 分类：前缀 ASCII 忽略大小写，取 `geosite:` 后第一段冒号分隔 payload，再按逗号 OR。额外冒号后的文本按固定 Go `parseDomain` 行为忽略；这与 nameserver-policy 的完整 payload 解析不同。
+- 保留每条完整源文本253B、最多1024条，classifier 和通配前缀均计入长度。仅 `dns.enable && enhanced-mode: fake-ip` 收集 GeoSite 引用，raw 去重后与顶层规则、policy、活动 fallback 合计最多64项。normal/redir-host 不要求 catalog 或资源目录；启用 DNS 时仍校验 malformed filter 语法，这一严格边界不宣称完全复刻 Go 的 inactive 配置容忍度。disabled DNS 沿既有惰性合同。
+- `DnsRuntime::validate` 只验证语法，不要求 catalog；实际 filter 构造在 Fake-IP pool 继承、加载或 flush 之前验证所有 selector 已编译。缺 catalog、缺 selector、坏库或预算越界均传播失败，不降级为 nonmatch。catalog 和 selector 集合构造后不可变，因此查询 `matches` 的唯一缺 key 错误已在构造期排除；固定 `expect` 表达这一内部不变量，不吞掉资源错误。
+- 过滤发生于 allocation 之前。新代排除一个已有 Fake-IP 的域名时，DNS 返回真实上游结果，保留原 reverse 映射供旧流与客户端缓存使用；以后重新启用合成可复用原地址。兼容重载只共享 pool 的映射和分配游标，filter/catalog/upstream response cache 仍归各运行代独立拥有。替换同名 dat 文件不改变旧代 catalog，失败候选不写出旧池的未保存映射。
+- 合成路径的 A/AAAA/HTTPS/SVCB 及 TXT/PTR 既有分派、hosts 优先级和内部真实地址解析合同不变；不开放 `rule-set:`、rule filter mode、IPv6 Fake-IP、GeoSite 自动下载或 classical provider GEOSITE。验收按主机 Rust、原生 Go paired、本地 CLI、sanitizer、musl 和设备分别记录于 COMPATIBILITY.md。
