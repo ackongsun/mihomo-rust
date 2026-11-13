@@ -3,6 +3,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use ipnet::{IpNet, Ipv4Net};
+use mihomo_dns_endpoint::{Endpoint, ParseError, Transport, MAX_ENDPOINT_BYTES};
 use mihomo_geodata::geosite::validate_selector;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -173,7 +174,6 @@ fn deserialize_cache_max_size<'de, D: Deserializer<'de>>(
 const MAX_POLICY_ENTRIES: usize = 256;
 const MAX_POLICY_KEY_BYTES: usize = 1024;
 const MAX_NAMESERVERS: usize = 8;
-const MAX_ENDPOINT_BYTES: usize = 4096;
 const MAX_POLICY_BYTES: usize = 1024 * 1024;
 
 /// Mapping order is semantic: domain and classifier precedence is compiled by
@@ -737,148 +737,43 @@ impl fmt::Debug for DnsUpstream {
 
 impl DnsUpstream {
     pub fn parse(value: &str) -> Result<Self, ConfigError> {
-        if value.is_empty()
-            || value.len() > MAX_ENDPOINT_BYTES
-            || value.trim() != value
-            || value.chars().any(char::is_control)
-        {
-            return Err(upstream_error());
-        }
-        if let Some(remainder) = value.strip_prefix("tls://") {
-            let authority_end = remainder.find(['/', '?', '#']).unwrap_or(remainder.len());
-            let authority = &remainder[..authority_end];
-            let raw_path = remainder[authority_end..]
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("");
-            if authority.contains('@') || !matches!(raw_path, "" | "/") {
-                return Err(tls_options_error());
+        let endpoint = mihomo_dns_endpoint::parse(value).map_err(|error| match error {
+            ParseError::Invalid => {
+                ConfigError::validation("dns", "invalid DNS upstream URL, host or port")
             }
-            let url = url::Url::parse(value).map_err(|_| upstream_error())?;
-            if !url[url::Position::BeforeUsername..url::Position::BeforeHost].is_empty()
-                || url.query().is_some()
-                || url.fragment().is_some_and(|fragment| !fragment.is_empty())
-                || !matches!(url.path(), "" | "/")
-            {
-                return Err(tls_options_error());
+            ParseError::InvalidPlain => ConfigError::validation(
+                "dns",
+                "nameservers require literal UDP/TCP IP endpoints with a nonzero port",
+            ),
+            ParseError::UnsupportedProtocol => {
+                ConfigError::Unsupported("DNS upstream protocol is not supported".into())
             }
-            let host = match url.host().ok_or_else(upstream_error)? {
-                url::Host::Domain(host) => url::Host::parse(host).map_err(|_| upstream_error())?,
-                host => host.to_owned(),
-            };
-            let host = match host {
-                url::Host::Domain(host) if valid_tls_identity(&host) => host,
-                url::Host::Ipv4(ip) => ip.to_string(),
-                url::Host::Ipv6(ip) => ip.to_string(),
-                _ => return Err(upstream_error()),
-            };
-            let port = url.port().unwrap_or(853);
-            if port == 0 {
-                return Err(upstream_error());
-            }
-            return Ok(Self::Tls { host, port });
-        }
-        if let Some(authority) = value.strip_prefix("https://") {
-            let raw_authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
-            let url = url::Url::parse(value).map_err(|_| upstream_error())?;
-            if raw_authority.contains('@')
-                || url.query().is_some()
-                || url.fragment().is_some_and(|fragment| !fragment.is_empty())
-            {
-                return Err(ConfigError::Unsupported(
-                    "DNS HTTPS userinfo, query and fragment options are not supported".into(),
-                ));
-            }
-            if raw_authority.is_empty() {
-                return Err(upstream_error());
-            }
-            let host = match url.host().ok_or_else(upstream_error)? {
-                url::Host::Domain(host) if !host.is_empty() && host.len() <= 253 => host.to_owned(),
-                url::Host::Ipv4(ip) => ip.to_string(),
-                url::Host::Ipv6(ip) => ip.to_string(),
-                _ => return Err(upstream_error()),
-            };
-            let port = url.port().unwrap_or(443);
-            if port == 0 {
-                return Err(upstream_error());
-            }
-            return Ok(Self::Https {
-                host,
-                port,
-                path: if url.path().is_empty() {
-                    "/".into()
-                } else {
-                    url.path().into()
+            ParseError::UnsupportedTlsOptions => ConfigError::Unsupported(
+                "DNS TLS userinfo, query, fragment and path options are not supported".into(),
+            ),
+            ParseError::UnsupportedHttpsOptions => ConfigError::Unsupported(
+                "DNS HTTPS userinfo, query and fragment options are not supported".into(),
+            ),
+        })?;
+        Ok(match endpoint {
+            Endpoint::Plain { transport, address } => Self::Plain {
+                transport: match transport {
+                    Transport::Udp => DnsTransport::Udp,
+                    Transport::Tcp => DnsTransport::Tcp,
                 },
-            });
-        }
-        if value.contains("://") && !value.starts_with("udp://") && !value.starts_with("tcp://") {
-            return Err(ConfigError::Unsupported(
-                "DNS upstream protocol is not supported".into(),
-            ));
-        }
-        let (transport, address) = if let Some(address) = value.strip_prefix("udp://") {
-            (DnsTransport::Udp, address)
-        } else if let Some(address) = value.strip_prefix("tcp://") {
-            (DnsTransport::Tcp, address)
-        } else {
-            (DnsTransport::Udp, value)
-        };
-        let address = address
-            .parse::<SocketAddr>()
-            .ok()
-            .or_else(|| {
-                address
-                    .parse::<IpAddr>()
-                    .ok()
-                    .map(|ip| SocketAddr::new(ip, 53))
-            })
-            .or_else(|| {
-                address
-                    .strip_prefix('[')
-                    .and_then(|value| value.strip_suffix(']'))
-                    .and_then(|value| value.parse::<std::net::Ipv6Addr>().ok())
-                    .map(|ip| SocketAddr::new(ip.into(), 53))
-            })
-            .filter(|address| address.port() != 0)
-            .ok_or_else(|| {
-                ConfigError::validation(
-                    "dns",
-                    "nameservers require literal UDP/TCP IP endpoints with a nonzero port",
-                )
-            })?;
-        Ok(Self::Plain { transport, address })
-    }
-}
-
-// The normalized DNS identity follows rustls-pki-types' DNS name grammar.
-// IP identities are handled separately above; no trust-store IO is needed here.
-fn valid_tls_identity(host: &str) -> bool {
-    let labels = host.strip_suffix('.').unwrap_or(host);
-    host.len() <= 253
-        && labels.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                address,
+            },
+            Endpoint::Tls(endpoint) => Self::Tls {
+                host: endpoint.host,
+                port: endpoint.port,
+            },
+            Endpoint::Https(endpoint) => Self::Https {
+                host: endpoint.host,
+                port: endpoint.port,
+                path: endpoint.path,
+            },
         })
-        && labels
-            .rsplit('.')
-            .next()
-            .is_some_and(|label| !label.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
-fn tls_options_error() -> ConfigError {
-    ConfigError::Unsupported(
-        "DNS TLS userinfo, query, fragment and path options are not supported".into(),
-    )
-}
-
-fn upstream_error() -> ConfigError {
-    ConfigError::validation("dns", "invalid DNS upstream URL, host or port")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

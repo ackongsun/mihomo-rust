@@ -1,0 +1,10 @@
+[package]
+name = "mihomo-dns-endpoint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+url.workspace = true
+rustls-pki-types.workspace = true

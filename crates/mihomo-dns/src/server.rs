@@ -120,35 +120,74 @@ impl<S: DnsRuntimeSource> DnsServer<S> {
                 }
             }
             tokio::select! {
-                _=&mut shutdown=>break Ok(()),
-                completed=tasks.join_next(),if !tasks.is_empty()=>{if matches!(completed,Some(Err(_))){break Err(io::Error::other("DNS request task failed"));}},
-                packet=udp.recv_from(&mut buffer)=> {
-                    let (length,peer)=match packet {Ok(value)=>value,Err(error)=>break Err(error)};
-                    if tasks.len()>=REQUESTS+TCP_CLIENTS {continue;}
-                    let Ok(permit)=work.clone().try_acquire_owned() else {continue;};
-                    let prepared=match prepare_udp(&buffer[..length]) {Ok(prepared)=>prepared,Err(_)=>continue};
-                    let lease=if prepared.needs_runtime() {
-                        match self.source.pin() {Ok(lease)=>Some(lease),Err(_)=>continue}
-                    } else {None};
-                    let socket=udp.clone();
+                _ = &mut shutdown => break Ok(()),
+                completed = tasks.join_next(), if !tasks.is_empty() => {
+                    if matches!(completed, Some(Err(_))) {
+                        break Err(io::Error::other("DNS request task failed"));
+                    }
+                },
+                packet = udp.recv_from(&mut buffer) => {
+                    let (length, peer) = match packet {
+                        Ok(value) => value,
+                        Err(error) => break Err(error)
+                    };
+                    if tasks.len() >= REQUESTS + TCP_CLIENTS {
+                        continue;
+                    }
+                    let Ok(permit) = work.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let prepared = match prepare_udp(&buffer[..length]) {
+                        Ok(prepared) => prepared,
+                        Err(_) => continue
+                    };
+                    let lease = if prepared.needs_runtime() {
+                        match self.source.pin() {
+                            Ok(lease) => Some(lease),
+                            Err(_) => continue
+                        }
+                    } else {
+                        None
+                    };
+                    let socket = udp.clone();
                     tasks.spawn(async move {
-                        let _permit=permit;
-                        let _=tokio::time::timeout(REQUEST_TIMEOUT,async move {
-                            if let Ok(Some(bytes))=prepared.answer_with_runtime(lease.as_ref().map(AsRef::as_ref)).await {let _=socket.send_to(&bytes,peer).await;}
+                        let _permit = permit;
+                        let _ = tokio::time::timeout(REQUEST_TIMEOUT, async move {
+                            if let Ok(Some(bytes)) = prepared
+                                .answer_with_runtime(lease.as_ref().map(AsRef::as_ref))
+                                .await
+                            {
+                                let _ = socket.send_to(&bytes, peer).await;
+                            }
                             // Keep the generation through response transmission,
                             // including a blocked send, timeout and task abort.
                             drop(lease);
-                        }).await;
+                        })
+                        .await;
                     });
                 },
-                connection=self.tcp.accept()=> {
-                    let (socket,_)=match connection {Ok(value)=>value,Err(error)=>break Err(error)};
-                    if tasks.len()>=REQUESTS+TCP_CLIENTS {drop(socket);continue;}
-                    let Ok(permit)=clients.clone().try_acquire_owned() else {drop(socket);continue;};
-                    let source=self.source.clone();let work=work.clone();let mut stopped=stopped.clone();
+                connection = self.tcp.accept() => {
+                    let (socket, _) = match connection {
+                        Ok(value) => value,
+                        Err(error) => break Err(error)
+                    };
+                    if tasks.len() >= REQUESTS + TCP_CLIENTS {
+                        drop(socket);
+                        continue;
+                    }
+                    let Ok(permit) = clients.clone().try_acquire_owned() else {
+                        drop(socket);
+                        continue;
+                    };
+                    let source = self.source.clone();
+                    let work = work.clone();
+                    let mut stopped = stopped.clone();
                     tasks.spawn(async move {
-                        let _permit=permit;
-                        tokio::select! {_=serve_tcp_with_source(socket,source,work)=>{},_=stopped.changed()=>{}}
+                        let _permit = permit;
+                        tokio::select! {
+                            _ = serve_tcp_with_source(socket, source, work) => {},
+                            _ = stopped.changed() => {}
+                        }
                     });
                 }
             }

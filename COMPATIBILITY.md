@@ -4,9 +4,13 @@
 
 区分四个层级并如实标注：**用例已编写** / **定向验证通过** / **全量回归通过** / **真实 Go 互通通过**。当前处于 0.1 TCP/UDP 运行时切片阶段；主机回归通过不代表完整 Go 兼容或设备验收完成。
 
-## 当前状态（2026-11-13）
+## 当前状态（2026-11-14）
 
-最新Fake-IP GeoSite批次：本地selector黑白名单、运行代隔离及持久化前资源绑定已接线。Rust门禁2169项、Python619项、Release/ARM64 musl、四库ASan1060项通过；新增Go/Rust88组共同对照、主机CLI5项通过。**整体验证未全绿**：TSan1058通过/2失败并有2处errno竞争；扩展SS2022为116严格通过/1项Go库夹具在就绪前退出，原因未知且未重跑。musl静态主程序13,717,240B（约13.08MiB），本批不部署、不做OpenWrt运行验收；各层范围及原始失败见文末。
+本轮完成实现质量 review 的五项修复：WebSocket 握手双向唤醒、安全配置/重载诊断、出站能力查询集中、DNS 端点共用语法和 DNS 服务循环可读性。新增纯叶包复用既有 URL 与 PKI 类型；重载接口及正常配置接受范围保留。后续架构收敛建议见 [架构记录](ARCHITECTURE.md)。
+
+最终 `./build.sh check` **2205项 Rust（61 suites，0失败/忽略）**、Release、相关六库 **ASan/TSan各1259项（无诊断）**、八组本地互通工具和 CLI **3项**通过；ARM64 musl 静态主程序 **13,880,688B（约13.24MiB）**。仅本轮所选检查全绿，历史 TSan、SS2022 夹具及 TUN helper.pid 失败未关闭；Python设施本轮未重跑。按要求未访问或部署路由器，未进行本轮 OpenWrt 运行验收，迁移仍在进行。详见[兼容记录](COMPATIBILITY.md)。
+
+前一Fake-IP GeoSite批次：本地selector黑白名单、运行代隔离及持久化前资源绑定已接线。Rust门禁2169项、Python619项、Release/ARM64 musl、四库ASan1060项通过；新增Go/Rust88组共同对照、主机CLI5项通过。**整体验证未全绿**：TSan1058通过/2失败并有2处errno竞争；扩展SS2022为116严格通过/1项Go库夹具在就绪前退出，原因未知且未重跑。musl静态主程序13,717,240B（约13.08MiB），本批不部署、不做OpenWrt运行验收；各层范围及原始失败见文末。
 
 前一本地GeoSite批次：顶层GEOSITE、两种DNS policy/direct-follow与活动fallback已接线，默认succinct四类型及显式受限Go正则子集；仅编译引用selector。最终Rust门禁 **2143项（58 suites，0失败/忽略）**、Release通过；原生Go/Rust **146组共同对照、2项Rust资源策略**通过，另14工具范围见文末（单位不混加）。Python **603项中602通过、1失败**，既有TUN supervisor未发布helper.pid的原因未知，诊断单项通过不关闭原失败。相关八库ASan/TSan各1324项无诊断通过，ARM64 musl静态构建通过（13,716,456B）；没有GeoSite设备操作或运行验收，整体验证仍非全绿。classical provider/fake-IP GeoSite与mph仍拒绝，下载/更新未实现，整体迁移未完成。
 
@@ -1136,3 +1140,29 @@ UDP每帧<=8192B，大报文按Go拆成独立数据报，不重组；发送总�
 - 产物：host **13,850,784B**，SHA256 `4572b70c1b284c85d10b3298c0c86dd6abb726ebf2771c0c0270090bd80f50f3`；ARM64 musl **13,717,240B**，SHA256 `644b5c314500ec42809f3c12b11dc5037a3a758287287c23d481cd8a88c16e84`，ELF机器183、无PT_INTERP/PT_DYNAMIC，比前批增加784B。构建成功不算设备功能、内存、CPU、吞吐或长稳验收。本批未接线rule-set filter/rule mode/classical provider GEOSITE/下载/mph/IPv6 Fake-IP；整体迁移目标仍active。
 
 汇总：`target/fakeip-geosite-stage-acceptance.json` 的 `all_verification_green=false`；冻结源码、二进制及原始报告归档为 `target/accepted-fakeip-geosite-644b5c314500/`，独立审查以实际manifest成员及内容哈希为准。
+
+
+## 实现质量 review 批次（2026-11-14）
+
+完成五项 review 结论，功能与边界见 ARCHITECTURE.md 同名节。WS 独立并发握手实际 RED 为19通过/4失败，修后23通过；已接纳后的容量/PATCH拒绝为0通过/2失败→2通过；DNS解析差异为3通过/3失败→6通过。诊断字段/动态key预算的原始RED、初轮Clippy和补充位置断言失败均保留。位置用例现明确验证原基线没有位置，不制造位置；原始故障复现断言未弱化。
+
+最终v2冻结输入673项源码/manifest/脚本，门禁2205通过/61套件/0失败或忽略；Release通过。六库为config、transport、DNS、core、app及新endpoint叶库，ASan/TSan各1259通过/6套件，无诊断、无豁免、未降低并行或延长断言期限。初步v1结果不计入最终v2总数，不以本轮绿色关闭历史失败。
+
+| 原生工具 | 本轮通过范围与计数单位 |
+| --- | --- |
+| Trojan/WSS | 52项逐端严格断言，另2项Rust策略 |
+| HTTP reload | 9组Go/Rust共同场景（18项逐端断言），另6项Rust策略 |
+| SIGHUP reload | 4组共同场景（8项逐端断言），另1项Rust策略 |
+| file log reload | 4项Rust-only场景 |
+| UDP | 61项逐端严格断言 |
+| DNS | 190项逐端严格断言 |
+| DoT | 9组共同场景（18项逐端断言） |
+| DoH | 10组共同场景（20项逐端断言） |
+
+CLI额外3项：坏YAML、缺失配置文件重载各只产生一次带stage/field或io-kind的安全事件，旧SOCKS服务继续可用，SIGTERM有序退出且stdout/stderr无运行日志；这是3项场景/2条故障事件，非独立严格ready屏障。所有网络端点及信任材料均合成且本地拥有，没有真实订阅/节点。Python设施未改变，本轮未重跑；此前619通过不重复计为本轮结果。
+
+主机Release 14,017,040B，SHA256 `2494c76a75725a561ff715cd347889c0a0a9db09290170629aa3ed0bc4bcc37d`；ARM64 musl **13,880,688B（约13.24MiB）**，SHA256 `ebb90276a6a01ff92765f6ea20b728236c2080f34b066dd6f4d78e16ade6d69a`，ELF machine183，无PT_INTERP/PT_DYNAMIC。musl相对前一Fake-IP产物增加163,448B，是整批差值，不归因于单个依赖。
+
+证据为 `target/quality-review-stage-v2-{gate,release,asan,tsan,cross}.log` 与对应exit、native-summary、cli-result及acceptance.json；原始RED和v1结果位于同目录独立前缀，未覆盖。归档 `target/accepted-quality-review-ebb90276a6a0/` 保留源码、文档、二进制、脚本和原始结果。
+
+**范围限制**：仅当前批次所选检查通过。历史Fake-IP TSan两项失败/两处errno报告、SS2022 Go库fixture提前退出及更早TUN helper.pid失败仍未证实根因；不得用本轮绿色宣称它们已修复。本轮没有SSH、Nikki切换、部署或OpenWrt运行验收；完整功能迁移和生产接管仍未完成。后续架构建议仅记录，没有混入本轮实现。

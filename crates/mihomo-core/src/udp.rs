@@ -343,41 +343,18 @@ impl RuntimeSnapshot {
             DIRECT_ROUTE => UdpProxyKind::Direct,
             _ => {
                 let adapter = self.adapters.get(usize::from(route - FIRST_ADAPTER_ROUTE));
+                let udp_enabled = self.registry.decide(route, Network::Udp).kind == Kind::Adapter;
                 match adapter {
                     Some(TcpAdapter::Direct) => UdpProxyKind::Direct,
                     Some(TcpAdapter::Reject) => return Ok(UdpRoute::Drop),
                     Some(TcpAdapter::Unsupported(reason)) => {
                         return Err(io::Error::new(io::ErrorKind::Unsupported, *reason));
                     }
-                    Some(TcpAdapter::Socks5(_))
-                        if self.registry.decide(route, Network::Udp).kind == Kind::Adapter =>
-                    {
-                        UdpProxyKind::Socks5
-                    }
-                    Some(TcpAdapter::Shadowsocks(settings))
-                        if settings.udp
-                            && self.registry.decide(route, Network::Udp).kind == Kind::Adapter =>
-                    {
-                        UdpProxyKind::Shadowsocks
-                    }
-                    Some(TcpAdapter::Vmess(settings))
-                        if settings.udp
-                            && self.registry.decide(route, Network::Udp).kind == Kind::Adapter =>
-                    {
-                        UdpProxyKind::Vmess
-                    }
-                    Some(TcpAdapter::Vless(settings))
-                        if settings.udp
-                            && self.registry.decide(route, Network::Udp).kind == Kind::Adapter =>
-                    {
-                        UdpProxyKind::Vless
-                    }
-                    Some(TcpAdapter::Trojan(settings))
-                        if settings.udp
-                            && self.registry.decide(route, Network::Udp).kind == Kind::Adapter =>
-                    {
-                        UdpProxyKind::Trojan
-                    }
+                    Some(TcpAdapter::Socks5(_)) if udp_enabled => UdpProxyKind::Socks5,
+                    Some(TcpAdapter::Shadowsocks(_)) if udp_enabled => UdpProxyKind::Shadowsocks,
+                    Some(TcpAdapter::Vmess(_)) if udp_enabled => UdpProxyKind::Vmess,
+                    Some(TcpAdapter::Vless(_)) if udp_enabled => UdpProxyKind::Vless,
+                    Some(TcpAdapter::Trojan(_)) if udp_enabled => UdpProxyKind::Trojan,
                     Some(
                         TcpAdapter::Socks5(_)
                         | TcpAdapter::Http(_)

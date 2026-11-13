@@ -18,6 +18,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use crate::generation_resources::{
     GenerationCommit, GenerationResources, RunningGenerationResources,
 };
+use crate::reload_diagnostics::{PrepareFailure, Stage};
 
 const PREPARING: u8 = 0;
 const COMMITTING: u8 = 1;
@@ -239,7 +240,8 @@ struct CurrentConfig {
     // current. The fixed default config.yaml is always a protected resource.
     source: Option<PathBuf>,
 }
-type WorkResult = Result<(RunningGenerationResources, CurrentConfig, ListenerUpdates), ReloadError>;
+type WorkResult =
+    Result<(RunningGenerationResources, CurrentConfig, ListenerUpdates), PrepareFailure>;
 struct Work {
     job: JoinHandle<WorkResult>,
     cancel: watch::Sender<bool>,
@@ -432,6 +434,9 @@ impl Supervisor {
                         };
                         drop(request.permit);
                         let fatal = outcome == Err(ReloadError::Unavailable);
+                        if let Some(error) = outcome.err().filter(|_| !fatal) {
+                            PrepareFailure::from(error).emit();
+                        }
                         let _ = request.response.send(outcome);
                         if fatal { result = Err(io::Error::other(ReloadError::Unavailable)); break; }
                         continue;
@@ -447,6 +452,7 @@ impl Supervisor {
                     if self.retired.len() >= RETIRED_LIMIT {
                         let Request { response, permit, .. } = request;
                         drop(permit);
+                        PrepareFailure::from(ReloadError::RetainedLimit).emit();
                         let _ = response.send(Err(ReloadError::RetainedLimit));
                         continue;
                     }
@@ -601,6 +607,8 @@ impl Supervisor {
                 Ok(())
             }
             Ok(Err(error)) => {
+                error.emit();
+                let error = error.public;
                 let fatal = matches!(
                     error,
                     ReloadError::RecoveryRequired | ReloadError::Unavailable
@@ -624,6 +632,7 @@ impl Supervisor {
                 }
             }
             Err(_) => {
+                PrepareFailure::at(ReloadError::Unavailable, Stage::Worker).emit();
                 work.reply(Err(ReloadError::Unavailable));
                 Err(io::Error::other("runtime reload worker failed"))
             }
@@ -688,7 +697,9 @@ async fn prepare_reload(
         gate,
         admitted,
     } = signals;
-    let previous = generations.pin().map_err(|_| ReloadError::Unavailable)?;
+    let previous = generations.pin().map_err(|error| {
+        PrepareFailure::from_io(ReloadError::Unavailable, Stage::Resources, &error)
+    })?;
     let compile_stop = stopped.clone();
     let compiling = generations.clone();
     let path = directory.clone();
@@ -705,11 +716,11 @@ async fn prepare_reload(
                 source: old_source,
             } = current;
             let (config, rebind, source) = match input {
-                Input::Patch(_) => return Err(ReloadError::Unavailable),
+                Input::Patch(_) => return Err(ReloadError::Unavailable.into()),
                 Input::Config(config) => (*config, false, None),
                 Input::File => (
                     load_config_file(&path.join("config.yaml"))
-                        .map_err(|_| ReloadError::InvalidConfig)?,
+                        .map_err(|error| PrepareFailure::from_config(&error))?,
                     false,
                     None,
                 ),
@@ -719,7 +730,15 @@ async fn prepare_reload(
                     let (config, rebind) =
                         crate::http_reload::prepare_config(&current, &path, request)?;
                     let source = source
-                        .map(|source| source.canonicalize().map_err(|_| ReloadError::InvalidPath))
+                        .map(|source| {
+                            source.canonicalize().map_err(|error| {
+                                PrepareFailure::from_io(
+                                    ReloadError::InvalidPath,
+                                    Stage::ConfigRead,
+                                    &error,
+                                )
+                            })
+                        })
                         .transpose()?;
                     (config, rebind, source)
                 }
@@ -727,7 +746,7 @@ async fn prepare_reload(
             crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
             let candidate = compiling
                 .compile_candidate(&config)
-                .map_err(|_| ReloadError::InvalidConfig)?;
+                .map_err(|error| PrepareFailure::from_compile(&error))?;
             crate::http_reload::validate(
                 &current,
                 &config,
@@ -743,7 +762,9 @@ async fn prepare_reload(
                 .as_ref()
                 .map(crate::logging::Control::bound_path)
                 .transpose()
-                .map_err(|_| ReloadError::PreparationFailed)?
+                .map_err(|error| {
+                    PrepareFailure::from_io(ReloadError::PreparationFailed, Stage::LogPaths, &error)
+                })?
                 .flatten()
                 .unwrap_or_else(|| current.resolved_log_file(&path));
             let log_paths = [live_log, config.resolved_log_file(&path)];
@@ -752,42 +773,46 @@ async fn prepare_reload(
                 &log_paths,
                 &[old_snapshot.as_ref(), candidate.snapshot().as_ref()],
             )
-            .map_err(|_| ReloadError::PreparationFailed)?;
+            .map_err(|error| {
+                PrepareFailure::from_io(ReloadError::PreparationFailed, Stage::LogPaths, &error)
+            })?;
             let sources = old_source
                 .iter()
                 .chain(source.iter())
                 .cloned()
                 .collect::<Vec<_>>();
-            crate::log_resources::validate_sources(&log_paths, &sources)
-                .map_err(|_| ReloadError::PreparationFailed)?;
+            crate::log_resources::validate_sources(&log_paths, &sources).map_err(|error| {
+                PrepareFailure::from_io(ReloadError::PreparationFailed, Stage::LogPaths, &error)
+            })?;
             let logging = match logging_control {
-                Some(control) => control
-                    .prepare(&current, &config, &path)
-                    .map_err(|_| ReloadError::PreparationFailed)?,
+                Some(control) => control.prepare(&current, &config, &path).map_err(|error| {
+                    PrepareFailure::from_io(ReloadError::PreparationFailed, Stage::Logging, &error)
+                })?,
                 None => None,
             };
             let dns_changed = crate::reload_policy::dns_address(&current)?
                 != crate::reload_policy::dns_address(&config)?;
             crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
-            Ok::<_, ReloadError>((config, candidate, rebind, dns_changed, logging, source))
+            Ok::<_, PrepareFailure>((config, candidate, rebind, dns_changed, logging, source))
         })
         .await
-        .map_err(|_| ReloadError::Unavailable)??;
+        .map_err(|_| PrepareFailure::at(ReloadError::Unavailable, Stage::Worker))??;
     if !Arc::ptr_eq(
-        &generations.pin().map_err(|_| ReloadError::Unavailable)?,
+        &generations.pin().map_err(|error| {
+            PrepareFailure::from_io(ReloadError::Unavailable, Stage::Resources, &error)
+        })?,
         &previous,
     ) {
-        return Err(ReloadError::Stale);
+        return Err(ReloadError::Stale.into());
     }
     if gate.load(Ordering::Acquire) == CANCELLED {
-        return Err(ReloadError::Stopped);
+        return Err(ReloadError::Stopped.into());
     }
     let tcp = match controls.tcp.filter(|_| rebind) {
         Some(control) => {
-            let prepared = control
-                .prepare(&config.general)
-                .await
-                .map_err(|_| ReloadError::PreparationFailed)?;
+            let prepared = control.prepare(&config.general).await.map_err(|error| {
+                PrepareFailure::from_io(ReloadError::PreparationFailed, Stage::TcpListeners, &error)
+            })?;
             Some((control, prepared))
         }
         None => None,
@@ -797,7 +822,13 @@ async fn prepare_reload(
             let prepared = control
                 .prepare(crate::reload_policy::dns_address(&config)?)
                 .await
-                .map_err(|_| ReloadError::PreparationFailed)?;
+                .map_err(|error| {
+                    PrepareFailure::from_io(
+                        ReloadError::PreparationFailed,
+                        Stage::DnsListeners,
+                        &error,
+                    )
+                })?;
             Some((control, prepared))
         }
         None => None,
@@ -811,13 +842,7 @@ async fn prepare_reload(
         stopped.clone(),
     )
     .await
-    .map_err(|error| {
-        if crate::preparation::is_cancelled(&error) {
-            ReloadError::Stopped
-        } else {
-            ReloadError::PreparationFailed
-        }
-    })?;
+    .map_err(PrepareFailure::from_resources)?;
     let resources = resources
         .with_logging(logging)
         .with_capacity(controls.capacity, config.runtime.clone());
@@ -826,11 +851,10 @@ async fn prepare_reload(
             .compare_exchange(PREPARING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
     {
-        resources
-            .discard()
-            .await
-            .map_err(|_| ReloadError::Unavailable)?;
-        return Err(ReloadError::Stopped);
+        resources.discard().await.map_err(|error| {
+            PrepareFailure::from_io(ReloadError::Unavailable, Stage::Cleanup, &error)
+        })?;
+        return Err(ReloadError::Stopped.into());
     }
     admitted.store(true, Ordering::Release);
     let resources = resources.with_background_stop(process);
@@ -846,23 +870,25 @@ async fn prepare_reload(
     started
         .map(|running| (running, CurrentConfig { config, source }, listeners))
         .map_err(|error| {
-            if crate::generation_resources::activation_worker_failed(&error) {
-                return ReloadError::Unavailable;
-            }
-            if crate::provider_store::is_recovery_required(&error) {
-                return ReloadError::RecoveryRequired;
-            }
-            match error
-                .get_ref()
-                .and_then(|inner| inner.downcast_ref::<GenerationCommitError>())
-            {
-                Some(GenerationCommitError::Stale) => ReloadError::Stale,
-                Some(GenerationCommitError::RetainedLimit) => ReloadError::RetainedLimit,
-                Some(
-                    GenerationCommitError::Unavailable | GenerationCommitError::RecoveryRequired,
-                ) => ReloadError::Unavailable,
-                _ => ReloadError::CommitFailed,
-            }
+            let public = if crate::generation_resources::activation_worker_failed(&error) {
+                ReloadError::Unavailable
+            } else if crate::provider_store::is_recovery_required(&error) {
+                ReloadError::RecoveryRequired
+            } else {
+                match error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<GenerationCommitError>())
+                {
+                    Some(GenerationCommitError::Stale) => ReloadError::Stale,
+                    Some(GenerationCommitError::RetainedLimit) => ReloadError::RetainedLimit,
+                    Some(
+                        GenerationCommitError::Unavailable
+                        | GenerationCommitError::RecoveryRequired,
+                    ) => ReloadError::Unavailable,
+                    _ => ReloadError::CommitFailed,
+                }
+            };
+            PrepareFailure::from_io(public, Stage::Commit, &error)
         })
 }
 

@@ -1,0 +1,22 @@
+--- upstream/src/de.rs
++++ bounded/src/de.rs
+@@ -7,0 +8,10 @@
++
++// Diagnostic capture must not copy arbitrarily large decoded YAML/alias keys.
++// The original key is still delivered unchanged to the actual deserializer.
++fn diagnostic_key(key: &str) -> String {
++    if key.len() <= 256 {
++        key.to_owned()
++    } else {
++        "<oversized-key>".to_owned()
++    }
++}
+@@ -1303 +1313 @@
+-        *self.key = Some(v.to_owned());
++        *self.key = Some(diagnostic_key(v));
+@@ -1311 +1321 @@
+-        *self.key = Some(v.to_owned());
++        *self.key = Some(diagnostic_key(v));
+@@ -1319 +1329 @@
+-        *self.key = Some(v.clone());
++        *self.key = Some(diagnostic_key(&v));

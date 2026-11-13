@@ -30,6 +30,7 @@ mod provider_store;
 #[cfg(test)]
 mod provider_store_tests;
 mod reload;
+mod reload_diagnostics;
 mod reload_policy;
 mod rule_providers;
 mod runtime;

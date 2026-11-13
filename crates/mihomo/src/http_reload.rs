@@ -5,6 +5,7 @@ use std::path::{Component, Path};
 use mihomo_api::{ConfigReloadError, ConfigReloadReceipt, ConfigReloadRequest, ConfigReloader};
 use mihomo_config::{parse_config_str, Config, General};
 
+use crate::reload_diagnostics::{PrepareFailure, Stage};
 use crate::{ReloadError, ReloadHandle};
 
 impl ConfigReloader for ReloadHandle {
@@ -49,12 +50,12 @@ pub(crate) fn prepare_config(
     current: &Config,
     directory: &Path,
     request: ConfigReloadRequest,
-) -> Result<(Config, bool), ReloadError> {
+) -> Result<(Config, bool), PrepareFailure> {
     let mut config = if request.payload.is_empty() {
         read_config(directory, &request.path)?
     } else {
         // A nonempty payload wins before any path validation or filesystem IO.
-        parse_config_str(&request.payload).map_err(|_| ReloadError::InvalidConfig)?
+        parse_config_str(&request.payload).map_err(|error| PrepareFailure::from_config(&error))?
     };
     // Go HTTP ApplyConfig does not recreate the hub's controller routes. Keep
     // the effective controller policy rather than advertise unused new secrets.
@@ -75,10 +76,10 @@ fn preserve_listeners(current: &General, config: &mut General) {
     config.bind_address.clone_from(&current.bind_address);
 }
 
-fn read_config(directory: &Path, requested: &str) -> Result<Config, ReloadError> {
-    let root = directory
-        .canonicalize()
-        .map_err(|_| ReloadError::InvalidPath)?;
+fn read_config(directory: &Path, requested: &str) -> Result<Config, PrepareFailure> {
+    let root = directory.canonicalize().map_err(|error| {
+        PrepareFailure::from_io(ReloadError::InvalidPath, Stage::ConfigRead, &error)
+    })?;
     let relative = if requested.is_empty() {
         Path::new("config.yaml")
     } else {
@@ -88,19 +89,25 @@ fn read_config(directory: &Path, requested: &str) -> Result<Config, ReloadError>
             || requested.chars().any(char::is_control)
             || path.components().any(|part| part == Component::ParentDir)
         {
-            return Err(ReloadError::InvalidPath);
+            return Err(PrepareFailure::at(
+                ReloadError::InvalidPath,
+                Stage::ConfigRead,
+            ));
         }
         path.strip_prefix(directory)
             .or_else(|_| path.strip_prefix(&root))
-            .map_err(|_| ReloadError::InvalidPath)?
+            .map_err(|_| PrepareFailure::at(ReloadError::InvalidPath, Stage::ConfigRead))?
     };
     // Reuse the existing openat/O_NOFOLLOW/O_NONBLOCK regular-file reader.
     // This bounds allocation and avoids symlink/FIFO traversal without a new
     // path-validation abstraction or opening arbitrary authenticated paths.
-    let source = crate::provider_store::read(&root, relative, 4 * 1024 * 1024)
-        .map_err(|_| ReloadError::InvalidPath)?;
-    let text = std::str::from_utf8(&source.bytes).map_err(|_| ReloadError::InvalidConfig)?;
-    parse_config_str(text).map_err(|_| ReloadError::InvalidConfig)
+    let source =
+        crate::provider_store::read(&root, relative, 4 * 1024 * 1024).map_err(|error| {
+            PrepareFailure::from_io(ReloadError::InvalidPath, Stage::ConfigRead, &error)
+        })?;
+    let text = std::str::from_utf8(&source.bytes)
+        .map_err(|_| PrepareFailure::at(ReloadError::InvalidConfig, Stage::ConfigParse))?;
+    parse_config_str(text).map_err(|error| PrepareFailure::from_config(&error))
 }
 
 pub(crate) fn validate(

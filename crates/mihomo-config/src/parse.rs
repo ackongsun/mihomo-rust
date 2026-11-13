@@ -17,7 +17,8 @@ pub fn parse_config_str(text: &str) -> Result<Config, ConfigError> {
             "configuration exceeds the 4 MiB size limit",
         ));
     }
-    let config: Config = serde_yaml::from_str(text)?;
+    let config: Config =
+        serde_path_to_error::deserialize(serde_yaml::Deserializer::from_str(text))?;
     config.validate()?;
     Ok(config)
 }

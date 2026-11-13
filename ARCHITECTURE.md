@@ -14,10 +14,10 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
                          └──> tracker / metrics ──> controller (REST/WS)
 ```
 
-图中含规划模块。当前 controller 的 HTTP REST、主动探测及规则资源库存/更新由 `mihomo-api` 接入共享 core；rule-provider 内容初载与更新由 app 的单一资源所有者接线。tracker/metrics、WebSocket 事件及 proxy-provider 动态成员仍未接入；静态自动组见下述实现。
+当前 `mihomo-api` 已接入 HTTP REST、主动探测、规则资源库存/更新，以及 connections/traffic/memory 周期流和限定范围的日志 HTTP/WS 订阅；客户端 TCP/UDP 连接注册表与累计计量由 core 共享。app 的 `reload::Supervisor` 串行接纳 SIGHUP、HTTP PUT/PATCH 与库 handle 请求，监督完整重载的候选准备、发布及旧代回收；rule-provider 内容初载与更新由运行代资源 owner 管理。内部 DNS/资源连接展示及 proxy-provider 动态成员仍未接入；各功能的当前合同与验收范围见下述对应章节。
 
 - `FlowMetadata`（`mihomo-common`）是 TCP、UDP、TUN、redir/TPROXY 等入口共享的规范化流描述，路由层不依赖具体 listener。来源包含 `source_ip` 和可选 `source_port`，透明入口使用 `with_source_addr` 保留内核给出的完整来源。
-- `Outbound` 只暴露 connect/packet 能力和元数据；协议握手、TLS、复用与底层 dialer 分层实现，路由不按协议分支。
+- `mihomo-outbound::OutboundRegistry` 保存出站名称、RouteId 与 TCP/UDP 能力；core 以 `TcpAdapter` 等编译后枚举保存协议设置，按选中的叶节点调度具体实现。协议握手、TLS 与底层 dialer 在各 crate 中分层，字节流复用共享的异步 IO 与 `TunnelStream`。
 - 规则编译后生成不可变结构；热路径不解析字符串、不持有 YAML 节点，更新通过原子替换快照完成。
 - rule-provider 在后台生成不可变候选，完成资源预检与容量预占后一次发布；失败保留正在服务的 catalog、资源缓存和更新时间。
 - 所有队列、buffer、cache、连接表都必须有容量或淘汰策略，不接受隐式无限增长；大块数据在堆上由所有权与预算/背压管理（`BoundedBuffer`）。
@@ -691,3 +691,25 @@ Go固定ac017cdd的transport/trojan与adapter/outbound/trojan.go为主要合同�
 - `DnsRuntime::validate` 只验证语法，不要求 catalog；实际 filter 构造在 Fake-IP pool 继承、加载或 flush 之前验证所有 selector 已编译。缺 catalog、缺 selector、坏库或预算越界均传播失败，不降级为 nonmatch。catalog 和 selector 集合构造后不可变，因此查询 `matches` 的唯一缺 key 错误已在构造期排除；固定 `expect` 表达这一内部不变量，不吞掉资源错误。
 - 过滤发生于 allocation 之前。新代排除一个已有 Fake-IP 的域名时，DNS 返回真实上游结果，保留原 reverse 映射供旧流与客户端缓存使用；以后重新启用合成可复用原地址。兼容重载只共享 pool 的映射和分配游标，filter/catalog/upstream response cache 仍归各运行代独立拥有。替换同名 dat 文件不改变旧代 catalog，失败候选不写出旧池的未保存映射。
 - 合成路径的 A/AAAA/HTTPS/SVCB 及 TXT/PTR 既有分派、hosts 优先级和内部真实地址解析合同不变；不开放 `rule-set:`、rule filter mode、IPv6 Fake-IP、GeoSite 自动下载或 classical provider GEOSITE。验收按主机 Rust、原生 Go paired、本地 CLI、sanitizer、musl 和设备分别记录于 COMPATIBILITY.md。
+
+
+## 实现质量修复（2026-11-14）
+
+- WebSocket 延迟 Upgrade 握手由连接对象持有唯一 future；读取和写入分别登记 waker，底层使用稳定的聚合 waker。握手成功或失败后先发布终态，再取走并通知两侧等待者，不新增后台任务。已有 VMess/VLESS/Trojan 连接器通常先 flush，不能将独立包装器的并发复现外推为所有线上连接都会挂起。
+- 配置诊断采用 `serde_path_to_error 0.1.20`，只输出完整 schema 路径白名单、固定原因和已有的数值位置；动态 policy/provider/header map 不向下展开，代理索引归一为 `[]`。flatten 或 Value 再解码的错误保守定位到 `config`、`log`、`runtime`；原错误没有位置时不制造位置。`ConfigError::Yaml` 的内部公开类型改为 `YamlConfigError`，保留原始 source 和可选 location，调用方若直接匹配其内部类型需适配。
+- 上游路径跟踪器会复制任意 map key；为避免 YAML alias 复用放大诊断副本，在 config 下 vendoring 此小型 Serde 适配库，只对三种 key visitor 的诊断副本限制 256B，超额使用固定占位，原解码值不变。保留原版本、来源哈希、精确补丁及 LOCAL_CHANGES；不增加第二遍 YAML 解析，不把 4MiB 文档上限说成整个 YAML 内存上限。
+- 重载错误只跨任务传递 typed stage、静态字段名和 `io::ErrorKind`。Supervisor 在消费失败处记录一次，包括已接纳后遇到的旧代容量/PATCH 拒绝；取消静默，receipt 与 HTTP 错误接口不变。资源准备通过 typed anyhow context 分类，不依赖错误文本猜测阶段；SIGHUP 不再重复记录已接纳请求的失败。
+- `TcpAdapter` 集中提供协议 UDP 能力及已编译原生 TLS 设置查询；注册表继续与显式 `udp: true` 求交，DIRECT/REJECT 默认语义保留。声明的协议类型仍独立保留以展示隔离节点。Reality 自定义认证通道不触发原生 PKI 信任初始化，实际 TCP/UDP 协议分派保留。
+- 新叶包 `mihomo-dns-endpoint` 只依赖现有 `url` 与 `rustls-pki-types 1.15.1`，统一纯 DNS 端点语法和规范化；不依赖配置、Tokio、网络或 trust store。配置与传输保留各自公开类型和固定错误适配，传输保留 Arc。TLS 名称验证复用 pki-types；HTTPS 仍保留既有的延后 TLS 名称验证行为。传输层对尾空白、空 userinfo、空原始 authority 的宽松行为收紧到配置层既有规则，不改变正常配置入口的接受范围。
+- DNS 服务循环仅展开 select 分支排版，保持原始 token、分支顺序、同步 pin 时点、预算、lease/permit 生命周期和统一停机回收不变。
+
+
+### 后续架构收敛建议（尚未实现）
+
+保留现有配置→纯编译→资源准备→发布/退休的分层，不增加通用插件或任务框架。后续按实际收益评估：
+
+1. 明确嵌入调用方必须发出 shutdown 并等待 `ProxyServer::serve`，直接丢弃 future 不承诺有序 drain；CLI 已遵守。若确需可取消的嵌入接口，再引入应用拥有的 shutdown/join handle。私有重载闸门可用少量方法集中 CAS 和 admission/receipt 顺序，保留现有提交算法。
+2. 加密 DNS 与代理目前分别创建 TLS 客户端并加载系统根库；可在每个运行代合并验证需求，创建一次后通过现有 Arc 克隆注入。必须保留 DNS 强制验证与代理 skip-verify 的区别、候选失败隔离及按代释放，先量测启动 IO/内存再决定实现，不推断为历史变慢的已证实根因。
+3. 内部准备链多次校验 DNS、重建策略并解析端点；可逐步保留候选的纯编译产物，让资源阶段只绑定 catalog/dialer。公开入口仍各自严格校验，不为去重引入绕过校验的公共 API 或通用 pipeline。
+
+节点隔离已有固定报告；安全降级的 effective 摘要可作为更低优先级改进。它应仅含静态原因、索引与计数，不输出节点身份或原始配置值，不逐节点放大日志。

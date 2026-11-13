@@ -1,6 +1,10 @@
 # mihomo-rust
 
-本批接入 `dns.fake-ip-filter` 的本地 GeoSite selector：复用运行代 catalog，普通域名与 GeoSite OR 后统一应用黑白名单；重载保留 Fake-IP reverse 映射，过滤器、catalog 与 DNS 应答缓存按代隔离。仅 active Fake-IP 要求资源，`-t` 保持纯配置校验。rule 模式、rule-set 过滤、IPv6 Fake-IP 与自动下载仍未接线。
+本轮完成实现质量 review 的五项修复：WebSocket 握手双向唤醒、安全配置/重载诊断、出站能力查询集中、DNS 端点共用语法和 DNS 服务循环可读性。新增纯叶包复用既有 URL 与 PKI 类型；重载接口及正常配置接受范围保留。后续架构收敛建议见 [架构记录](ARCHITECTURE.md)。
+
+最终 `./build.sh check` **2205项 Rust（61 suites，0失败/忽略）**、Release、相关六库 **ASan/TSan各1259项（无诊断）**、八组本地互通工具和 CLI **3项**通过；ARM64 musl 静态主程序 **13,880,688B（约13.24MiB）**。仅本轮所选检查全绿，历史 TSan、SS2022 夹具及 TUN helper.pid 失败未关闭；Python设施本轮未重跑。按要求未访问或部署路由器，未进行本轮 OpenWrt 运行验收，迁移仍在进行。详见[兼容记录](COMPATIBILITY.md)。
+
+前一批接入 `dns.fake-ip-filter` 的本地 GeoSite selector：复用运行代 catalog，普通域名与 GeoSite OR 后统一应用黑白名单；重载保留 Fake-IP reverse 映射，过滤器、catalog 与 DNS 应答缓存按代隔离。仅 active Fake-IP 要求资源，`-t` 保持纯配置校验。rule 模式、rule-set 过滤、IPv6 Fake-IP 与自动下载仍未接线。
 
 `./build.sh check` **2169项 Rust（58 suites，0失败/忽略）**、Python **619项**、Release、相关四库 **ASan1060项**及 ARM64 musl 静态构建通过；新功能原生 Go/Rust **88组共同对照**与本地 CLI **5项检查**通过。musl 主程序 **13,717,240B（约13.08MiB）**。**整体验证仍未全绿**：TSan1058通过/2失败并报告2处errno竞争；扩展SS2022回归116严格通过/1项Go库夹具就绪前退出，原因未证实。原始失败保留，没有盲目重跑；未部署或进行本批设备功能验收。范围见[兼容记录](COMPATIBILITY.md)。
 

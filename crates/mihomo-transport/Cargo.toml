@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+mihomo-dns-endpoint.workspace = true
 mihomo-budget.workspace = true
 mihomo-common.workspace = true
 mihomo-shadowsocks.workspace = true
@@ -26,7 +27,6 @@ hyper.workspace = true
 hyper-util.workspace = true
 h2.workspace = true
 lru.workspace = true
-url.workspace = true
 getrandom = "0.3"
 form_urlencoded = "1"
 socket2.workspace = true

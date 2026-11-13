@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "reload_diagnostic_supervisor_tests.rs"]
+mod diagnostic_tests;
+
 use std::fs;
 use std::io;
 use std::net::SocketAddr;

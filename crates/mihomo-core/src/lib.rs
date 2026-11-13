@@ -142,6 +142,32 @@ enum TcpAdapter {
     Unsupported(&'static str),
 }
 
+impl TcpAdapter {
+    /// Protocol capability; configured proxies still require explicit UDP admission.
+    fn supports_udp(&self) -> bool {
+        match self {
+            Self::Direct
+            | Self::Reject
+            | Self::Socks5(_)
+            | Self::Shadowsocks(_)
+            | Self::Vmess(_)
+            | Self::Vless(_)
+            | Self::Trojan(_) => true,
+            Self::Http(_) | Self::Unsupported(_) => false,
+        }
+    }
+
+    fn tls_settings(&self) -> Option<&TlsSettings> {
+        match self {
+            Self::Http(settings) | Self::Socks5(settings) => settings.tls.as_ref(),
+            Self::Vmess(settings) => settings.endpoint.tls.as_ref(),
+            Self::Vless(settings) => settings.endpoint.tls.as_ref(),
+            Self::Trojan(settings) => settings.endpoint.tls.as_ref(),
+            Self::Direct | Self::Reject | Self::Shadowsocks(_) | Self::Unsupported(_) => None,
+        }
+    }
+}
+
 /// Immutable compiled state, except for atomic control and manual selections.
 /// Secrets held by adapters are deliberately omitted from Debug output.
 pub struct RuntimeSnapshot {
@@ -278,13 +304,9 @@ impl RuntimeSnapshot {
                     // Even isolated entries have a rejecting TCP factory; admitting
                     // their identity here must never turn them into DIRECT fallback.
                     tcp: true,
-                    udp: matches!(adapter, TcpAdapter::Direct | TcpAdapter::Reject)
-                        || matches!(adapter, TcpAdapter::Shadowsocks(settings) if settings.udp)
-                        || matches!(adapter, TcpAdapter::Vmess(settings) if settings.udp)
-                        || matches!(adapter, TcpAdapter::Vless(settings) if settings.udp)
-                        || matches!(adapter, TcpAdapter::Trojan(settings) if settings.udp)
-                        || (matches!(adapter, TcpAdapter::Socks5(_))
-                            && node.extra.get("udp").and_then(|value| value.as_bool())
+                    udp: adapter.supports_udp()
+                        && (matches!(adapter, TcpAdapter::Direct | TcpAdapter::Reject)
+                            || node.extra.get("udp").and_then(|value| value.as_bool())
                                 == Some(true)),
                 })
                 .collect(),
@@ -408,13 +430,7 @@ impl RuntimeSnapshot {
     }
 
     fn tls_requirement(&self) -> Option<bool> {
-        let mut settings = self.adapters.iter().filter_map(|adapter| match adapter {
-            TcpAdapter::Http(settings) | TcpAdapter::Socks5(settings) => settings.tls.as_ref(),
-            TcpAdapter::Vmess(settings) => settings.endpoint.tls.as_ref(),
-            TcpAdapter::Vless(settings) => settings.endpoint.tls.as_ref(),
-            TcpAdapter::Trojan(settings) => settings.endpoint.tls.as_ref(),
-            _ => None,
-        });
+        let mut settings = self.adapters.iter().filter_map(TcpAdapter::tls_settings);
         let first = settings.next()?;
         Some(!first.skip_cert_verify || settings.any(|tls| !tls.skip_cert_verify))
     }

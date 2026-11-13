@@ -124,28 +124,30 @@ async fn udp_nested_select_is_rechecked_for_each_datagram() {
 
 #[tokio::test]
 async fn udp_supported_builtin_aliases_advertise_and_apply_udp_capabilities() {
-    let state = snapshot("proxies: [{name: pass, type: direct}, {name: stop, type: reject}]\nproxy-groups: [{name: choice, type: select, proxies: [pass, stop]}]\nrules: ['MATCH,choice']");
-    for name in ["pass", "stop"] {
-        let route = state.registry.resolve_name(name).unwrap();
-        assert!(state.registry.describe(route).udp);
+    for option in ["", ", udp: false"] {
+        let state = snapshot(&format!("proxies: [{{name: pass, type: direct{option}}}, {{name: stop, type: reject{option}}}]\nproxy-groups: [{{name: choice, type: select, proxies: [pass, stop]}}]\nrules: ['MATCH,choice']"));
+        for name in ["pass", "stop"] {
+            let route = state.registry.resolve_name(name).unwrap();
+            assert!(state.registry.describe(route).udp);
+            assert_eq!(
+                state.registry.decide(route, Network::Udp).kind,
+                Kind::Adapter
+            );
+        }
         assert_eq!(
-            state.registry.decide(route, Network::Udp).kind,
-            Kind::Adapter
+            state.udp_destination(&domain("localhost")).await.unwrap(),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 5353)))
         );
+        assert!(state.select_group("choice", "stop"));
+        assert_eq!(
+            state
+                .udp_destination(&domain("must-not-resolve.invalid"))
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(state.resolver.get().is_none());
     }
-    assert_eq!(
-        state.udp_destination(&domain("localhost")).await.unwrap(),
-        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 5353)))
-    );
-    assert!(state.select_group("choice", "stop"));
-    assert_eq!(
-        state
-            .udp_destination(&domain("must-not-resolve.invalid"))
-            .await
-            .unwrap(),
-        None
-    );
-    assert!(state.resolver.get().is_none());
 }
 
 #[tokio::test]

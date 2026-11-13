@@ -1,9 +1,9 @@
 //! Parsed DNS upstream identity, kept separate from bootstrap IP addresses.
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::{fmt, io};
 
-use url::{Host, Position, Url};
+use mihomo_dns_endpoint::{Endpoint, ParseError, Transport};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DnsProtocol {
@@ -88,100 +88,33 @@ impl DnsEndpoint {
     }
 
     pub fn parse(value: &str) -> io::Result<Self> {
-        if value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control) {
-            return Err(invalid());
-        }
-        if let Some(remainder) = value.strip_prefix("tls://") {
-            let authority_end = remainder.find(['/', '?', '#']).unwrap_or(remainder.len());
-            let authority = &remainder[..authority_end];
-            let raw_path = remainder[authority_end..]
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("");
-            if value.trim() != value {
-                return Err(invalid());
-            }
-            if authority.contains('@') || !matches!(raw_path, "" | "/") {
-                return Err(unsupported());
-            }
-            let url = Url::parse(value).map_err(|_| invalid())?;
-            if !url[Position::BeforeUsername..Position::BeforeHost].is_empty()
-                || url.query().is_some()
-                || url.fragment().is_some_and(|fragment| !fragment.is_empty())
-                || !matches!(url.path(), "" | "/")
-            {
-                return Err(unsupported());
-            }
-            let port = url.port().unwrap_or(853);
-            if port == 0 {
-                return Err(invalid());
-            }
-            // Non-special URL schemes classify IPv4 as a domain. Parse that
-            // host again so literals never enter the bootstrap resolver.
-            let host = url.host().ok_or_else(invalid)?;
-            let host = match host {
-                Host::Domain(host) => Host::parse(host).map_err(|_| invalid())?,
-                host => host.to_owned(),
-            };
-            let (host, ip) = match host {
-                Host::Ipv4(ip) => (ip.to_string(), Some(ip.into())),
-                Host::Ipv6(ip) => (ip.to_string(), Some(ip.into())),
-                Host::Domain(host) if !host.is_empty() && host.len() <= 253 => (host, None),
-                Host::Domain(_) => return Err(invalid()),
-            };
-            if !crate::valid_tls_server_name(&host) {
-                return Err(invalid());
-            }
-            return Ok(Self::Tls(Arc::new(DotEndpoint { host, port, ip })));
-        }
-        if value.starts_with("https://") {
-            let url = Url::parse(value).map_err(|_| invalid())?;
-            if !url[Position::BeforeUsername..Position::BeforeHost].is_empty()
-                || url.query().is_some()
-                || url.fragment().is_some_and(|fragment| !fragment.is_empty())
-            {
-                return Err(unsupported());
-            }
-            let port = url
-                .port_or_known_default()
-                .filter(|&port| port != 0)
-                .ok_or_else(invalid)?;
-            let (host, ip) = match url.host().ok_or_else(invalid)? {
-                Host::Ipv4(ip) => (ip.to_string(), Some(ip.into())),
-                Host::Ipv6(ip) => (ip.to_string(), Some(ip.into())),
-                Host::Domain(host) if !host.is_empty() && host.len() <= 253 => {
-                    (host.to_owned(), None)
-                }
-                Host::Domain(_) => return Err(invalid()),
-            };
-            return Ok(Self::Https(Arc::new(DohEndpoint {
-                host,
-                port,
-                ip,
-                authority: url[Position::BeforeHost..Position::AfterPort].to_owned(),
-                path: url.path().to_owned(),
-            })));
-        }
-        let (protocol, address) = if let Some(value) = value.strip_prefix("udp://") {
-            (DnsProtocol::Udp, value)
-        } else if let Some(value) = value.strip_prefix("tcp://") {
-            (DnsProtocol::Tcp, value)
-        } else if value.contains("://") {
-            return Err(unsupported());
-        } else {
-            (DnsProtocol::Udp, value)
-        };
-        let parsed = if let Ok(ip) = address.parse::<IpAddr>() {
-            SocketAddr::new(ip, 53)
-        } else if let Some(ip) = address
-            .strip_prefix('[')
-            .and_then(|value| value.strip_suffix(']'))
-        {
-            SocketAddr::new(ip.parse::<Ipv6Addr>().map_err(|_| invalid())?.into(), 53)
-        } else {
-            address.parse::<SocketAddr>().map_err(|_| invalid())?
-        };
-        Self::new(parsed, protocol)
+        let endpoint = mihomo_dns_endpoint::parse(value).map_err(|error| match error {
+            ParseError::Invalid | ParseError::InvalidPlain => invalid(),
+            ParseError::UnsupportedProtocol
+            | ParseError::UnsupportedTlsOptions
+            | ParseError::UnsupportedHttpsOptions => unsupported(),
+        })?;
+        Ok(match endpoint {
+            Endpoint::Plain { transport, address } => Self::Plain {
+                protocol: match transport {
+                    Transport::Udp => DnsProtocol::Udp,
+                    Transport::Tcp => DnsProtocol::Tcp,
+                },
+                address,
+            },
+            Endpoint::Tls(endpoint) => Self::Tls(Arc::new(DotEndpoint {
+                host: endpoint.host,
+                port: endpoint.port,
+                ip: endpoint.ip,
+            })),
+            Endpoint::Https(endpoint) => Self::Https(Arc::new(DohEndpoint {
+                host: endpoint.host,
+                port: endpoint.port,
+                ip: endpoint.ip,
+                authority: endpoint.authority,
+                path: endpoint.path,
+            })),
+        })
     }
 }
 

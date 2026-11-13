@@ -159,6 +159,40 @@ fn tls_initialization_requires_native_trust_only_for_verified_supported_nodes() 
     assert_eq!(plain.tls_requirement(), None);
 }
 
+#[test]
+fn mixed_protocol_tls_requirements_ignore_reality_and_isolated_nodes_in_either_order() {
+    let reality = "{name: reality, type: vless, server: 127.0.0.1, port: 443, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, tls: true, servername: example.test, reality-opts: {public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo}}";
+    let isolated = "{name: isolated, type: http, server: 127.0.0.1, port: 443, tls: true, certificate: private-sentinel}";
+    let insecure_vmess = "{name: vmess, type: vmess, server: 127.0.0.1, port: 443, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, tls: true, skip-cert-verify: true}";
+    let insecure_trojan = "{name: trojan, type: trojan, server: 127.0.0.1, port: 443, password: fixture-password, skip-cert-verify: true}";
+    let verified_vless = "{name: vless, type: vless, server: 127.0.0.1, port: 443, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, tls: true}";
+    for (extra, expected) in [
+        (vec![], None),
+        (vec![insecure_vmess, insecure_trojan], Some(false)),
+        (
+            vec![insecure_vmess, verified_vless, insecure_trojan],
+            Some(true),
+        ),
+    ] {
+        for reverse in [false, true] {
+            let mut nodes = vec![reality, isolated];
+            nodes.extend(&extra);
+            if reverse {
+                nodes.reverse();
+            }
+            let state = snapshot(&format!("proxies: [{}]", nodes.join(",")));
+            assert_eq!(state.unsupported_proxies().len(), 1);
+            assert_eq!(state.tls_requirement(), expected);
+            assert!(state.tls.get().is_none());
+            assert!(state.resolver.get().is_none());
+            if expected.is_none() {
+                state.initialize_tls().unwrap();
+                assert!(state.tls.get().is_none());
+            }
+        }
+    }
+}
+
 async fn socks_request<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, command: Socks5Command) {
     let mut greeting = [0; 3];
     stream.read_exact(&mut greeting).await.unwrap();

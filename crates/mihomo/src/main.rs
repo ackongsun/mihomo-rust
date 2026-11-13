@@ -128,9 +128,8 @@ async fn run() -> Result<ExitCode> {
             result = &mut serving => break result,
             result = async { pending.as_mut().expect("guarded reload receipt").await }, if pending.is_some() => {
                 pending = None;
-                match result {
-                    Ok(()) => tracing::info!("runtime configuration reloaded"),
-                    Err(error) => tracing::warn!(reason = %error, "runtime configuration reload rejected"),
+                if let Ok(()) = result {
+                    tracing::info!("runtime configuration reloaded");
                 }
             }
             Some(()) = sighup.recv() => {

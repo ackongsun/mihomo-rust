@@ -28,7 +28,7 @@ pub use dns::{
     fake_ip_geosite_payload, valid_policy_domain, DnsFallbackFilter, DnsTransport, DnsUpstream,
     FakeIpFilterMode, NameserverPolicy, Profile,
 };
-pub use error::ConfigError;
+pub use error::{ConfigError, YamlConfigError};
 pub use logging::{LogConfig, LogLevel};
 pub use model::{Config, Dns, EnhancedMode, General, ProxyGroup, ProxyNode};
 pub use parse::{load_config_file, parse_config_str};
@@ -60,3 +60,6 @@ mod rule_provider_tests;
 
 #[cfg(test)]
 mod geosite_config_tests;
+
+#[cfg(test)]
+mod diagnostic_tests;

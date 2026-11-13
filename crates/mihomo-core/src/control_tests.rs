@@ -64,6 +64,32 @@ fn proxy_views_expose_immediate_members_selected_capability_and_no_settings() {
 }
 
 #[test]
+fn isolated_nodes_keep_declared_protocol_identity_without_advertising_udp() {
+    for (kind, adapter_type, public_kind) in [
+        ("http", AdapterType::Http, "Http"),
+        ("socks5", AdapterType::Socks5, "Socks5"),
+        ("ss", AdapterType::Shadowsocks, "Shadowsocks"),
+        ("vmess", AdapterType::Vmess, "Vmess"),
+        ("vless", AdapterType::Vless, "Vless"),
+        ("trojan", AdapterType::Trojan, "Trojan"),
+        ("synthetic-unsupported", AdapterType::Unknown, "Unknown"),
+    ] {
+        let snapshot = state(&format!("proxies: [{{name: proxy, type: {kind}, server: 127.0.0.1, port: 9, udp: true, unsupported-option: private-sentinel}}]"));
+        assert_eq!(snapshot.unsupported_proxies().len(), 1, "{kind}");
+        let route = snapshot.registry.resolve_name("proxy").unwrap();
+        let descriptor = snapshot.registry.describe(route);
+        assert_eq!(descriptor.adapter_type, adapter_type, "{kind}");
+        assert!(descriptor.tcp);
+        assert!(!descriptor.udp);
+        let view = snapshot.proxy_info("proxy").unwrap();
+        assert_eq!(view.kind, public_kind, "{kind}");
+        assert!(!view.udp);
+        assert!(view.unsupported_reason.is_some());
+        assert!(!format!("{view:?}").contains("private-sentinel"));
+    }
+}
+
+#[test]
 fn selection_errors_are_typed_and_never_change_the_selected_edge() {
     let snapshot = state("proxy-groups: [{name: group, type: select, proxies: [DIRECT, REJECT]}]");
     assert_eq!(

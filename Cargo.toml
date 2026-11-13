@@ -1,10 +1,11 @@
 [workspace]
 resolver = "2"
-exclude = ["crates/mihomo-log/vendor/file-rotate", "crates/mihomo-reality/vendor/rustls", "crates/mihomo-geodata/vendor/maxminddb", "crates/mihomo-tun/vendor/tun-rs"]
+exclude = ["crates/mihomo-log/vendor/file-rotate", "crates/mihomo-reality/vendor/rustls", "crates/mihomo-geodata/vendor/maxminddb", "crates/mihomo-tun/vendor/tun-rs", "crates/mihomo-config/vendor/serde_path_to_error"]
 members = [
     "crates/mihomo-budget",
     "crates/mihomo-common",
     "crates/mihomo-config",
+    "crates/mihomo-dns-endpoint",
     "crates/mihomo-rules",
     "crates/mihomo-rule-provider",
     "crates/mihomo-sniff",
@@ -45,6 +46,7 @@ sha2 = { version = "=0.10.9", default-features = false }
 zstd = { version = "=0.13.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
+serde_path_to_error = "=0.1.20"
 thiserror = "1"
 anyhow = "1"
 ipnet = "2"
@@ -56,6 +58,7 @@ regex-syntax = "=0.8.11"
 subtle = "2"
 serde_json = "1"
 url = "2"
+rustls-pki-types = "=1.15.1"
 form_urlencoded = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "matched-path"] }
 tower-http = { version = "0.6", default-features = false, features = ["cors", "fs"] }
@@ -96,6 +99,7 @@ nix = { version = "0.30.1", default-features = false, features = ["net", "socket
 mihomo-budget = { path = "crates/mihomo-budget" }
 mihomo-common = { path = "crates/mihomo-common", version = "0.1.0" }
 mihomo-config = { path = "crates/mihomo-config", version = "0.1.0" }
+mihomo-dns-endpoint = { path = "crates/mihomo-dns-endpoint", version = "0.1.0" }
 mihomo-rules = { path = "crates/mihomo-rules", version = "0.1.0" }
 mihomo-rule-provider = { path = "crates/mihomo-rule-provider", version = "0.1.0" }
 mihomo-sniff = { path = "crates/mihomo-sniff", version = "0.1.0" }
@@ -119,6 +123,7 @@ mihomo-api = { path = "crates/mihomo-api", version = "0.1.0" }
 mihomo-tun = { path = "crates/mihomo-tun", version = "0.1.0" }
 
 [patch.crates-io]
+serde_path_to_error = { path = "crates/mihomo-config/vendor/serde_path_to_error" }
 file-rotate = { path = "crates/mihomo-log/vendor/file-rotate" }
 rustls = { path = "crates/mihomo-reality/vendor/rustls" }
 maxminddb = { path = "crates/mihomo-geodata/vendor/maxminddb" }

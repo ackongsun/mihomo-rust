@@ -14,6 +14,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::preparation::check_stopped;
+use crate::reload_diagnostics::Stage;
 
 #[derive(Debug)]
 struct ActivationWorkerFailed;
@@ -119,7 +120,7 @@ impl GenerationResources {
                     io::ErrorKind::InvalidInput,
                     "resource inheritance requires an unpublished related generation",
                 ))
-                .context("preparing runtime generation resources");
+                .context(Stage::Resources);
             }
         }
         // Pre-cancellation does not adopt or close resources that the caller
@@ -164,27 +165,23 @@ impl GenerationResources {
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             check_stopped(&initializing_stop)?;
             crate::log_resources::validate(&path, &[log_path], &[initializing.as_ref()])
-                .context("validating log and runtime resource paths")?;
-            initializing
-                .initialize_geoip(&path)
-                .context("initializing GEOIP resources")?;
+                .context(Stage::LogPaths)?;
+            initializing.initialize_geoip(&path).context(Stage::GeoIp)?;
             initializing
                 .initialize_geosite(&path)
-                .context("initializing GeoSite resources")?;
+                .context(Stage::GeoSite)?;
             check_stopped(&initializing_stop)?;
             match previous.as_ref() {
                 Some(previous) => initializing.initialize_dns_with_router_from(previous, &path),
                 None => initializing.initialize_dns_with_router(&path),
             }
-            .context("initializing DNS resources")?;
+            .context(Stage::Dns)?;
             check_stopped(&initializing_stop)?;
-            initializing
-                .initialize_tls()
-                .context("initializing TLS trust resources")?;
+            initializing.initialize_tls().context(Stage::Tls)?;
             check_stopped(&initializing_stop)?;
             initializing
                 .initialize_resolver()
-                .context("initializing the system address resolver")?;
+                .context(Stage::Resolver)?;
             #[cfg(test)]
             if let Some(hook) = initialized_hook {
                 hook()?;
@@ -194,18 +191,19 @@ impl GenerationResources {
                 if let Some(previous) = previous.as_ref() {
                     initializing
                         .initialize_selected_from(previous, &path)
-                        .context("inheriting selected routes for rule-provider initialization")?;
+                        .context(Stage::SelectedInherit)?;
                 } else if !initializing.rule_provider_plans().is_empty() {
                     initializing
                         .restore_selected_for_resources(&path)
-                        .context("restoring selected routes for rule-provider initialization")?;
+                        .context(Stage::SelectedRestore)?;
                 }
             }
             check_stopped(&initializing_stop)?;
             Ok(())
         })
         .await
-        .map_err(|_| io::Error::other("runtime generation preparation worker failed"))??;
+        .map_err(|_| io::Error::other("runtime generation preparation worker failed"))
+        .context(Stage::Worker)??;
         check_stopped(&stopped)?;
         let providers = crate::rule_providers::Prepared::prepare_until(
             snapshot.clone(),
@@ -214,7 +212,7 @@ impl GenerationResources {
             stopped.clone(),
         )
         .await
-        .context("initializing required rule providers")?;
+        .context(Stage::Provider)?;
         check_stopped(&stopped)?;
         let health = if snapshot.automatic_group_plans().is_empty() {
             None
@@ -225,17 +223,19 @@ impl GenerationResources {
                 tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                     check_stopped(&stopped)?;
                     // HTTPS probes may load system trust during construction.
-                    let health = crate::group_health::Prepared::new(initializing)
-                        .context("initializing automatic group health checks")?;
+                    let health =
+                        crate::group_health::Prepared::new(initializing).context(Stage::Health)?;
                     check_stopped(&stopped)?;
                     Ok(health)
                 })
                 .await
-                .map_err(|_| io::Error::other("runtime generation preparation worker failed"))??,
+                .map_err(|_| io::Error::other("runtime generation preparation worker failed"))
+                .context(Stage::Worker)??,
             )
         };
         let persistence = snapshot
-            .dns_runtime()?
+            .dns_runtime()
+            .context(Stage::Dns)?
             .filter(|runtime| runtime.has_persistence())
             .cloned();
         check_stopped(&stopped)?;
@@ -257,7 +257,7 @@ impl GenerationResources {
         if self.selected {
             self.snapshot
                 .initialize_selected(directory)
-                .context("initializing selected-group persistence")?;
+                .context(Stage::Selected)?;
         }
         Ok(())
     }
