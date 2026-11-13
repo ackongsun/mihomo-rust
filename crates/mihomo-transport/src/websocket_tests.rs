@@ -273,10 +273,12 @@ struct IoState {
     input: VecDeque<u8>,
     written: Vec<u8>,
     waiter: Option<Waker>,
+    write_blocked: bool,
     flush_blocked: bool,
     shutdown_blocked: bool,
     shutdown_started: bool,
     fail_once_after: Option<usize>,
+    read_failure: Option<io::ErrorKind>,
 }
 
 struct ControlledIo(Arc<Mutex<IoState>>);
@@ -287,6 +289,9 @@ impl AsyncRead for ControlledIo {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.read_failure.take() {
+            return Poll::Ready(Err(error.into()));
+        }
         if state.input.is_empty() {
             state.waiter = Some(cx.waker().clone());
             return Poll::Pending;
@@ -300,12 +305,16 @@ impl AsyncRead for ControlledIo {
 impl AsyncWrite for ControlledIo {
     fn poll_write(
         self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut state = self.0.lock().unwrap();
         if state.shutdown_started {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if state.write_blocked {
+            state.waiter = Some(cx.waker().clone());
+            return Poll::Pending;
         }
         if state
             .fail_once_after
@@ -340,6 +349,365 @@ impl AsyncWrite for ControlledIo {
             Poll::Ready(Ok(()))
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HandshakeOp {
+    Read,
+    Write,
+    Flush,
+    Shutdown,
+}
+
+fn poll_handshake_op(
+    stream: &mut WebSocketStream<ControlledIo>,
+    cx: &mut Context<'_>,
+    operation: HandshakeOp,
+) -> Poll<io::Result<usize>> {
+    match operation {
+        HandshakeOp::Read => {
+            let mut bytes = [0; 16];
+            let mut output = ReadBuf::new(&mut bytes);
+            Pin::new(stream)
+                .poll_read(cx, &mut output)
+                .map(|result| result.map(|()| output.filled().len()))
+        }
+        HandshakeOp::Write => Pin::new(stream).poll_write(cx, b"later"),
+        HandshakeOp::Flush => Pin::new(stream)
+            .poll_flush(cx)
+            .map(|result| result.map(|()| 0)),
+        HandshakeOp::Shutdown => Pin::new(stream)
+            .poll_shutdown(cx)
+            .map(|result| result.map(|()| 0)),
+    }
+}
+
+fn handshake_stream(
+    write_blocked: bool,
+    flush_blocked: bool,
+) -> (WebSocketStream<ControlledIo>, Arc<Mutex<IoState>>) {
+    let state = Arc::new(Mutex::new(IoState {
+        write_blocked,
+        flush_blocked,
+        ..IoState::default()
+    }));
+    (
+        WebSocketStream::new(ControlledIo(state.clone()), &config()),
+        state,
+    )
+}
+
+fn wake_io(state: &Arc<Mutex<IoState>>) {
+    let waiter = state.lock().unwrap().waiter.take().unwrap();
+    waiter.wake();
+}
+
+fn queue_upgrade(state: &Arc<Mutex<IoState>>, accepted: bool) -> usize {
+    let mut state = state.lock().unwrap();
+    let request = std::str::from_utf8(&state.written).unwrap();
+    assert!(request.ends_with("\r\n\r\n"));
+    let length = request.len();
+    let reply = if accepted {
+        [response(request), frame(2, true, b"banner")].concat()
+    } else {
+        b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec()
+    };
+    state.input.extend(reply);
+    length
+}
+
+#[test]
+fn pending_handshake_io_wakes_reader_and_each_writer_in_either_poll_order() {
+    for (write_blocked, flush_blocked) in [(true, false), (false, true), (false, false)] {
+        for writer in [
+            HandshakeOp::Write,
+            HandshakeOp::Flush,
+            HandshakeOp::Shutdown,
+        ] {
+            for read_first in [false, true] {
+                let (mut stream, state) = handshake_stream(write_blocked, flush_blocked);
+                let read = Arc::new(CountWake::default());
+                let write = Arc::new(CountWake::default());
+                let read_waker = Waker::from(read.clone());
+                let write_waker = Waker::from(write.clone());
+                let mut reader = Context::from_waker(&read_waker);
+                let mut writer_context = Context::from_waker(&write_waker);
+                for is_reader in [read_first, !read_first] {
+                    let (operation, cx) = if is_reader {
+                        (HandshakeOp::Read, &mut reader)
+                    } else {
+                        (writer, &mut writer_context)
+                    };
+                    assert!(poll_handshake_op(&mut stream, cx, operation).is_pending());
+                }
+                wake_io(&state);
+                assert_eq!(read.0.load(Ordering::Relaxed), 1, "{writer:?}/{read_first}");
+                assert_eq!(
+                    write.0.load(Ordering::Relaxed),
+                    1,
+                    "{writer:?}/{read_first}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn handshake_completion_notifies_the_other_side_on_success_or_protocol_or_io_failure() {
+    for failure in [
+        None,
+        Some(io::ErrorKind::InvalidData),
+        Some(io::ErrorKind::BrokenPipe),
+    ] {
+        for writer in [
+            HandshakeOp::Write,
+            HandshakeOp::Flush,
+            HandshakeOp::Shutdown,
+        ] {
+            for reader_completes in [false, true] {
+                let (mut stream, state) = handshake_stream(false, false);
+                let read = Arc::new(CountWake::default());
+                let write = Arc::new(CountWake::default());
+                let read_waker = Waker::from(read.clone());
+                let write_waker = Waker::from(write.clone());
+                let mut reader = Context::from_waker(&read_waker);
+                let mut writer_context = Context::from_waker(&write_waker);
+                assert!(
+                    poll_handshake_op(&mut stream, &mut reader, HandshakeOp::Read).is_pending()
+                );
+                assert!(poll_handshake_op(&mut stream, &mut writer_context, writer).is_pending());
+                match failure {
+                    Some(io::ErrorKind::BrokenPipe) => {
+                        state.lock().unwrap().read_failure = failure;
+                    }
+                    _ => {
+                        queue_upgrade(&state, failure.is_none());
+                    }
+                }
+                wake_io(&state);
+                // Isolate the state transition's notification from IO readiness.
+                read.0.store(0, Ordering::Relaxed);
+                write.0.store(0, Ordering::Relaxed);
+                let (first, other) = if reader_completes {
+                    (
+                        poll_handshake_op(&mut stream, &mut reader, HandshakeOp::Read),
+                        &write,
+                    )
+                } else {
+                    (
+                        poll_handshake_op(&mut stream, &mut writer_context, writer),
+                        &read,
+                    )
+                };
+                let Poll::Ready(first) = first else {
+                    panic!("handshake did not complete: {failure:?}/{writer:?}/{reader_completes}");
+                };
+                match failure {
+                    Some(kind) => assert_eq!(first.unwrap_err().kind(), kind),
+                    None => assert_eq!(
+                        first.unwrap(),
+                        if reader_completes {
+                            6
+                        } else if matches!(writer, HandshakeOp::Write) {
+                            5
+                        } else {
+                            0
+                        }
+                    ),
+                }
+                assert!(
+                    other.0.load(Ordering::Relaxed) > 0,
+                    "{failure:?}/{writer:?}/{reader_completes}"
+                );
+                let other = if reader_completes {
+                    poll_handshake_op(&mut stream, &mut writer_context, writer)
+                } else {
+                    poll_handshake_op(&mut stream, &mut reader, HandshakeOp::Read)
+                };
+                let Poll::Ready(other) = other else {
+                    panic!("other side remained pending after handshake completion");
+                };
+                if failure.is_some() {
+                    let error = other.unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(error.to_string(), "WebSocket transport failed");
+                    let before = state.lock().unwrap().written.len();
+                    assert!(matches!(
+                        poll_handshake_op(&mut stream, &mut writer_context, HandshakeOp::Flush),
+                        Poll::Ready(Err(_))
+                    ));
+                    assert_eq!(state.lock().unwrap().written.len(), before);
+                } else {
+                    assert_eq!(
+                        other.unwrap(),
+                        if !reader_completes {
+                            6
+                        } else if matches!(writer, HandshakeOp::Write) {
+                            5
+                        } else {
+                            0
+                        }
+                    );
+                    assert_eq!(
+                        state.lock().unwrap().shutdown_started,
+                        matches!(writer, HandshakeOp::Shutdown)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cancelled_handshake_operations_replace_each_direction_waker_without_losing_the_other() {
+    let (mut stream, state) = handshake_stream(false, false);
+    let old_read = Arc::new(CountWake::default());
+    let old_write = Arc::new(CountWake::default());
+    let read = Arc::new(CountWake::default());
+    let write = Arc::new(CountWake::default());
+    let old_read_waker = Waker::from(old_read.clone());
+    let old_write_waker = Waker::from(old_write.clone());
+    let read_waker = Waker::from(read.clone());
+    let write_waker = Waker::from(write.clone());
+    let mut bytes = [0; 16];
+    let mut cancelled = Box::pin(stream.read(&mut bytes));
+    assert!(cancelled
+        .as_mut()
+        .poll(&mut Context::from_waker(&old_read_waker))
+        .is_pending());
+    drop(cancelled);
+    let mut cancelled = Box::pin(stream.flush());
+    assert!(cancelled
+        .as_mut()
+        .poll(&mut Context::from_waker(&old_write_waker))
+        .is_pending());
+    drop(cancelled);
+    assert!(poll_handshake_op(
+        &mut stream,
+        &mut Context::from_waker(&read_waker),
+        HandshakeOp::Read
+    )
+    .is_pending());
+    assert!(poll_handshake_op(
+        &mut stream,
+        &mut Context::from_waker(&write_waker),
+        HandshakeOp::Shutdown
+    )
+    .is_pending());
+    wake_io(&state);
+    assert_eq!(old_read.0.load(Ordering::Relaxed), 0);
+    assert_eq!(old_write.0.load(Ordering::Relaxed), 0);
+    assert_eq!(read.0.load(Ordering::Relaxed), 1);
+    assert_eq!(write.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn handshake_shared_task_waker_is_not_notified_twice_for_one_io_event() {
+    let (mut stream, state) = handshake_stream(false, false);
+    let wake = Arc::new(CountWake::default());
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    for operation in [HandshakeOp::Read, HandshakeOp::Flush, HandshakeOp::Read] {
+        assert!(poll_handshake_op(&mut stream, &mut cx, operation).is_pending());
+    }
+    wake_io(&state);
+    assert_eq!(wake.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn cancelled_early_write_keeps_owned_bytes_once_while_read_and_flush_drive_handshake() {
+    let config = WebSocketConfig::new("proxy.test", 80, "/ws", &[], 3, "X-Early").unwrap();
+    let state = Arc::new(Mutex::new(IoState::default()));
+    let mut stream = WebSocketStream::new(ControlledIo(state.clone()), &config);
+    let early = Arc::new(CountWake::default());
+    let read = Arc::new(CountWake::default());
+    let write = Arc::new(CountWake::default());
+    let early_waker = Waker::from(early.clone());
+    let read_waker = Waker::from(read.clone());
+    let write_waker = Waker::from(write.clone());
+    let mut original = b"abcdef".to_vec();
+    let mut cancelled = Box::pin(stream.write_all(&original));
+    assert!(cancelled
+        .as_mut()
+        .poll(&mut Context::from_waker(&early_waker))
+        .is_pending());
+    drop(cancelled);
+    original.fill(b'x');
+    drop(original);
+    assert!(std::str::from_utf8(&state.lock().unwrap().written)
+        .unwrap()
+        .contains("X-Early: YWJj\r\n"));
+    assert!(poll_handshake_op(
+        &mut stream,
+        &mut Context::from_waker(&read_waker),
+        HandshakeOp::Read
+    )
+    .is_pending());
+    assert!(poll_handshake_op(
+        &mut stream,
+        &mut Context::from_waker(&write_waker),
+        HandshakeOp::Flush
+    )
+    .is_pending());
+    let request_length = queue_upgrade(&state, true);
+    wake_io(&state);
+    assert_eq!(early.0.load(Ordering::Relaxed), 0);
+    assert_eq!(read.0.load(Ordering::Relaxed), 1);
+    assert_eq!(write.0.load(Ordering::Relaxed), 1);
+    let mut output = [0; 6];
+    let mut banner = ReadBuf::new(&mut output);
+    assert!(matches!(
+        Pin::new(&mut stream).poll_read(&mut Context::from_waker(&read_waker), &mut banner),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(banner.filled(), b"banner");
+    assert!(matches!(
+        poll_handshake_op(
+            &mut stream,
+            &mut Context::from_waker(&write_waker),
+            HandshakeOp::Flush
+        ),
+        Poll::Ready(Ok(0))
+    ));
+    assert_eq!(state.lock().unwrap().written.len(), request_length);
+    assert!(matches!(
+        poll_handshake_op(
+            &mut stream,
+            &mut Context::from_waker(&write_waker),
+            HandshakeOp::Write
+        ),
+        Poll::Ready(Ok(5))
+    ));
+    assert!(matches!(
+        poll_handshake_op(
+            &mut stream,
+            &mut Context::from_waker(&write_waker),
+            HandshakeOp::Flush
+        ),
+        Poll::Ready(Ok(0))
+    ));
+    let written = state.lock().unwrap().written.clone();
+    let sent = &written[request_length..];
+    assert_eq!(&sent[..2], &[0x82, 0x85]);
+    assert_eq!(sent.len(), 11);
+    assert_eq!(
+        sent[6..]
+            .iter()
+            .enumerate()
+            .map(|(i, byte)| byte ^ sent[2 + i % 4])
+            .collect::<Vec<_>>(),
+        b"later"
+    );
+    assert!(matches!(
+        poll_handshake_op(
+            &mut stream,
+            &mut Context::from_waker(&write_waker),
+            HandshakeOp::Shutdown
+        ),
+        Poll::Ready(Ok(0))
+    ));
+    assert!(state.lock().unwrap().shutdown_started);
+    assert_eq!(state.lock().unwrap().written, written);
 }
 
 #[test]

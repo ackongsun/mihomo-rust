@@ -14,9 +14,9 @@ const HEADER: usize = 14;
 const CONTROL_BUDGET: usize = 16;
 
 #[derive(Default)]
-struct WriteWake(Mutex<(Option<Waker>, Option<Waker>)>);
+pub(super) struct WriteWake(Mutex<(Option<Waker>, Option<Waker>)>);
 impl WriteWake {
-    fn register(&self, reader: bool, waker: &Waker) {
+    pub(super) fn register(&self, reader: bool, waker: &Waker) {
         let mut pair = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let slot = if reader { &mut pair.0 } else { &mut pair.1 };
         if slot.as_ref().is_none_or(|old| !old.will_wake(waker)) {
@@ -28,6 +28,18 @@ impl WriteWake {
             let pair = self.0.lock().unwrap_or_else(|error| error.into_inner());
             (pair.0.clone(), pair.1.clone())
         };
+        Self::notify_pair(reader, writer);
+    }
+    /// Release handshake waiters after publishing its terminal state. The IO
+    /// may retain its aggregate waker after an upgrade, without retaining tasks.
+    pub(super) fn finish(&self) {
+        let (reader, writer) = {
+            let mut pair = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *pair)
+        };
+        Self::notify_pair(reader, writer);
+    }
+    fn notify_pair(reader: Option<Waker>, writer: Option<Waker>) {
         if let Some(reader) = &reader {
             reader.wake_by_ref();
         }

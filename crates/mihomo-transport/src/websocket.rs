@@ -5,7 +5,8 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::task::{ready, Context, Poll};
+use std::sync::Arc;
+use std::task::{ready, Context, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 mod frame;
@@ -16,7 +17,10 @@ type Handshake<S> = Pin<Box<dyn Future<Output = io::Result<frame::Framed<S>>> + 
 
 enum State<S> {
     Waiting(Option<(S, WebSocketConfig)>),
-    Connecting(Handshake<S>),
+    Connecting {
+        future: Handshake<S>,
+        waiters: Arc<frame::WriteWake>,
+    },
     Open(Box<frame::Framed<S>>),
     Failed,
 }
@@ -49,20 +53,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> WebSocketStream<S> {
         let (stream, config) = waiting.take().expect("WebSocket waiting stream is owned");
         let length = first.len().min(config.early_max());
         let early = first[..length].to_vec();
-        self.state = State::Connecting(Box::pin(handshake::connect(stream, config, early)));
+        self.state = State::Connecting {
+            future: Box::pin(handshake::connect(stream, config, early)),
+            waiters: Arc::default(),
+        };
         length
     }
 
-    fn poll_open(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_open(&mut self, cx: &mut Context<'_>, reader: bool) -> Poll<io::Result<()>> {
         self.start(&[]);
-        if let State::Connecting(future) = &mut self.state {
-            match ready!(future.as_mut().poll(cx)) {
+        if let State::Connecting { future, waiters } = &mut self.state {
+            // One handshake can be driven by independently scheduled halves.
+            // Its IO must wake both directions, regardless of the last poller.
+            waiters.register(reader, cx.waker());
+            let waker = Waker::from(waiters.clone());
+            let result = ready!(future.as_mut().poll(&mut Context::from_waker(&waker)));
+            let waiters = waiters.clone();
+            match result {
                 Ok(stream) => self.state = State::Open(Box::new(stream)),
                 Err(error) => {
                     self.state = State::Failed;
+                    waiters.finish();
                     return Poll::Ready(Err(error));
                 }
             }
+            waiters.finish();
         }
         if matches!(self.state, State::Failed) {
             return Poll::Ready(Err(invalid_data("WebSocket transport failed")));
@@ -81,7 +96,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for WebSocket
             return Poll::Ready(Ok(()));
         }
         let this = self.get_mut();
-        ready!(this.poll_open(cx))?;
+        ready!(this.poll_open(cx, true))?;
         match &mut this.state {
             State::Open(stream) => stream.poll_read(cx, output),
             _ => unreachable!(),
@@ -105,7 +120,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WebSocke
             // drops its write future. They are never accepted a second time.
             return Poll::Ready(Ok(accepted));
         }
-        ready!(this.poll_open(cx))?;
+        ready!(this.poll_open(cx, false))?;
         match &mut this.state {
             State::Open(stream) => stream.poll_write(cx, bytes),
             _ => unreachable!(),
@@ -114,7 +129,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WebSocke
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_open(cx))?;
+        ready!(this.poll_open(cx, false))?;
         match &mut this.state {
             State::Open(stream) => stream.poll_flush(cx),
             _ => unreachable!(),
@@ -123,7 +138,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WebSocke
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_open(cx))?;
+        ready!(this.poll_open(cx, false))?;
         match &mut this.state {
             State::Open(stream) => stream.poll_shutdown(cx),
             _ => unreachable!(),
