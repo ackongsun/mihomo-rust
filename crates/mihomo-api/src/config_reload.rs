@@ -6,6 +6,8 @@ use std::pin::Pin;
 use axum::body::Bytes;
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use mihomo_config::LogLevel;
+use mihomo_core::RoutingMode;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
@@ -20,9 +22,18 @@ pub struct ConfigReloadRequest {
     pub force: bool,
 }
 
+/// Validated live controls. The app atomically applies the entire request;
+/// absent/null fields preserve their current values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConfigPatchRequest {
+    pub mode: Option<RoutingMode>,
+    pub log_level: Option<LogLevel>,
+}
+
 /// Fixed error classes never carry submitted YAML, paths or credentials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigReloadError {
+    NotImplemented,
     InvalidConfig,
     InvalidPath,
     RequiresRestart,
@@ -47,6 +58,15 @@ pub trait ConfigReloader: Send + Sync {
         &self,
         request: ConfigReloadRequest,
     ) -> Result<ConfigReloadReceipt, ConfigReloadError>;
+
+    /// Share the service-owned admission/observer contract with full reloads.
+    /// Existing reload-only implementations remain explicitly unsupported.
+    fn patch(
+        &self,
+        _request: ConfigPatchRequest,
+    ) -> Result<ConfigReloadReceipt, ConfigReloadError> {
+        Err(ConfigReloadError::NotImplemented)
+    }
 }
 
 impl<'de> Deserialize<'de> for ConfigReloadRequest {
@@ -109,10 +129,17 @@ pub(crate) async fn reload(RequestState(state): RequestState, uri: Uri, bytes: B
         Ok(receipt) => receipt.await,
         Err(error) => Err(error),
     };
+    response(result)
+}
+
+pub(crate) fn response(result: Result<(), ConfigReloadError>) -> Response {
     match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(failure) => {
             let (status, message) = match failure {
+                ConfigReloadError::NotImplemented => {
+                    (StatusCode::NOT_IMPLEMENTED, "Not implemented")
+                }
                 ConfigReloadError::InvalidConfig => {
                     (StatusCode::BAD_REQUEST, "Configuration invalid")
                 }

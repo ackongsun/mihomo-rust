@@ -68,7 +68,7 @@ pub use connection::{
     ConnectionCancellation, ConnectionContext, ConnectionGuard, ConnectionInfo, ConnectionMetadata,
     ConnectionRegistry, ConnectionSnapshot, MeteredTunnel, TrackedTcp,
 };
-pub use control::{ProxyInfo, RoutingMode, SelectionError};
+pub use control::{ControlState, ProxyInfo, RoutingMode, SelectionError};
 use ss::SsSettings;
 pub use ss::SsUdpProxy;
 pub use udp::{UdpProxy, UdpRoute, UdpTrackingPlan};
@@ -132,7 +132,7 @@ enum TcpAdapter {
     Unsupported(&'static str),
 }
 
-/// Immutable compiled state, except for atomic mode and manual selections.
+/// Immutable compiled state, except for atomic control and manual selections.
 /// Secrets held by adapters are deliberately omitted from Debug output.
 pub struct RuntimeSnapshot {
     connections: Arc<ConnectionRegistry>,
@@ -148,7 +148,7 @@ pub struct RuntimeSnapshot {
     health_probe_budget: Arc<tokio::sync::Semaphore>,
     adapters: Vec<TcpAdapter>,
     unsupported: Vec<UnsupportedProxy>,
-    mode: AtomicU8,
+    control: AtomicU8,
     store_selected: bool,
     selected: Mutex<selected::SelectedState>,
     selected_io: Mutex<()>,
@@ -323,11 +323,22 @@ impl RuntimeSnapshot {
             )),
             adapters,
             unsupported,
-            mode: AtomicU8::new(match config.general.mode.to_ascii_lowercase().as_str() {
-                "direct" => RoutingMode::Direct as u8,
-                "global" => RoutingMode::Global as u8,
-                _ => RoutingMode::Rule as u8,
-            }),
+            control: AtomicU8::new(
+                ControlState {
+                    mode: match config.general.mode.to_ascii_lowercase().as_str() {
+                        "direct" => RoutingMode::Direct,
+                        "global" => RoutingMode::Global,
+                        _ => RoutingMode::Rule,
+                    },
+                    log_level: config
+                        .log
+                        .log_level
+                        .as_deref()
+                        .and_then(mihomo_config::LogLevel::parse)
+                        .unwrap_or(mihomo_config::LogLevel::Info),
+                }
+                .packed(),
+            ),
             store_selected: config.profile.store_selected,
             selected: Mutex::new(selected::SelectedState::default()),
             selected_io: Mutex::new(()),

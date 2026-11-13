@@ -13,6 +13,8 @@ mod http_reload;
 #[cfg(all(test, unix))]
 mod http_reload_tests;
 #[cfg(test)]
+mod log_patch_tests;
+#[cfg(test)]
 mod log_reload_tests;
 mod log_resources;
 #[cfg(test)]

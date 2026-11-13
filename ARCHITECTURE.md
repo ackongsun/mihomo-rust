@@ -551,13 +551,13 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 
 - 日志初始化从二进制私有模块移至 app library 的 `logging`，仍复用既有 `file-rotate`、`tracing-appender` 和唯一容量1024的有损异步worker。不引入依赖或新日志队列。main保留worker guard至服务退出，并通过 `ProxyServer::with_logging` 附上弱引用式filter control。
 - 使用既有 `tracing-subscriber::reload::Layer<EnvFilter, Registry>` 作为fmt文件层的独立filter；每次替换完整保留vendor OFF指令。文件silent不影响有独立filter的LogBus或 `/logs` DEBUG订阅，也不重新过滤已入worker队列的记录。文件输出可能在修改后仍排空此前准入的旧级别记录，不宣称日志事件与Core快照同时切换。
-- HTTP完整 `PUT /configs`、SIGHUP及库handle共用同一supervisor。仅有附加control时允许改变有效 `log.log-level`；`None`与`info`等价，无变化不调用control。库嵌入未附加control时仍返回 `RequiresRestart`，避免GET展示从未应用的级别。现有PATCH范围不变。
+- HTTP完整 `PUT /configs`、SIGHUP及库handle共用同一supervisor。仅有附加control时允许改变有效 `log.log-level`；`None`与`info`等价，无变化不调用control。库嵌入未附加control时仍返回 `RequiresRestart`，避免GET展示从未应用的级别。该级别批次未扩展 PATCH；当前轻量 PATCH 合同见文末。
 - 级别更新进入 `GenerationResources::activate` 的同一ResourceEpoch提交回调：先apply provider/selected文件批次并mark_activated，再调用filter reload作为最后一个可失败步骤，最后由Core不可失败地发布新代。subscriber失活时先逆序回滚文件批次，再返回固定无敏感值错误；回滚失败继续沿既有RecoveryRequired路径保留journal并停止服务。纯级别、无文件批次同样执行filter更新。准备失败、资源拒绝或提交前取消均不更新filter。
 - 本批保持日志解析路径、最大文件字节数及备份数的restart守卫，不并行构造第二个rotator、不借级别接线放开未验收的sink替换。日志路径族冲突保护、可失败的rotator构造及动态路径/轮转配置仍需后续独立事务设计；既有worker关闭和文件IO的上游能力限制没有因此消失。本节覆盖上述历史批次中“有效日志级别固定”的现状说明，验证范围另见COMPATIBILITY.md。
 
 ## 文件日志路径与轮转配置的受监督重载（2026-11-13）
 
-本节更新前述批次中“日志路径/大小/备份数固定”的历史边界。附加生产 `logging::Control` 后，HTTP `PUT /configs`、SIGHUP 与库重载入口均可更新有效 `log.log-file`、`log.log-max-size`、`log.log-max-backups` 及级别，无需 HTTP force。未附加 control 的嵌入方式继续拒绝日志变更；仅有 filter control 而没有文件 sink 时，只开放级别。现有 PATCH 范围不变，其他监听、TUN 与连接预算的守卫继续独立生效。
+本节更新前述批次中“日志路径/大小/备份数固定”的历史边界。附加生产 `logging::Control` 后，HTTP `PUT /configs`、SIGHUP 与库重载入口均可更新有效 `log.log-file`、`log.log-max-size`、`log.log-max-backups` 及级别，无需 HTTP force。未附加 control 的嵌入方式继续拒绝日志变更；仅有 filter control 而没有文件 sink 时，只开放级别。本节记录完整重载的 sink 合同；当前 PATCH 另支持文末所述 mode/级别轻量修改，不修改路径或轮转参数。其他监听、TUN 与连接预算的守卫继续独立生效。
 
 - 继续复用 `tracing`、`tracing-subscriber` 的 per-layer reload filter、`tracing-appender` 与 `file-rotate 0.8.0`。唯一异步文件 worker 和容量1024的 lossy 队列不重建，不增加 worker、队列、记录封装或运行时。`logging_sink::Writer` 的 clone 共享 `Arc<Mutex<State>>`，State 持一个现役 `FileRotate<AppendCount>` 及路径/轮转设置；worker 写入与 sink 替换由同一互斥锁串行化。独立 LogBus 的 filter 和 DEBUG 订阅不受文件 silent 影响。
 - 在 `crates/mihomo-log/vendor/file-rotate` 保留上游源码、原测试与 LICENSE，通过 Cargo patch 维护最小 fallible fork，不重写轮转算法。保留兼容 `new`，生产改用 `try_new`；目录/后缀扫描、打开、重新打开及运行期目录重建返回 I/O 错误，打开后确认普通文件，数字后缀递增使用 checked addition。默认 open options 添加 `O_NOFOLLOW | O_NONBLOCK`，调用者传入的 custom flags 原样保留；应用 sink 自己明确提供安全打开标志。仍使用 `ContentLimit::Bytes`、`Compression::None`，依赖原有 chrono/flate2 与 Unix libc，无额外后台任务。
@@ -568,3 +568,16 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 - 事务继续由单一 supervisor 和 owned blocking 提交任务承接。先完成日志资源冲突检查与 sink prepare，再准备候选 DNS、provider、selected 等资源；提交持 ResourceEpoch 栅栏，先 apply provider/selected 批次并 mark_activated，随后获取 sink 锁、重新预检并构造替换 rotator。filter reload 是最后一个可失败激活步骤，成功后才不可失败地交换 sink 并由 Core 发布新代；相同规范化设置只更新 filter。日志准备、重建或 filter 失败保留旧 sink/filter，并逆序回滚已激活文件；回滚失败沿既有 RecoveryRequired 停止路径保留恢复材料。锁序为 epoch → sink → filter，锁内不递归记录 tracing 日志。
 - 已入队记录按 worker 实际写入时的 sink 归属，切换前排队的记录可能写入新文件；不承诺以事件生成时刻或入队时刻划分文件，也不重新过滤已入队记录。成功回执表示新设置已安装，不等待整个日志队列排空，不表示磁盘同步完成。调小 size 不立即截断现有文件；已有内容超过新上限时，在下一次非空写入触发轮转。调小 backups 在后续实际轮转时清理，不在提交时立即删除旧备份。正常写入仍按字节切分，单条记录或 UTF-8 可跨文件。
 - 保证范围是进程内受监督的准备、回滚与发布。可失败构造消除了该路径的吞错/panic，不把 worker I/O 失败升级为自动服务停机或承诺异常存储下严格大小、完整日志及有限时排空。队列按条数有界，不代表全进程格式化内存的字节上限。不协调其他进程、外部 logrotate 或可任意并发移动/替换目录的本地管理员；不提供跨文件系统原子提交、崩溃/断电恢复或 fsync 后的持久性承诺。具体主机、Go互通、sanitizer、musl 与 OpenWrt 验收仍分别记录于 COMPATIBILITY.md。
+
+## mode 与日志级别的轻量 PATCH（2026-11-13）
+
+生产 `PATCH /configs` 在原 mode 基础上增加 `log-level`，单个请求可同时更新二者。该入口复用已有 API 解析边界、`ConfigReloader` receipt、Tokio 容量1请求通道/单 permit/停止 gate，以及 `tracing-subscriber` 的文件 filter reload；不增加依赖、任务、日志 worker 或队列。完整 PUT/SIGHUP 的路径与轮转事务保持上节合同。
+
+- `mihomo-config::LogLevel` 是 Debug/Info/Warning/Error/Silent 的轻量 typed enum，公开 `parse`/`as_str`；`parse` 只接受五个规范小写值，现有 Config 的可选 String 存储及 YAML 结构不变，配置校验复用该解析。HTTP 对已知 mode、log-level 的字符串值按 ASCII 小写规范化后再转换，字段名仍精确匹配。不引入任意 tracing directive 字符串。
+- Rust PATCH 继续整批先校验：仅识别 `mode`、`log-level`，未知字段返回501，重复字段、非法类型/值与 trailing JSON 返回400，不部分应用有效字段。`{}` 或支持字段均为 null 时直接204 no-op；null 字段表示保持当前值，不重置默认，不将顶层 JSON null 或空 body 当作有效对象。上述严格未知/重复/trailing 策略保留与 Go 宽松解析的差异。
+- 非空生产 PATCH（包括 mode-only）经同一个 supervisor 串行接纳，与完整 PUT/SIGHUP 共用单 permit；在途完整重载期间返回忙，不另外排队或并行更新旧快照。轻量分支先以 IDLE→COMMITTING CAS 与关闭竞争：关闭先赢则拒绝且不修改状态，已开始的同步提交完成后才释放 permit 与回复；复位 gate 不覆盖已经写入的停止状态。客户端断开、超时或丢 receipt 不取消已接纳操作。
+- core 将原 mode `AtomicU8` 扩为同一个 packed control：mode 占低2位、日志级别占其余位。`control_state()` 单次 load 同时取得两个字段；`patch_control` 以显式 `compare_exchange_weak` 循环合并指定字段，返回是否发生变化，原 mode setter 委托该接口并保留日志级别。typed 输入使元数据发布无需再次解析，也不因并发部分更新丢失另一个字段；不使用仅新工具链可用的替代原子接口或提高 MSRV。
+- supervisor 先取得当前 control；请求的有效级别变化时，先让真实文件 filter reload 成功，再以一次 packed CAS 发布 mode/级别，最后同步内存 `CurrentConfig` 中的对应字符串，供后续完整 PUT/HUP 的差异比较使用。filter 更新是此路径唯一可失败的修改；失败保留原 mode、级别及完整重载基线，不因为混合请求中的 mode 有效就提前应用。相同级别不重复 reload filter。GET `/configs` 用同一次 `control_state` load 覆盖两个公共字段，不从不可变 generation.log_config 读取已过期的级别。
+- 缺少实际 `logging::Control` 时，非 null 的级别请求返回501，即使请求值与当前相同；同一混合请求的 mode 也不改变。生产服务仍允许 mode-only，已有 control 仅持 filter 而没有文件 sink 时也可修改级别。没有 reloader 的静态 API 保留 mode-only 的原地更新方式，日志级别仍返回501；reload-only trait 实现的默认 patch 也明确返回501。空/null字段 no-op 不要求日志能力或占用 supervisor 准入。
+- 轻量 PATCH 不编译或发布新 generation，不初始化 provider/DNS、读写配置源、准备缓存批次或创建退休 owner；现役 generation、DNS owner 与 provider 状态保持原身份，因此四个退休槽均被 pin 也不阻止 PATCH。它不修改磁盘 YAML、日志路径、大小或备份数，不预检/打开日志文件或替换 sink；正常异步写入与轮转仍可继续，原文件输出、vendor OFF 指令、独立 LogBus 与排队日志的合同继续有效。
+- packed mode/级别的元数据是一次原子发布，但真实 filter 与 core 不是跨组件的瞬时原子事务：filter 已切换而元数据尚未发布的短暂窗口内，并发观察可见旧 control，已排队记录仍按既有 worker 语义处理。成功回执确认本次 filter、control 与 CurrentConfig 均已应用，不代表日志队列排空、磁盘同步、配置持久化或任意请求观察同一全局时刻。完整重载及停机仍由原 supervisor 所有权合同承接，本节不扩展 TUN、监听或连接预算的动态能力；验收证据单独记录于 COMPATIBILITY.md。

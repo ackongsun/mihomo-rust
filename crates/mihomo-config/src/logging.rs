@@ -9,6 +9,40 @@ const MINIMUM_LOG_SIZE: u64 = 64 * 1024;
 const MAXIMUM_LOG_SIZE: u64 = 1024 * 1024;
 const MAXIMUM_BACKUPS: usize = 32;
 
+/// Validated file logging threshold, shared with live controller updates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warning,
+    Error,
+    Silent,
+}
+
+impl LogLevel {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "debug" => Some(Self::Debug),
+            "info" => Some(Self::Info),
+            "warning" => Some(Self::Warning),
+            "error" => Some(Self::Error),
+            "silent" => Some(Self::Silent),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+            Self::Silent => "silent",
+        }
+    }
+}
+
 /// File logging options, grouped under the YAML `log` section.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
@@ -47,9 +81,11 @@ impl LogConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
-        if self.log_level.as_deref().is_some_and(|level| {
-            !matches!(level, "debug" | "info" | "warning" | "error" | "silent")
-        }) {
+        if self
+            .log_level
+            .as_deref()
+            .is_some_and(|level| LogLevel::parse(level).is_none())
+        {
             return Err(ConfigError::validation(
                 "log.log-level",
                 "expected debug, info, warning, error or silent",
@@ -108,6 +144,29 @@ pub(crate) fn deserialize_optional_string<'de, D: Deserializer<'de>>(
 mod tests {
     use super::*;
     use crate::{parse_config_str, Config};
+
+    #[test]
+    fn typed_log_levels_use_only_the_five_canonical_lowercase_names() {
+        for (name, level) in [
+            ("debug", LogLevel::Debug),
+            ("info", LogLevel::Info),
+            ("warning", LogLevel::Warning),
+            ("error", LogLevel::Error),
+            ("silent", LogLevel::Silent),
+        ] {
+            assert_eq!(LogLevel::parse(name), Some(level));
+            assert_eq!(level.as_str(), name);
+            assert!(parse_config_str(&format!("log-level: {name}")).is_ok());
+        }
+        for name in [
+            "", "Debug", "INFO", "warn", "off", " info", "info ", "info\n",
+        ] {
+            assert_eq!(LogLevel::parse(name), None);
+            let mut config = Config::default();
+            config.log.log_level = Some(name.into());
+            assert!(config.validate().is_err());
+        }
+    }
 
     #[test]
     fn nested_log_and_legacy_fields_normalize_to_one_config() {

@@ -12,6 +12,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use mihomo_config::LogLevel;
 use mihomo_core::{RoutingMode, RuleProviderInfo, SelectionError};
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::ser::SerializeMap;
@@ -352,7 +353,7 @@ async fn boundary(RequestState(state): RequestState, mut request: Request, next:
                     "/providers/rules/{name}" | "/providers/rules/{name}/"
                 )
             });
-    let config_reload = request.method() == Method::PUT
+    let config_reload = (request.method() == Method::PUT || request.method() == Method::PATCH)
         && request
             .extensions()
             .get::<MatchedPath>()
@@ -546,11 +547,9 @@ async fn unfix(RequestState(state): RequestState, Path(name): Path<String>) -> R
 async fn configs(RequestState(state): RequestState) -> Response {
     let mut value =
         serde_json::to_value(state.config.as_ref()).expect("public config fields serialize");
-    value["mode"] = value!(match state.snapshot.mode() {
-        RoutingMode::Rule => "rule",
-        RoutingMode::Direct => "direct",
-        RoutingMode::Global => "global",
-    });
+    let controls = state.snapshot.control_state();
+    value["mode"] = value!(controls.mode.as_str());
+    value["log-level"] = value!(controls.log_level.as_str());
     json(value)
 }
 
@@ -581,22 +580,51 @@ async fn patch_configs(RequestState(state): RequestState, bytes: Bytes) -> Respo
     let Ok(Patch(values)) = serde_json::from_slice::<Patch>(&bytes) else {
         return error(StatusCode::BAD_REQUEST, "Body invalid");
     };
-    if values.keys().any(|key| key != "mode") {
+    if values.keys().any(|key| key != "mode" && key != "log-level") {
         return error(
             StatusCode::NOT_IMPLEMENTED,
             "Configuration field is not implemented",
         );
     }
-    if let Some(value) = values.get("mode").filter(|value| !value.is_null()) {
-        let mode = match value.as_str().map(str::to_ascii_lowercase).as_deref() {
-            Some("rule") => RoutingMode::Rule,
-            Some("direct") => RoutingMode::Direct,
-            Some("global") => RoutingMode::Global,
-            _ => return error(StatusCode::BAD_REQUEST, "Body invalid"),
+    let mode = if let Some(value) = values.get("mode").filter(|value| !value.is_null()) {
+        Some(
+            match value.as_str().map(str::to_ascii_lowercase).as_deref() {
+                Some("rule") => RoutingMode::Rule,
+                Some("direct") => RoutingMode::Direct,
+                Some("global") => RoutingMode::Global,
+                _ => return error(StatusCode::BAD_REQUEST, "Body invalid"),
+            },
+        )
+    } else {
+        None
+    };
+    let log_level = if let Some(value) = values.get("log-level").filter(|value| !value.is_null()) {
+        let Some(level) = value
+            .as_str()
+            .and_then(|value| LogLevel::parse(&value.to_ascii_lowercase()))
+        else {
+            return error(StatusCode::BAD_REQUEST, "Body invalid");
         };
-        if state.snapshot.set_mode_if_changed(mode) {
-            tracing::debug!(mode = mode.as_str(), "controller routing mode updated");
-        }
+        Some(level)
+    } else {
+        None
+    };
+    if mode.is_none() && log_level.is_none() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if let Some(reloader) = &state.config_reloader {
+        let result = match reloader.patch(crate::ConfigPatchRequest { mode, log_level }) {
+            Ok(receipt) => receipt.await,
+            Err(error) => Err(error),
+        };
+        return crate::config_reload::response(result);
+    }
+    if log_level.is_some() {
+        return error(StatusCode::NOT_IMPLEMENTED, "Not implemented");
+    }
+    let changed = state.snapshot.patch_control(mode, None);
+    if let Some(mode) = mode.filter(|_| changed) {
+        tracing::debug!(mode = mode.as_str(), "controller routing mode updated");
     }
     StatusCode::NO_CONTENT.into_response()
 }

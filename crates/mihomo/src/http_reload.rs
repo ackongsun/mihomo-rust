@@ -8,6 +8,14 @@ use mihomo_config::{parse_config_str, Config, General};
 use crate::{ReloadError, ReloadHandle};
 
 impl ConfigReloader for ReloadHandle {
+    fn patch(
+        &self,
+        request: mihomo_api::ConfigPatchRequest,
+    ) -> Result<ConfigReloadReceipt, ConfigReloadError> {
+        let receipt = self.patch_request(request).map_err(api_error)?;
+        Ok(Box::pin(async move { receipt.await.map_err(api_error) }))
+    }
+
     fn reload(
         &self,
         request: ConfigReloadRequest,
@@ -21,6 +29,7 @@ impl ConfigReloader for ReloadHandle {
 
 fn api_error(error: ReloadError) -> ConfigReloadError {
     match error {
+        ReloadError::NotImplemented => ConfigReloadError::NotImplemented,
         ReloadError::Busy => ConfigReloadError::Busy,
         ReloadError::Stopped => ConfigReloadError::Stopped,
         ReloadError::RequiresRestart => ConfigReloadError::RequiresRestart,

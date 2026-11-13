@@ -24,7 +24,7 @@ mod views;
 mod write_timeout;
 
 pub use config_reload::{
-    ConfigReloadError, ConfigReloadReceipt, ConfigReloadRequest, ConfigReloader,
+    ConfigPatchRequest, ConfigReloadError, ConfigReloadReceipt, ConfigReloadRequest, ConfigReloader,
 };
 pub use health::{HealthProbe, HealthProbeUrl};
 pub use server::ApiServer;
@@ -257,3 +257,6 @@ mod connection_tests;
 
 #[cfg(test)]
 mod config_reload_tests;
+
+#[cfg(test)]
+mod config_patch_tests;

@@ -715,11 +715,30 @@ async fn fake_domains_sharing_one_real_endpoint_keep_reply_namespaces_separate()
 async fn port_rules_use_actual_udp_sender_and_logical_socks_listener() {
     for rule in ["NETWORK", "SRC-PORT", "DST-PORT", "IN-PORT"] {
         tokio::time::timeout(WAIT, async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let inbound = listener.local_addr().unwrap();
-            // Keep this UDP port occupied so the per-association endpoint
-            // cannot accidentally equal the logical SOCKS listening port.
-            let _reserved = UdpSocket::bind(inbound).await.unwrap();
+            // Reserve both protocols before creating the control or sending
+            // traffic; a free TCP port may already be occupied by UDP.
+            let (listener, inbound, _reserved) = {
+                let mut reserved = None;
+                for _ in 0..32 {
+                    let listener = match TcpListener::bind("127.0.0.1:0").await {
+                        Ok(listener) => listener,
+                        Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+                        Err(error) => panic!("binding synthetic SOCKS listener: {error}"),
+                    };
+                    let inbound = listener.local_addr().unwrap();
+                    match UdpSocket::bind(inbound).await {
+                        Ok(guard) => {
+                            reserved = Some((listener, inbound, guard));
+                            break;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+                        Err(error) => panic!("reserving synthetic SOCKS UDP port: {error}"),
+                    }
+                }
+                reserved.expect("reserve synthetic SOCKS TCP/UDP port within 32 attempts")
+            };
+            // Keep the UDP guard alive so the per-association endpoint cannot
+            // accidentally equal the logical SOCKS listening port.
             let mut control = TcpStream::connect(inbound).await.unwrap();
             let control_source = control.local_addr().unwrap().port();
             let (server, _) = listener.accept().await.unwrap();

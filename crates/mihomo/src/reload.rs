@@ -29,6 +29,7 @@ const REAP_INTERVAL: Duration = Duration::from_millis(100);
 /// Errors contain no submitted configuration, paths or credentials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReloadError {
+    NotImplemented,
     Busy,
     Stopped,
     RequiresRestart,
@@ -46,6 +47,7 @@ pub enum ReloadError {
 impl fmt::Display for ReloadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::NotImplemented => "runtime configuration patch is not implemented",
             Self::Busy => "a runtime reload is already admitted",
             Self::Stopped => "runtime reload service stopped",
             Self::RequiresRestart => "runtime changes require restart",
@@ -83,6 +85,7 @@ impl Future for ReloadReceipt {
 }
 
 enum Input {
+    Patch(mihomo_api::ConfigPatchRequest),
     Config(Box<Config>),
     File,
     Http(mihomo_api::ConfigReloadRequest),
@@ -118,6 +121,13 @@ pub(crate) fn channel() -> (ReloadHandle, ReloadRequests) {
 }
 
 impl ReloadHandle {
+    pub(crate) fn patch_request(
+        &self,
+        request: mihomo_api::ConfigPatchRequest,
+    ) -> Result<ReloadReceipt, ReloadError> {
+        self.submit(Input::Patch(request))
+    }
+
     pub(crate) fn http_request(
         &self,
         request: mihomo_api::ConfigReloadRequest,
@@ -387,6 +397,22 @@ impl Supervisor {
                 }
                 request = requests.receiver.recv(), if connected && !has_work => {
                     let Some(request) = request else { connected = false; continue; };
+                    // Small control changes use the same admission and stop
+                    // gate, but do not prepare or retire a runtime generation.
+                    if let Input::Patch(patch) = request.input {
+                        let outcome = if requests.gate.compare_exchange(IDLE, COMMITTING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                            let outcome = self.patch(patch);
+                            let _ = requests.gate.compare_exchange(COMMITTING, IDLE, Ordering::AcqRel, Ordering::Acquire);
+                            outcome
+                        } else {
+                            Err(ReloadError::Stopped)
+                        };
+                        drop(request.permit);
+                        let fatal = outcome == Err(ReloadError::Unavailable);
+                        let _ = request.response.send(outcome);
+                        if fatal { result = Err(io::Error::other(ReloadError::Unavailable)); break; }
+                        continue;
+                    }
                     if let Err(error) = self.reap().await {
                         let _ = request.response.send(Err(ReloadError::Unavailable));
                         result = Err(error); break;
@@ -450,6 +476,40 @@ impl Supervisor {
             generations: self.generations,
             result,
         }
+    }
+
+    fn patch(&mut self, request: mihomo_api::ConfigPatchRequest) -> Result<(), ReloadError> {
+        let current = self
+            .generations
+            .pin()
+            .map_err(|_| ReloadError::Unavailable)?;
+        let snapshot = current.snapshot();
+        let before = snapshot.control_state();
+        if let Some(level) = request.log_level {
+            let logging = self
+                .controls
+                .logging
+                .as_ref()
+                .ok_or(ReloadError::NotImplemented)?;
+            // This is the only fallible mutation. Do not publish either
+            // metadata field until the real file filter accepted the update.
+            if level != before.log_level {
+                logging
+                    .set_level(Some(level.as_str()))
+                    .map_err(|_| ReloadError::CommitFailed)?;
+            }
+        }
+        snapshot.patch_control(request.mode, request.log_level);
+        if let Some(mode) = request.mode {
+            self.config.config.general.mode = mode.as_str().into();
+            if mode != before.mode {
+                tracing::debug!(mode = mode.as_str(), "controller routing mode updated");
+            }
+        }
+        if let Some(level) = request.log_level {
+            self.config.config.log.log_level = Some(level.as_str().into());
+        }
+        Ok(())
     }
 
     async fn complete(
@@ -612,6 +672,7 @@ async fn prepare_reload(
                 source: old_source,
             } = current;
             let (config, rebind, source) = match input {
+                Input::Patch(_) => return Err(ReloadError::Unavailable),
                 Input::Config(config) => (*config, false, None),
                 Input::File => (
                     load_config_file(&path.join("config.yaml"))

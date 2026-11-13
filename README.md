@@ -1,6 +1,8 @@
 # mihomo-rust
 
-本批接通文件日志路径与轮转热更新：完整 HTTP `PUT /configs`、SIGHUP 和已附加文件日志 control 的库入口可更新 `log.log-file`、`log.log-max-size`、`log.log-max-backups` 及级别。复用单个 tracing-appender worker，日志提交失败回滚候选缓存，保护配置、provider 和 GeoIP 文件。**1909项Rust**、**464项Python**、相关三包 **ASan/TSan各669项**通过；12个原生Go/Rust工具 **741项严格检查、29项策略**通过，另有Rust实际文件轮转4项及SIGHUP验收。miwifi私有环境 **58项库测试**通过，未切换生产Nikki；没有设备CLI或LAN接管验收。ARM64静态主程序 **12,821,920B（约12.23MiB）**。`PATCH /configs` 日志级别、TUN、容量及透明入口完整重绑仍待推进；证据与边界见[兼容记录](COMPATIBILITY.md)。
+本批接通 `PATCH /configs` 的 `mode` 与 `log-level` 联合更新：复用现有日志过滤器和重载准入，失败保留两项旧值，GET及后续PUT/文件重载保持一致；不新建运行代或重读provider/DNS。**1936项Rust**、**475项Python**、相关五库 **ASan/TSan各1089项**通过；新增Go/Rust PATCH **8组共同场景、16项严格检查**通过，连同既有工具合计 **757项严格、30项策略**，另有Rust文件日志4项。ARM64静态主程序 **12,827,256B（约12.23MiB）**。本批没有PATCH设备功能验收或生产部署；macOS原生信任库曾间歇报错，失败与诊断保留，尚未精确归因。完整范围见[兼容记录](COMPATIBILITY.md)。
+
+前一文件日志批次接通路径与轮转热更新：完整 HTTP `PUT /configs`、SIGHUP 和已附加文件日志 control 的库入口可更新 `log.log-file`、`log.log-max-size`、`log.log-max-backups` 及级别。复用单个 tracing-appender worker，日志提交失败回滚候选缓存，保护配置、provider 和 GeoIP 文件。**1909项Rust**、**464项Python**、相关三包 **ASan/TSan各669项**通过；12个原生Go/Rust工具 **741项严格检查、29项策略**通过，另有Rust实际文件轮转4项及SIGHUP验收。miwifi私有环境 **58项库测试**通过，未切换生产Nikki；没有设备CLI或LAN接管验收。ARM64静态主程序 **12,821,920B（约12.23MiB）**。当时的 PATCH 日志级别缺口由本批补齐；TUN、容量及透明入口完整重绑仍待推进；证据与边界见[兼容记录](COMPATIBILITY.md)。
 
 前一独立 DNS 批次支持 UDP/TCP 监听动态启用、迁移和关闭，HTTP无需 `force`，SIGHUP与库入口也已接线。同址更新保留TCP会话；迁移完成旧查询并释放旧端口后才确认成功，绑定冲突保留旧配置。**1847项Rust**、**446项Python**、相关三包 **ASan/TSan各599项**通过；Go/Rust含新增DNS对照合计 **739项严格检查、27项策略**通过。miwifi私有环境完成 **23项新增库测试、1项既有Linux回归及7条CLI记录**，现役Nikki与宿主网络未变。ARM64静态主程序 **12,745,216B（约12.15MiB）**；验收范围及原始失败见[兼容记录](COMPATIBILITY.md)。该DNS批次之后的日志更新见上文；TUN、容量及透明入口完整重绑仍待推进。
 
@@ -165,6 +167,8 @@ Unix 下向已启动进程发送 `kill -HUP <pid>` 可重读同一 `<run-dir>/co
 
 HTTP `PUT /configs` 与 SIGHUP 共用单飞协调器，body 可为 `{"payload":"<完整 YAML>"}`、`{"path":"<运行目录内的绝对配置路径>"}` 或 `{}`（重读固定默认文件）。非空 payload 优先于 path，不写回文件。缺省保留传统监听；`/configs?force=true` 可切换常规 HTTP/SOCKS/mixed 监听并保留旧连接，响应204表示资源提交及监听安装已确认。HTTP始终保留现有controller地址、secret/CORS/UI；独立DNS监听无需force即可变更，同地址保留TCP会话，迁移/关闭时完成已准入查询后关闭旧会话，成功响应等待旧端口释放。文件日志级别、路径和轮转参数可随完整PUT更新，不受force限制；活动TUN、容量及透明入口的完整动态变化仍需后续实现，返回400/409/503时响应使用固定原因。HTTP body 上限64KiB，文件读取上限4MiB，显式文件路径不允许目录穿越、symlink或FIFO；这与Go的外部SAFE_PATHS扩展不同。
 
+`PATCH /configs` 支持 `{"mode":"direct","log-level":"debug"}`，可只提供一个字段；字符串值的 ASCII 大小写不敏感，GET 返回规范小写。支持字段为 null 或 `{}` 时不修改对应状态。先验证整个请求，再应用实际文件过滤与模式；非法组合不会部分修改。实际更新与 PUT/SIGHUP 共用单飞准入，忙时409，过滤器失效503；未附加日志 control 的库嵌入对非 null 级别返回501。PATCH 不写回 YAML，不更改日志路径或轮转参数，不准备新运行代或重读 provider/DNS，也不关闭已有连接。未知字段仍501，重复字段、尾随JSON和错误类型仍400，这些是与Go分别记录的严格策略。
+
 最小 `config.yaml`（端口位于顶层，旧 `general:` 嵌套配置会明确拒绝）：
 
 ```yaml
@@ -219,7 +223,7 @@ file 使用相对运行目录的 `path`，始终只读；后台约每秒检查�
 
 `GET /connections` 提供 TCP/UDP 连接快照、实际路由链和应用字节计数；`DELETE /connections/{id}` 与 `DELETE /connections` 请求关闭实际连接，未知 ID 也返回 204。HTTP keepalive 每次请求独立追踪，SOCKS、CONNECT/101、透明 TCP 与 TUN 共用路径均接入。UDP 按规范化后的客户端源 IP/端口聚合，跨目标保留首包元数据、规则和链，后续数据报仍重新选路；删除会关闭该来源的上游通道，SOCKS 控制连接和 UDP 端点继续可用，下一有效数据报建立新 UUID。仅成功发送的应用载荷和成功交回客户端的有效回复计数，不包含协议封装或被拒包。空列表为 null，TCP/UDP 共用累计计数，连接关闭后累计量保留。内部 DNS/资源连接不追踪，GeoIP/ASN/进程路径等未采集字段保持空值，memory 初始为 0，控制器运行后读取最近一次真实 RSS 采样；累计量不代表完整设备流量。
 
-`/connections`支持WebSocket周期快照，`/traffic`和`/memory`提供HTTP逐行JSON及WS统计流。`GET /logs`提供后续日志事件；`level`缺省/空值为`info`，只接受精确的`debug/info/warning/error/silent`，其他值在升级前400；`format=structured`返回本地`HH:mm:ss`发送时间、level/message和空fields数组，其余format回退type/payload。日志流只暴露已审计应用模板，不转发任意tracing文本；没有首帧、历史回放或伪心跳。HTTP无可交付事件60秒关闭，合法写半关闭仍能接收事件；WS可保持静默并处理Ping/Close。普通HTTP query token不作为认证，仅精确WebSocket Upgrade的非空token按Go优先校验。重载/升级等未接线操作仍501；分阶段验证与当前限制见兼容记录，不代表完整Nikki兼容或生产接管。
+`/connections`支持WebSocket周期快照，`/traffic`和`/memory`提供HTTP逐行JSON及WS统计流。`GET /logs`提供后续日志事件；`level`缺省/空值为`info`，只接受精确的`debug/info/warning/error/silent`，其他值在升级前400；`format=structured`返回本地`HH:mm:ss`发送时间、level/message和空fields数组，其余format回退type/payload。日志流只暴露已审计应用模板，不转发任意tracing文本；没有首帧、历史回放或伪心跳。HTTP无可交付事件60秒关闭，合法写半关闭仍能接收事件；WS可保持静默并处理Ping/Close。普通HTTP query token不作为认证，仅精确WebSocket Upgrade的非空token按Go优先校验。配置重载按上文范围开放，升级等未接线操作仍501；分阶段验证与当前限制见兼容记录，不代表完整Nikki兼容或生产接管。
 
 启用本地 UI 时，在运行目录下预先安装 `ui/index.html` 等资源，并设置：
 
@@ -274,7 +278,7 @@ log:
   log-max-backups: 2     # 0..32，不含活动文件
 ```
 
-旧顶层 `log-level`、`log-file`、`log-max-size`、`log-max-backups` 继续兼容；同时配置时，`log` 下的非 null 同名字段优先。CLI 的完整 PUT/SIGHUP 支持级别、路径、大小及备份数热更新；级别在事件产生时过滤，排队记录使用 worker 实际写入时的目标，成功响应不会排空或重新过滤队列。缩小大小/备份数在下一次非空写入或轮转时生效，不立即截断既有文件或清理全部旧备份。日志文件及数字备份不得与配置、provider、缓存、GeoIP资源或其目录命名空间冲突；拒绝叶子软链接、硬链接和特殊文件，允许父目录软链接。`PATCH /configs` 尚不支持修改日志级别。
+旧顶层 `log-level`、`log-file`、`log-max-size`、`log-max-backups` 继续兼容；同时配置时，`log` 下的非 null 同名字段优先。CLI 的完整 PUT/SIGHUP 支持级别、路径、大小及备份数热更新；级别在事件产生时过滤，排队记录使用 worker 实际写入时的目标，成功响应不会排空或重新过滤队列。缩小大小/备份数在下一次非空写入或轮转时生效，不立即截断既有文件或清理全部旧备份。日志文件及数字备份不得与配置、provider、缓存、GeoIP资源或其目录命名空间冲突；拒绝叶子软链接、硬链接和特殊文件，允许父目录软链接。`PATCH /configs` 现支持独立修改 `log-level`，用法见上方控制面说明。
 
 合并后的日志路径未设置、为空或为 null 时使用 `<运行目录>/mihomo.log`；相对路径按 `-d` 运行目录解析（默认 `.`），父目录按需创建。路径禁止控制字符且最多 4096 字节。默认按 1 MiB 切分，保留两个数字备份 `mihomo.log.1`、`mihomo.log.2`；`log.log-max-backups: 0` 只保留活动文件。正常 I/O 下默认文件容量合计约 3 MiB。切分按字节进行，记录或 UTF-8 字符可能跨文件；既有超限文件在下一次写入时轮转，原内容可能超过当前限制。同名数字旧备份在轮转时按保留数量清理，旧的按日命名文件不自动迁移。
 

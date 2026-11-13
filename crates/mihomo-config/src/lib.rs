@@ -28,7 +28,7 @@ pub use dns::{
     NameserverPolicy, Profile,
 };
 pub use error::ConfigError;
-pub use logging::LogConfig;
+pub use logging::{LogConfig, LogLevel};
 pub use model::{Config, Dns, EnhancedMode, General, ProxyGroup, ProxyNode};
 pub use parse::{load_config_file, parse_config_str};
 pub use rule_provider::{

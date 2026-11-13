@@ -248,6 +248,11 @@ async fn default_standalone_server_keeps_configs_put_unsupported() {
 async fn callback_errors_are_fixed_for_both_admission_and_receipt_failures() {
     for (error, status, message) in [
         (
+            ConfigReloadError::NotImplemented,
+            StatusCode::NOT_IMPLEMENTED,
+            "Not implemented",
+        ),
+        (
             ConfigReloadError::InvalidConfig,
             StatusCode::BAD_REQUEST,
             "Configuration invalid",

@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mihomo_common::{FlowMetadata, Network};
+use mihomo_config::LogLevel;
 use mihomo_outbound::{
     AdapterType, RouteId, TunnelStream, DIRECT_ROUTE, FIRST_ADAPTER_ROUTE, REJECT_DROP_ROUTE,
     REJECT_ROUTE,
@@ -28,6 +29,38 @@ impl RoutingMode {
             Self::Direct => "direct",
             Self::Global => "global",
         }
+    }
+}
+
+const MODE_MASK: u8 = 0b11;
+const LEVEL_SHIFT: u32 = 2;
+
+/// Mode and log level are published and observed as one control update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlState {
+    pub mode: RoutingMode,
+    pub log_level: LogLevel,
+}
+
+impl ControlState {
+    pub(super) fn packed(self) -> u8 {
+        self.mode as u8 | ((self.log_level as u8) << LEVEL_SHIFT)
+    }
+
+    fn unpacked(value: u8) -> Self {
+        let mode = match value & MODE_MASK {
+            1 => RoutingMode::Direct,
+            2 => RoutingMode::Global,
+            _ => RoutingMode::Rule,
+        };
+        let log_level = match value >> LEVEL_SHIFT {
+            0 => LogLevel::Debug,
+            2 => LogLevel::Warning,
+            3 => LogLevel::Error,
+            4 => LogLevel::Silent,
+            _ => LogLevel::Info,
+        };
+        Self { mode, log_level }
     }
 }
 
@@ -57,22 +90,45 @@ pub enum SelectionError {
 }
 
 impl RuntimeSnapshot {
-    pub fn mode(&self) -> RoutingMode {
-        match self.mode.load(Ordering::Relaxed) {
-            1 => RoutingMode::Direct,
-            2 => RoutingMode::Global,
-            _ => RoutingMode::Rule,
+    /// Read both mutable control fields from one atomic load.
+    pub fn control_state(&self) -> ControlState {
+        ControlState::unpacked(self.control.load(Ordering::Relaxed))
+    }
+
+    /// Update only specified fields without overwriting concurrent changes.
+    /// Typed inputs make publication infallible; true means this call changed state.
+    pub fn patch_control(&self, mode: Option<RoutingMode>, log_level: Option<LogLevel>) -> bool {
+        let mut value = self.control.load(Ordering::Relaxed);
+        loop {
+            let updated = mode.map_or(value & MODE_MASK, |mode| mode as u8)
+                | log_level.map_or(value & !MODE_MASK, |level| (level as u8) << LEVEL_SHIFT);
+            if updated == value {
+                return false;
+            }
+            match self.control.compare_exchange_weak(
+                value,
+                updated,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(current) => value = current,
+            }
         }
+    }
+
+    pub fn mode(&self) -> RoutingMode {
+        self.control_state().mode
     }
 
     /// Affects subsequent decisions only. Existing tunnels retain their owner.
     pub fn set_mode(&self, mode: RoutingMode) {
-        self.mode.store(mode as u8, Ordering::Relaxed);
+        self.patch_control(Some(mode), None);
     }
 
     /// Atomically update the mode and report whether this operation changed it.
     pub fn set_mode_if_changed(&self, mode: RoutingMode) -> bool {
-        self.mode.swap(mode as u8, Ordering::Relaxed) != mode as u8
+        self.patch_control(Some(mode), None)
     }
 
     pub fn proxy_names(&self) -> &[String] {
@@ -257,3 +313,7 @@ impl RuntimeSnapshot {
 mod tests {
     include!("control_tests.rs");
 }
+
+#[cfg(test)]
+#[path = "control_patch_tests.rs"]
+mod patch_tests;

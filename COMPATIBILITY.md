@@ -956,3 +956,24 @@ CLI通过同一supervisor支持完整HTTP PUT、SIGHUP和库handle改变有效�
 保留验证过程中的非零结果：vendor首次独立测试的workspace归属错误，添加独立workspace后通过；首轮备份目录断言发现提前创建base，调整为先检查备份后原断言通过；第二轮启动负例精确phase文本因提前资源校验而更新，退出码/stdout/脱敏断言保留。后续全量门禁一个DNS夹具在UDP bind报AddrInUse，增加仅在发流量前针对AddrInUse的UDP/TCP端口成对预留（最多32次）后定向及最终全量通过，未修改协议期限、查询、fallback或断言。中间绿色门禁、Unicode同inode诊断及仅清理旧增量编译缓存的记录也保留，不能只保留最后一次绿色。
 
 汇总`target/reload-log-sink-acceptance.json`与独立归档`target/accepted-reload-log-sink-29d177877f65/`包含冻结输入、文档、原始失败与最终验证、设备证据及产物哈希。构建产物、真实配置及凭据不纳入提交。完整迁移目标继续，不能将本批有限范围验收标为全部功能或OpenWrt生产验收完成。
+
+
+## 2026-11-13：轻量 PATCH 模式与文件日志级别
+
+`PATCH /configs` 现支持顶层JSON `mode`、`log-level`分别或同时更新，值按ASCII大小写规范化，GET返回规范小写；支持字段为null及空对象不改变状态。全部字段先验证，再由服务自有supervisor应用；未知字段501、重复键/尾随JSON/错误类型400沿用原Rust严格政策，不能说与Go所有解析策略一致。无日志control的库嵌入对非null级别返回501；单独静态API仍保留mode-only fallback，已接入reload callback的mode-only也走服务准入。并发更新与PUT/SIGHUP共享一个permit及停机gate，忙时409。旧的reload-only callback默认拒绝PATCH，不退回绕过准入的直接修改。
+
+复用现有tracing-subscriber filter reload、Tokio有界队列和单飞supervisor，没有新依赖、后台任务、线程或队列。配置层导出五值LogLevel，core用原单字AtomicU8打包mode与级别并显式CAS部分更新，GET同一次load取得两值。唯一可失败的filter更新成功后，再发布成对metadata并更新CurrentConfig的后继重载基线；失败时保留两项旧值及显式配置源。filter和metadata不是跨组件瞬时原子操作，成功回执确认两者已安装，队列仍使用既有异步写入语义。相同级别不重置filter。PATCH不写YAML、不改路径/轮转、不编译或退休运行代、不重读provider/DNS，不消耗四个退休槽，也不取消旧连接；客户端丢弃/超时仅结束观察，停机gate赢先则不执行排队修改。
+
+- 最终`./build.sh check`真实exit0：fmt、Clippy `-D warnings`、**1936项Rust、54个suite、0失败/忽略**，比前批净增27项：config1、core4、API11、app11。覆盖五级别/大小写/null、组合错误不半应用、单load/CAS并发、过滤器失活、后继PUT与file reload基线、观察取消/停止、共用Busy及退休槽满仍可更新。实际文件测试在worker排空后逐级核对DEBUG/INFO/WARN/ERROR共10条，断言和并发未放宽。
+- **475项Python设施**在`-Werror`下通过，新增11项工具设施。相关config/core/API/DNS/app五个library最终 **ASan/TSan各1089项**（145+253+148+117+426）通过，真实exit0、未观察到sanitizer诊断。nightly重建std并匹配编译/doc flags，TSan使用`--no-fail-fast`；未新增suppression、降低测试并发或业务重试。这不是全workspace、第三方C/汇编全插桩或设备sanitizer验收，历史Darwin errno问题仍分列。
+- workspace Release及ARM64 musl构建exit0。主机 **12,950,272B**，SHA256 `a6ad3f043911022485de41ccf2afa75507d15aa3754767e7df292f7a34d7e06f`；musl **12,827,256B（12.233MiB）**，SHA256 `2708a696db55736ec6015d099bb64511ad6f64605ab427b83b610b0ec159e5fe`。ELF64/AArch64、无INTERP/NEEDED，另保存llvm-readelf输出。524份Rust/manifest/build输入、65份工具输入在最终验证后逐文件哈希未变；Python工具在前一Rust-only夹具修正之前已通过，其65份工具哈希与最终完全相同。
+- 新原生PATCH工具 **8组共同场景、两端16项严格检查及1项Rust策略**通过：五级别、ASCII大小写、null/空对象、mode+level、非法组合保旧、PATCH后PUT、PUT后PATCH及失败PUT保旧，均检查实际GET和合成loopback数据流；payload/PATCH不覆盖默认配置文件。Rust独立进程在成功退出、WorkerGuard排空后核对DEBUG/INFO文件过滤，不将它算Go文件实现等价，也不宣称该原生策略生成WARN/ERROR；后两种由Rust真实文件单测覆盖。
+- 加上12个既有Go/Rust工具，共 **757项严格检查、30项独立策略**通过；另复跑Rust-only文件迁移/轮转/碰撞工具 **4项严格检查**。14个工具进程均exit0、功能无重试，原生输入/两端二进制前后完整SHA不变。各组内部动作与重复回归不计作额外独立共同case。旧UDP超大报文宿主限制、Go日志readiness等观察仍与严格结果分开。Go参考仍为Go1.27.3、revision `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`、modified=false，SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`。
+
+保留本批全部失败及修正证据：首轮Clippy指出新工具链弃用fetch_update，改显式compare_exchange_weak循环，保持Rust最低版本；第二轮仅新增测试误把Dispatch传subscriber作用域函数，改用dispatcher API。随后实际文件阈值用例定向11项通过，但全量只收到4/10条；锁定tracing实现的单Dispatch快路径会用重载线程的默认subscriber，原fixture只在emit时临时进入，生命周期不完整。测试现于Tokio默认current_thread全生命周期持有default guard，完整app426、最终全量及两种sanitizer通过；未降低计数或并发。`target/patch-log-dispatch-scope-analysis.md`含源码引用，也明确没有对原失败轮缓存分支和逐事件采样，不冒充已确认那4条的组成。生产CLI永久global subscriber未改。
+
+首轮五库TSan **1088通过/1失败**，无竞争诊断；既有UDP端口规则夹具先选TCP零端口再占同号UDP，后者AddrInUse。现在发流量前最多32次成对预留，只跳过AddrInUse，原规则、WAIT和业务请求次数不变。该目标定向TSan通过后集中复验。其后一个全量轮次出现7项原生TLS根加载错误及1项既有连接外层15秒超时；错误固定脱敏，**未记录原轮底层OSStatus，具体原因仍未精确归因**。独立native-certs诊断（1次顺序+8次并行）随后均加载156根、零错误，DNS组8项及连接专项定向通过，再于未修改TLS/期限/并发/CA环境的条件下完成最终全量。不能将后续通过说成已修复macOS信任库间歇故障。另保留一次Python测试exit0而驱动source guard因同时进行的Rust CAS修正退出1的记录，随后在冻结输入下475项重新通过；没有隐藏驱动非零结果。
+
+本批**没有PATCH的OpenWrt运行、设备CLI、LAN、真实节点或生产功能验收**，只完成ARM64构建。子代理在交叉审查时误续旧部署任务，执行了三次与本批无关的设备只读查询（Nikki/init辅助脚本及旧部署status），已纠正；未部署、重启、写UCI/配置、读取真实profile或请求真实代理。该偏差单列于`target/patch-log-incidental-device-read.json`，不作为PATCH设备通过证据。构建前仅清理旧增量编译缓存，源码、二进制、归档和原始日志保留。
+
+汇总`target/patch-log-acceptance.json`及归档`target/accepted-patch-log-2708a696db55/`包含冻结输入、文档、全部失败与最终记录、诊断、两平台产物和哈希。TUN、容量、透明入口完整重绑及其他迁移缺口继续推进，本批不标记整体迁移或设备接管完成。
