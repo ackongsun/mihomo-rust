@@ -2,8 +2,12 @@ use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 
-use mihomo_config::{fake_ip_geosite_payload, DnsFallbackFilter};
+use mihomo_config::{
+    fake_ip_geosite_payload, fake_ip_rule_set_names, fake_ip_rule_set_payload, DnsFallbackFilter,
+};
 use mihomo_geodata::geosite::{validate_selector, GeoSiteCatalog};
+
+use crate::policy::PolicyRuleSets;
 
 /// Compiled Clash DNS wildcard labels. A bare '*' matches one label; the '+.'
 /// prefix includes the apex and any number of labels. No regex engine or
@@ -12,10 +16,15 @@ pub(super) struct DomainFilter {
     patterns: Vec<Pattern>,
     whitelist: bool,
     geosite: Option<GeoSiteFilter>,
+    rule_sets: Option<RuleSetFilter>,
 }
 struct GeoSiteFilter {
     selectors: Vec<String>,
     catalog: Arc<GeoSiteCatalog>,
+}
+struct RuleSetFilter {
+    names: Vec<String>,
+    backend: Arc<dyn PolicyRuleSets>,
 }
 struct Pattern {
     suffix: String,
@@ -56,6 +65,7 @@ impl DomainFilter {
             patterns,
             whitelist: false,
             geosite: None,
+            rule_sets: None,
         })
     }
 
@@ -87,7 +97,11 @@ impl DomainFilter {
             {
                 return Err(invalid_fake());
             }
-            if let Some(payload) = fake_ip_geosite_payload(raw) {
+            if let Some(payload) = fake_ip_rule_set_payload(raw) {
+                if payload.split(',').any(str::is_empty) {
+                    return Err(invalid_fake());
+                }
+            } else if let Some(payload) = fake_ip_geosite_payload(raw) {
                 for selector in payload.split(',') {
                     validate_selector(selector).map_err(|_| invalid_fake())?;
                 }
@@ -116,10 +130,30 @@ impl DomainFilter {
         whitelist: bool,
         catalog: Option<Arc<GeoSiteCatalog>>,
     ) -> io::Result<Self> {
+        Self::new_with_resources(source, whitelist, catalog, None)
+    }
+
+    pub(super) fn new_with_resources(
+        source: &[String],
+        whitelist: bool,
+        catalog: Option<Arc<GeoSiteCatalog>>,
+        backend: Option<Arc<dyn PolicyRuleSets>>,
+    ) -> io::Result<Self> {
         Self::validate_fake(source)?;
+        let names = fake_ip_rule_set_names(source).map_err(|_| invalid_fake())?;
+        let rule_sets = if names.is_empty() {
+            None
+        } else {
+            let backend = backend.ok_or_else(invalid_fake)?;
+            backend.validate(&names)?;
+            Some(RuleSetFilter { names, backend })
+        };
         let mut patterns = Vec::new();
         let mut selectors = Vec::<String>::new();
         for raw in source {
+            if fake_ip_rule_set_payload(raw).is_some() {
+                continue;
+            }
             if let Some(payload) = fake_ip_geosite_payload(raw) {
                 for selector in payload.split(',') {
                     if !selectors.iter().any(|value| value == selector) {
@@ -157,12 +191,13 @@ impl DomainFilter {
             patterns,
             whitelist,
             geosite,
+            rule_sets,
         })
     }
     /// True means this name receives a synthetic address.
-    pub(super) fn should_fake(&self, name: &str) -> bool {
+    pub(super) fn should_fake(&self, name: &str) -> io::Result<bool> {
         let name = name.strip_suffix('.').unwrap_or(name);
-        let matched = self.matches_name(name, false)
+        let mut matched = self.matches_name(name, false)
             || self.geosite.as_ref().is_some_and(|filter| {
                 filter.selectors.iter().any(|selector| {
                     filter
@@ -171,7 +206,13 @@ impl DomainFilter {
                         .expect("DNS fake-IP GeoSite selector was validated at construction")
                 })
             });
-        matched == self.whitelist
+        if let Some(filter) = self.rule_sets.as_ref().filter(|_| !matched) {
+            // All referenced sets see one serving catalog. Release its
+            // read pin here, before real DNS or Fake-IP allocation starts.
+            let pinned = filter.backend.pin(name, false)?;
+            matched = pinned.matches(&filter.names);
+        }
+        Ok(matched == self.whitelist)
     }
 
     fn matches_name(&self, name: &str, go_domain_set: bool) -> bool {
@@ -314,7 +355,7 @@ mod tests {
                     .unwrap();
             for (name, matched) in cases {
                 assert_eq!(
-                    filter.should_fake(name),
+                    filter.should_fake(name).unwrap(),
                     *matched == whitelist,
                     "{patterns:?}/{name}/{whitelist}"
                 );
@@ -354,10 +395,18 @@ mod tests {
             for whitelist in [false, true] {
                 let filter = DomainFilter::new(&[pattern.into()], whitelist).unwrap();
                 for name in &yes {
-                    assert_eq!(filter.should_fake(name), whitelist, "{pattern}/{name}");
+                    assert_eq!(
+                        filter.should_fake(name).unwrap(),
+                        whitelist,
+                        "{pattern}/{name}"
+                    );
                 }
                 for name in &no {
-                    assert_eq!(filter.should_fake(name), !whitelist, "{pattern}/{name}");
+                    assert_eq!(
+                        filter.should_fake(name).unwrap(),
+                        !whitelist,
+                        "{pattern}/{name}"
+                    );
                 }
             }
         }
@@ -365,7 +414,7 @@ mod tests {
     #[test]
     fn unsupported_and_malformed_filters_fail_with_fixed_text() {
         for pattern in [
-            "rule-set:provider",
+            "rule-set:",
             "a*.test",
             "",
             "+.",
@@ -380,6 +429,17 @@ mod tests {
                     .to_string(),
                 "invalid DNS fake-IP filter"
             );
+        }
+    }
+
+    #[test]
+    fn rule_set_syntax_validation_is_resource_free_but_construction_requires_backend() {
+        for pattern in ["rule-set:provider", "RuLe-SeT:Case,!name@tag,分类:ignored"] {
+            let patterns = [pattern.into()];
+            DomainFilter::validate_fake(&patterns).unwrap();
+            let error = DomainFilter::new(&patterns, false).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), "invalid DNS fake-IP filter");
         }
     }
 
@@ -558,10 +618,10 @@ mod tests {
         assert_eq!(Arc::strong_count(&geosite), 3);
         drop(geosite);
         for _ in 0..3 {
-            assert!(!first.should_fake("full.test"));
-            assert!(first.should_fake("absent.test"));
-            assert!(second.should_fake("full.test"));
-            assert!(!second.should_fake("absent.test"));
+            assert!(!first.should_fake("full.test").unwrap());
+            assert!(first.should_fake("absent.test").unwrap());
+            assert!(second.should_fake("full.test").unwrap());
+            assert!(!second.should_fake("absent.test").unwrap());
         }
     }
 
@@ -574,7 +634,7 @@ mod tests {
             "geosite:,full",
             "geosite:full,,other",
             "geosite::ignored",
-            "rule-set:provider",
+            "rule-set:",
             "a*.test",
             "a..test",
             "trailing.test.",
@@ -660,7 +720,7 @@ mod tests {
     fn empty_fake_filters_and_fallback_literal_classifier_keep_existing_semantics() {
         for whitelist in [false, true] {
             let filter = DomainFilter::new_with_geosite(&[], whitelist, None).unwrap();
-            assert_eq!(filter.should_fake("any.test"), !whitelist);
+            assert_eq!(filter.should_fake("any.test").unwrap(), !whitelist);
         }
         let fallback = DomainFilter::new_fallback(&["GEOSITE:full".into()]).unwrap();
         assert!(fallback.matches("geosite:full"));

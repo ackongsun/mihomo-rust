@@ -6,7 +6,11 @@
 
 ## 当前状态（2026-11-14）
 
-本轮让同一运行代的代理与加密 DNS 复用 TLS 客户端配置：按启用功能合并验证需求，DNS 始终验证证书，代理 skip-verify 独立；失败缓存、候选隔离和取消均有边界验收。先完成信任初始化再进入 DNS 缓存 IO，普通节点/禁用 DNS/Reality 本身不触发原生信任。复用现有 rustls Arc 配置，没有新增依赖。
+本轮接入 Fake-IP 黑白名单中的 `rule-set:`：复用 domain/classical 规则资源，支持 inline/file/HTTP 及既有 domain MRS，动态发布后重新匹配过滤，兼容重载保留活跃池、游标及旧地址反查。前缀忽略大小写，provider 名原样匹配；普通域名、GeoSite 与规则集 OR 后统一应用黑白名单。`rule` 模式仍明确拒绝。
+
+最终门禁 **2236项 Rust（61 suites，0失败/忽略）**、Python **636项**、五库 **ASan/TSan各1287项（无报告）**、Release/ARM64 musl通过；新功能 **27组Go/Rust共同场景、5组启动拒绝对照、1项Rust保旧策略**通过，相关七工具回归及CLI3项通过。musl静态主程序 **13,888,704B（约13.25MiB）**。Go在未持久化重载时会重用旧地址，独立源码/运行观察与Rust强策略分列，原失败完整保留；没有部署或设备运行验收，历史未解决项不关闭。详见[兼容记录](COMPATIBILITY.md)。
+
+前一批让同一运行代的代理与加密 DNS 复用 TLS 客户端配置：按启用功能合并验证需求，DNS 始终验证证书，代理 skip-verify 独立；失败缓存、候选隔离和取消均有边界验收。先完成信任初始化再进入 DNS 缓存 IO，普通节点/禁用 DNS/Reality 本身不触发原生信任。复用现有 rustls Arc 配置，没有新增依赖。
 
 `./build.sh check` **2217项 Rust（61 suites，0失败/忽略）**、相关四库 **ASan/TSan各1090项（无诊断）**、Release、十个本地互通工具及 CLI **3项**通过。ARM64 musl 静态主程序 **13,880,496B（约13.24MiB）**。本轮仅验证了共享行为与兼容边界，尚未量测启动耗时/峰值RSS；测速/API/资源下载的TLS owner仍独立。未部署或访问路由器，历史失败未关闭，迁移继续进行；证据见[兼容记录](COMPATIBILITY.md)。
 
@@ -1203,3 +1207,36 @@ TLS工具的CA及OpenSSL材料仅在临时目录中合成，受控SSL_CERT_FILE/
 归档 `target/accepted-shared-tls-6017a73df7f3/` 保留源码、二进制、原始结果和执行脚本。
 
 **范围限制**：仅当前批次所选验证全绿；历史Fake-IP TSan失败/errno报告、SS2022 Go fixture就绪前退出及TUN helper.pid原因仍未证实。没有SSH、部署、Nikki切换、真实订阅/节点或OpenWrt运行验收。初始化工厂为可信同步代码，不可重入同snapshot的TLS/DNS初始化；公开接口约定见ARCHITECTURE.md。目标继续保持active，完整功能迁移与生产验收未完成。
+
+
+## Fake-IP rule-set 黑白名单（2026-11-14）
+
+功能覆盖和资源契约见ARCHITECTURE.md同名节。支持prefix大小写、raw provider names、逗号OR/首colon、domain/classical及既有格式/发布器；IPCIDR provider和rule模式仍拒绝。构造先验证绑定再碰pool，按需single serving pin，动态过滤不缓存，旧reverse保留至正常淘汰。
+
+测试先行原始三库RED为config2通过/3失败、core0/4、DNS0/6，共2通过/13失败；初步实现17项通过后，独立审查补出的inactive65条引用一致性测试实际0通过/1失败，修复纯语法/活动绑定分层后18项集中通过。旧拒绝清单只将现已合法的rule-set引用换成malformed空payload；旧bool断言仅按Result接口精确unwrap，没有放宽条件。额外filter绑定用例计入最终门禁，全部原日志/输入留档。
+
+最终 `./build.sh check` 2236通过/61套件/0失败忽略，Python636通过（新增工具设施17项），五库ASan/TSan各1287通过/5套件/无报告，无新豁免或并发/期限放宽；Release与ARM64 musl通过。Rust gate冻结678项（排除并行开发的两新Python）；Python/native前另冻结2项，最终680源输入联合一致。门禁初次focused动作因已有独占日志而在spawn Cargo前退出，改新phase名后运行；未覆盖先前17通过证据。
+
+| 原生工具 | 本轮数量与单位 |
+| --- | --- |
+| 新Fake-IP rule-set | 27组共同场景（54项逐端场景）；另5组启动拒绝（10项逐端）和1项Rust保旧策略 |
+| Fake-IP GeoSite回归 | 88组共同场景 |
+| provider TCP | 34组共同场景，68项逐端断言；另4项逐端策略检查（Go/Rust各2项） |
+| provider UDP | 12组共同场景，24项逐端断言；另2项Rust策略 |
+| 普通DNS | 190项逐端严格检查 |
+| DNS reload | 6组共同场景，12项逐端；另3项Rust策略 |
+| HTTP reload | 9组共同场景，18项逐端；另6项Rust策略 |
+
+新工具provider仅由DNS filter引用，避免RULE-SET路由掩盖加载接线；覆盖MRS、空domain、原名/Unicode、Classical TCP/UDP与三种零端口元数据、HTTP add/remove、interval0暖缓存不fetch、500失败保cache/metadata和兼容reload。27组中每组可含多次wire检查，不能把组数当数据包数。CLI另3项验证单次安全故障事件、旧服务可用与TERM；ready观察不等于协议ack。
+
+### Go内存池重载观察与Rust强策略
+
+最初完整Go预跑26通过/1失败，其reload错误仅operation-failed；两次增加阶段/地址证据的单案例诊断均保留原NE断言且退出1。后者实际抓到old=fresh=198.18.0.4，新分配前old→HIT，新分配后old→MISS且0DNS。固定Go ac017cdd源码的memory store CloneFrom只复制LRU、不迁移offset/cycle，可解释现象；具体fresh hostname没有sink ledger，不能把源码推导说成已抓取主机名。范围仅store-fake-ip:false，不称Go bug或外推持久化路径。
+
+校正工具的比较前提后，完整独立Go v2基线27组/5拒绝通过并固定该重用观察；paired按相同Go SHA、合同版本、完整labels和oracle核对。共同reload已明确命名filter-preallocation-reverse；原fresh!=old断言仍为必须执行的Rust强策略，并增加fresh后old→HIT、fresh→MISS，两者0DNS。原Go noncollision依旧false，绝未计成共同通过或说原强断言已修复。同名real↔fake缓存两组以及Go游标一组均独立观察，不混入共同通过；缺观察、观察变化或Rust策略缺失都失败。
+
+主机Release 14,033,696B，SHA256 `3d0da76c349eb5c0dd8a3e6bd6163d48edf31ae204ec27a8da7dc920ff335aba`；musl **13,888,704B（约13.25MiB）**，SHA256 `605563138bd80d3a14bf144b9ecaf7e6236049d269c8c11bfbffe5c6a07fcd00`，ELF machine183，无PT_INTERP/PT_DYNAMIC。比前批增加8,208B，是整批差值，不据此推导RSS。
+
+证据为 `target/fakeip-ruleset-stage-*`：原始RED、inactive-limit-red、Go preflight失败及两次diagnostic、源码/合同审查、focused-final/gate/python/release/asan/tsan/cross、七工具native-summary、CLI及acceptance；归档 `target/accepted-fakeip-ruleset-605563138bd8/`。
+
+**范围限制**：当前修正后所选合同通过，原Go更强前提的失败和既有历史TSan/SS2022/TUN helper.pid未被抹去或关闭。无SSH、部署、Nikki切换、真实订阅/节点或OpenWrt运行验收。rule模式、IPv6 Fake-IP、动态代理成员、地理库下载及完整生产接管仍需后续迁移/验收，目标保持active。

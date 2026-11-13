@@ -219,8 +219,8 @@ async fn filter_and_ttl_changes_leave_inherited_reverse_mappings_intact() {
     let next = candidate(&directory, &current, &options, false, epoch.candidate()).unwrap();
 
     assert!(Arc::ptr_eq(current.pool().unwrap(), next.pool().unwrap()));
-    assert!(!next.filter.should_fake("now-filtered.test"));
-    assert!(current.filter.should_fake("now-filtered.test"));
+    assert!(!next.filter.should_fake("now-filtered.test").unwrap());
+    assert!(current.filter.should_fake("now-filtered.test").unwrap());
     assert_eq!(
         next.pool().unwrap().reverse(retained.into()).as_deref(),
         Some("now-filtered.test")

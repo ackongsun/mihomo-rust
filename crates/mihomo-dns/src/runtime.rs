@@ -168,7 +168,7 @@ impl DnsRuntime {
         // Bind immutable filter resources before any pool/persistence IO. A
         // failed replacement must not flush the inherited live mapping pool.
         let filter = if fake {
-            DomainFilter::new_with_geosite(
+            DomainFilter::new_with_resources(
                 &config.fake_ip_filter,
                 matches!(
                     config
@@ -177,6 +177,7 @@ impl DnsRuntime {
                     FakeIpFilterMode::Whitelist
                 ),
                 resources.geosite.clone(),
+                resources.rule_sets.clone(),
             )?
         } else {
             DomainFilter::new(&[], false)?
@@ -508,7 +509,11 @@ impl DnsRuntime {
             }
         }
         if let Some(pool) = &self.pool {
-            if self.filter.should_fake(&host) {
+            if matches!(
+                query.query_type(),
+                RecordType::A | RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB
+            ) && self.filter.should_fake(&host)?
+            {
                 match query.query_type() {
                     RecordType::A => {
                         let address = pool.allocate(&host)?;

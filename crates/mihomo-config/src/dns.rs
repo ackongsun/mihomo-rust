@@ -1046,6 +1046,9 @@ impl Dns {
                 "invalid or unsupported domain filter, or filter count exceeds its bound",
             ));
         }
+        if self.resolved_enhanced_mode()? == Some(EnhancedMode::FakeIp) {
+            fake_ip_rule_set_names(&self.fake_ip_filter)?;
+        }
         let mut unsupported = false;
         let mut names = Vec::new();
         for (key, value) in &self.extra {
@@ -1112,6 +1115,49 @@ pub fn fake_ip_geosite_payload(pattern: &str) -> Option<&str> {
     Some(pattern[8..].split(':').next().unwrap_or_default())
 }
 
+/// Extract Go parseDomain's rule-set payload, preserving provider name bytes.
+pub fn fake_ip_rule_set_payload(pattern: &str) -> Option<&str> {
+    if !pattern.get(..9)?.eq_ignore_ascii_case("rule-set:") {
+        return None;
+    }
+    Some(pattern[9..].split(':').next().unwrap_or_default())
+}
+
+/// Collect bounded raw rule-set names without resolving or opening providers.
+/// Other classifiers and ordinary patterns retain their owner's validation.
+pub fn fake_ip_rule_set_names(patterns: &[String]) -> Result<Vec<String>, ConfigError> {
+    let invalid = || {
+        ConfigError::validation(
+            "dns.fake-ip-filter",
+            "invalid rule-set selector or fake-IP filter resource bounds exceeded",
+        )
+    };
+    if patterns.len() > 1024 {
+        return Err(invalid());
+    }
+    // Check complete source entries before retaining any provider names, even
+    // when an oversized entry would otherwise hide behind an ignored suffix.
+    for pattern in patterns {
+        if fake_ip_rule_set_payload(pattern).is_some() && !valid_filter(pattern) {
+            return Err(invalid());
+        }
+    }
+    let mut names = Vec::new();
+    for pattern in patterns {
+        if let Some(payload) = fake_ip_rule_set_payload(pattern) {
+            for name in payload.split(',') {
+                if !names.iter().any(|seen| seen == name) {
+                    if names.len() == 64 {
+                        return Err(invalid());
+                    }
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
 fn valid_filter(pattern: &str) -> bool {
     if pattern.is_empty()
         || pattern.len() > 253
@@ -1125,10 +1171,12 @@ fn valid_filter(pattern: &str) -> bool {
             .split(',')
             .all(|selector| validate_selector(selector).is_ok());
     }
-    if pattern.to_ascii_lowercase().starts_with("rule-set:")
-        || pattern.ends_with('.')
-        || !pattern.is_ascii()
-    {
+    if let Some(payload) = fake_ip_rule_set_payload(pattern) {
+        return payload.split(',').all(|name| {
+            !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+        });
+    }
+    if pattern.ends_with('.') || !pattern.is_ascii() {
         return false;
     }
     let labels: Vec<_> = pattern.split('.').collect();

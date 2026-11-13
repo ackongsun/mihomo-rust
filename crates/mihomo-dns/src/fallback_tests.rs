@@ -130,7 +130,7 @@ fn fallback_domain_set_empty_segments_follow_the_fixed_go_oracle() {
     // The existing fake-IP constructor/entry keeps its original empty-label
     // policy while fallback follows Go DomainSet's presentation-key behavior.
     let fake = DomainFilter::new(&["*.*.private".into()], false).unwrap();
-    assert!(fake.should_fake("x..private"));
+    assert!(fake.should_fake("x..private").unwrap());
 }
 
 #[test]

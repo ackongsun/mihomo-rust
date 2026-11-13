@@ -25,8 +25,8 @@ mod ui;
 
 pub use controller::{Controller, ControllerCors, Secret};
 pub use dns::{
-    fake_ip_geosite_payload, valid_policy_domain, DnsFallbackFilter, DnsTransport, DnsUpstream,
-    FakeIpFilterMode, NameserverPolicy, Profile,
+    fake_ip_geosite_payload, fake_ip_rule_set_names, fake_ip_rule_set_payload, valid_policy_domain,
+    DnsFallbackFilter, DnsTransport, DnsUpstream, FakeIpFilterMode, NameserverPolicy, Profile,
 };
 pub use error::{ConfigError, YamlConfigError};
 pub use logging::{LogConfig, LogLevel};
@@ -63,3 +63,6 @@ mod geosite_config_tests;
 
 #[cfg(test)]
 mod diagnostic_tests;
+
+#[cfg(test)]
+mod fake_ip_rule_set_tests;

@@ -722,3 +722,15 @@ Go固定ac017cdd的transport/trojan与adapter/outbound/trojan.go为主要合同�
 - 准备顺序为日志路径/GeoIP/GeoSite预检、共享 TLS、DNS及持久化、resolver；每个阶段间保留取消检查，已开始的blocking IO仍等待后回收。原生信任失败统一归 `Stage::Tls`，在DNS缓存读取/写入之前返回；错误保留kind、固定文本且不输出原加载器内容。失败候选不修改前代TLS、Fake-IP池或持久化。
 - DNS继续使用固定验证型DoT/DoH profile，代理的skip-verify逐节点选择，普通ALPN/WS HTTP1/Vision TLS1.3均沿用原实现。新候选的TLS OnceLock独立，不从旧代继承；同代连接访问已初始化TLS时，不重新扫描节点或DNS定义。
 - 不增加依赖、配置字段、任务或线程。复用范围限core管理的代理/DNS；测速、API及资源下载保留各自既有信任owner，不能据此声称进程中所有TLS只初始化一次。测试计数证明同代工厂一次或零次，不等于已量测启动延迟、峰值RSS或证明此前变慢的原因。
+
+
+## Fake-IP 规则资源过滤（2026-11-14）
+
+- `rule-set:` 由config提供共享的payload与有界names collector；前缀ASCII忽略大小写，仅第一个冒号后段按逗号OR，后续冒号段忽略。provider名不trim、不lower，`@`/`!`/Unicode为字面名称。完整条目253B、最多1024条；collector在克隆前检查全部相关原文，最多保留64个不同引用。
+- 纯core编译在active Fake-IP校验引用存在且为domain/classical，不读取资源文件，IPCIDR provider拒绝。normal/redir只验语法，不应用活动绑定的64引用限制、不要求catalog；disabled保持既有惰性。Go在disabled+fake-ip仍解析资源、normal/redir不验filter的差异保持分列，未借新功能改变原Rust契约。
+- `DomainFilter`复用 `PolicyRuleSets`/`DnsRuleSetBackend`。构造时校验全部定义并绑定GeoSite，任何失败都先于pool/persistence IO，不能被普通域名先命中掩盖。provider内容ready在既有app准备末尾发布，不能在DNS构造时等待ready而阻断file/HTTP引导。
+- 普通域名和GeoSite短路OR后，仅需要规则集结果时pin一次serving Catalog，全部names共用该版本；同步匹配后即释放，不跨Fake-IP分配或真实DNS await。pin失败向上传播，不能当nonmatch分配或泄漏真实DNS。仅A/AAAA/HTTPS/SVCB进入该fallible分支，hosts先处理，TXT/PTR等保留原上游路径。
+- 继续使用Host-only、默认TCP、端口0、无解析IP的metadata，执行既有Classical规则而非仅筛DOMAIN类型；NETWORK,TCP或零端口可命中，IP-only不触发解析。不给DNS请求附上真实客户端/进程身份。未扩展Classical parser的既有支持范围。
+- 规则内容和发布预算沿既有provider owner/reader，不复制数据、不加订阅或决策缓存。每次新答包重查过滤，真实DNS cache仍在其后按既有合同工作；过滤改变不主动删除旧reverse，兼容重载复用活跃pool和cursor，而filter/backend/cache按运行代隔离。
+- 新工具的独立Go预跑发现store-fake-ip:false内存池重载只复制LRU，不迁移cursor；后续分配实际复用了198.18.0.4并使旧地址进入MISS（零DNS）。原完整26通过/1失败、两次单案诊断均保留。原‘Go也保cursor’共同前提已纠正：共同范围限新过滤生效及新分配前反查；Rust原非碰撞断言保留，另强制分配后旧HIT/新MISS；Go重用/MISS为单独固定观察，不计共同通过。不外推持久化true或把参考实现未改变的性质说成已修。
+- paired工具必须验证独立完整Go基线的binary SHA、合同版本、全部labels、包含truth表/文件哈希及源码的oracle摘要，并核对三组Go观察；缺失/失败的Rust策略或Go观察均非零退出。设施只用合成owned端点，无新依赖或运行时后台任务。

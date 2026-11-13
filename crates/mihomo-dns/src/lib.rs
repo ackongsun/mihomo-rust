@@ -23,3 +23,6 @@ mod runtime_source_tests;
 
 #[cfg(test)]
 mod geosite_tests;
+
+#[cfg(test)]
+mod fake_ip_rule_set_tests;

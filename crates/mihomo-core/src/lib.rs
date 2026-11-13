@@ -264,6 +264,17 @@ impl RuntimeSnapshot {
                     },
                 )?;
             }
+            if config.dns.resolved_enhanced_mode()? == Some(mihomo_config::EnhancedMode::FakeIp) {
+                let names = mihomo_config::fake_ip_rule_set_names(&config.dns.fake_ip_filter)?;
+                mihomo_dns::policy::PolicyRuleSets::validate(backend.as_ref(), &names).map_err(
+                    |_| {
+                        CoreError::Config(ConfigError::Unsupported(
+                            "DNS fake-IP filter requires existing domain or classical rule providers"
+                                .into(),
+                        ))
+                    },
+                )?;
+            }
         }
         let mut names: Vec<&str> = mihomo_outbound::BUILTIN_NAMES.into_iter().collect();
         names.extend(config.proxies.iter().map(|node| node.name.as_str()));
@@ -1385,3 +1396,6 @@ mod dot_runtime_tests;
 
 #[cfg(test)]
 mod trojan_tests;
+
+#[cfg(test)]
+mod fake_ip_rule_set_tests;
