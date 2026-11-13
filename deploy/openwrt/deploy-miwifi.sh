@@ -549,7 +549,7 @@ fail() { printf 'prepare: %s\n' "$1" >&2; exit 1; }
 case "$3" in ''|*[!0-9-]*) fail '准备请求身份无效' ;; esac
 [ "${#3}" -le 32 ] || fail '准备请求身份过长'
 [ "$(id -u)" = 0 ] && [ "$(uname -m)" = aarch64 ] || fail '需要 root 与 aarch64 设备'
-for tool in setsid sha256sum readlink df awk ls wc tr dd mkdir chmod rm rmdir mv ln cp head pidof curl netstat uci ip grep; do
+for tool in setsid sha256sum readlink df awk ls wc tr dd mkdir chmod rm rmdir mv ln cp head pidof curl netstat uci ip nft yq jsonfilter grep; do
   command -v "$tool" >/dev/null 2>&1 || fail "缺少设备工具：$tool"
 done
 [ -x /etc/init.d/nikki ] && [ -d /etc/nikki/run ] || fail '设备缺少 Nikki 服务或运行目录'

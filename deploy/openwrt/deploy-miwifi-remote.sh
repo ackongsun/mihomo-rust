@@ -236,9 +236,95 @@ restart_service() {
   return 1
 }
 
-# Lifecycle checks use only loopback and the installed Nikki layout. They do
-# not claim working WAN routes or successful upstream proxy authentication.
+# Read the same UCI view used for this transaction's restart.
+health_uci() {
+  if [ -n "$restart_config" ]; then
+    uci -q -c "$restart_config" get "nikki.$1" 2>/dev/null
+  else
+    uci -q get "nikki.$1" 2>/dev/null
+  fi
+}
+health_enabled() {
+  case "$(health_uci "$1" || true)" in
+    1|on|true|yes|enabled) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+firewall_chain_ready() {
+  nft list chain inet nikki "$1" 2>/dev/null |
+    grep -Eq "type $2 hook $3[[:space:]]"
+}
+policy_route_ready() (
+  family=$1
+  mode=$2
+  device=$3
+  table=$(health_uci "routing.${mode}_route_table" || true)
+  preference=$(health_uci "routing.${mode}_rule_pref" || true)
+  if [ "$mode" = tproxy ]; then
+    table=${table:-80}
+    preference=${preference:-1024}
+  else
+    table=${table:-81}
+    preference=${preference:-1025}
+  fi
+  # Let ip resolve table names; match the configured priority and a mark rule.
+  ip "-$family" rule show table "$table" 2>/dev/null |
+    awk -v pref="$preference:" '$1 == pref && / fwmark / { found = 1 } END { exit !found }' || return 1
+  ip "-$family" route show table "$table" 2>/dev/null |
+    awk -v mode="$mode" -v device="$device" '
+      (mode == "tproxy" && $1 == "local" && $2 == "default") ||
+      (mode == "tun" && $1 == "default") {
+        for (i = 1; i < NF; i++) if ($i == "dev" && $(i + 1) == device) found = 1
+      }
+      END { exit !found }
+    '
+)
+
+# Nikki can return success after failing to install its routes/firewall.
+# Verify transparent takeover too, without depending on WAN or real nodes.
+network_ready() {
+  health_enabled proxy.enabled || return 0
+  if health_enabled config.core_only; then return 0; fi
+  health_error=firewall-unready
+  nft list table inet nikki >/dev/null 2>&1 || return 1
+  if health_enabled proxy.router_proxy; then
+    firewall_chain_ready nat_output nat output &&
+      firewall_chain_ready mangle_output route output &&
+      firewall_chain_ready mangle_prerouting_router filter prerouting || return 1
+  fi
+  if health_enabled proxy.lan_proxy; then
+    firewall_chain_ready dstnat nat prerouting &&
+      firewall_chain_ready mangle_prerouting_lan filter prerouting || return 1
+  fi
+  tcp_mode=$(health_uci proxy.tcp_mode || true)
+  udp_mode=$(health_uci proxy.udp_mode || true)
+  tun_device=''
+  if [ "$tcp_mode" = tun ] || [ "$udp_mode" = tun ]; then
+    health_error=tun-unready
+    tun_listener=$(health_uci core.tun_listener_name || true)
+    tun_device=$(DEPLOY_TUN_LISTENER="$tun_listener" yq -r \
+      '(.tun | select(.enable == true) | .device) // ([.listeners[] | select(.type == "tun" and .name == strenv(DEPLOY_TUN_LISTENER)) | .device][0]) // ""' \
+      "$run_dir/config.yaml" 2>/dev/null) || return 1
+    [ -n "$tun_device" ] || return 1
+    ip -j link show dev "$tun_device" 2>/dev/null |
+      jsonfilter -q -e "@[@.flags[@='UP']]" >/dev/null 2>&1 || return 1
+  fi
+  health_error=policy-route-unready
+  for family in 4 6; do
+    health_enabled "proxy.ipv${family}_proxy" || continue
+    if [ "$tcp_mode" = tproxy ] || [ "$udp_mode" = tproxy ]; then
+      policy_route_ready "$family" tproxy lo || return 1
+    fi
+    if [ "$tcp_mode" = tun ] || [ "$udp_mode" = tun ]; then
+      policy_route_ready "$family" tun "$tun_device" || return 1
+    fi
+  done
+}
+
+# Lifecycle checks use only loopback and local network state. They do not
+# claim working WAN routes or successful upstream proxy authentication.
 healthy() {
+  health_error=core-or-listener-unready
   expected=$1
   "$service" running >/dev/null 2>&1 || return 1
   pid="$(pidof mihomo 2>/dev/null | awk '{print $1}')"
@@ -249,11 +335,7 @@ healthy() {
     -o /dev/null -w '%{http_code}' http://127.0.0.1:9090/version 2>/dev/null)" || return 1
   case "$code" in 200|401) ;; *) return 1 ;; esac
   netstat -lnt 2>/dev/null | grep -Eq '[:.]7890[[:space:]]' || return 1
-  tcp_mode="$(uci -q get nikki.proxy.tcp_mode || true)"
-  udp_mode="$(uci -q get nikki.proxy.udp_mode || true)"
-  if [ "$tcp_mode" = tun ] || [ "$udp_mode" = tun ]; then
-    ip link show nikki >/dev/null 2>&1 || return 1
-  fi
+  network_ready
 }
 wait_healthy() {
   stable=0
@@ -264,6 +346,7 @@ wait_healthy() {
     [ "$stable" -lt 3 ] || return 0
     sleep 1
   done
+  printf 'health=%s phase=%s\n' "$health_error" "$phase" >&2
   return 1
 }
 
@@ -348,7 +431,7 @@ trap 'exit 1' INT TERM
 printf '%s\n' "$$" >"$work/job.pid"
 
 set_phase validate
-for dependency in setsid sha256sum awk head readlink cp chmod ln mv pidof curl netstat uci ip wc df grep sleep; do
+for dependency in setsid sha256sum awk head readlink cp chmod ln mv pidof curl netstat uci ip nft yq jsonfilter wc df grep sleep; do
   command -v "$dependency" >/dev/null
 done
 [ -x "$service" ] && [ -L "$link" ] && [ -f "$link" ] && [ -x "$link" ] || exit 1
