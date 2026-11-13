@@ -1,4 +1,4 @@
-// Synthetic loopback-only DoH endpoint for the independent acceptance harness.
+// Synthetic loopback-only DoH/DoT endpoint for independent acceptance harnesses.
 package main
 
 import (
@@ -166,12 +166,117 @@ func answer(wire []byte, kind, class uint16, end int) []byte {
 	return response
 }
 
+// A bounded set of owned TLS connections; stop closes all sockets before joining
+// handlers. Reads use one fixed buffer, never a declared-length allocation.
+func serveDoT(listener net.Listener, config *tls.Config, certificate, key string) error {
+	pair, err := tls.LoadX509KeyPair(certificate, key)
+	if err != nil {
+		return err
+	}
+	config.Certificates = []tls.Certificate{pair}
+	config.NextProtos = nil
+	stopped := make(chan os.Signal, 1)
+	signal.Notify(stopped, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(stopped)
+	var access sync.Mutex
+	connections := make(map[net.Conn]struct{})
+	var handlers sync.WaitGroup
+	result := make(chan error, 1)
+	go func() {
+		for accepted := 0; ; accepted++ {
+			raw, err := listener.Accept()
+			if err != nil {
+				result <- err
+				return
+			}
+			access.Lock()
+			if len(connections) >= 16 || accepted >= 128 {
+				access.Unlock()
+				_ = raw.Close()
+				continue
+			}
+			connections[raw] = struct{}{}
+			access.Unlock()
+			handlers.Add(1)
+			go func() {
+				defer handlers.Done()
+				defer func() {
+					_ = raw.Close()
+					access.Lock()
+					delete(connections, raw)
+					access.Unlock()
+				}()
+				_ = raw.SetDeadline(time.Now().Add(6 * time.Second))
+				stream := tls.Server(raw, config)
+				if err := stream.Handshake(); err != nil {
+					return // Expected for the CA/SAN rejection cases.
+				}
+				state := stream.ConnectionState()
+				event(map[string]any{"kind": "tls", "protocol": "dot", "sni": state.ServerName,
+					"tls_version": state.Version, "alpn": state.NegotiatedProtocol})
+				wire := make([]byte, 65535)
+				var prefix [2]byte
+				for frames := 0; frames < 16; frames++ {
+					if _, err := io.ReadFull(stream, prefix[:]); err != nil {
+						return
+					}
+					size := int(binary.BigEndian.Uint16(prefix[:]))
+					if size < 17 {
+						return
+					}
+					if _, err := io.ReadFull(stream, wire[:size]); err != nil {
+						return
+					}
+					name, kind, class, end, err := question(wire[:size])
+					if err != nil {
+						return
+					}
+					event(map[string]any{"kind": "request", "protocol": "dot", "sni": state.ServerName,
+						"tls_version": state.Version, "alpn": state.NegotiatedProtocol,
+						"id": binary.BigEndian.Uint16(wire[:2]), "name": name,
+						"qtype": kind, "qclass": class, "wire_bytes": size})
+					response := answer(wire[:size], kind, class, end)
+					binary.BigEndian.PutUint16(prefix[:], uint16(len(response)))
+					// Separate prefix/body writes exercise framing without assuming
+					// that TCP or TLS preserves application write boundaries.
+					for _, chunk := range [][]byte{prefix[:1], prefix[1:], response[:7], response[7:]} {
+						if _, err := stream.Write(chunk); err != nil {
+							return
+						}
+					}
+				}
+			}()
+		}
+	}()
+	event(map[string]any{"kind": "ready", "port": listener.Addr().(*net.TCPAddr).Port,
+		"root": "root.pem", "wrong_root": "wrong-root.pem"})
+	var failure error
+	select {
+	case failure = <-result:
+	case <-stopped:
+		_ = listener.Close()
+		failure = <-result
+	}
+	_ = listener.Close()
+	// Accept has stopped, so no handler may be added after this snapshot.
+	access.Lock()
+	for connection := range connections {
+		_ = connection.Close()
+	}
+	access.Unlock()
+	handlers.Wait()
+	if failure != nil && !errors.Is(failure, net.ErrClosed) {
+		return failure
+	}
+	return nil
+}
+
 func run() error {
 	directory := flag.String("directory", "", "owned temporary certificate directory")
-	protocol := flag.String("protocol", "h2", "h1 or h2")
+	protocol := flag.String("protocol", "h2", "h1, h2 or dot")
 	status := flag.Int("status", 200, "200 or 500")
 	flag.Parse()
-	if *directory == "" || (*protocol != "h1" && *protocol != "h2") || (*status != 200 && *status != 500) {
+	if *directory == "" || (*protocol != "h1" && *protocol != "h2" && *protocol != "dot") || (*status != 200 && *status != 500) {
 		return errors.New("invalid fixture arguments")
 	}
 	metadata, err := os.Stat(*directory)
@@ -199,6 +304,9 @@ func run() error {
 		}
 		event(map[string]any{"kind": "hello", "sni": name})
 		return nil, nil
+	}
+	if *protocol == "dot" {
+		return serveDoT(listener, tlsConfig, certificate, key)
 	}
 	server := &http.Server{
 		TLSConfig: tlsConfig, ReadHeaderTimeout: 2 * time.Second,

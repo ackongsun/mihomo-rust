@@ -147,17 +147,20 @@ impl CompiledPolicy {
                 MAX_COMPILED_BYTES,
             )?;
             for endpoint in endpoints.iter() {
-                if let DnsEndpoint::Https(endpoint) = endpoint {
-                    charge(
-                        &mut compiled_bytes,
+                let owned = match endpoint {
+                    DnsEndpoint::Https(endpoint) => {
                         ARC_HEADER_BYTES
                             + size_of_val(endpoint.as_ref())
                             + endpoint.host.capacity()
                             + endpoint.authority.capacity()
-                            + endpoint.path.capacity(),
-                        MAX_COMPILED_BYTES,
-                    )?;
-                }
+                            + endpoint.path.capacity()
+                    }
+                    DnsEndpoint::Tls(endpoint) => {
+                        ARC_HEADER_BYTES + size_of_val(endpoint.as_ref()) + endpoint.host.capacity()
+                    }
+                    DnsEndpoint::Plain { .. } => 0,
+                };
+                charge(&mut compiled_bytes, owned, MAX_COMPILED_BYTES)?;
             }
             if prefix.starts_with("rule-set:") {
                 flush_domains(&mut blocks, &mut patterns);

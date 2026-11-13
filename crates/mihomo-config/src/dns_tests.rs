@@ -57,7 +57,6 @@ fn upstream_literals_have_typed_transport_family_port_and_no_dns_bootstrap() {
         "localhost",
         "tcp://resolver.invalid",
         "https://secret.test/path?token=private",
-        "tls://127.0.0.1",
         "quic://127.0.0.1",
         "system",
         "dhcp://system",

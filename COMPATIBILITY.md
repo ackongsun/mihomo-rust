@@ -6,6 +6,8 @@
 
 ## 当前状态（2026-11-13）
 
+最新DoT批次接通强制验证的`tls://`上游，完整Rust门禁2040项、Python546项、相关五库ASan1167项通过；TSan仍未通过，详细原生结果与限制见文末。以下历史批次的数字和设备范围保留各自时点。
+
 动态容量与探测退休的本批行为见文末同名章节；下列历史批次的固定容量、旧后台排空及验收数字保持各自时点，不表示该 Rust 扩展已取得 Go 原生等价或设备运行验收。
 
 最新RULE-SET运行时批次：workspace **1435项Rust**、**312项Python**、六包ASan/TSan各**669项**通过，Zstd C解码代码继续显式插桩；workspace Release与ARM64 musl构建通过。inline/file/http规则集初载、更新、缓存、TCP/UDP路由与API已接线；主机Go/Rust **TCP 34组、UDP 12组共同严格对照**通过，另有Rust策略6项及Go差异观察。miwifi私有namespace **79项库测试＋11项真实CLI功能检查**通过，生产核心、配置和宿主网络保持不变并完成清理。musl主程序 **10,215,904B（约9.74MiB）**，CLI单样本RSS7520KiB/5threads；非生产Nikki/LAN、真实代理节点或负载长稳验收，详见末节。
@@ -24,7 +26,7 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 最新1435项Rust、312项Python；本批六包ASan/TSan各669项、workspace Release与ARM64 musl通过；规则集主机TCP/UDP对照及设备范围分项另列 |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 当前2040项Rust、546项Python；相关五库ASan1167项通过，TSan未通过；workspace Release与ARM64 musl通过；各批互通及设备范围另列 |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 12 项测试；容量检查、紧凑、复用，source_port/with_source_addr |
 | config | Go 顶层 port/socks-port/mixed-port/tproxy-port/redir-port、tun、controller、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 本批128项config库测试；TUN仅Linux基本子集，三mode大小写规范化、secret/CORS与profile；4MiB文档上限及集合容量，旧general嵌套拒绝；rule-provider已接线；非空proxy-provider等明确拒绝，其他未建模顶层仍有容忍范围 |
 | config | DNS/profile 子集 | 🟡 主机全量回归通过 | normal/fake-ip/redir-host、普通 IP 上游/角色、IPv6 真实解析选项、filter、store-fake-ip；Vec<String> 严格拒绝数值/bool，未支持选项明确拒绝 |
@@ -52,8 +54,9 @@
 | core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 三mode每入口一次原子读取、强制节点不绕过Fake-IP保护、选择缓存与并发保存；隔离节点不直连；TCP连接追踪按下节限定范围接入，重载与UDP追踪待接入 |
 | sniff | TLS SNI、HTTP/1与HTTP/2 authority | 🟡 主机 Go/Rust 对照通过 | rustls/httparse/hpack；H2仅明文prior-knowledge，透明/TUN共享适配器仅主机库测试；不含QUIC、H2代理传输或设备运行验收 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机全量回归通过 | Hickory 0.26.3；每角色 16 查询/5 秒/64 结果/cache0；显式 main/proxy/direct，跨角色 16 个网络尝试 |
+| 加密DNS上游 | HTTPS DoH、TLS DoT | 🟡 主机Go/Rust对照通过 | DoT默认853、强制证书验证、各角色/策略/fallback与规则拨号；字面UDP/TCP根引导，查询独占连接；DoQ、证书覆盖、连接复用和设备验收未支持或未完成 |
 | geodata | 本地 MMDB GEOIP、LAN、GeoIP2/sing/Meta | 🟡 本地真实 Go 互通通过 | 18 组资源/格式测试；TCP/UDP 接线；64MiB 原始文件、每解码 65536 步/1MiB payload、256 Meta 标签；非全库预校验 |
-| DNS/Fake-IP | 普通 UDP/TCP 服务、IPv4 合成/反查/filter/持久化 | 🟡 本地Go与隔离设备路径通过 | 本批DNS包主机36项/Linux40项及core/app接线；Go DNS190/190、旧设备TCP持久化短测；dd7f932私有TUN矩阵已验双栈TCP/UDP劫持；1000条/512KiB快照/5秒单writer；IPv6 Fake-IP、普通cache、加密DNS及生产DNS接管仍未实现或验收 |
+| DNS/Fake-IP | 普通 UDP/TCP 服务、IPv4 合成/反查/filter/持久化 | 🟡 本地Go与隔离设备路径通过 | 本批DNS包主机36项/Linux40项及core/app接线；Go DNS190/190、旧设备TCP持久化短测；dd7f932私有TUN矩阵已验双栈TCP/UDP劫持；1000条/512KiB快照/5秒单writer；IPv6 Fake-IP及生产DNS接管仍未实现或验收；普通cache及DoH/DoT见后续批次 |
 | storage | 手动选择持久化 | 🟡 本地Go与设备重启短测通过 | 默认store-selected=true，当前仅controller启用时初始化；独立512KiB/257记录缓存，5秒合并与正常停机保存；失败不回滚live选择，非Go bbolt兼容 |
 | 控制面 | 认证/CORS、查询、手动切换、mode、指定节点/组HEAD | 🟡 本地Go与设备基础短测通过 | 本批33项主机/37项Linux API库测试；真实强制节点路径与verified HTTPS，历史/取消/并发有界；设备为HTTP合成路径，UI/WS/遥测/重载/通用storage仍501 |
 | 控制面 | TCP连接REST快照、累计字节与实际关闭 | 🟡 本地Go与设备私有验收通过 | SOCKS4/5、HTTP/CONNECT/101、透明TCP/TUN共用路径；同次真实链、按成功应用IO计数、有界注册表；UDP/内部DNS连接、WS与traffic/memory流、GeoIP/ASN/进程路径等采集仍未接线，限定范围见末节 |
@@ -1047,3 +1050,20 @@ wire始终<=64KiB、frame<=16KiB、dynamic table<=4096B；encoded name/value各<
 一次旧worker误把历史部署请求恢复为本地脚本审查并误派只读子代理，已中止并改用无历史上下文的新worker。该worker报告仅本地pwd/git/rg/cat/sed，未SSH、网络、服务或文件修改；授权子代理亦明确禁止设备访问，未将这段审查作为本批功能证据。新HPACK依赖审查的公开包源获取与合成loopback验收单独归类，不等于生产设备访问。
 
 最终汇总`target/h2-sniff-acceptance.json`，独立哈希归档`target/accepted-h2-sniff-a7a444e3620e/`包含源码/工具/依赖评估、原生输入和两平台产物。TSan问题、QUIC嗅探及其他迁移缺口继续保留，整体迁移目标不标完成。
+
+
+## 2026-11-13：DNS-over-TLS 上游
+
+新增`tls://host[:port]`（默认853）的强制验证DoT，复用已有url/rustls/tokio-rustls及Hickory，无新增依赖。配置、运行时TLS初始化及策略容量计费覆盖main、fallback、proxy、direct和两种nameserver-policy。域名要求独立的字面UDP/TCP default-nameserver；TLS身份始终是原上游名称，代理接收引导IP。详细消息、预算与Go差异见ARCHITECTURE.md。本批未访问路由器、切换服务、读取订阅或连接真实节点。
+
+- 最终`./build.sh check`的fmt、Clippy `-D warnings`与**2040项Rust（56 suites，0失败/忽略）**通过。新增17项：配置5、端点2、传输6、core运行时4。Python `-Werror` **546项**通过，其中DoT设施8项。相关config/transport/dns/core/app五个library的**ASan1167项通过，无诊断**。
+- **TSan1166通过、1失败、1处errno竞争报告，退出101，未通过**。当前失败是既有`fallback_runtime_required_geoip_errors_precede_listener_binding_and_stay_redacted`在`runtime_fallback_tests.rs:38`未得到预期`initializing GEOIP resources`上下文；实际error/chain/kind/errno及失败fixture迭代没有打印。读栈为std errno/stat经`log_resources::metadata/log_locations/validate`到`generation_resources`，此前写栈为已结束provider刷新测试清理线程的ReadDir/remove_dir_all/set_errno。日志校验先于GeoIP，但不能据顺序证明报告导致了断言。与旧H2的nix/openat/provider初始化超时事件只有大类相似，不能断定同根、地址复用或无害；旧std复现errno不移用于本次。未重跑TSan取绿，没有suppression、降低并发、延长期限或放宽断言；Darwin链接器的unwind表大小警告同样保留原文。sanitizer仅五库，非全workspace目标/C汇编完整插桩/设备结论。
+- 新DoT固定Go/Rust每端**9组、共18项严格检查**通过：域名UDP/TCP DNS A、字面IP、TXT、HTTP/SOCKS内部地址解析、policy替换main、错误CA与错误SAN必须SERVFAIL且零应用DNS。每个成功场景账本要求恰好一次帧查询，核对TLS版本、无ALPN、原SNI或IP无SNI、完整问题和无明文main泄漏。工具功能请求不重试，Go内部失败hello次数全部保存。先行Go-only9组属于独立预览，不叠加到最终18项。
+- 本轮九工具全部成功：DoT、DoH、普通DNS、DNS策略、缓存、DNS重载及TCP/UDP合计**541项严格、19项策略**；独立fallback工具另有**64组Go/Rust共同对照**，单位为成对场景，不与前述逐端断言混加。源码与固定Go/Rust/fixture二进制哈希在运行前后校验。复用DoH fixture的证书和DNS编解码，新增有界DoT listener；DoH H1/H2回归通过。所有CA只注入子进程，不修改系统信任。
+- workspace Release及ARM64 musl构建通过：主机**13,151,472B**，ARM64 **13,007,256B（约12.40MiB）**，ELF machine183、无PT_INTERP/PT_DYNAMIC。Go仍为固定ac017cdd及SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`。本批没有设备、生产、吞吐或连接复用性能验收。
+
+首次完整门禁在新named/routed测试的128B duplex上得到UnexpectedEof：模拟服务端`write_all`接收明文后密文仍可能因背压留在tokio-rustls缓冲，直接drop截断响应。只在该测试的三个单次成功响应后补flush，生产查询原本已flush；保留小缓冲和全部断言。原日志、验证输入及精确旧fixture保存在`target/dot-stage-initial-gate-failure/`，六项定向传输测试修后通过，再完成最终全量门禁。原失败没有被覆盖，也没有以扩大buffer或新超时换取通过。
+
+TLS1.2/1.3、SNI与IP SAN、坏身份零应用发送、分片/合并响应、错误ID/question、帧缺失及16次丢弃预算、完整TC保留、bootstrap每次attempt共享与释放、拨号失败不直连、超时/关闭/调用者取消由合成库测试覆盖。core测试实际走DNS服务和内部地址缓存、各角色/policy/fallback、SOCKS编码引导IP与原SNI、DOMAIN拒绝零bootstrap。运行代测试为注入私有信任后的真实库内提交，不是DoT专用HTTP PUT/SIGHUP或设备验收；本批没有独立的65535B最大TLS响应实测。
+
+Go的空闲连接复用、复用失败重试、TLS证书名覆盖、skip-cert-verify、proxy/interface fragment及加密bootstrap根未实现；非空query/userinfo/fragment与其他path严格拒绝，不静默丢弃认证/路由语义。查询独占连接是已说明的Rust资源策略，不宣称与Go性能等价。汇总、TSan栈与原始证据位于`target/dot-stage-acceptance.json`、`target/dot-stage-tsan-review.json`及`target/accepted-dot-34bddd4aa807/`；整体迁移继续，所有验证并非全绿。

@@ -169,6 +169,27 @@ impl TlsClient {
             .await
     }
 
+    /// Authenticate TLS over caller-owned IO without offering ALPN. DNS names
+    /// use SNI and IP identities use IP SAN verification; neither can bypass
+    /// verification. The caller owns cancellation and the whole stream lifetime.
+    pub async fn connect_stream<S>(
+        &self,
+        stream: S,
+        server_name: &str,
+    ) -> io::Result<tokio_rustls::client::TlsStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let name = ServerName::try_from(server_name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?
+            .to_owned();
+        TlsConnector::from(self.verified.clone())
+            .connect_with(name, stream, |connection| {
+                connection.set_buffer_limit(Some(WRITE_BUFFER_LIMIT));
+            })
+            .await
+    }
+
     /// Authenticate HTTPS over caller-owned IO and negotiate HTTP/2 or HTTP/1.
     /// DNS identity and certificate verification remain mandatory for this profile.
     pub async fn connect_http_stream<S>(

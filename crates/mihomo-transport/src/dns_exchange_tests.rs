@@ -109,7 +109,6 @@ fn plain_endpoint_parsing_and_client_resource_limits_remain_strict() {
         "",
         "dns.test",
         "https://192.0.2.1/dns-query#proxy",
-        "tls://192.0.2.1",
         "udp://192.0.2.1:0",
         "udp://192.0.2.1#proxy",
         "tcp://user@192.0.2.1",

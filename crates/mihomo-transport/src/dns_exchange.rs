@@ -1,4 +1,4 @@
-//! Full-message plain DNS exchange over literal UDP/TCP endpoints.
+//! Full-message DNS exchange over UDP, TCP, verified TLS and HTTPS endpoints.
 //!
 //! DNS wire parsing/encoding belongs to Hickory. Tokio owns sockets, absolute
 //! deadlines and admission: at most 16 parent jobs per client and 16 actual
@@ -37,7 +37,7 @@ const DEADLINE: Duration = Duration::from_secs(5);
 
 use crate::dns_cache::{CacheKey, DnsCache, RefreshGuard};
 pub use crate::dns_cache::{DnsCacheBudget, DnsCacheOptions};
-pub use crate::dns_endpoint::{DnsEndpoint, DnsProtocol, DohEndpoint};
+pub use crate::dns_endpoint::{DnsEndpoint, DnsProtocol, DohEndpoint, DotEndpoint};
 
 /// A pre-resolved endpoint retains its hostname only for rule matching and TLS.
 /// Dialers must connect the supplied address rather than resolve the host again.
@@ -342,6 +342,12 @@ impl DnsClient {
                     DnsEndpoint::Plain { address, .. } => address.port() == 0,
                     DnsEndpoint::Https(endpoint) => {
                         endpoint.port == 0
+                            || options.tls.is_none()
+                            || endpoint.ip.is_none() && options.bootstrap.is_none()
+                    }
+                    DnsEndpoint::Tls(endpoint) => {
+                        endpoint.port == 0
+                            || !crate::valid_tls_server_name(&endpoint.host)
                             || options.tls.is_none()
                             || endpoint.ip.is_none() && options.bootstrap.is_none()
                     }
@@ -958,6 +964,26 @@ async fn exchange_one(
                 exchange_tcp(address, &request, &wire, &mut discarded, dialer).await?
             }
         },
+        DnsEndpoint::Tls(endpoint) => {
+            let tls = options
+                .tls
+                .as_deref()
+                .ok_or_else(|| invalid_input("DNS TLS resources are missing"))?;
+            let stream = connect_encrypted(
+                &endpoint.host,
+                endpoint.port,
+                endpoint.ip,
+                dialer,
+                options,
+                bootstrap_permit,
+            )
+            .await?;
+            let stream = tls
+                .connect_stream(stream, &endpoint.host)
+                .await
+                .map_err(network_error)?;
+            exchange_tcp_stream(stream, &request, &wire, &mut discarded).await?
+        }
         DnsEndpoint::Https(endpoint) => {
             let tls = options
                 .tls
@@ -973,31 +999,15 @@ async fn exchange_one(
                 )
                 .await?
             } else {
-                let resolver = options
-                    .bootstrap
-                    .as_deref()
-                    .ok_or_else(|| invalid_input("DNS bootstrap resolver is missing"))?;
-                let bootstrap = DnsBootstrap {
-                    host: &endpoint.host,
-                    resolver,
-                    slot: std::sync::Mutex::new(bootstrap_permit),
-                    result: tokio::sync::OnceCell::new(),
-                };
-                let stream: Box<dyn DnsStream> = match dialer {
-                    Some(dialer) => {
-                        dialer
-                            .connect_tcp_hostname(&endpoint.host, endpoint.port, &bootstrap)
-                            .await?
-                    }
-                    None => {
-                        let ip = bootstrap.lookup(&endpoint.host).await?;
-                        Box::new(
-                            TcpStream::connect(SocketAddr::new(ip, endpoint.port))
-                                .await
-                                .map_err(network_error)?,
-                        )
-                    }
-                };
+                let stream = connect_encrypted(
+                    &endpoint.host,
+                    endpoint.port,
+                    endpoint.ip,
+                    dialer,
+                    options,
+                    bootstrap_permit,
+                )
+                .await?;
                 crate::doh::exchange_on_stream(&endpoint, &wire, stream, tls).await?
             };
             response_header(&body, &request)?;
@@ -1012,6 +1022,58 @@ async fn exchange_one(
     };
     response.metadata.id = original_id;
     Ok(response)
+}
+
+/// Preserve the endpoint's identity through routing while resolving its network
+/// address only through the independent bootstrap role. One attempt owns and
+/// shares the result, releasing its bootstrap slot before the actual dial.
+async fn connect_encrypted(
+    host: &str,
+    port: u16,
+    ip: Option<IpAddr>,
+    dialer: Option<&dyn DnsDialer>,
+    options: &DnsClientOptions,
+    bootstrap_permit: Option<OwnedSemaphorePermit>,
+) -> io::Result<Box<dyn DnsStream>> {
+    if let Some(ip) = ip {
+        let address = SocketAddr::new(ip, port);
+        return match dialer {
+            Some(dialer) => dialer
+                .connect_tcp_target(DnsDialTarget {
+                    address,
+                    host: None,
+                })
+                .await
+                .map_err(network_error),
+            None => Ok(Box::new(
+                TcpStream::connect(address).await.map_err(network_error)?,
+            )),
+        };
+    }
+    let resolver = options
+        .bootstrap
+        .as_deref()
+        .ok_or_else(|| invalid_input("DNS bootstrap resolver is missing"))?;
+    let bootstrap = DnsBootstrap {
+        host,
+        resolver,
+        slot: std::sync::Mutex::new(bootstrap_permit),
+        result: tokio::sync::OnceCell::new(),
+    };
+    match dialer {
+        Some(dialer) => dialer
+            .connect_tcp_hostname(host, port, &bootstrap)
+            .await
+            .map_err(network_error),
+        None => {
+            let ip = bootstrap.lookup(host).await?;
+            Ok(Box::new(
+                TcpStream::connect(SocketAddr::new(ip, port))
+                    .await
+                    .map_err(network_error)?,
+            ))
+        }
+    }
 }
 
 enum UdpResponse {
@@ -1116,10 +1178,19 @@ async fn exchange_tcp(
     discarded: &mut usize,
     dialer: Option<&dyn DnsDialer>,
 ) -> io::Result<Message> {
-    let mut socket: Box<dyn DnsStream> = match dialer {
+    let socket: Box<dyn DnsStream> = match dialer {
         Some(dialer) => dialer.connect_tcp(address).await.map_err(network_error)?,
         None => Box::new(TcpStream::connect(address).await.map_err(network_error)?),
     };
+    exchange_tcp_stream(socket, request, wire, discarded).await
+}
+
+async fn exchange_tcp_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut socket: S,
+    request: &Message,
+    wire: &[u8],
+    discarded: &mut usize,
+) -> io::Result<Message> {
     socket
         .write_all(&(wire.len() as u16).to_be_bytes())
         .await
@@ -1247,3 +1318,7 @@ mod policy_tests;
 #[cfg(test)]
 #[path = "dns_cache_exchange_tests.rs"]
 mod cache_tests;
+
+#[cfg(test)]
+#[path = "dot_tests.rs"]
+mod dot_tests;

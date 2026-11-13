@@ -1314,3 +1314,6 @@ mod dns_advanced_tests;
 #[cfg(test)]
 #[path = "health_budget_tests.rs"]
 mod health_budget_tests;
+
+#[cfg(test)]
+mod dot_runtime_tests;

@@ -710,6 +710,10 @@ pub enum DnsUpstream {
         transport: DnsTransport,
         address: SocketAddr,
     },
+    Tls {
+        host: String,
+        port: u16,
+    },
     Https {
         host: String,
         port: u16,
@@ -725,6 +729,7 @@ impl fmt::Debug for DnsUpstream {
                 .field("transport", transport)
                 .finish_non_exhaustive(),
             Self::Https { .. } => output.debug_struct("Https").finish_non_exhaustive(),
+            Self::Tls { .. } => output.debug_struct("Tls").finish_non_exhaustive(),
         }
     }
 }
@@ -737,6 +742,40 @@ impl DnsUpstream {
             || value.chars().any(char::is_control)
         {
             return Err(upstream_error());
+        }
+        if let Some(remainder) = value.strip_prefix("tls://") {
+            let authority_end = remainder.find(['/', '?', '#']).unwrap_or(remainder.len());
+            let authority = &remainder[..authority_end];
+            let raw_path = remainder[authority_end..]
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("");
+            if authority.contains('@') || !matches!(raw_path, "" | "/") {
+                return Err(tls_options_error());
+            }
+            let url = url::Url::parse(value).map_err(|_| upstream_error())?;
+            if !url[url::Position::BeforeUsername..url::Position::BeforeHost].is_empty()
+                || url.query().is_some()
+                || url.fragment().is_some_and(|fragment| !fragment.is_empty())
+                || !matches!(url.path(), "" | "/")
+            {
+                return Err(tls_options_error());
+            }
+            let host = match url.host().ok_or_else(upstream_error)? {
+                url::Host::Domain(host) => url::Host::parse(host).map_err(|_| upstream_error())?,
+                host => host.to_owned(),
+            };
+            let host = match host {
+                url::Host::Domain(host) if valid_tls_identity(&host) => host,
+                url::Host::Ipv4(ip) => ip.to_string(),
+                url::Host::Ipv6(ip) => ip.to_string(),
+                _ => return Err(upstream_error()),
+            };
+            let port = url.port().unwrap_or(853);
+            if port == 0 {
+                return Err(upstream_error());
+            }
+            return Ok(Self::Tls { host, port });
         }
         if let Some(authority) = value.strip_prefix("https://") {
             let raw_authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
@@ -809,6 +848,32 @@ impl DnsUpstream {
             })?;
         Ok(Self::Plain { transport, address })
     }
+}
+
+// The normalized DNS identity follows rustls-pki-types' DNS name grammar.
+// IP identities are handled separately above; no trust-store IO is needed here.
+fn valid_tls_identity(host: &str) -> bool {
+    let labels = host.strip_suffix('.').unwrap_or(host);
+    host.len() <= 253
+        && labels.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+        && labels
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| !label.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn tls_options_error() -> ConfigError {
+    ConfigError::Unsupported(
+        "DNS TLS userinfo, query, fragment and path options are not supported".into(),
+    )
 }
 
 fn upstream_error() -> ConfigError {
@@ -1058,11 +1123,13 @@ impl Dns {
     }
 
     fn validate_upstream(&self, server: &str) -> Result<(), ConfigError> {
-        if let DnsUpstream::Https { host, .. } = DnsUpstream::parse(server)? {
+        if let DnsUpstream::Https { host, .. } | DnsUpstream::Tls { host, .. } =
+            DnsUpstream::parse(server)?
+        {
             if host.parse::<IpAddr>().is_err() && self.default_nameserver.is_empty() {
                 return Err(ConfigError::validation(
                     "dns.default-nameserver",
-                    "DNS HTTPS hostname endpoints require explicit literal bootstrap nameservers",
+                    "DNS encrypted hostname endpoints require explicit literal bootstrap nameservers",
                 ));
             }
         }
@@ -1193,3 +1260,7 @@ mod dns_advanced_tests;
 #[cfg(test)]
 #[path = "dns_cache_config_tests.rs"]
 mod dns_cache_config_tests;
+
+#[cfg(test)]
+#[path = "dot_config_tests.rs"]
+mod dot_config_tests;

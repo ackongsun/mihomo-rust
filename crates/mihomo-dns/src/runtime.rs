@@ -238,7 +238,9 @@ impl DnsRuntime {
             }
             Some((client, Arc::new(resolver)))
         };
-        let tls = if upstream_texts(config).any(|text| text.starts_with("https://")) {
+        let tls = if upstream_texts(config)
+            .any(|text| text.starts_with("https://") || text.starts_with("tls://"))
+        {
             Some(match resources.tls.take() {
                 Some(tls) => tls,
                 None => Arc::new(mihomo_transport::TlsClient::from_system(true)?),

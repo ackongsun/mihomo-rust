@@ -1,8 +1,12 @@
 # mihomo-rust
 
-本批为 `sniffer.sniff.HTTP` 接入明文 HTTP/2 prior-knowledge 的 `:authority`/`host` 嗅探，复用有界 HPACK 解码、原有入口/策略、1+1秒截止和精确字节重放。支持 CONTINUATION、padding/priority、Huffman及动态表；这不表示提供HTTP/2代理传输、gRPC、h2c Upgrade或TLS解密。
+本批接入 DNS-over-TLS：`tls://`上游默认端口853，复用现有rustls与DNS TCP消息边界，支持域名独立引导、各解析角色、policy/fallback及`respect-rules`。强制证书校验，不新增依赖或后台连接池。功能与分层验收见[兼容记录](COMPATIBILITY.md)。
 
-本批 **2023项Rust**、**538项Python设施**、相关两库 **ASan 517项**通过。新增H2 Go/Rust **6组共同场景、12项严格检查**；最终原生矩阵共 **781项严格、31项策略**，另有Rust容量4项和文件日志4项。Release/ARM64 musl构建通过，静态主程序 **12,985,552B（约12.38MiB）**。**TSan 516通过/1失败并报1处errno竞争，仍未通过**；未做本批设备运行或生产部署，范围见[兼容记录](COMPATIBILITY.md)。
+`./build.sh check` **2040项Rust**、**546项Python设施**及相关五库 **ASan1167项**通过。DoT Go/Rust **9组共同场景、18项严格检查**通过；本轮九工具覆盖 **541项严格、19项策略**，另有fallback **64组共同对照**（不同统计单位，不重复合并）。Release与ARM64 musl通过，静态主程序 **13,007,256B（约12.40MiB）**。**TSan1166通过、1失败、1处errno报告，仍未通过**；未访问或部署路由器。
+
+前一 HTTP/2 嗅探批次为 `sniffer.sniff.HTTP` 接入明文 HTTP/2 prior-knowledge 的 `:authority`/`host` 嗅探，复用有界 HPACK 解码、原有入口/策略、1+1秒截止和精确字节重放。支持 CONTINUATION、padding/priority、Huffman及动态表；这不表示提供HTTP/2代理传输、gRPC、h2c Upgrade或TLS解密。
+
+该HTTP/2批次 **2023项Rust**、**538项Python设施**、相关两库 **ASan 517项**通过。新增H2 Go/Rust **6组共同场景、12项严格检查**；最终原生矩阵共 **781项严格、31项策略**，另有Rust容量4项和文件日志4项。Release/ARM64 musl构建通过，静态主程序 **12,985,552B（约12.38MiB）**。**TSan 516通过/1失败并报1处errno竞争，仍未通过**；未做本批设备运行或生产部署，范围见[兼容记录](COMPATIBILITY.md)。
 
 前一 TCP 嗅探批次接通可选 TCP 嗅探：SOCKS4/5、HTTP CONNECT 与透明/TUN TCP 的共用连接路径可从 HTTP/1 authority 或 TLS SNI 选路。TLS 复用 rustls Acceptor，HTTP 复用 httparse；默认关闭，预读有界且完整重放，支持配置重载。HTTP/2、QUIC及真实设备运行不在本批已验证范围；分层验收结果见[兼容记录](COMPATIBILITY.md)。
 
@@ -292,7 +296,9 @@ GEOIP 规则使用 `GEOIP,CN,DIRECT`，可追加 `,no-resolve` 禁止该规则�
 
 非 LAN GEOIP 规则需在 `-d` 运行目录放置最多 64 MiB 的本地 `Country.mmdb`、`geoip.db` 或 `geoip.metadb`：文件名大小写不敏感，多个文件按实际名称词典序选择。正常启动在绑定监听前加载一次，缺失或无效元数据使启动失败；`-t` 仍只校验配置，不读取数据库。加载不代表逐条记录校验，遇到坏记录时匹配报错、连接/数据报失败，不转成未命中或直连；不自动下载。`geodata-mode: true`、GeoIP.dat 和 GeoSite 仍未接入；规则资源及 MRS 支持见上文。
 
-DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal`、`fake-ip` 和 `redir-host`。上游支持 UDP/TCP 的 IP 字面量及 HTTPS DoH，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`、`https://dns.example.org/dns-query`。DoH 使用 GET，支持验证证书的 HTTP/1 与 HTTP/2；不提供公共 DNS 回退。HTTPS 域名必须配置独立的 `default-nameserver`（仅字面 IP UDP/TCP），不沿用主策略、hosts 或 Fake-IP；同一次端点尝试共享引导成功/失败结果，新查询仍可重试。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通应答默认启用有界 LRU 缓存，支持正答、带普通 RR 的负答和 stale 刷新；容量与行为见下文。DoT/DoQ、HTTP/3、URL 原 query/userinfo 和 GeoSite 策略仍拒绝。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
+DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal`、`fake-ip` 和 `redir-host`。上游支持 UDP/TCP 的 IP 字面量、HTTPS DoH及TLS DoT，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`、`https://dns.example.org/dns-query`、`tls://dns.example.org:853`。DoH 使用 GET，支持验证证书的 HTTP/1 与 HTTP/2；DoT默认端口853，使用TLS1.2/1.3和DNS TCP消息边界，强制证书校验。两者每次查询独占连接，不提供公共 DNS 回退。
+
+HTTPS/TLS 域名必须配置独立的 `default-nameserver`（仅字面 IP UDP/TCP），不沿用主策略、hosts 或 Fake-IP；同一次端点尝试共享引导成功/失败结果，新查询仍可重试。DoT适用于各解析角色、fallback和nameserver-policy，main/fallback沿用`respect-rules`；IP地址不触发引导，域名SNI与证书身份不因代理转发而改变。`tls://`仅允许空路径或`/`，不支持证书跳过、名称覆盖、代理fragment或其他URL选项。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通应答默认启用有界 LRU 缓存，支持正答、带普通 RR 的负答和 stale 刷新；容量与行为见下文。DoQ、HTTP/3、URL 原 query/userinfo 和 GeoSite 策略仍拒绝。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
 
 `nameserver-policy` 支持按 YAML 顺序的域名和 `rule-set:` 选择，接受标量或列表上游；精确域名、整标签 `*`、前导 `.` 和 `+.` 按块内分支优先级匹配。选中的非空组替换主上游及 fallback，失败不会转回主组。规则资源仅支持 domain/classical，查询期间固定同一代。`proxy-server-nameserver-policy` 只作用于显式代理域名解析角色；显式 `direct-nameserver` 默认不跟随主策略，`direct-nameserver-follow-policy: true` 才启用。省略 proxy/direct 列表时继承主解析器。详细顺序、空组和预算见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 

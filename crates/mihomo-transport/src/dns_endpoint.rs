@@ -18,6 +18,24 @@ pub enum DnsEndpoint {
         address: SocketAddr,
     },
     Https(Arc<DohEndpoint>),
+    Tls(Arc<DotEndpoint>),
+}
+
+#[derive(Eq, PartialEq)]
+pub struct DotEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub ip: Option<IpAddr>,
+}
+
+impl fmt::Debug for DotEndpoint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DotEndpoint")
+            .field("port", &self.port)
+            .field("needs_bootstrap", &self.ip.is_none())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Eq, PartialEq)]
@@ -61,6 +79,7 @@ impl DnsEndpoint {
         match self {
             Self::Plain { address, .. } => Some(*address),
             Self::Https(endpoint) => endpoint.ip.map(|ip| SocketAddr::new(ip, endpoint.port)),
+            Self::Tls(endpoint) => endpoint.ip.map(|ip| SocketAddr::new(ip, endpoint.port)),
         }
     }
 
@@ -71,6 +90,49 @@ impl DnsEndpoint {
     pub fn parse(value: &str) -> io::Result<Self> {
         if value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control) {
             return Err(invalid());
+        }
+        if let Some(remainder) = value.strip_prefix("tls://") {
+            let authority_end = remainder.find(['/', '?', '#']).unwrap_or(remainder.len());
+            let authority = &remainder[..authority_end];
+            let raw_path = remainder[authority_end..]
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("");
+            if value.trim() != value {
+                return Err(invalid());
+            }
+            if authority.contains('@') || !matches!(raw_path, "" | "/") {
+                return Err(unsupported());
+            }
+            let url = Url::parse(value).map_err(|_| invalid())?;
+            if !url[Position::BeforeUsername..Position::BeforeHost].is_empty()
+                || url.query().is_some()
+                || url.fragment().is_some_and(|fragment| !fragment.is_empty())
+                || !matches!(url.path(), "" | "/")
+            {
+                return Err(unsupported());
+            }
+            let port = url.port().unwrap_or(853);
+            if port == 0 {
+                return Err(invalid());
+            }
+            // Non-special URL schemes classify IPv4 as a domain. Parse that
+            // host again so literals never enter the bootstrap resolver.
+            let host = url.host().ok_or_else(invalid)?;
+            let host = match host {
+                Host::Domain(host) => Host::parse(host).map_err(|_| invalid())?,
+                host => host.to_owned(),
+            };
+            let (host, ip) = match host {
+                Host::Ipv4(ip) => (ip.to_string(), Some(ip.into())),
+                Host::Ipv6(ip) => (ip.to_string(), Some(ip.into())),
+                Host::Domain(host) if !host.is_empty() && host.len() <= 253 => (host, None),
+                Host::Domain(_) => return Err(invalid()),
+            };
+            if !crate::valid_tls_server_name(&host) {
+                return Err(invalid());
+            }
+            return Ok(Self::Tls(Arc::new(DotEndpoint { host, port, ip })));
         }
         if value.starts_with("https://") {
             let url = Url::parse(value).map_err(|_| invalid())?;

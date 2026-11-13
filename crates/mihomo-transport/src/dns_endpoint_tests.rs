@@ -80,7 +80,6 @@ fn unsupported_options_and_malformed_urls_fail_without_exposing_input() {
         "https://resolver.test/dns-query?private-token=value",
         "https://resolver.test/dns-query#private-token",
         "http://resolver.test/dns-query",
-        "tls://resolver.test",
         "https://resolver.test:0/dns-query",
         "https://resolver.test:65536/dns-query",
         "https://[invalid]/dns-query",
@@ -109,4 +108,66 @@ fn https_debug_and_errors_redact_path_tokens_and_hostnames() {
         .unwrap_err();
     assert!(!format!("{error:?}").contains(sentinel));
     assert!(!error.to_string().contains("private-host.test"));
+}
+
+#[test]
+fn tls_endpoints_keep_verified_identity_defaults_and_literal_addresses() {
+    for (text, host, port, ip) in [
+        ("tls://Resolver.Test", "resolver.test", 853, None),
+        (
+            "tls://r%C3%A9solver.test",
+            "xn--rsolver-bya.test",
+            853,
+            None,
+        ),
+        (
+            "tls://127.0.0.1/",
+            "127.0.0.1",
+            853,
+            Some("127.0.0.1".parse().unwrap()),
+        ),
+        (
+            "tls://[::1]:8853/#",
+            "::1",
+            8853,
+            Some("::1".parse().unwrap()),
+        ),
+    ] {
+        let endpoint = DnsEndpoint::parse(text).unwrap();
+        let DnsEndpoint::Tls(plan) = &endpoint else {
+            panic!("TLS endpoint expected")
+        };
+        assert_eq!((&*plan.host, plan.port, plan.ip), (host, port, ip));
+        assert_eq!(
+            endpoint.literal_address(),
+            ip.map(|ip| SocketAddr::new(ip, port))
+        );
+        assert_eq!(endpoint.needs_bootstrap(), ip.is_none());
+        assert_eq!(endpoint.clone(), endpoint);
+        assert!(!format!("{endpoint:?}").contains(host));
+    }
+}
+
+#[test]
+fn tls_endpoint_options_and_malformed_identities_fail_with_redacted_errors() {
+    for text in [
+        "tls://private-user:private-pass@private-host.test",
+        "tls://@private-host.test",
+        "tls://private-host.test?",
+        "tls://private-host.test#private",
+        "tls://private-host.test/dns-query",
+        "tls://private-host.test:0",
+        "tls://private-host.test:65536",
+        "tls://",
+        "tls://[invalid]",
+        "tls://bad%20host",
+        "tls://private-host.test/\nprivate",
+        "tls://private-host.test:abc",
+        "tls://private-host.test ",
+        "tls://private-host.test/./",
+        "tls://private-host.test/x/../",
+    ] {
+        let error = DnsEndpoint::parse(text).unwrap_err();
+        assert!(!format!("{error:?}").contains("private"), "{text}");
+    }
 }
