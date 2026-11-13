@@ -430,3 +430,6 @@ async fn rejected_named_dot_never_bootstraps_or_connects_or_retains_snapshot() {
         }
     }).await;
 }
+
+#[path = "shared_tls_tests.rs"]
+mod shared_tls_tests;

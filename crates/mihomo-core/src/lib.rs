@@ -418,32 +418,59 @@ impl RuntimeSnapshot {
         }
     }
 
-    /// Initialize shared proxy TLS configuration before binding listeners.
-    /// Plain and isolated nodes do not load system trust. Pure configuration
-    /// compilation never accesses the native certificate store.
+    /// Initialize this snapshot's shared proxy and DNS TLS configuration.
+    /// Plain and isolated nodes, Reality, and disabled DNS do not require
+    /// native trust. Pure compilation never accesses the certificate store.
     pub fn initialize_tls(&self) -> io::Result<()> {
+        self.initialize_tls_with(TlsClient::from_system)
+    }
+
+    /// Initialize TLS using a caller-owned trust source. The factory receives
+    /// the combined verification requirement of this snapshot's DNS/proxies.
+    /// It is not called when TLS is unused or already initialized. Both success
+    /// and failure are cached; later calls cannot replace this trust policy.
+    /// The synchronous factory must not reenter TLS or DNS initialization on
+    /// this snapshot, since initialization is serialized by a OnceLock.
+    pub fn initialize_tls_with(
+        &self,
+        factory: impl FnOnce(bool) -> io::Result<TlsClient>,
+    ) -> io::Result<()> {
         if self.tls_requirement().is_some() {
-            self.tls_client().map(|_| ())
+            self.tls_client_with(factory).map(|_| ())
         } else {
             Ok(())
         }
     }
 
     fn tls_requirement(&self) -> Option<bool> {
+        if self
+            .dns_config
+            .as_ref()
+            .is_some_and(|(config, _)| mihomo_dns::DnsRuntime::requires_tls(config))
+        {
+            return Some(true);
+        }
         let mut settings = self.adapters.iter().filter_map(TcpAdapter::tls_settings);
         let first = settings.next()?;
         Some(!first.skip_cert_verify || settings.any(|tls| !tls.skip_cert_verify))
     }
 
     fn tls_client(&self) -> io::Result<&TlsClient> {
+        self.tls_client_with(TlsClient::from_system)
+    }
+
+    fn tls_client_with(
+        &self,
+        factory: impl FnOnce(bool) -> io::Result<TlsClient>,
+    ) -> io::Result<&TlsClient> {
         match self
             .tls
-            .get_or_init(|| TlsClient::from_system(self.tls_requirement().unwrap_or(false)))
+            .get_or_init(|| factory(self.tls_requirement().unwrap_or(false)))
         {
             Ok(client) => Ok(client),
             Err(error) => Err(io::Error::new(
                 error.kind(),
-                "cannot initialize proxy TLS client",
+                "cannot initialize runtime TLS client",
             )),
         }
     }

@@ -1,6 +1,10 @@
 # mihomo-rust
 
-本轮完成实现质量 review 的五项修复：WebSocket 握手双向唤醒、安全配置/重载诊断、出站能力查询集中、DNS 端点共用语法和 DNS 服务循环可读性。新增纯叶包复用既有 URL 与 PKI 类型；重载接口及正常配置接受范围保留。后续架构收敛建议见 [架构记录](ARCHITECTURE.md)。
+本轮让同一运行代的代理与加密 DNS 复用 TLS 客户端配置：按启用功能合并验证需求，DNS 始终验证证书，代理 skip-verify 独立；失败缓存、候选隔离和取消均有边界验收。先完成信任初始化再进入 DNS 缓存 IO，普通节点/禁用 DNS/Reality 本身不触发原生信任。复用现有 rustls Arc 配置，没有新增依赖。
+
+`./build.sh check` **2217项 Rust（61 suites，0失败/忽略）**、相关四库 **ASan/TSan各1090项（无诊断）**、Release、十个本地互通工具及 CLI **3项**通过。ARM64 musl 静态主程序 **13,880,496B（约13.24MiB）**。本轮仅验证了共享行为与兼容边界，尚未量测启动耗时/峰值RSS；测速/API/资源下载的TLS owner仍独立。未部署或访问路由器，历史失败未关闭，迁移继续进行；证据见[兼容记录](COMPATIBILITY.md)。
+
+前一批完成实现质量 review 的五项修复：WebSocket 握手双向唤醒、安全配置/重载诊断、出站能力查询集中、DNS 端点共用语法和 DNS 服务循环可读性。新增纯叶包复用既有 URL 与 PKI 类型；重载接口及正常配置接受范围保留。后续架构收敛建议见 [架构记录](ARCHITECTURE.md)。
 
 最终 `./build.sh check` **2205项 Rust（61 suites，0失败/忽略）**、Release、相关六库 **ASan/TSan各1259项（无诊断）**、八组本地互通工具和 CLI **3项**通过；ARM64 musl 静态主程序 **13,880,688B（约13.24MiB）**。仅本轮所选检查全绿，历史 TSan、SS2022 夹具及 TUN helper.pid 失败未关闭；Python设施本轮未重跑。按要求未访问或部署路由器，未进行本轮 OpenWrt 运行验收，迁移仍在进行。详见[兼容记录](COMPATIBILITY.md)。
 

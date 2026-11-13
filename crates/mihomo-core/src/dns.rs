@@ -137,7 +137,11 @@ impl RuntimeSnapshot {
                         geosite: self.geosite.get().cloned(),
                         dialer,
                         rule_sets: Some(rule_sets),
-                        tls: None,
+                        tls: if DnsRuntime::requires_tls(config) {
+                            Some(Arc::new(self.tls_client()?.clone()))
+                        } else {
+                            None
+                        },
                         inherited_fake_ip_pool,
                         resource_epoch: Some(self.resource_epoch().clone()),
                         defer_persistence: !self.resource_epoch().is_current()?,

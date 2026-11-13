@@ -6,7 +6,11 @@
 
 ## 当前状态（2026-11-14）
 
-本轮完成实现质量 review 的五项修复：WebSocket 握手双向唤醒、安全配置/重载诊断、出站能力查询集中、DNS 端点共用语法和 DNS 服务循环可读性。新增纯叶包复用既有 URL 与 PKI 类型；重载接口及正常配置接受范围保留。后续架构收敛建议见 [架构记录](ARCHITECTURE.md)。
+本轮让同一运行代的代理与加密 DNS 复用 TLS 客户端配置：按启用功能合并验证需求，DNS 始终验证证书，代理 skip-verify 独立；失败缓存、候选隔离和取消均有边界验收。先完成信任初始化再进入 DNS 缓存 IO，普通节点/禁用 DNS/Reality 本身不触发原生信任。复用现有 rustls Arc 配置，没有新增依赖。
+
+`./build.sh check` **2217项 Rust（61 suites，0失败/忽略）**、相关四库 **ASan/TSan各1090项（无诊断）**、Release、十个本地互通工具及 CLI **3项**通过。ARM64 musl 静态主程序 **13,880,496B（约13.24MiB）**。本轮仅验证了共享行为与兼容边界，尚未量测启动耗时/峰值RSS；测速/API/资源下载的TLS owner仍独立。未部署或访问路由器，历史失败未关闭，迁移继续进行；证据见[兼容记录](COMPATIBILITY.md)。
+
+前一批完成实现质量 review 的五项修复：WebSocket 握手双向唤醒、安全配置/重载诊断、出站能力查询集中、DNS 端点共用语法和 DNS 服务循环可读性。新增纯叶包复用既有 URL 与 PKI 类型；重载接口及正常配置接受范围保留。后续架构收敛建议见 [架构记录](ARCHITECTURE.md)。
 
 最终 `./build.sh check` **2205项 Rust（61 suites，0失败/忽略）**、Release、相关六库 **ASan/TSan各1259项（无诊断）**、八组本地互通工具和 CLI **3项**通过；ARM64 musl 静态主程序 **13,880,688B（约13.24MiB）**。仅本轮所选检查全绿，历史 TSan、SS2022 夹具及 TUN helper.pid 失败未关闭；Python设施本轮未重跑。按要求未访问或部署路由器，未进行本轮 OpenWrt 运行验收，迁移仍在进行。详见[兼容记录](COMPATIBILITY.md)。
 
@@ -1166,3 +1170,36 @@ CLI额外3项：坏YAML、缺失配置文件重载各只产生一次带stage/fie
 证据为 `target/quality-review-stage-v2-{gate,release,asan,tsan,cross}.log` 与对应exit、native-summary、cli-result及acceptance.json；原始RED和v1结果位于同目录独立前缀，未覆盖。归档 `target/accepted-quality-review-ebb90276a6a0/` 保留源码、文档、二进制、脚本和原始结果。
 
 **范围限制**：仅当前批次所选检查通过。历史Fake-IP TSan两项失败/两处errno报告、SS2022 Go库fixture提前退出及更早TUN helper.pid失败仍未证实根因；不得用本轮绿色宣称它们已修复。本轮没有SSH、Nikki切换、部署或OpenWrt运行验收；完整功能迁移和生产接管仍未完成。后续架构建议仅记录，没有混入本轮实现。
+
+
+## 同代 DNS/代理 TLS 复用（2026-11-14）
+
+复用现有 `TlsClient` 的七个 Arc 配置；新增 core 的 owned factory 初始化入口及 DNS 纯需求查询，不增加配置字段、依赖或运行时任务。仅 core 管理的代理与加密DNS共享，health/API/provider保留各自owner。普通TLS/WS/Vision/Reality的连接实现沿用既有代码，不把本轮结果外推成全部TLS只读一次根库或历史变慢原因已定位。
+
+测试先行：三组旧API实际RED为0通过/3失败，复现需求未汇总、DNS忽略本代测试CA、DNS忽略缓存TLS错误；后续五组工厂契约测试写于实现前，未宣称它们在旧API上运行过。中间集中检查app为2通过/2失败，严格复现StageDns而非StageTls；core为6通过/2失败，原因是两个routed=true夹具漏了respect-rules必需的显式bootstrap。补为owned UDP端点并新增WouldBlock断言，原routed=false复现断言未放宽；完整原日志和源码快照保留。
+
+最终新增12组（core8/app4）定向通过，工作区2217通过/61套件/0失败忽略。验证覆盖全部六种合法加密DNS上游角色的TLS需求、禁用/普通/Reality三态、借用factory零/一次执行、8线程并发成功/失败缓存、初始化顺序不覆盖CA、不同运行代不同CA、使用skip代理profile后的真实DoH仍验证、DoT真实初始化接线、TLS失败前缓存保护、失败候选保旧池/缓存、GeoIP/GeoSite优先级及预取消。模板工厂计数证明客户端初始化次数，不是native库内物理文件读取次数或性能基准。
+
+最终四库为transport、DNS、core、app，ASan/TSan各1090通过/4套件，无报告、无抑制、没有降低并行或延长原断言期限。Release与ARM64 musl构建通过。Python设施未修改、未重跑，旧619项不计为本轮结果。
+
+| 本地原生工具 | 本轮通过数量与单位 |
+| --- | --- |
+| TLS | 25项严格互通用例（Rust frontend14/Go frontend11） |
+| DoT | 9组共同场景，18项逐端断言 |
+| DoH | 10组共同场景，20项逐端断言 |
+| DNS reload | 6组共同场景，12项逐端断言；另3项Rust策略 |
+| HTTP reload | 9组共同场景，18项逐端断言；另6项Rust策略 |
+| SIGHUP reload | 4组共同场景，8项逐端断言；另1项Rust策略 |
+| Trojan/WSS | 52项逐端严格断言；另2项Rust策略 |
+| DNS | 190项逐端严格断言 |
+| UDP | 61项逐端严格断言 |
+| file log reload | 4项Rust-only场景 |
+
+TLS工具的CA及OpenSSL材料仅在临时目录中合成，受控SSL_CERT_FILE/SSL_CERT_DIR仅给三个Rust verified-root子进程；不修改系统信任，不连接真实节点。DNS reload原生工具覆盖普通DNS/Fake-IP；加密DNS的不同代CA隔离由core真实TLS测试证明，不冒充Go加密DNS重载共同验收。CLI另3项验证安全单次重载事件、旧服务继续可用与正常TERM；其就绪观察不是严格协议ack。
+
+主机Release 14,017,088B，SHA256 `9771878efb4567b89b4d4209a143b7260fbac4a5aa7e98e81e274269a00db932`；ARM64 musl **13,880,496B（约13.24MiB）**，SHA256 `6017a73df7f3ee9a048a70a3cc881a72c5dd9da7215d78cf95898bb1e54e1c60`，ELF machine183、无PT_INTERP/PT_DYNAMIC。musl相对前批仅减少192B，不以这个差值推导运行内存收益。
+
+最终证据为 `target/shared-tls-stage-{focused,gate,release,asan,tsan,cross}.log` 与各exit、native-summary、cli-result及acceptance.json；源码冻结675项。原始RED、排序RED和夹具失败均独立保留，未覆盖或以盲目重跑关闭。
+归档 `target/accepted-shared-tls-6017a73df7f3/` 保留源码、二进制、原始结果和执行脚本。
+
+**范围限制**：仅当前批次所选验证全绿；历史Fake-IP TSan失败/errno报告、SS2022 Go fixture就绪前退出及TUN helper.pid原因仍未证实。没有SSH、部署、Nikki切换、真实订阅/节点或OpenWrt运行验收。初始化工厂为可信同步代码，不可重入同snapshot的TLS/DNS初始化；公开接口约定见ARCHITECTURE.md。目标继续保持active，完整功能迁移与生产验收未完成。

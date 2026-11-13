@@ -709,7 +709,16 @@ Go固定ac017cdd的transport/trojan与adapter/outbound/trojan.go为主要合同�
 保留现有配置→纯编译→资源准备→发布/退休的分层，不增加通用插件或任务框架。后续按实际收益评估：
 
 1. 明确嵌入调用方必须发出 shutdown 并等待 `ProxyServer::serve`，直接丢弃 future 不承诺有序 drain；CLI 已遵守。若确需可取消的嵌入接口，再引入应用拥有的 shutdown/join handle。私有重载闸门可用少量方法集中 CAS 和 admission/receipt 顺序，保留现有提交算法。
-2. 加密 DNS 与代理目前分别创建 TLS 客户端并加载系统根库；可在每个运行代合并验证需求，创建一次后通过现有 Arc 克隆注入。必须保留 DNS 强制验证与代理 skip-verify 的区别、候选失败隔离及按代释放，先量测启动 IO/内存再决定实现，不推断为历史变慢的已证实根因。
-3. 内部准备链多次校验 DNS、重建策略并解析端点；可逐步保留候选的纯编译产物，让资源阶段只绑定 catalog/dialer。公开入口仍各自严格校验，不为去重引入绕过校验的公共 API 或通用 pipeline。
+2. 内部准备链多次校验 DNS、重建策略并解析端点；可逐步保留候选的纯编译产物，让资源阶段只绑定 catalog/dialer。公开入口仍各自严格校验，不为去重引入绕过校验的公共 API 或通用 pipeline。
 
 节点隔离已有固定报告；安全降级的 effective 摘要可作为更低优先级改进。它应仅含静态原因、索引与计数，不输出节点身份或原始配置值，不逐节点放大日志。
+
+
+## 运行代 DNS 与代理 TLS 共享（2026-11-14）
+
+- `RuntimeSnapshot` 继续用自身的 `OnceLock<Result<TlsClient>>` 管理 TLS，需求来自已编译代理及启用 DNS 的全部上游角色。加密 DNS 将本代需求提升为 verified；仅 skip-verify 的代理保持 false，无原生 TLS 需求保持 None。禁用 DNS、普通节点和 Reality 自定义认证本身不加载原生信任。纯编译仍无证书 IO。
+- `DnsRuntime::requires_tls` 复用现有上游遍历，仅查询配置定义，不校验或初始化资源；core 仅对启用 DNS 使用它。加密 DNS 接收本代客户端的廉价 clone，内部七个 ClientConfig Arc 共享；普通 DNS 不注入 TLS。独立 `DnsRuntime` 未获注入时继续按原规则创建验证型客户端，不改变其既有构造行为。
+- `initialize_tls_with(FnOnce(bool) -> io::Result<TlsClient>)` 允许调用方提供本代信任源；参数为合并后的验证需求，None 不调用工厂，首次成功或失败均缓存，后续不能替换该策略。可借用调用方数据，无 Send/static 额外约束。工厂为同步可信初始化代码，不得重入同一 snapshot 的 TLS/DNS 初始化，以避免 OnceLock 重入死锁。默认 `initialize_tls` 仍使用原系统加载器。
+- 准备顺序为日志路径/GeoIP/GeoSite预检、共享 TLS、DNS及持久化、resolver；每个阶段间保留取消检查，已开始的blocking IO仍等待后回收。原生信任失败统一归 `Stage::Tls`，在DNS缓存读取/写入之前返回；错误保留kind、固定文本且不输出原加载器内容。失败候选不修改前代TLS、Fake-IP池或持久化。
+- DNS继续使用固定验证型DoT/DoH profile，代理的skip-verify逐节点选择，普通ALPN/WS HTTP1/Vision TLS1.3均沿用原实现。新候选的TLS OnceLock独立，不从旧代继承；同代连接访问已初始化TLS时，不重新扫描节点或DNS定义。
+- 不增加依赖、配置字段、任务或线程。复用范围限core管理的代理/DNS；测速、API及资源下载保留各自既有信任owner，不能据此声称进程中所有TLS只初始化一次。测试计数证明同代工厂一次或零次，不等于已量测启动延迟、峰值RSS或证明此前变慢的原因。

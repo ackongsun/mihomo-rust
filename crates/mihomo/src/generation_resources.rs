@@ -171,13 +171,13 @@ impl GenerationResources {
                 .initialize_geosite(&path)
                 .context(Stage::GeoSite)?;
             check_stopped(&initializing_stop)?;
+            initializing.initialize_tls().context(Stage::Tls)?;
+            check_stopped(&initializing_stop)?;
             match previous.as_ref() {
                 Some(previous) => initializing.initialize_dns_with_router_from(previous, &path),
                 None => initializing.initialize_dns_with_router(&path),
             }
             .context(Stage::Dns)?;
-            check_stopped(&initializing_stop)?;
-            initializing.initialize_tls().context(Stage::Tls)?;
             check_stopped(&initializing_stop)?;
             initializing
                 .initialize_resolver()
@@ -704,3 +704,7 @@ mod commit_tests;
 #[cfg(test)]
 #[path = "generation_retirement_tests.rs"]
 mod retirement_tests;
+
+#[cfg(test)]
+#[path = "generation_tls_tests.rs"]
+mod shared_tls_tests;

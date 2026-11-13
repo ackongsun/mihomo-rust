@@ -87,6 +87,14 @@ pub struct DnsRuntime {
 }
 
 impl DnsRuntime {
+    /// Whether these upstream definitions need verified TLS. This query does
+    /// not validate configuration, load trust, or initialize a runtime. Owners
+    /// should call it only for DNS configurations they intend to initialize.
+    pub fn requires_tls(config: &Dns) -> bool {
+        upstream_texts(config)
+            .any(|text| text.starts_with("https://") || text.starts_with("tls://"))
+    }
+
     pub fn from_config(config: &Dns, profile: &Profile, directory: &Path) -> io::Result<Arc<Self>> {
         Self::from_config_with_geoip(config, profile, directory, None)
     }
@@ -254,9 +262,7 @@ impl DnsRuntime {
             }
             Some((client, Arc::new(resolver)))
         };
-        let tls = if upstream_texts(config)
-            .any(|text| text.starts_with("https://") || text.starts_with("tls://"))
-        {
+        let tls = if Self::requires_tls(config) {
             Some(match resources.tls.take() {
                 Some(tls) => tls,
                 None => Arc::new(mihomo_transport::TlsClient::from_system(true)?),

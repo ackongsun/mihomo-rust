@@ -139,7 +139,7 @@ fn tls_initialization_skips_plain_nodes_and_caches_sanitized_failures() {
     for _ in 0..2 {
         let error = state.initialize_tls().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(error.to_string(), "cannot initialize proxy TLS client");
+        assert_eq!(error.to_string(), "cannot initialize runtime TLS client");
     }
 }
 
