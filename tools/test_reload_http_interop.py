@@ -32,6 +32,18 @@ class RequestTests(unittest.TestCase):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_log_level_config_preserves_file_settings_and_source_config(self):
+        current = subject.configuration(12001, 12002, 12003, 12004, "controller")
+        current["log"] = {"log-level": "info", "log-file": "fixed.log", "log-max-size": 65536}
+        changed = subject.level_configuration(current, "silent", 2)
+        self.assertEqual(changed["log-level"], "silent")
+        self.assertEqual(changed["log"]["log-level"], "silent")
+        self.assertEqual(changed["log"]["log-file"], "fixed.log")
+        self.assertEqual(changed["log"]["log-max-size"], 65536)
+        self.assertEqual(changed["authentication"], current["authentication"])
+        self.assertNotEqual(changed["proxy-groups"][0]["name"], current["proxy-groups"][0]["name"])
+        self.assertEqual(current["log"]["log-level"], "info")
+
     def test_common_same_port_direction_is_socks_to_mixed_with_fresh_identity(self):
         moved = subject.configuration(12001, 12002, 12003, 12004, "moved")
         moved.update({"port": 12005, "socks-port": 12006})
@@ -108,6 +120,10 @@ class ReadinessTests(unittest.TestCase):
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_file_rotation_settings_still_require_restart_but_level_is_not_fixed(self):
+        logs = [change["log"] for change, status in subject.fixed_resource_changes() if "log" in change]
+        self.assertEqual(logs, [{"log-file": "alternate.log"}, {"log-max-size": 65536}, {"log-max-backups": 0}])
+
     def test_remaining_fixed_resource_changes_have_valid_tun_shape(self):
         changes = subject.fixed_resource_changes()
         self.assertFalse(any("dns" in change for change, _ in changes))
@@ -193,6 +209,65 @@ class BoundaryTests(unittest.TestCase):
         secrets += [value for config in configs for value in subject.credentials(config)]
         redacted = subject.redact(" ".join(secrets))
         self.assertTrue(all(secret not in redacted for secret in secrets))
+
+
+class LogLevelTests(unittest.TestCase):
+    def test_file_triggers_use_existing_mode_patch_and_one_selector_action(self):
+        config = subject.configuration(12001, 12002, 12003, 12004, "controller")
+        config["log-level"] = "debug"
+        candidate = SimpleNamespace(api=12002, file_filter_expected=[])
+        with patch.object(subject, "request", return_value=SimpleNamespace(status=204)) as send:
+            subject.record_file_triggers(candidate, config)
+        self.assertEqual([(call.args[1:3], call.kwargs["body"]) for call in send.call_args_list], [
+            (("PATCH", "/configs"), {"mode": "direct"}),
+            (("PATCH", "/configs"), {"mode": "rule"}),
+            (("PUT", "/proxies/http-controller"), {"name": "DIRECT"})])
+        self.assertEqual(candidate.file_filter_expected, ["debug:direct", "debug:rule", "info:selection"])
+
+    def test_cycle_checks_every_effective_level_and_sends_functional_requests_once(self):
+        current = subject.configuration(12001, 12002, 12003, 12004, "controller")
+        candidate = SimpleNamespace(name="go")
+        with patch.object(subject, "put") as put, patch.object(subject, "ready") as ready, \
+             patch.object(subject, "view", side_effect=[{"log-level": level} for level in subject.LOG_LEVEL_CYCLE]), \
+             patch.object(subject, "functional") as functional:
+            final = subject.reload_log_levels(candidate, current, SimpleNamespace())
+        self.assertEqual([call.kwargs["payload"]["log-level"] for call in put.call_args_list], list(subject.LOG_LEVEL_CYCLE))
+        self.assertEqual(ready.call_count, len(subject.LOG_LEVEL_CYCLE))
+        self.assertEqual(functional.call_count, len(subject.LOG_LEVEL_CYCLE))
+        self.assertEqual(final["log-level"], "info")
+
+    def test_wrong_effective_level_is_not_retried(self):
+        current = subject.configuration(12001, 12002, 12003, 12004, "controller")
+        with patch.object(subject, "put") as put, patch.object(subject, "ready"), \
+             patch.object(subject, "view", return_value={"log-level": "silent"}), \
+             patch.object(subject, "functional") as functional, self.assertRaises(AssertionError):
+            subject.reload_log_levels(SimpleNamespace(name="go"), current, SimpleNamespace())
+        put.assert_called_once()
+        functional.assert_not_called()
+
+    def test_expected_file_events_cover_debug_info_and_suppression_at_other_levels(self):
+        self.assertEqual(subject.expected_file_events("debug"), ["debug:direct", "debug:rule", "info:selection"])
+        self.assertEqual(subject.expected_file_events("info"), ["info:selection"])
+        for level in ["silent", "warning", "error"]:
+            self.assertEqual(subject.expected_file_events(level), [])
+
+    def test_final_file_check_requires_exact_record_sequence_not_just_one_matching_line(self):
+        text = '\n'.join([
+            'timestamp DEBUG mihomo_api::router: controller routing mode updated mode="direct"',
+            'timestamp DEBUG mihomo_api::router: controller routing mode updated mode="rule"',
+            'timestamp INFO mihomo_api::router: controller proxy selection accepted'])
+        expected = ["debug:direct", "debug:rule", "info:selection"]
+        subject.assert_file_filter_text(text, expected)
+        with self.assertRaises(AssertionError):
+            subject.assert_file_filter_text(text, expected[:-1])
+        with self.assertRaises(AssertionError):
+            subject.assert_file_filter_text(text, expected + ["info:selection"])
+
+    def test_async_writer_completion_is_process_exit_not_an_arbitrary_sleep(self):
+        candidate = SimpleNamespace(process=SimpleNamespace(poll=lambda: None), directory=Path("/private"))
+        with patch.object(subject.Path, "open") as opened, self.assertRaises(AssertionError):
+            subject.assert_file_filter(candidate)
+        opened.assert_not_called()
 
 
 if __name__ == "__main__":

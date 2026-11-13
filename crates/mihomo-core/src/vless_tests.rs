@@ -909,6 +909,14 @@ async fn compiled_reality_options_never_override_profile_alpn_or_add_pq() {
                 );
                 let snapshot =
                     RuntimeSnapshot::from_config(&parse_config_str(&yaml).unwrap()).unwrap();
+                // The capture peer is a literal loopback endpoint. Native
+                // system DNS discovery is outside this ClientHello contract.
+                snapshot
+                    .resolver
+                    .set(mihomo_transport::AddressResolver::from_nameserver(
+                        "127.0.0.1:9".parse().unwrap(),
+                    ))
+                    .unwrap();
                 assert!(snapshot.unsupported_proxies().is_empty());
                 let flow = FlowMetadata::new(
                     Network::Tcp,

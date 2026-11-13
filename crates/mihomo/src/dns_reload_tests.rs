@@ -630,7 +630,8 @@ fn changing_dns_bindings_with_active_transparent_loop_guards_requires_restart() 
                     &candidate,
                     std::path::Path::new("/synthetic"),
                     true,
-                    true
+                    true,
+                    false
                 ),
                 Err(ReloadError::RequiresRestart)
             ));

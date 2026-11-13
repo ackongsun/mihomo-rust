@@ -40,6 +40,7 @@ pub(crate) struct GenerationResources {
     persistence: Option<Arc<mihomo_dns::DnsRuntime>>,
     selected: bool,
     background_stop: Option<watch::Receiver<bool>>,
+    log_level: Option<(crate::logging::Control, Option<String>)>,
 }
 
 /// Internal publication request. The serving coordinator must retain and
@@ -236,6 +237,7 @@ impl GenerationResources {
             persistence,
             selected,
             background_stop: None,
+            log_level: None,
         })
     }
 
@@ -282,6 +284,15 @@ impl GenerationResources {
 
     pub(crate) fn with_background_stop(mut self, stopped: watch::Receiver<bool>) -> Self {
         self.background_stop = Some(stopped);
+        self
+    }
+
+    pub(crate) fn with_log_level(
+        mut self,
+        logging: crate::logging::Control,
+        level: Option<String>,
+    ) -> Self {
+        self.log_level = Some((logging, level));
         self
     }
 
@@ -356,21 +367,36 @@ impl GenerationResources {
         let epoch = self.snapshot.resource_epoch().clone();
         let mut activation = None;
         let mut activate = |selected: Option<&mihomo_core::SelectedPersistence>| {
-            if plan.is_empty() && selected.is_none() {
-                if let Some(providers) = &mut self.providers {
-                    providers.mark_activated(&[])?;
-                }
-                return Ok(());
+            let mut batch = if plan.is_empty() && selected.is_none() {
+                None
+            } else {
+                Some(plan.prepare(selected.map(|value| (value.path(), value.bytes())))?)
+            };
+            if let Some(batch) = &mut batch {
+                batch.apply()?;
             }
-            let mut batch = plan.prepare(selected.map(|value| (value.path(), value.bytes())))?;
-            batch.apply()?;
             if let Some(providers) = &mut self.providers {
-                if let Err(error) = providers.mark_activated(batch.stamps()) {
-                    batch.rollback()?;
+                let stamps = batch.as_ref().map(|batch| batch.stamps()).unwrap_or(&[]);
+                if let Err(error) = providers.mark_activated(stamps) {
+                    if let Some(batch) = &mut batch {
+                        batch.rollback()?;
+                    }
                     return Err(error);
                 }
             }
-            activation = Some(batch);
+            // The filter update is the final fallible activation step, under
+            // the same epoch fence as the provider/selected cache batch. Core
+            // publication after callback success is infallible; a dead logger
+            // must instead restore those files and retain the old generation.
+            if let Some((logging, level)) = &self.log_level {
+                if let Err(error) = logging.set_level(level.as_deref()) {
+                    if let Some(batch) = &mut batch {
+                        batch.rollback()?;
+                    }
+                    return Err(error);
+                }
+            }
+            activation = batch;
             Ok(())
         };
         if let Some(commit) = commit {

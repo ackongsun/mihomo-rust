@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """One-shot native Go/Rust PUT /configs interoperability on synthetic loopback.
 
-Eight shared groups cover payload/path precedence, exact force semantics,
+Nine shared groups cover payload/path precedence, exact force semantics,
 traditional TCP listener migration, same-port SOCKS to mixed reassignment, default-file identity,
-controller retention and malformed YAML. Rust-only path/body/transaction/resource
-policies are counted separately. This is not full Go reload equivalence: logger,
-capacity changes still require restart in Rust; enabling TUN
+controller retention, malformed YAML and log-level updates. Rust-only
+path/body/transaction/resource and drained-file filtering policies are counted
+separately. Log path/rotation and capacity changes still require restart in Rust; enabling TUN
 requires restart on Linux and is invalid on other platforms. No device,
 real subscription or external endpoint is used. Functional requests never retry;
 only labelled marker plus authenticated health-nonce readiness probes repeat.
@@ -20,6 +20,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import select
 import socket
 import subprocess
@@ -30,14 +31,15 @@ from urllib.parse import urlencode
 
 from controller_interop import ControllerCandidate, TOKEN, request
 from go_loopback import GoLoopbackBridge
-from reload_signal_interop import (IO_TIMEOUT, MAX_CONFIG_BYTES, MAX_READY_ATTEMPTS,
+from reload_signal_interop import (IO_TIMEOUT, MAX_CONFIG_BYTES, MAX_LOG_BYTES, MAX_READY_ATTEMPTS,
                                    READY_IO_TIMEOUT, READY_TIMEOUT, Origin,
                                    SignalCandidate, Suite, Tunnel, WorkflowFailure,
                                    configuration as base_configuration,
                                    connect_socks)
 from tcp_interop import EchoEndpoint, binary_path, emit, free_port, http_head, remaining, require
 
-COMMON_GROUPS = 8
+COMMON_GROUPS = 9
+LOG_LEVEL_CYCLE = ("info", "silent", "debug", "warning", "error", "info")
 REPLACEMENT_SECRET = "synthetic-http-reload-replacement-secret"
 OLD_ORIGIN = "https://old.synthetic.test"
 NEW_ORIGIN = "https://new.synthetic.test"
@@ -97,6 +99,74 @@ def assert_view(actual, expected):
 def assert_transaction_failure(response, actual, current):
     require(response.status == 503, "occupied-port transaction did not fail with 503")
     assert_view(actual, current)
+
+
+def level_configuration(current, level, ordinal):
+    require(level in LOG_LEVEL_CYCLE, "unknown fixture logging level")
+    config = copy.deepcopy(current)
+    config["log-level"] = level
+    if "log" in config:
+        config["log"]["log-level"] = level
+    config["proxy-groups"][0]["name"] = f"http-log-cycle-{ordinal}-{level}"
+    return config
+
+
+def expected_file_events(level):
+    if level == "debug":
+        return ["debug:direct", "debug:rule", "info:selection"]
+    return ["info:selection"] if level == "info" else []
+
+
+def record_file_triggers(candidate, config):
+    # Existing mode PATCH support supplies audited DEBUG events. This does not
+    # add or test PATCH support for log-level. Each action is issued once and
+    # its HTTP ACK follows the synchronous tracing call at that source boundary.
+    for mode in ("direct", "rule"):
+        response = request(candidate.api, "PATCH", "/configs", body={"mode": mode})
+        require(response.status == 204, "file-log DEBUG trigger was rejected")
+    group = config["proxy-groups"][0]["name"]
+    response = request(candidate.api, "PUT", "/proxies/" + group, body={"name": "DIRECT"})
+    require(response.status == 204, "file-log INFO trigger was rejected")
+    candidate.file_filter_expected.extend(expected_file_events(config.get("log-level", "info")))
+
+
+def reload_log_levels(candidate, current, origin):
+    for ordinal, level in enumerate(LOG_LEVEL_CYCLE):
+        updated = level_configuration(current, level, ordinal)
+        put(candidate, payload=updated)
+        ready(candidate, updated)
+        require(view(candidate).get("log-level") == level, "effective logging level differs after PUT")
+        functional(origin, candidate, updated, f"log-level-{ordinal}-{level}")
+        if candidate.name == "rust":
+            record_file_triggers(candidate, updated)
+        current = updated
+    return current
+
+
+def assert_file_filter_text(text, expected):
+    events = []
+    for line in text.splitlines():
+        if "controller routing mode updated" in line:
+            require(" DEBUG " in line, "routing-mode file event has the wrong severity")
+            mode = re.search(r'\bmode=(?:"(direct|rule)"|(direct|rule))(?=\s|$)', line)
+            require(mode is not None, "routing-mode file event lost its synthetic mode")
+            events.append("debug:" + (mode.group(1) or mode.group(2)))
+        elif "controller proxy selection accepted" in line:
+            require(" INFO " in line, "selection file event has the wrong severity")
+            events.append("info:selection")
+    require(events == expected, "drained file DEBUG/INFO event sequence differs from committed level filters")
+
+
+def assert_file_filter(candidate):
+    require(candidate.process.poll() == 0, "file filter must be checked after successful process/worker drain")
+    with (candidate.directory / "mihomo.log").open("rb") as source:
+        data = source.read(MAX_LOG_BYTES + 1)
+    require(len(data) <= MAX_LOG_BYTES, "file filtering fixture exceeded its log byte budget")
+    assert_file_filter_text(data.decode("utf-8", errors="strict"), candidate.file_filter_expected)
+    emit("OBSERVATION", engine="rust", case="drained-file-filter-coverage",
+         verified_events=["DEBUG routing mode", "INFO selector acknowledgement"],
+         warning_error_event_generation=False, completion="process exit drains tracing WorkerGuard",
+         counted_as_strict_pass=False)
 
 
 def write_alternate(path, config):
@@ -224,8 +294,9 @@ def same_port_configuration(moved, identity):
 def fixed_resource_changes():
     # The config parser rejects enabled TUN on non-Linux before reload policy.
     tun_status = 409 if sys.platform == "linux" else 400
-    return [({"log": {"log-level": "debug"}}, 409),
-            ({"log": {"log-file": "alternate.log"}}, 409),
+    return [({"log": {"log-file": "alternate.log"}}, 409),
+            ({"log": {"log-max-size": 65536}}, 409),
+            ({"log": {"log-max-backups": 0}}, 409),
             ({"tun": {"enable": True, "device": "syn-reload-tun", "auto-route": False}}, tun_status),
             ({"runtime": {"tcp-max-connections": 128}}, 409),
             ({"runtime": {"udp-max-connections": 32}}, 409),
@@ -270,10 +341,20 @@ def rust_policies(suite, candidate, current, origin, stack, config_for):
     suite.policy.case("rust/occupied-listener-transaction-rollback", occupied)
 
     def fixed_resources():
+        old_level = view(candidate).get("log-level")
         for change, expected in fixed_resource_changes():
             attempted = copy.deepcopy(current)
             attempted.update(change)
+            if "log" in change:
+                # A rejected path/rotation transaction must not apply its
+                # otherwise-valid requested logging-level change early.
+                attempted["log"]["log-level"] = "debug"
+                attempted["log-level"] = "debug"
             put(candidate, payload=attempted, force="true", expected=expected)
+            require(view(candidate).get("log-level") == old_level,
+                    "rejected fixed-resource reload changed the logging level")
+            if "log" in change:
+                record_file_triggers(candidate, current)
         assert_view(view(candidate), current)
         functional(origin, candidate, current, "fixed-resources-retain-current")
     suite.policy.case("rust/fixed-resources-require-restart-or-platform-tun-rejection", fixed_resources)
@@ -295,6 +376,7 @@ def run_engine(suite, engine, binary, directory):
 
             initial = config_for("initial")
             candidate = stack.enter_context(HttpCandidate(engine, binary, initial, directory, health.port, disabled_port))
+            candidate.file_filter_expected = []
             candidate.tunnel_port = stack.enter_context(GoLoopbackBridge(mixed)).port
             default_bytes = (directory / "config.yaml").read_bytes()
             ready(candidate, initial)
@@ -427,8 +509,13 @@ def run_engine(suite, engine, binary, directory):
                 require((directory / "config.yaml").read_bytes() == default_bytes, "reload mutated the default file")
             suite.common(engine, "malformed-yaml-400-keeps-last-valid-configuration", malformed)
 
+            controller = suite.common(engine, "put-log-level-info-silent-debug-warning-error-info-with-functional-data",
+                                      lambda: reload_log_levels(candidate, controller, origin))
             if engine == "rust":
                 rust_policies(suite, candidate, controller, origin, stack, config_for)
+        if engine == "rust":
+            suite.policy.case("rust/drained-file-debug-info-filtering-and-rejected-path-rotation-retention",
+                              lambda: assert_file_filter(candidate))
     except WorkflowFailure:
         if candidate is not None:
             emit("DIAGNOSTIC", engine=engine, log_tail=redact(candidate.logs())[-4096:])
@@ -449,9 +536,10 @@ def main():
     emit("SCOPE", endpoints="synthetic loopback only", functional_request_retries=0,
          readiness_probes="repeatable API marker plus authenticated dedicated health nonce",
          readiness_counted_as_strict=False, full_go_reload_equivalence=False,
-         rust_policies="secure paths; 64KiB body; occupied-port 503 transaction; logger/budgets 409",
+         rust_policies="secure paths; 64KiB body; occupied-port 503; log path/rotation and budgets 409; drained file DEBUG/INFO filtering",
          rust_enabled_tun_status=409 if sys.platform == "linux" else 400,
-         unsupported_reload_resources=["logger", "TUN", "capacity budgets"],
+         unsupported_reload_resources=["log path and rotation", "TUN", "capacity budgets"],
+         log_level_cycle=list(LOG_LEVEL_CYCLE), go_file_filter_claim=False,
          go_204_alone_is_listener_activation=False, same_port_direction="SOCKS to mixed",
          mixed_to_socks_go_equivalence=False, same_port_old_go_flow_reset="separate observation")
     with tempfile.TemporaryDirectory(prefix="mihomo-http-reload-interop-") as temporary:

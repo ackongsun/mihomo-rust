@@ -544,3 +544,11 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 - 上述接线只解决已绑定入口的运行代读取与业务Lease，不改变端口、TUN地址/MTU/hijack目标、实际信号量容量或日志过滤器。受监督reload请求协调器、准备/提交取消、旧后台退休和最终resolver排空、需要重绑的入口切换仍待实现，公开`PUT /configs`继续501。未来退休必须先停止旧后台并释放协调器多余pin，再用消耗式`Arc::try_unwrap`确定没有业务pin；单独观察strong_count后关闭存在Weak升级竞态，不能作为所有权屏障。
 
 后续协调器的所有权约束：单个监督任务持当前owner、至多4个已停止后台的旧owner、容量1的请求通道和至多1个在途准备/提交。响应断开只丢回复，不丢已接纳的事务；准备阶段停止时发watch后继续等待原future，提交开始后完整等待apply/rollback并接管成功返回的新owner。成功后才停止旧后台，失败不让旧代失去后台。服务停止时先拒绝新重载并排空在途工作，再停止/join全部监听与流，最后finish当前/旧owner；共享ConnectionRegistry数量不能代替按代业务pin判定。上述是待实现约束，不是本批已有的监督保证。
+
+## 文件日志级别接入受监督重载（2026-11-13）
+
+- 日志初始化从二进制私有模块移至 app library 的 `logging`，仍复用既有 `file-rotate`、`tracing-appender` 和唯一容量1024的有损异步worker。不引入依赖或新日志队列。main保留worker guard至服务退出，并通过 `ProxyServer::with_logging` 附上弱引用式filter control。
+- 使用既有 `tracing-subscriber::reload::Layer<EnvFilter, Registry>` 作为fmt文件层的独立filter；每次替换完整保留vendor OFF指令。文件silent不影响有独立filter的LogBus或 `/logs` DEBUG订阅，也不重新过滤已入worker队列的记录。文件输出可能在修改后仍排空此前准入的旧级别记录，不宣称日志事件与Core快照同时切换。
+- HTTP完整 `PUT /configs`、SIGHUP及库handle共用同一supervisor。仅有附加control时允许改变有效 `log.log-level`；`None`与`info`等价，无变化不调用control。库嵌入未附加control时仍返回 `RequiresRestart`，避免GET展示从未应用的级别。现有PATCH范围不变。
+- 级别更新进入 `GenerationResources::activate` 的同一ResourceEpoch提交回调：先apply provider/selected文件批次并mark_activated，再调用filter reload作为最后一个可失败步骤，最后由Core不可失败地发布新代。subscriber失活时先逆序回滚文件批次，再返回固定无敏感值错误；回滚失败继续沿既有RecoveryRequired路径保留journal并停止服务。纯级别、无文件批次同样执行filter更新。准备失败、资源拒绝或提交前取消均不更新filter。
+- 本批保持日志解析路径、最大文件字节数及备份数的restart守卫，不并行构造第二个rotator、不借级别接线放开未验收的sink替换。日志路径族冲突保护、可失败的rotator构造及动态路径/轮转配置仍需后续独立事务设计；既有worker关闭和文件IO的上游能力限制没有因此消失。本节覆盖上述历史批次中“有效日志级别固定”的现状说明，验证范围另见COMPATIBILITY.md。

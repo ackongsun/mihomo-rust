@@ -215,6 +215,13 @@ async fn ss_tcp_preserves_remote_domain_sends_header_before_banner_and_keeps_hal
                 "proxies: [{}]\nrules: ['MATCH,proxy']",
                 ss_node(&method.to_string(), "127.0.0.1", endpoint.port(), "")
             ));
+            // Only the protocol target is a domain; the proxy is literal.
+            state
+                .resolver
+                .set(mihomo_transport::AddressResolver::from_nameserver(
+                    "127.0.0.1:9".parse().unwrap(),
+                ))
+                .unwrap();
             let mut tunnel = state
                 .connect_tcp(&domain(Network::Tcp, "remote.invalid"))
                 .await

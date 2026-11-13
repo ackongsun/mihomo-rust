@@ -156,6 +156,13 @@ async fn forced_node_dial_bypasses_rules_and_mode_without_mutating_group_selecti
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_port = backend.local_addr().unwrap().port();
     let snapshot = state(&format!("proxies: [{{name: local, type: socks5, server: 127.0.0.1, port: {backend_port}}}]\nproxy-groups: [{{name: chosen, type: select, proxies: [REJECT, local]}}]\nrules: ['MATCH,REJECT']"));
+    // The proxy endpoint is literal; native DNS discovery is not under test.
+    snapshot
+        .resolver
+        .set(mihomo_transport::AddressResolver::from_nameserver(
+            "127.0.0.1:9".parse().unwrap(),
+        ))
+        .unwrap();
     snapshot.set_mode(RoutingMode::Direct);
     let requested = FlowMetadata::new(
         Network::Tcp,
@@ -292,6 +299,13 @@ async fn forced_group_probe_pins_one_leaf_even_if_selection_changes_during_hands
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = backend.local_addr().unwrap().port();
     let snapshot = Arc::new(state(&format!("proxies: [{{name: local, type: socks5, server: 127.0.0.1, port: {port}}}]\nproxy-groups: [{{name: chosen, type: select, proxies: [local, REJECT]}}]\nrules: ['MATCH,REJECT']")));
+    // Keep this literal-only handshake independent of system DNS discovery.
+    snapshot
+        .resolver
+        .set(mihomo_transport::AddressResolver::from_nameserver(
+            "127.0.0.1:9".parse().unwrap(),
+        ))
+        .unwrap();
     snapshot.set_mode(RoutingMode::Global);
     snapshot.try_select_group("GLOBAL", "REJECT").unwrap();
     let probe = {
@@ -381,7 +395,10 @@ fn concurrent_mode_updates_report_only_the_operation_that_changed_the_value() {
             snapshot.set_mode_if_changed(RoutingMode::Direct)
         });
         start.wait();
-        assert_eq!(usize::from(one.join().unwrap()) + usize::from(two.join().unwrap()), 1);
+        assert_eq!(
+            usize::from(one.join().unwrap()) + usize::from(two.join().unwrap()),
+            1
+        );
     });
     assert_eq!(snapshot.mode(), RoutingMode::Direct);
     assert!(!snapshot.set_mode_if_changed(RoutingMode::Direct));

@@ -922,3 +922,17 @@ DNS安装ACK等待旧绑定的全部任务被JoinSet回收，之后旧端口才�
 设备总监督器真实exit0、耗时67.84秒、attempts=1；清理完整，生产PID/exe/start-time/软链接及宿主routes/rules/addr/link指纹前后相等。未切Nikki、改UCI/宿主防火墙路由、安装veth、读取真实订阅或连接真实节点；本批仍不覆盖LAN/Nikki生产接管、IPv6真实DNS流量、TUN动态重绑或负载长稳。临时验收设施运行前修正了timer只允许私有目录ELF的调用方式，不以env作为timer child；产物、脚本、日志及24项明细保留在target，不纳入提交。
 
 验收汇总 `target/reload-dns-acceptance.json`，独立产物和完整证据归档 `target/accepted-reload-dns-2458904e7182/`；包含Secret编译失败、首轮Linux夹具编译失败、最终门禁、两版输入、前后sanitizer、native互通、设备记录和清理审计。完整TUN/日志/容量及透明入口重载仍待推进。
+
+## 2026-11-13：受监督日志级别重载
+
+CLI通过同一supervisor支持完整HTTP PUT、SIGHUP和库handle改变有效日志级别；文件路径、大小、备份数仍需重启。嵌入式ProxyServer只有附加实际日志control时才允许改变级别，没有control时继续拒绝，None与info按同一有效值处理。复用既有tracing-subscriber reload层，仅更新文件fmt filter，保留单worker、滚动文件和独立LogBus DEBUG订阅。provider/selected文件批次先激活，filter更新作为同一epoch回调最后一个可失败步骤；失活filter返回固定错误并回滚缓存，成功后才由Core发布。PATCH log-level和动态sink替换没有放开。
+
+- 最终 `./build.sh check` **1,858项Rust测试、54个suite全部通过**，fmt与Clippy `-D warnings`通过；净增11项Rust用例，原binary日志测试移入library。覆盖实际级别过滤、vendor OFF、独立LogBus、subscriber生命周期、HTTP/handle实际接线、旧流保留、新流规则、无control拒绝、失活logger缓存bytes/inode回滚、准备失败与日志路径/轮转守卫。
+- Python设施 **454项通过**（`-Werror`），新增8项HTTP日志设施用例。首轮工具设施发现非法regex量词，修正后通过；原生功能请求没有借此重试。实际文件政策只生成DEBUG mode和INFO selector事件；WARN/ERROR阈值由Rust局部真实事件用例覆盖，不把Go文件过滤计为共同保证。
+- 最终ASan、TSan各 **618项通过**（app364、API137、DNS117），真实exit0，未见sanitizer诊断；不是全workspace、第三方C/汇编或设备sanitizer验收。首轮完整门禁5个core网络用例超时，第二轮Reality ClientHello捕获用例超时：六项literal-only夹具显式使用合成resolver，移除与协议合同无关的Apple同步系统DNS发现，不改变原期限、并行度和断言。交点已由源码确认，未把移除该依赖说成已完全证明所有超时根因。原始失败保留。
+- 日志集成用例独立运行另暴露了观察方式错误：全局callsite缓存及per-layer subscriber的宽松enabled语义都不能准确代表文件filter。改用reload handle读取已安装EnvFilter阈值，实际输出由局部事件捕获与CLI排空后的文件记录独立验证；最终独立运行和全量均通过，不以并行测试掩盖观察点问题。
+- 主机workspace Release及ARM64 musl构建均exit0。主机 **12,750,672B**，SHA256 `1893a50382331eb08c8f8d886aeb9b562b7e9ce61af58f632cab1c9d48d711ee`；musl **12,758,200B（约12.17MiB）**，SHA256 `58736d10f5e5979f3f557c0d27cf409e8120dab85d3a128b8eed9e97cd25cde4`，ELF64/AArch64、无INTERP/NEEDED。未新增依赖或日志线程。
+- 新Release的12个原生Go/Rust工具首次真实运行全部exit0：**741项严格检查、28项Rust策略通过**。HTTP扩为9组共同合同，包含info→silent→debug→warning→error→info，每阶段GET有效级别和独立功能数据流；Rust单列排空后DEBUG/INFO文件序列及拒绝path/size/backups时旧filter保留。既有TCP、HTTP、controller、连接、streaming、日志、DNS、UDP、SIGHUP及DNS重载继续回归，工具及两端二进制SHA前后不变。既有UDP差异、24KB报文受宿主EMSGSIZE未执行及Go日志无订阅ACK等限制继续保留，不计为严格通过。
+- 独立CLI SIGHUP另有 **两端12条级别切换记录 + 2条Rust策略记录**，不与上述工具计数混用：每阶段独立marker+health nonce准备、GET级别、一次性功能流和PID不变；Rust在退出后核对实际文件事件，另验证path+level拒绝保留现役行为。readiness不计功能通过，未重试功能请求，Go没有文件filter声称。
+
+验收汇总 `target/reload-log-level-acceptance.json`，独立产物及全部现有失败、最终回归、sanitizer、native记录和冻结输入归档 `target/accepted-reload-log-level-58736d10f5e5/`。本批未SSH、切换生产Nikki、改UCI/防火墙路由、读取真实订阅或连接真实节点；交叉构建不等于新版本OpenWrt运行验收。完整日志路径/轮转、TUN、透明入口guard和容量动态调整及生产LAN长稳仍待推进，不标记整个迁移完成。

@@ -196,9 +196,10 @@ type DnsUpdate = (
     mihomo_dns::PreparedDnsListeners,
 );
 #[derive(Clone, Default)]
-struct ListenerControls {
+struct ResourceControls {
     tcp: Option<crate::tcp_listeners::Control>,
     dns: Option<mihomo_dns::DnsListenerControl>,
+    logging: Option<crate::logging::Control>,
 }
 #[derive(Default)]
 struct ListenerUpdates {
@@ -283,7 +284,7 @@ pub(crate) struct Supervisor {
     generations: RuntimeGenerations,
     config: Config,
     directory: PathBuf,
-    listeners: ListenerControls,
+    controls: ResourceControls,
     #[cfg(test)]
     commit_hook: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -308,19 +309,24 @@ impl Supervisor {
             generations,
             config,
             directory,
-            listeners: ListenerControls::default(),
+            controls: ResourceControls::default(),
             #[cfg(test)]
             commit_hook: None,
         }
     }
 
     pub(crate) fn with_listeners(mut self, listeners: crate::tcp_listeners::Control) -> Self {
-        self.listeners.tcp = Some(listeners);
+        self.controls.tcp = Some(listeners);
         self
     }
 
     pub(crate) fn with_dns_listener(mut self, listener: mihomo_dns::DnsListenerControl) -> Self {
-        self.listeners.dns = Some(listener);
+        self.controls.dns = Some(listener);
+        self
+    }
+
+    pub(crate) fn with_logging(mut self, logging: crate::logging::Control) -> Self {
+        self.controls.logging = Some(logging);
         self
     }
 
@@ -394,7 +400,7 @@ impl Supervisor {
                     let admitted = Arc::new(AtomicBool::new(false));
                     let signals = Cancellation { local: cancellation, process: stop.subscribe(), gate: gate.clone(), admitted: admitted.clone() };
                     let job = tokio::spawn(prepare_reload(
-                        request.input, self.config.clone(), self.generations.clone(), self.directory.clone(), self.listeners.clone(), signals,
+                        request.input, self.config.clone(), self.generations.clone(), self.directory.clone(), self.controls.clone(), signals,
                         #[cfg(test)] self.commit_hook.take(),
                     ));
                     work = Some(Work { job, cancel, gate, admitted, response: Some(request.response), permit: Some(request.permit), deferred: None });
@@ -570,7 +576,7 @@ async fn prepare_reload(
     current: Config,
     generations: RuntimeGenerations,
     directory: PathBuf,
-    listeners: ListenerControls,
+    controls: ResourceControls,
     signals: Cancellation,
     #[cfg(test)] hook: Option<Box<dyn FnOnce() + Send>>,
 ) -> WorkResult {
@@ -584,37 +590,44 @@ async fn prepare_reload(
     let compile_stop = stopped.clone();
     let compiling = generations.clone();
     let path = directory.clone();
-    let can_rebind = listeners.tcp.is_some();
-    let can_rebind_dns = listeners.dns.is_some();
-    let (config, candidate, rebind, dns_changed) = tokio::task::spawn_blocking(move || {
-        crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
-        let (config, rebind) = match input {
-            Input::Config(config) => (*config, false),
-            Input::File => (
-                load_config_file(&path.join("config.yaml"))
-                    .map_err(|_| ReloadError::InvalidConfig)?,
-                false,
-            ),
-            Input::Http(request) => crate::http_reload::prepare_config(&current, &path, request)?,
-        };
-        crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
-        let candidate = compiling
-            .compile_candidate(&config)
-            .map_err(|_| ReloadError::InvalidConfig)?;
-        crate::http_reload::validate(
-            &current,
-            &config,
-            &path,
-            rebind && can_rebind,
-            can_rebind_dns,
-        )?;
-        let dns_changed = crate::reload_policy::dns_address(&current)?
-            != crate::reload_policy::dns_address(&config)?;
-        crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
-        Ok::<_, ReloadError>((config, candidate, rebind, dns_changed))
-    })
-    .await
-    .map_err(|_| ReloadError::Unavailable)??;
+    let can_rebind = controls.tcp.is_some();
+    let can_rebind_dns = controls.dns.is_some();
+    let can_reload_log = controls.logging.is_some();
+    let (config, candidate, rebind, dns_changed, log_changed) =
+        tokio::task::spawn_blocking(move || {
+            crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
+            let (config, rebind) = match input {
+                Input::Config(config) => (*config, false),
+                Input::File => (
+                    load_config_file(&path.join("config.yaml"))
+                        .map_err(|_| ReloadError::InvalidConfig)?,
+                    false,
+                ),
+                Input::Http(request) => {
+                    crate::http_reload::prepare_config(&current, &path, request)?
+                }
+            };
+            crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
+            let candidate = compiling
+                .compile_candidate(&config)
+                .map_err(|_| ReloadError::InvalidConfig)?;
+            crate::http_reload::validate(
+                &current,
+                &config,
+                &path,
+                rebind && can_rebind,
+                can_rebind_dns,
+                can_reload_log,
+            )?;
+            let dns_changed = crate::reload_policy::dns_address(&current)?
+                != crate::reload_policy::dns_address(&config)?;
+            let log_changed = current.log.log_level.as_deref().unwrap_or("info")
+                != config.log.log_level.as_deref().unwrap_or("info");
+            crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
+            Ok::<_, ReloadError>((config, candidate, rebind, dns_changed, log_changed))
+        })
+        .await
+        .map_err(|_| ReloadError::Unavailable)??;
     if !Arc::ptr_eq(
         &generations.pin().map_err(|_| ReloadError::Unavailable)?,
         &previous,
@@ -624,7 +637,7 @@ async fn prepare_reload(
     if gate.load(Ordering::Acquire) == CANCELLED {
         return Err(ReloadError::Stopped);
     }
-    let tcp = match listeners.tcp.filter(|_| rebind) {
+    let tcp = match controls.tcp.filter(|_| rebind) {
         Some(control) => {
             let prepared = control
                 .prepare(&config.general)
@@ -634,7 +647,7 @@ async fn prepare_reload(
         }
         None => None,
     };
-    let dns = match listeners.dns.filter(|_| dns_changed) {
+    let dns = match controls.dns.filter(|_| dns_changed) {
         Some(control) => {
             let prepared = control
                 .prepare(crate::reload_policy::dns_address(&config)?)
@@ -660,6 +673,10 @@ async fn prepare_reload(
             ReloadError::PreparationFailed
         }
     })?;
+    let resources = match controls.logging.filter(|_| log_changed) {
+        Some(logging) => resources.with_log_level(logging, config.log.log_level.clone()),
+        None => resources,
+    };
     if crate::preparation::check_stopped(&stopped).is_err()
         || gate
             .compare_exchange(PREPARING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)

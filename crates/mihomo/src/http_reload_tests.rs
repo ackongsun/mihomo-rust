@@ -621,14 +621,20 @@ fn force_true_listener_changes_require_restart_with_an_active_transparent_self_l
         let mut changed = current.clone();
         changed.general.mixed_port = Some(17894);
         assert_eq!(
-            crate::http_reload::validate(&current, &changed, directory, true, false),
+            crate::http_reload::validate(&current, &changed, directory, true, false, false),
             Err(crate::ReloadError::RequiresRestart)
         );
         let mut routing_only = current.clone();
         routing_only.general.mode = "direct".into();
-        assert!(
-            crate::http_reload::validate(&current, &routing_only, directory, true, false).is_ok()
-        );
+        assert!(crate::http_reload::validate(
+            &current,
+            &routing_only,
+            directory,
+            true,
+            false,
+            false
+        )
+        .is_ok());
     }
     // Pure admission still rejects active TUN changes on every host; enabled
     // TUN's parser and actual device construction keep their Linux boundary.
@@ -637,7 +643,7 @@ fn force_true_listener_changes_require_restart_with_an_active_transparent_self_l
     let mut changed = current.clone();
     changed.tun.mtu = current.tun.mtu + 1;
     assert_eq!(
-        crate::http_reload::validate(&current, &changed, directory, true, false),
+        crate::http_reload::validate(&current, &changed, directory, true, false, false),
         Err(crate::ReloadError::RequiresRestart)
     );
 }

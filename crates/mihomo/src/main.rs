@@ -10,10 +10,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use mihomo::ProxyServer;
+use mihomo::{logging, ProxyServer};
 use mihomo_config::load_config_file;
-
-mod logging;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -94,13 +92,14 @@ async fn run() -> Result<ExitCode> {
     };
     let listener_count = server.local_addrs()?.len();
     let dns_listening = server.dns_addr()?.is_some();
-    let _logging = logging::init(
+    let (_logging, logging_control) = logging::init(
         config.resolved_log_file(&args.dir),
         config.log.log_max_size(),
         config.log.log_max_backups(),
-        log_filter(config.log.log_level.as_deref()),
+        config.log.log_level.as_deref(),
     )
     .context("initializing logging")?;
+    let server = server.with_logging(logging_control);
     tracing::info!(
         proxies = config.proxies.len(),
         rules = config.rules.len(),
@@ -160,80 +159,4 @@ async fn run() -> Result<ExitCode> {
     }
     tracing::info!("mihomo shutting down");
     Ok(ExitCode::SUCCESS)
-}
-
-fn log_filter(level: Option<&str>) -> tracing_subscriber::EnvFilter {
-    let level = match level.unwrap_or("info") {
-        "debug" => tracing::level_filters::LevelFilter::DEBUG,
-        "warning" => tracing::level_filters::LevelFilter::WARN,
-        "error" => tracing::level_filters::LevelFilter::ERROR,
-        "silent" => tracing::level_filters::LevelFilter::OFF,
-        _ => tracing::level_filters::LevelFilter::INFO,
-    };
-    // Vendor diagnostics can include malformed DNS packets or cipher salts.
-    // Errors return through bounded application owners; wire traffic must not
-    // amplify logs or bypass these boundaries, even at debug level.
-    tracing_subscriber::EnvFilter::new(format!(
-        "{level},hickory_proto=off,hickory_net=off,hickory_resolver=off,shadowsocks=off,shadowsocks_crypto=off,tungstenite=off,maxminddb=off,smoltcp=off,tun_rs=off,etherparse=off"
-    ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::log_filter;
-    use std::io::{self, Write};
-    use std::sync::{Arc, Mutex};
-
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn vendor_wire_logs_are_suppressed_while_application_levels_are_preserved() {
-        for (level, info, warn, error) in [
-            (None, true, true, true),
-            (Some("debug"), true, true, true),
-            (Some("warning"), false, true, true),
-            (Some("error"), false, false, true),
-            (Some("silent"), false, false, false),
-        ] {
-            let output = Arc::new(Mutex::new(Vec::new()));
-            let writer = output.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || Capture(writer.clone()))
-                .with_env_filter(log_filter(level))
-                .finish();
-            tracing::subscriber::with_default(subscriber, || {
-                tracing::info!("application-info");
-                tracing::warn!("application-warn");
-                tracing::error!("application-error");
-                tracing::warn!(target: "hickory_proto::udp::udp_client_stream", "dns-wire-packet");
-                tracing::error!(target: "hickory_resolver::name_server", "dns-wire-packet");
-                tracing::warn!(target: "hickory_net::udp::udp_client_stream", "dns-wire-packet");
-                tracing::trace!(target: "shadowsocks::relay::tcprelay::aead", "ss-wire-packet");
-                tracing::debug!(target: "shadowsocks::security::replay", "ss-wire-packet");
-                tracing::warn!(target: "shadowsocks_crypto", "ss-wire-packet");
-                tracing::warn!(target: "tungstenite::protocol::frame", "ws-wire-packet");
-                tracing::debug!(target: "maxminddb::decoder", "geoip-record");
-            });
-            let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-            assert_eq!(text.contains("application-info"), info);
-            assert_eq!(text.contains("application-warn"), warn);
-            assert_eq!(text.contains("application-error"), error);
-            assert!(!text.contains("dns-wire-packet"));
-            assert!(!text.contains("ss-wire-packet"));
-            assert!(!text.contains("ws-wire-packet"));
-            assert!(!text.contains("geoip-record"));
-        }
-    }
 }

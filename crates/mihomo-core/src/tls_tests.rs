@@ -226,6 +226,8 @@ async fn tls_http_and_socks_tcp_keep_authentication_preload_and_half_close() {
                 stream.shutdown().await.unwrap();
             });
             let state = snapshot(&format!("proxies: [{{name: proxy, type: {kind}, server: 127.0.0.1, port: {}, tls: true, username: user, password: pass}}]\nrules: ['MATCH,proxy']", endpoint.port()));
+            // Synthetic roots and a literal proxy need no native DNS state.
+            state.resolver.set(mihomo_transport::AddressResolver::from_nameserver("127.0.0.1:9".parse().unwrap())).unwrap();
             assert!(state.tls.set(Ok(TlsClient::from_roots(roots).unwrap())).is_ok());
             let mut stream = state.connect_tcp(&target()).await.unwrap();
             let mut early = [0; 5];
@@ -260,6 +262,8 @@ async fn tls_http_sni_override_and_skip_verification_are_applied() {
             });
             let name = if skip { "untrusted.integration.test" } else { "localhost" };
             let state = snapshot(&format!("proxies: [{{name: proxy, type: http, server: 127.0.0.1, port: {}, tls: true, sni: {name}, skip-cert-verify: {skip}}}]\nrules: ['MATCH,proxy']", endpoint.port()));
+            // SNI is a certificate name, not a locally resolved dial target.
+            state.resolver.set(mihomo_transport::AddressResolver::from_nameserver("127.0.0.1:9".parse().unwrap())).unwrap();
             let roots = if skip { RootCertStore::empty() } else { roots };
             assert!(state.tls.set(Ok(TlsClient::from_roots(roots).unwrap())).is_ok());
             let _stream = state.connect_tcp(&target()).await.unwrap();

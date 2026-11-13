@@ -90,16 +90,17 @@ impl Fixture {
     ) -> Self {
         Self::with_controls(
             hook,
-            ListenerControls {
+            ResourceControls {
                 tcp: listeners,
                 dns: None,
+                logging: None,
             },
         )
         .await
     }
     async fn with_controls(
         hook: Option<Box<dyn FnOnce() + Send>>,
-        listeners: ListenerControls,
+        listeners: ResourceControls,
     ) -> Self {
         let directory = Directory::new();
         let initial = config("rule");
@@ -654,9 +655,10 @@ async fn stopped_dns_manager_does_not_turn_an_admitted_commit_into_a_shutdown_fa
                 entered.send(()).unwrap();
                 released.recv_timeout(WAIT).unwrap();
             })),
-            ListenerControls {
+            ResourceControls {
                 tcp: None,
                 dns: Some(control.clone()),
+                logging: None,
             },
         )
         .await;

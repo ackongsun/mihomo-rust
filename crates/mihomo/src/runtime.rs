@@ -47,6 +47,7 @@ pub struct ProxyServer {
     directory: std::path::PathBuf,
     reload: crate::ReloadHandle,
     reload_requests: crate::reload::ReloadRequests,
+    logging: Option<crate::logging::Control>,
     tcp_listeners: crate::tcp_listeners::Manager,
     tcp_control: crate::tcp_listeners::Control,
     listeners: Vec<(TcpListener, ListenerKind)>,
@@ -376,6 +377,7 @@ impl ProxyServer {
             directory,
             reload,
             reload_requests,
+            logging: None,
             tcp_listeners,
             tcp_control,
             listeners: transparent,
@@ -440,9 +442,16 @@ impl ProxyServer {
         self.snapshot.unsupported_proxies()
     }
 
-    /// Reload rules, authentication and prepared runtime resources while
-    /// retaining the bound sockets, TUN stack, logger and process capacities.
-    /// Changes requiring their replacement return RequiresRestart.
+    /// Attach the process's file logger so admitted reloads can change its
+    /// level. Keep the logging worker guard alive until serving has stopped.
+    /// File destination and rotation changes still require a restart.
+    pub fn with_logging(mut self, logging: crate::logging::Control) -> Self {
+        self.logging = Some(logging);
+        self
+    }
+
+    /// Reload rules, authentication and supported runtime resources.
+    /// Changes requiring unsupported resource replacement return RequiresRestart.
     pub fn reload_handle(&self) -> crate::ReloadHandle {
         self.reload.clone()
     }
@@ -465,8 +474,12 @@ impl ProxyServer {
             self.directory,
         )
         .with_listeners(self.tcp_control)
-        .with_dns_listener(self.dns_control)
-        .run(self.reload_requests, stop.clone());
+        .with_dns_listener(self.dns_control);
+        let supervisor = match self.logging {
+            Some(logging) => supervisor.with_logging(logging),
+            None => supervisor,
+        };
+        let supervisor = supervisor.run(self.reload_requests, stop.clone());
         let reload_control = self.reload;
         tokio::pin!(supervisor);
         let generations = self.generations.clone();

@@ -1,6 +1,8 @@
 # mihomo-rust
 
-独立 DNS 的 UDP/TCP 监听已支持动态启用、迁移和关闭，HTTP无需 `force`，SIGHUP与库入口也已接线。同址更新保留TCP会话；迁移完成旧查询并释放旧端口后才确认成功，绑定冲突保留旧配置。**1847项Rust**、**446项Python**、相关三包 **ASan/TSan各599项**通过；Go/Rust含新增DNS对照合计 **739项严格检查、27项策略**通过。miwifi私有环境完成 **23项新增库测试、1项既有Linux回归及7条CLI记录**，现役Nikki与宿主网络未变。ARM64静态主程序 **12,745,216B（约12.15MiB）**；验收范围及原始失败见[兼容记录](COMPATIBILITY.md)。TUN、日志、容量及透明入口完整重绑仍待推进。
+本批接通文件日志级别热更新：完整 HTTP `PUT /configs`、SIGHUP 和已附加日志 control 的库入口可调整 `log.log-level`，保留独立控制面日志流。失败候选保留旧运行时与缓存；路径和轮转参数仍需重启。**1858项Rust**、**454项Python**、相关三包 **ASan/TSan各618项**通过；12个原生Go/Rust工具 **741项严格检查、28项策略**通过，另有日志级别SIGHUP验收。ARM64静态主程序 **12,758,200B（约12.17MiB）**；本批没有新的OpenWrt运行验收或生产部署。完整范围与失败记录见[兼容记录](COMPATIBILITY.md)。
+
+前一独立 DNS 批次支持 UDP/TCP 监听动态启用、迁移和关闭，HTTP无需 `force`，SIGHUP与库入口也已接线。同址更新保留TCP会话；迁移完成旧查询并释放旧端口后才确认成功，绑定冲突保留旧配置。**1847项Rust**、**446项Python**、相关三包 **ASan/TSan各599项**通过；Go/Rust含新增DNS对照合计 **739项严格检查、27项策略**通过。miwifi私有环境完成 **23项新增库测试、1项既有Linux回归及7条CLI记录**，现役Nikki与宿主网络未变。ARM64静态主程序 **12,745,216B（约12.15MiB）**；验收范围及原始失败见[兼容记录](COMPATIBILITY.md)。TUN、日志、容量及透明入口完整重绑仍待推进。
 
 前一 HTTP 批次将 `PUT /configs` 接入受监督重载：支持内存 YAML、运行目录内的配置文件和固定默认文件；非空 `payload` 优先。缺省 `force=false` 更新认证、规则等配置并保留实际传统监听，`force=true` 支持 HTTP/SOCKS/mixed 端口迁移、关闭、再启用及原端口协议交换，旧连接继续传输。新增端口预绑定失败时保留旧运行代；成功响应等待监听安装确认。controller 保留原地址、认证和 CORS。该批次的 DNS/TUN、容量、日志及透明入口完整动态切换尚未实现；独立 DNS 监听现由本批继续接线，仍不能称完整 Go 重载。
 
@@ -159,9 +161,9 @@ python3 -W error -m unittest discover -s tools -p 'test_*.py'
 ./target/debug/mihomo -d <run-dir>
 ```
 
-Unix 下向已启动进程发送 `kill -HUP <pid>` 可重读同一 `<run-dir>/config.yaml`。SIGHUP 支持规则、认证、节点/组、provider、模式及兼容 DNS 策略更新，现也支持独立 DNS 监听迁移；端口、controller、活动 TUN、并发容量和有效日志设置变化返回固定的需要重启错误，继续保留旧配置。重复信号在重载进行时被拒绝，不排队覆盖；结果写入配置的滚动日志。
+Unix 下向已启动进程发送 `kill -HUP <pid>` 可重读同一 `<run-dir>/config.yaml`。SIGHUP 支持规则、认证、节点/组、provider、模式及兼容 DNS 策略更新，现也支持独立 DNS 监听迁移和文件日志级别更新；端口、controller、活动 TUN、并发容量和日志路径/轮转参数变化返回固定的需要重启错误，继续保留旧配置。重复信号在重载进行时被拒绝，不排队覆盖；结果写入配置的滚动日志。
 
-HTTP `PUT /configs` 与 SIGHUP 共用单飞协调器，body 可为 `{"payload":"<完整 YAML>"}`、`{"path":"<运行目录内的绝对配置路径>"}` 或 `{}`（重读固定默认文件）。非空 payload 优先于 path，不写回文件。缺省保留传统监听；`/configs?force=true` 可切换常规 HTTP/SOCKS/mixed 监听并保留旧连接，响应204表示资源提交及监听安装已确认。HTTP始终保留现有controller地址、secret/CORS/UI；独立DNS监听无需force即可变更，同地址保留TCP会话，迁移/关闭时完成已准入查询后关闭旧会话，成功响应等待旧端口释放。活动TUN、容量、日志及透明入口的完整动态变化仍需后续实现，返回400/409/503时响应使用固定原因。HTTP body 上限64KiB，文件读取上限4MiB，显式文件路径不允许目录穿越、symlink或FIFO；这与Go的外部SAFE_PATHS扩展不同。
+HTTP `PUT /configs` 与 SIGHUP 共用单飞协调器，body 可为 `{"payload":"<完整 YAML>"}`、`{"path":"<运行目录内的绝对配置路径>"}` 或 `{}`（重读固定默认文件）。非空 payload 优先于 path，不写回文件。缺省保留传统监听；`/configs?force=true` 可切换常规 HTTP/SOCKS/mixed 监听并保留旧连接，响应204表示资源提交及监听安装已确认。HTTP始终保留现有controller地址、secret/CORS/UI；独立DNS监听无需force即可变更，同地址保留TCP会话，迁移/关闭时完成已准入查询后关闭旧会话，成功响应等待旧端口释放。文件日志级别可随完整PUT更新，不受force限制；路径和轮转、活动TUN、容量及透明入口的完整动态变化仍需后续实现，返回400/409/503时响应使用固定原因。HTTP body 上限64KiB，文件读取上限4MiB，显式文件路径不允许目录穿越、symlink或FIFO；这与Go的外部SAFE_PATHS扩展不同。
 
 最小 `config.yaml`（端口位于顶层，旧 `general:` 嵌套配置会明确拒绝）：
 
@@ -272,7 +274,7 @@ log:
   log-max-backups: 2     # 0..32，不含活动文件
 ```
 
-旧顶层 `log-level`、`log-file`、`log-max-size`、`log-max-backups` 继续兼容；同时配置时，`log` 下的非 null 同名字段优先。
+旧顶层 `log-level`、`log-file`、`log-max-size`、`log-max-backups` 继续兼容；同时配置时，`log` 下的非 null 同名字段优先。CLI 的完整 PUT/SIGHUP 支持级别热更新，排队中的旧记录仍可在更新后写出；路径、大小及备份数变化继续要求重启。`PATCH /configs` 尚不支持修改日志级别。
 
 合并后的日志路径未设置、为空或为 null 时使用 `<运行目录>/mihomo.log`；相对路径按 `-d` 运行目录解析（默认 `.`），父目录按需创建。路径禁止控制字符且最多 4096 字节。默认按 1 MiB 切分，保留两个数字备份 `mihomo.log.1`、`mihomo.log.2`；`log.log-max-backups: 0` 只保留活动文件。正常 I/O 下默认文件容量合计约 3 MiB。切分按字节进行，记录或 UTF-8 字符可能跨文件；既有超限文件在下一次写入时轮转，原内容可能超过当前限制。同名数字旧备份在轮转时按保留数量清理，旧的按日命名文件不自动迁移。
 

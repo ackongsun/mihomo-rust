@@ -100,9 +100,12 @@ pub(crate) fn validate(
     directory: &Path,
     rebind: bool,
     dns_rebind: bool,
+    log_reload: bool,
 ) -> Result<(), ReloadError> {
-    if !rebind && !dns_rebind {
+    if !rebind && !dns_rebind && !log_reload {
         return crate::reload_policy::validate(current, candidate, directory);
     }
-    crate::reload_policy::validate_bindings(current, candidate, directory, rebind, dns_rebind)
+    crate::reload_policy::validate_bindings(
+        current, candidate, directory, rebind, dns_rebind, log_reload,
+    )
 }
