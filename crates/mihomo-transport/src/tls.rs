@@ -132,6 +132,37 @@ impl TlsClient {
         Self::connect_with_config(stream, server_name, config.clone()).await
     }
 
+    /// Offer a bounded node-specific ALPN list while retaining the ordinary
+    /// verifier and TLS limits. An empty list omits ALPN. Cloning the config
+    /// shares roots, verifier and crypto provider; existing profiles stay fixed.
+    pub async fn connect_alpn(
+        &self,
+        stream: TcpStream,
+        server_name: &str,
+        skip_verify: bool,
+        protocols: &[Vec<u8>],
+    ) -> io::Result<ProxyStream> {
+        if protocols.len() > 16
+            || protocols
+                .iter()
+                .any(|name| name.is_empty() || name.len() > 255)
+            || protocols.iter().map(|name| name.len() + 1).sum::<usize>() > 2048
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS ALPN list exceeds its bounds",
+            ));
+        }
+        let base = if skip_verify {
+            &self.insecure
+        } else {
+            &self.verified
+        };
+        let mut config = base.as_ref().clone();
+        config.alpn_protocols = protocols.to_vec();
+        Self::connect_with_config(stream, server_name, Arc::new(config)).await
+    }
+
     /// Use HTTP/1 ALPN for an HTTP/1 Upgrade over an already connected socket.
     /// Certificate policy and write limits match ordinary proxy TLS.
     pub async fn connect_http1(

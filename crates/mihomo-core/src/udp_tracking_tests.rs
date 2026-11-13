@@ -75,9 +75,10 @@ async fn plan_captures_the_existing_source_before_dns_and_cannot_revive_it_after
 
 #[tokio::test]
 async fn udp_proxy_metadata_uses_the_selected_server_host_without_resolving_or_dialing_it() {
-    for kind in ["socks5", "ss", "vmess", "vless"] {
+    for kind in ["socks5", "ss", "vmess", "vless", "trojan"] {
         let options = match kind {
             "ss" => ", cipher: aes-128-gcm, password: synthetic-udp-secret",
+            "trojan" => ", password: synthetic-udp-secret",
             "vmess" | "vless" => ", uuid: b831381d-6324-4d53-ad4f-8cda48b30811",
             _ => "",
         };

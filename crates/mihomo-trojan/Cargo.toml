@@ -1,0 +1,12 @@
+[package]
+name = "mihomo-trojan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mihomo-common.workspace = true
+mihomo-protocol.workspace = true
+tokio.workspace = true
+sha2.workspace = true

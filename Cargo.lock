@@ -1837,6 +1837,7 @@ dependencies = [
  "mihomo-shadowsocks",
  "mihomo-tls",
  "mihomo-transport",
+ "mihomo-trojan",
  "mihomo-vless",
  "mihomo-vmess",
  "rcgen",
@@ -2021,6 +2022,16 @@ dependencies = [
  "tungstenite",
  "url",
  "webpki-roots",
+]
+
+[[package]]
+name = "mihomo-trojan"
+version = "0.1.0"
+dependencies = [
+ "mihomo-common",
+ "mihomo-protocol",
+ "sha2",
+ "tokio",
 ]
 
 [[package]]
@@ -2854,6 +2865,17 @@ name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
 
 [[package]]
 name = "sha3"

@@ -4,7 +4,9 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Range;
 
-use crate::{RuntimeSnapshot, SsUdpProxy, UdpProxy, UdpRoute, VlessUdpProxy, VmessUdpProxy};
+use crate::{
+    RuntimeSnapshot, SsUdpProxy, TrojanUdpProxy, UdpProxy, UdpRoute, VlessUdpProxy, VmessUdpProxy,
+};
 use mihomo_common::Destination;
 use mihomo_protocol::{
     encode_socks5_udp_header, parse_socks5_udp_datagram, socks_address_to_destination,
@@ -24,6 +26,10 @@ pub enum UdpChannel {
     Vmess(Box<VmessUdpProxy>),
     Vless {
         proxy: VlessUdpProxy,
+        source: Option<SocketAddr>,
+    },
+    Trojan {
+        proxy: TrojanUdpProxy,
         source: Option<SocketAddr>,
     },
 }
@@ -56,6 +62,13 @@ impl UdpChannel {
                 .connect_vmess_udp_proxy(route, target)
                 .await
                 .map(|proxy| Self::Vmess(Box::new(proxy))),
+            UdpRoute::Trojan { route, target } => snapshot
+                .connect_trojan_udp_proxy(route, target)
+                .await
+                .map(|proxy| Self::Trojan {
+                    proxy,
+                    source: None,
+                }),
             UdpRoute::Vless { route, .. } => {
                 snapshot
                     .connect_vless_udp_proxy(route)
@@ -86,6 +99,7 @@ impl UdpChannel {
             Self::Direct { socket, .. } => send_packet(socket, payload).await,
             Self::Vmess(proxy) => proxy.transport.send_packet(payload).await,
             Self::Vless { proxy, .. } => proxy.send(target, payload).await,
+            Self::Trojan { proxy, .. } => proxy.send(target, payload).await,
             Self::Socks5(proxy) => send_packet(&proxy.socket, payload).await,
             Self::Shadowsocks(proxy) => send_packet(&proxy.socket, payload).await,
         }?;
@@ -99,7 +113,7 @@ impl UdpChannel {
         payload: Range<usize>,
     ) -> Option<usize> {
         match self {
-            Self::Direct { .. } | Self::Vmess(_) | Self::Vless { .. } => {
+            Self::Direct { .. } | Self::Vmess(_) | Self::Vless { .. } | Self::Trojan { .. } => {
                 buffer.copy_within(payload.clone(), 0);
                 Some(payload.len())
             }
@@ -133,6 +147,13 @@ impl UdpChannel {
             Self::Vmess(proxy) => proxy.transport.recv_packet(buffer).await?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::UnexpectedEof, "VMess UDP channel closed")
             }),
+            Self::Trojan { proxy, source } => {
+                let (length, address) = proxy.recv(buffer).await?.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "Trojan UDP channel closed")
+                })?;
+                *source = Some(address);
+                Ok(length)
+            }
             Self::Vless { proxy, source } => {
                 let (length, address) = proxy.recv(buffer).await?.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::UnexpectedEof, "VLESS UDP channel closed")
@@ -148,7 +169,9 @@ impl UdpChannel {
         match self {
             Self::Direct { target, .. } => Some((*target, 0..buffer.len())),
             Self::Vmess(proxy) => Some((proxy.target, 0..buffer.len())),
-            Self::Vless { source, .. } => source.map(|source| (source, 0..buffer.len())),
+            Self::Vless { source, .. } | Self::Trojan { source, .. } => {
+                source.map(|source| (source, 0..buffer.len()))
+            }
             Self::Shadowsocks(proxy) => proxy.context.decode_udp(&proxy.config, buffer).ok(),
             Self::Socks5(_) => {
                 let packet = parse_socks5_udp_datagram(buffer)?;

@@ -71,6 +71,7 @@ pub enum UdpRoute {
     Shadowsocks { route: RouteId, target: SocketAddr },
     Vmess { route: RouteId, target: SocketAddr },
     Vless { route: RouteId, target: SocketAddr },
+    Trojan { route: RouteId, target: SocketAddr },
 }
 
 impl UdpRoute {
@@ -81,7 +82,8 @@ impl UdpRoute {
             Self::Socks5 { route, .. }
             | Self::Shadowsocks { route, .. }
             | Self::Vmess { route, .. }
-            | Self::Vless { route, .. } => Some(route),
+            | Self::Vless { route, .. }
+            | Self::Trojan { route, .. } => Some(route),
         }
     }
 }
@@ -100,6 +102,7 @@ enum UdpProxyKind {
     Shadowsocks,
     Vmess,
     Vless,
+    Trojan,
 }
 
 impl RuntimeSnapshot {
@@ -142,7 +145,8 @@ impl RuntimeSnapshot {
                 | UdpRoute::Socks5 { target, .. }
                 | UdpRoute::Shadowsocks { target, .. }
                 | UdpRoute::Vmess { target, .. }
-                | UdpRoute::Vless { target, .. } => target.ip().to_canonical(),
+                | UdpRoute::Vless { target, .. }
+                | UdpRoute::Trojan { target, .. } => target.ip().to_canonical(),
                 UdpRoute::Drop => unreachable!("drop plans do not create metadata"),
             };
             let mut metadata = ConnectionMetadata::from_flow(
@@ -163,6 +167,7 @@ impl RuntimeSnapshot {
                     TcpAdapter::Shadowsocks(settings) => Some(&settings.server),
                     TcpAdapter::Vmess(settings) => Some(&settings.endpoint.server),
                     TcpAdapter::Vless(settings) => Some(&settings.endpoint.server),
+                    TcpAdapter::Trojan(settings) => Some(&settings.endpoint.server),
                     _ => None,
                 });
             if let Some(server) = server {
@@ -216,6 +221,10 @@ impl RuntimeSnapshot {
             UdpRoute::Vless { .. } => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "DIRECT UDP routing cannot handle a VLESS proxy",
+            )),
+            UdpRoute::Trojan { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DIRECT UDP routing cannot handle a Trojan proxy",
             )),
             UdpRoute::Vmess { .. } => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -363,12 +372,19 @@ impl RuntimeSnapshot {
                     {
                         UdpProxyKind::Vless
                     }
+                    Some(TcpAdapter::Trojan(settings))
+                        if settings.udp
+                            && self.registry.decide(route, Network::Udp).kind == Kind::Adapter =>
+                    {
+                        UdpProxyKind::Trojan
+                    }
                     Some(
                         TcpAdapter::Socks5(_)
                         | TcpAdapter::Http(_)
                         | TcpAdapter::Shadowsocks(_)
                         | TcpAdapter::Vmess(_)
-                        | TcpAdapter::Vless(_),
+                        | TcpAdapter::Vless(_)
+                        | TcpAdapter::Trojan(_),
                     )
                     | None => {
                         return Err(io::Error::new(
@@ -408,6 +424,7 @@ impl RuntimeSnapshot {
             UdpProxyKind::Shadowsocks => Ok(UdpRoute::Shadowsocks { route, target }),
             UdpProxyKind::Vmess => Ok(UdpRoute::Vmess { route, target }),
             UdpProxyKind::Vless => Ok(UdpRoute::Vless { route, target }),
+            UdpProxyKind::Trojan => Ok(UdpRoute::Trojan { route, target }),
             UdpProxyKind::Socks5 => Ok(UdpRoute::Socks5 { route, target }),
             UdpProxyKind::Direct => Ok(UdpRoute::Direct(target)),
         }

@@ -466,8 +466,9 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `transport`（TUN） | IP 包、TCP 状态机、有界收发与分片 | `mihomo-tun` | 🟡 复用 smoltcp/etherparse，app复用TCP中继、UDP FlowTable与DNS wire；私有设备MTU9000/1280基本路径通过，生产接管未验 |
 | `transport`（记录 TLS） | 精确 TLS 记录、认证握手、Vision 双向 raw 交接 | `mihomo-tls` | 🟡 普通 PKI Vision 与 Reality 共用有界引擎；认证策略由 transport/Reality 配置，TLS 验证保留 rustls；未新增运行时 |
 | `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 + SOCKS4/4a + HTTP CONNECT 服务端握手、mixed 首字节协议分类已实现+测试（认证复用 `mihomo-auth`、wire 解析复用 `mihomo-protocol`、HTTP 解析用 `httparse`，值语义增量状态机；8 KiB/64 头上限、authority 先于认证校验、407/403/200 认证状态对齐 cpp）；运行时 HTTP forward/CONNECT 由 Hyper 接管，Linux TPROXY/REDIR在app/transport直接接入原始流，无代理握手；TUN在app/mihomo-tun从包层进入，三者私有验收范围单列 |
-| `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表、普通 SOCKS5/HTTP CONNECT 异步握手与 TunnelStream 已受测；TCP 工厂、UDP 计划及 SOCKS5 BND 初始化在 core 统一装配，普通 HTTP/SOCKS5 TLS 已接入；经典 SS AEAD TCP/UDP 已接入；其他代理 packet/加密代理待接入 |
-| `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（仅 200 成功）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，经典 SS 由独立适配 crate 承接；其余协议（SS2022/VMess/VLESS/Trojan）待接入 |
+| `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表、普通 SOCKS5/HTTP CONNECT 异步握手与 TunnelStream 已受测；TCP 工厂、UDP 计划及 SOCKS5 BND 初始化在 core 统一装配，普通 HTTP/SOCKS5 TLS 已接入；经典 SS、VMess、VLESS及Trojan的TCP/UDP已接线，范围见各批合同；其他加密协议待接入 |
+| `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（仅 200 成功）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，经典SS、VMess、VLESS及Trojan分别由独立crate承接；SS2022待接入 |
+| `outbound`（Trojan） | SHA224请求、UDP分帧与TLS/WSS适配 | `mihomo-trojan` + core/transport | 有界编解码、TCP及显式UDP已接线；默认证书验证，RustCrypto摘要，验证与差异见文末 |
 | `outbound`（SS 适配） | 经典 AEAD TCP、UDP 密码边界与重放 | `mihomo-shadowsocks` | 🟡 复用成熟生态三种 cipher，TCP 首写与 UDP checked 解析边界独立测试；AEAD2022/插件待接入 |
 | `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` + core/provider 内容接口 | 🟡 基础规则、GEOIP/LAN、PROCESS-NAME、RULE-SET 已接线；资源规则保留外层身份与内部顺序，GEOSITE/其他PROCESS规则/正则/sub-rules 待接入 |
 | `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | 🟡 有界组图、手动 select、静态 url-test/fallback/load-balance 与能力过滤已接线并定向受测；proxy-provider动态成员未接入 |
@@ -640,3 +641,17 @@ DoT与普通TCP共用两字节长度前缀的完整消息读写：固定65535B�
 main、fallback、proxy、direct及各nameserver-policy沿用同一端点模型与共享TLS资源。域名端点必须显式配置独立的字面IP UDP/TCP `default-nameserver`；本批不放开加密bootstrap根。字面IP不引导。main/fallback的`respect-rules`使用原拨号接口：DOMAIN拒绝可在引导前结束，IP规则与实际连接共享一次引导结果，代理接收解析IP，TLS继续验证原域名；拨号错误不直连重试。独立角色、策略替换、缓存代际与Fake-IP保护沿用现有合同。策略编译预算计入DoT端点与host的实际保留容量。
 
 Go参考为固定`ac017cdd`的`config/config.go::parseNameServer`、`dns/dot.go`与`component/ca/config.go`。合成库测试、CLI对照、sanitizer和设备验收分别记录在COMPATIBILITY.md；库内运行代提交测试不等于DoT专用HTTP配置重载或设备接管验收。
+
+
+## Trojan TCP、UDP 与 TLS/WSS（2026-11-13）
+
+Trojan的协议状态机独立于core/transport，`mihomo-trojan`只依赖common、protocol、Tokio和RustCrypto `sha2 =0.10.9`（关闭默认features）。摘要使用公开SHA224实现，复用既有digest0.10.7、cfg-if和cpufeatures0.2，新增外部包仅sha2；MSRV低于workspace1.88，有可移植Rust回退。已有ring0.17不提供SHA224；shoes0.3.2的Trojan实现是私有TCP handler、UDP为TODO，整包引入AWS-LC/QUIC/TUN及应用边界，不适合作为此协议依赖。没有自写哈希或另引TLS/运行时，完整审查见`target/trojan-stage-contract-review.json`。选型与边界验证分别记录，不用库名替代验收。
+
+- 请求为56B小写hex(SHA224(原密码UTF8字节))、CRLF、command1/3、SOCKS地址、CRLF，最大320B；请求写完并flush后原样返回流，没有应答前缀。缺省/空密码按Go哈希空字节，不修剪、不按分隔符替换。密码最多4096B，编译后只保留摘要；摘要也是认证凭据，Debug和日志均不输出。
+- 节点始终经过TLS1.2/1.3；`sni`默认server，默认验证证书，显式skip-cert-verify仅绕过链/名称/有效期，签名仍校验。原有TlsClient提供有界自定义ALPN：TCP默认h2/http/1.1，WS默认http/1.1，显式空列表不发ALPN。最多16项、每项1..255B、含长度前缀共2048B；每次握手浅克隆共享verifier/roots/provider，调整自己的ALPN，不修改原profiles，不建任务或会话池。16KiB待写预算和其余TLS限制保留。
+- WSS复用既有WebSocketStream及受限握手/流式帧/early-data合同；HTTP Host默认sni，可由ws-opts.headers覆盖，证书身份不变。可选client-fingerprint未实现时使用普通Rustls，不改变认证验证；pin、mTLS、未知协议/路由字段、gRPC及其他未接线选项仍隔离，不宣称指纹或Trojan入站已支持。
+- UDP只有显式udp:true启用。command3首头携带初始目标，后续每帧独立SOCKS地址+u16长度+CRLF+数据。Go每帧最多8192B，大报文拆成同目标的独立数据报，不重组；空报文是有效帧，EOF用None区分。Rust发送载荷上限65527B（合法IPv6 UDP及cpp边界），一次最多八帧。读缓冲8455B，写缓冲65711B，在受准入的关联内各分配一次并复用；长度不驱动预分配，没有逐包Vec增长。该约72.43KiB协议费用另加TLS、入口64KiB接收缓冲及内核费用，不是RSS上限。
+- pending发送保存整个受限报文及flush状态，取消后可先排空剩余帧再接受新报文；读取保存分片进度，短output保留完整帧可重试。坏长度、ATYP、CRLF、域名source或截断EOF使通道失败，不借此解析上游指定域名。Go只消费CRLF不验证，Rust沿cpp严格拒绝；这是malformed边界差异。
+- core能力表、规则/组、健康反馈、连接元数据、DNS规则拨号及UdpChannel共享Trojan叶节点；SOCKS多目标按实际叶节点复用通道，VMess式固定target不适用Trojan。四槽、授权source、Fake-IP别名、10秒建立期限和停机所有权沿现有路径；透明/TUN复用原FlowTable，不新开入口或网络接管。core先解析UDP目标为IP，所以域名UDP的初始command3头不一定逐字节等同Go保留Host的头；Go入站忽略此初始地址、实际按各帧目标转发，不能据IP目标golden推导域名头相同。
+
+Go固定ac017cdd的transport/trojan与adapter/outbound/trojan.go为主要合同，cpp用于8192/65527及严格CRLF等边界比较。Go对udp:false节点可跳过不支持规则后落到DIRECT；Rust继续失败关闭，分别计入Go观察与Rust策略。主机合成测试、真实Go互通、sanitizer与设备范围见COMPATIBILITY.md，不能由共享流适配器测试推导Linux内核/LAN/TUN包接管、完整TLS指纹或生产长稳。

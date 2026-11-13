@@ -1093,6 +1093,118 @@ async fn tracked_udp_cross_tables_share_source_and_release_only_last_owner() {
 }
 
 #[tokio::test]
+async fn trojan_shared_udp_flow_preserves_frame_splits_sources_tracking_and_stop() {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let certificate = rcgen::CertificateParams::new(vec!["trojan.test".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certificate.der().clone()],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = snapshot(&format!("proxies: [{{name: node, type: trojan, server: 127.0.0.1, port: {port}, password: synthetic-trojan, sni: trojan.test, skip-cert-verify: true, udp: true}}]\nrules: ['MATCH,node']"));
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+            .accept(socket)
+            .await
+            .unwrap();
+        assert_eq!(stream.get_ref().1.server_name(), Some("trojan.test"));
+        let mut auth = [0; 59];
+        stream.read_exact(&mut auth).await.unwrap();
+        assert_eq!(
+            &auth[..56],
+            b"49222fa2e0944e823f6112a95cadfe950bd5145bcd3e69eed8799d6a"
+        );
+        assert_eq!(&auth[56..58], b"\r\n");
+        assert_eq!(auth[58], 3);
+        let mut initial = [0; 9];
+        stream.read_exact(&mut initial).await.unwrap();
+        assert_eq!(initial[0], 1);
+        assert_eq!(&initial[7..], b"\r\n");
+        let mut frames = 0;
+        while let Ok(atyp) = stream.read_u8().await {
+            assert_eq!(atyp, 1);
+            let mut address = [0; 7];
+            address[0] = atyp;
+            stream.read_exact(&mut address[1..]).await.unwrap();
+            let length = stream.read_u16().await.unwrap() as usize;
+            assert!(length <= 8192);
+            assert_eq!(stream.read_u16().await.unwrap(), 0x0d0a);
+            let mut payload = vec![0; length];
+            stream.read_exact(&mut payload).await.unwrap();
+            stream.write_all(&address).await.unwrap();
+            stream
+                .write_all(&(length as u16).to_be_bytes())
+                .await
+                .unwrap();
+            stream.write_all(b"\r\n").await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+            stream.flush().await.unwrap();
+            frames += 1;
+        }
+        frames
+    });
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = origin.local_addr().unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = client.local_addr().unwrap();
+    let budget = Arc::new(Budget::new(4));
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
+    let mut total = 0;
+    for payload in [
+        b"first".to_vec(),
+        Vec::new(),
+        vec![0x45; 8192],
+        vec![0x67; 8193],
+    ] {
+        assert!(table.dispatch(source, target, &payload));
+        if payload.is_empty() {
+            assert!(receive(&client).await.0.is_empty());
+        } else {
+            for chunk in payload.chunks(8192) {
+                assert_eq!(receive(&client).await.0, chunk);
+            }
+        }
+        total += payload.len() as u64;
+    }
+    let view = state.connections().snapshot();
+    assert_eq!(view.connections.len(), 1);
+    assert_eq!(
+        (view.connections[0].upload, view.connections[0].download),
+        (total, total)
+    );
+    assert_eq!(view.connections[0].metadata.remote_destination, "127.0.0.1");
+    table.stop().await;
+    assert_eq!(budget.available_permits(), 4);
+    assert!(state.connections().snapshot().connections.is_empty());
+    assert_eq!(
+        tokio::time::timeout(WAIT, upstream).await.unwrap().unwrap(),
+        5
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), origin.recv(&mut [0; 1]))
+            .await
+            .is_err(),
+        "Trojan flow must never leak directly"
+    );
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
 async fn tracked_udp_close_cancels_reply_backpressure_without_counting_unsent_bytes() {
     let state = snapshot("rules: ['MATCH,DIRECT']");
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();

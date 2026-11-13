@@ -18,6 +18,7 @@ members = [
     "crates/mihomo-shadowsocks",
     "crates/mihomo-vmess",
     "crates/mihomo-vless",
+    "crates/mihomo-trojan",
     "crates/mihomo-reality",
     "crates/mihomo-tls",
     "crates/mihomo-geodata",
@@ -40,6 +41,7 @@ h2 = "=0.4.16"
 hpack = "=0.3.0"
 blake3 = "=1.8.7"
 md-5 = "=0.10.6"
+sha2 = { version = "=0.10.9", default-features = false }
 zstd = { version = "=0.13.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
@@ -103,6 +105,7 @@ mihomo-transport = { path = "crates/mihomo-transport", version = "0.1.0" }
 mihomo-shadowsocks = { path = "crates/mihomo-shadowsocks", version = "0.1.0" }
 mihomo-vmess = { path = "crates/mihomo-vmess", version = "0.1.0" }
 mihomo-vless = { path = "crates/mihomo-vless", version = "0.1.0" }
+mihomo-trojan = { path = "crates/mihomo-trojan", version = "0.1.0" }
 mihomo-reality = { path = "crates/mihomo-reality", version = "0.1.0" }
 mihomo-tls = { path = "crates/mihomo-tls", version = "0.1.0" }
 mihomo-geodata = { path = "crates/mihomo-geodata", version = "0.1.0" }

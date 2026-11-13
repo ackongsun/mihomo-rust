@@ -677,3 +677,86 @@ async fn https_tls_profile_negotiates_h2_or_http1_and_keeps_required_verificatio
     );
     assert!(!client.http_verified.enable_early_data);
 }
+
+#[tokio::test]
+async fn custom_alpn_keeps_profiles_independent_and_preserves_tls_policy() {
+    let material = Material::new(&["proxy.test"], false);
+    let client = TlsClient::from_roots(material.roots()).unwrap();
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        for alpn in [vec![b"h2".to_vec(), b"http/1.1".to_vec()], Vec::new()] {
+            let mut config = material.server(version, false);
+            Arc::get_mut(&mut config).unwrap().alpn_protocols = vec![b"h2".to_vec()];
+            let mut server = Server::start(config).await;
+            let socket = TcpStream::connect(server.address).await.unwrap();
+            let mut stream = client
+                .connect_alpn(socket, "proxy.test", false, &alpn)
+                .await
+                .unwrap();
+            assert_eq!(server.metadata().await.alpn, alpn.first().cloned());
+            stream.write_all(b"custom-alpn").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut echoed = Vec::new();
+            stream.read_to_end(&mut echoed).await.unwrap();
+            assert_eq!(echoed, b"custom-alpn");
+            server.finish().await.unwrap();
+        }
+    }
+    for (skip, mismatch, name, succeeds) in [
+        (false, false, "wrong.test", false),
+        (true, false, "wrong.test", true),
+        (true, true, "proxy.test", false),
+    ] {
+        let mut server = Server::start(material.server(&rustls::version::TLS13, mismatch)).await;
+        let socket = TcpStream::connect(server.address).await.unwrap();
+        let result = client.connect_alpn(socket, name, skip, &[]).await;
+        assert_eq!(result.is_ok(), succeeds);
+        if let Ok(mut stream) = result {
+            stream.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await.unwrap();
+            assert!(reply.is_empty());
+        }
+        let closed = server.finish().await;
+        assert_eq!(
+            closed.is_ok(),
+            succeeds,
+            "skip={skip}, mismatch={mismatch}, server={closed:?}"
+        );
+    }
+    assert!(client.verified.alpn_protocols.is_empty());
+    assert!(client.insecure.alpn_protocols.is_empty());
+    assert_eq!(client.http1_verified.alpn_protocols, [b"http/1.1".to_vec()]);
+    assert_eq!(
+        client.http_verified.alpn_protocols,
+        [b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
+}
+
+#[tokio::test]
+async fn custom_alpn_limits_reject_before_sending_a_clienthello() {
+    let client = TlsClient::from_roots(RootCertStore::empty()).unwrap();
+    for alpn in [
+        vec![Vec::new()],
+        vec![vec![b'x'; 256]],
+        vec![vec![b'x']; 17],
+        vec![vec![b'x'; 255]; 9],
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let error = client
+            .connect_alpn(socket, "proxy.test", true, &alpn)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            tokio::time::timeout(WAIT, peer.read(&mut [0; 1]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+}

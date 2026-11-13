@@ -6,7 +6,7 @@
 
 ## 当前状态（2026-11-13）
 
-最新DoT批次接通强制验证的`tls://`上游，完整Rust门禁2040项、Python546项、相关五库ASan1167项通过；TSan仍未通过，详细原生结果与限制见文末。以下历史批次的数字和设备范围保留各自时点。
+最新Trojan批次接通TCP/UDP及TLS/WSS，Rust门禁2066项、Python562项、相关四库ASan920项通过；TSan虽920项断言通过但仍有1处errno报告并非零退出。Trojan原生对照与全部限制见文末。以下历史批次的数字和设备范围保留各自时点。
 
 动态容量与探测退休的本批行为见文末同名章节；下列历史批次的固定容量、旧后台排空及验收数字保持各自时点，不表示该 Rust 扩展已取得 Go 原生等价或设备运行验收。
 
@@ -26,7 +26,7 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 当前2040项Rust、546项Python；相关五库ASan1167项通过，TSan未通过；workspace Release与ARM64 musl通过；各批互通及设备范围另列 |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 当前2066项Rust、562项Python；相关四库ASan920项通过，TSan未通过；workspace Release与ARM64 musl通过；各批互通及设备范围另列 |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 12 项测试；容量检查、紧凑、复用，source_port/with_source_addr |
 | config | Go 顶层 port/socks-port/mixed-port/tproxy-port/redir-port、tun、controller、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 本批128项config库测试；TUN仅Linux基本子集，三mode大小写规范化、secret/CORS与profile；4MiB文档上限及集合容量，旧general嵌套拒绝；rule-provider已接线；非空proxy-provider等明确拒绝，其他未建模顶层仍有容忍范围 |
 | config | DNS/profile 子集 | 🟡 主机全量回归通过 | normal/fake-ip/redir-host、普通 IP 上游/角色、IPv6 真实解析选项、filter、store-fake-ip；Vec<String> 严格拒绝数值/bool，未支持选项明确拒绝 |
@@ -63,7 +63,8 @@
 | proxy-provider/geo | 动态代理成员、GeoSite/GeoIP.dat | ⬜ 尚未接线 | 非空proxy-provider配置严格拒绝；rule-provider独立接线不表示动态代理成员或GeoSite已实现 |
 | rule-provider | inline/file/http、YAML/text/MRS、RULE-SET、初载/刷新/API | 🟡 本地Go对照及设备隔离验收通过 | TCP 34组/UDP 12组共同严格；按流pin、classical懒DNS、src/no-resolve、缓存事务与资源预算；设备库79项＋CLI11项。明确Go策略差异、元数据轮询与串行IO边界，非生产/负载长稳 |
 | rules | PROCESS-NAME | 🟡 主机及Linux设备定向通过 | Linux本机TCP/UDP来源查询，未知及转发来源继续后续规则；miwifi真实本机socket识别2项通过；ASCII忽略大小写，非Linux平台查询、完整Unicode及缓存未实现 |
-| 其他加密代理 | SS2022/Trojan | ⬜ 未实现 | SS2022/Trojan仍未实现；REDIR、TPROXY与TUN基本子集及其设备边界分别列示 |
+| outbound | Trojan TCP/UDP、TLS/WSS、early-data | 🟡 本地真实Go互通通过 | SHA224复用sha2，TLS默认验证、ALPN有界、多目标UDP显式开启；8192B帧与大报文独立拆包，Rust拒绝udp:false回退；52严格/2策略/2Go观察，设备及Trojan入站未验收或未实现 |
+| 其他加密代理 | SS2022 | ⬜ 未实现 | SS2022仍未实现；REDIR、TPROXY与TUN基本子集及其设备边界分别列示 |
 | OpenWrt | aarch64 musl构建与隔离设备基本运行 | 🟡 构建及私有内核矩阵通过 | 本批bfa205…/a6b153…完成REDIR私有内核矩阵、地址族回归及清理；miwifi旧HTTP/SOCKS/CONNECT/GEOIP、TCP DNS/Fake-IP持久化及TPROXY短测保留；dd7f932/2af694…通过loopback UID的TUN完整/MTU1280矩阵，含双栈基本TCP/UDP与DNS劫持；旧54平台/3启动专项另属原阶段；LAN/veth/Nikki、生产IPv6/DNS接管、设备TLS/真实加密节点/真实数据库及负载长稳未验收 |
 
 ## 固定 Go 基线与已知差异
@@ -1067,3 +1068,21 @@ wire始终<=64KiB、frame<=16KiB、dynamic table<=4096B；encoded name/value各<
 TLS1.2/1.3、SNI与IP SAN、坏身份零应用发送、分片/合并响应、错误ID/question、帧缺失及16次丢弃预算、完整TC保留、bootstrap每次attempt共享与释放、拨号失败不直连、超时/关闭/调用者取消由合成库测试覆盖。core测试实际走DNS服务和内部地址缓存、各角色/policy/fallback、SOCKS编码引导IP与原SNI、DOMAIN拒绝零bootstrap。运行代测试为注入私有信任后的真实库内提交，不是DoT专用HTTP PUT/SIGHUP或设备验收；本批没有独立的65535B最大TLS响应实测。
 
 Go的空闲连接复用、复用失败重试、TLS证书名覆盖、skip-cert-verify、proxy/interface fragment及加密bootstrap根未实现；非空query/userinfo/fragment与其他path严格拒绝，不静默丢弃认证/路由语义。查询独占连接是已说明的Rust资源策略，不宣称与Go性能等价。汇总、TSan栈与原始证据位于`target/dot-stage-acceptance.json`、`target/dot-stage-tsan-review.json`及`target/accepted-dot-34bddd4aa807/`；整体迁移继续，所有验证并非全绿。
+
+
+## 2026-11-13：Trojan TCP/UDP、TLS/WSS
+
+新增独立`mihomo-trojan`与core/transport/app完整出站接线：SHA224密码认证、command1/3、TLS1.2/1.3与SNI/验证、默认/自定义/空ALPN、WSS与有界early-data、显式多目标UDP，接入既有组能力过滤、健康反馈、TCP/UDP跟踪和共享FlowTable。密码缺省或空值均对空字节求摘要，认证凭据不进入Debug/日志。唯一新增外部依赖为`sha2 =0.10.9`，复用现有digest/cfg-if/cpufeatures；选择与边界见ARCHITECTURE及`target/trojan-stage-contract-review.json`。
+
+- 最终`./build.sh check`的fmt、Clippy `-D warnings`和**2066项Rust（58 suites，0失败/忽略）**通过；新增26项：协议15、core8、TLS ALPN2、共享UDP流1。最终`-Werror` Python设施**562项**通过，新增Trojan设施16项。相关trojan/transport/core/app四个library的最终**ASan920项通过，无诊断**。
+- **TSan920项断言全部通过、0失败，但有1处errno竞争、mihomo进程SIGABRT、Cargo退出101，仍未通过**。当前读方nix Errno::last_raw/openat经provider_store::read、Prepared::publish的file分支，持ResourceEpoch锁；此前写方是已结束provider_epoch测试清理的ReadDir/remove_dir_all/set_errno，发生于304响应测试结束。线程创建栈不证明当前工作身份，相同数值地址不证明复用、同根或无害；没有原始errno/syscall返回值、原生TLS生命周期与拦截器采样。与前批DoT stat/log_resources断言事件、H2 inspect/openat超时事件分开记录，旧std errno不移用；未重跑TSan取绿，未加suppression、降低并发或改变生产期限。四库范围并非全workspace目标、第三方C/汇编全插桩或设备验收。
+- Trojan原生固定Go/Rust出站连接真实Go Trojan TLS/WSS入站，**52项共同严格检查、2项Rust策略、2项Go观察**通过。每端TLS13项/WSS13项共同功能；含SOCKS/HTTP CONNECT、HTTP forward/body/trailers、域名与大TCP载荷、TLS写半关闭、IPv4/IPv6及空UDP、8192/8193帧界、多目标、空密码、私有根验证、坏CA/SNI/密码失败与零origin、默认IP SAN、空/自定义ALPN，以及WSS完整和32B部分首头early-data。WSS不冒充原生TCP写半关闭；ALPN offered列表与资源界由库测试/源码合同覆盖，原生工具未抓ClientHello offered列表。
+- 实际Go `udp:false`会跳过不支持的规则再回退DIRECT：工具以错误Trojan密码证明TCP确实拒绝，同时UDP精确echo到本地origin，以排除认证成功路径；Rust两种传输仍要求明确开启UDP，拒绝包且不触达origin。Go行为单列观察，Rust失败关闭单列策略，不把它们当共同严格相等。负例UDP另有本地origin正向控制；不是单凭沉默推导通过。
+- 最终十工具全部成功：Trojan、DoT/DoH、普通DNS、策略、缓存、DNS重载及普通TCP/UDP合计**593项严格、21项策略**，独立fallback另有**64组共同对照**（成对场景单位不与逐端断言混加）。各工具只执行一次，无驱动功能请求重试；Go内部重试作为基线行为保留。Go仍为ac017cdd及SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`。
+- workspace Release、ARM64 musl通过：主机**13,217,744B**，ARM64静态ELF **13,077,472B（约12.47MiB）**，machine183且无PT_INTERP/PT_DYNAMIC。最终仅改测试fixture后，Release从最终源码再构建与原生矩阵产物逐字节同SHA `0d3b798ae46fea465918485cf02147a6f21ef725a155108fc8ce2e495b464d9a`；ARM64由最终源码构建。本批没有SSH、路由器部署/服务切换、订阅、真实代理节点、内核/TUN包、LAN或生产负载验收。
+
+初次Python559项有1处socketpair设施写满后才读取的死锁；改为受等待的并发发送，不扩大socket缓冲。首轮Go-only为21严格通过/6失败、共27组：两秒观察不足以覆盖Go源码中五秒内重试的TLS错误；改Go专用EOF观察上限6秒、保留Rust2秒与真实EOF/零origin要求，生产期限和功能请求次数均未改变。另两项udp:false原假定失败，核对Go源码及错误密码反例后分别归为Go观察和Rust策略，不能靠放宽共同相等断言取绿。增加有意义的WSS32B部分首头场景并补完整性断言后，最终Go-only26严格/2观察通过。初始工具、原失败与加强后工具分别留存；最后仅删除恒为0的冗余observed_differences字段并重验562项，Go预览精确工具快照保留，不叠加预览26项到最终52项。
+
+初次门禁在Clippy发现新测试的loop可写成while-let，未进入功能测试；只改该测试循环后门禁通过。首轮四库ASan **919通过/1失败，无ASan诊断**：新增ALPN成功fixture发完半关闭后立即释放客户端，却要求服务端发送TLS关闭成功，存在生命周期缺口；原错误具体io::Error未打印，不能补造BrokenPipe。保留所有断言，改为完整读取对端关闭再drop客户端并增强错误诊断，相关两项ASan定向通过，最终全门禁2066及四库ASan920通过。产品TLS与协议代码没有因此修改。所有初始日志、源码快照与哈希清单保留，未跳过用例或增加超时来掩盖该问题。
+
+UDP每帧<=8192B，大报文按Go拆成独立数据报，不重组；发送总载荷<=65527B，缓冲和取消语义见架构。严格CRLF、域名source拒绝、短output可重试及65527上限的某些低层API行为是已说明的Rust/cpp资源策略；native最大包界只验8193，65527由库测试覆盖。core域名UDP在首头前已解析IP，不宣称该首头与Go保留Host字节相同。没有Trojan入站、gRPC、证书pin/mTLS、uTLS指纹或专用Trojan重载矩阵结论。汇总与独立哈希归档为`target/trojan-stage-acceptance.json`、`target/accepted-trojan-094d43dedf86/`；TSan与整体迁移目标均未标完成。

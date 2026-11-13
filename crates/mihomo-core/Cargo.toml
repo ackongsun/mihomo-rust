@@ -23,6 +23,7 @@ mihomo-transport.workspace = true
 mihomo-shadowsocks.workspace = true
 mihomo-vmess.workspace = true
 mihomo-vless.workspace = true
+mihomo-trojan.workspace = true
 mihomo-reality.workspace = true
 tokio.workspace = true
 serde.workspace = true

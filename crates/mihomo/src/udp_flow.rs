@@ -302,6 +302,7 @@ fn target(route: UdpRoute) -> Option<SocketAddr> {
         | UdpRoute::Socks5 { target, .. }
         | UdpRoute::Shadowsocks { target, .. }
         | UdpRoute::Vmess { target, .. }
+        | UdpRoute::Trojan { target, .. }
         | UdpRoute::Vless { target, .. } => Some(canonical(target)),
     }
 }

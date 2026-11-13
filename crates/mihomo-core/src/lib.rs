@@ -62,6 +62,7 @@ mod reload_registry_tests;
 mod selected;
 pub use selected::SelectedPersistence;
 mod ss;
+mod trojan;
 mod udp;
 pub mod udp_channel;
 mod vless;
@@ -74,6 +75,8 @@ pub use connection::{
 pub use control::{ControlState, ProxyInfo, RoutingMode, SelectionError};
 use ss::SsSettings;
 pub use ss::SsUdpProxy;
+use trojan::TrojanSettings;
+pub use trojan::TrojanUdpProxy;
 pub use udp::{UdpProxy, UdpRoute, UdpTrackingPlan};
 use vless::VlessSettings;
 pub use vless::VlessUdpProxy;
@@ -132,6 +135,7 @@ enum TcpAdapter {
     Shadowsocks(SsSettings),
     Vmess(VmessSettings),
     Vless(VlessSettings),
+    Trojan(TrojanSettings),
     Unsupported(&'static str),
 }
 
@@ -262,6 +266,7 @@ impl RuntimeSnapshot {
                         "ss" => AdapterType::Shadowsocks,
                         "vmess" => AdapterType::Vmess,
                         "vless" => AdapterType::Vless,
+                        "trojan" => AdapterType::Trojan,
                         _ => AdapterType::Unknown,
                     },
                     // Even isolated entries have a rejecting TCP factory; admitting
@@ -271,6 +276,7 @@ impl RuntimeSnapshot {
                         || matches!(adapter, TcpAdapter::Shadowsocks(settings) if settings.udp)
                         || matches!(adapter, TcpAdapter::Vmess(settings) if settings.udp)
                         || matches!(adapter, TcpAdapter::Vless(settings) if settings.udp)
+                        || matches!(adapter, TcpAdapter::Trojan(settings) if settings.udp)
                         || (matches!(adapter, TcpAdapter::Socks5(_))
                             && node.extra.get("udp").and_then(|value| value.as_bool())
                                 == Some(true)),
@@ -398,6 +404,7 @@ impl RuntimeSnapshot {
             TcpAdapter::Http(settings) | TcpAdapter::Socks5(settings) => settings.tls.as_ref(),
             TcpAdapter::Vmess(settings) => settings.endpoint.tls.as_ref(),
             TcpAdapter::Vless(settings) => settings.endpoint.tls.as_ref(),
+            TcpAdapter::Trojan(settings) => settings.endpoint.tls.as_ref(),
             _ => None,
         });
         let first = settings.next()?;
@@ -790,6 +797,7 @@ impl RuntimeSnapshot {
             TcpAdapter::Shadowsocks(settings) => self.connect_ss_tcp(settings, flow).await,
             TcpAdapter::Vmess(settings) => self.connect_vmess_tcp(settings, flow).await,
             TcpAdapter::Vless(settings) => self.connect_vless_tcp(settings, flow).await,
+            TcpAdapter::Trojan(settings) => self.connect_trojan_tcp(settings, flow).await,
             TcpAdapter::Socks5(settings) => {
                 let socket = self.connect_proxy(settings).await?;
                 let credentials = settings
@@ -885,6 +893,9 @@ fn rejected(drop: bool) -> io::Error {
 }
 
 fn compile_adapter(node: &ProxyNode) -> TcpAdapter {
+    if node.kind == "trojan" {
+        return trojan::compile_trojan(node);
+    }
     if node.kind == "ss" {
         return ss::compile_ss(node);
     }
@@ -1317,3 +1328,6 @@ mod health_budget_tests;
 
 #[cfg(test)]
 mod dot_runtime_tests;
+
+#[cfg(test)]
+mod trojan_tests;

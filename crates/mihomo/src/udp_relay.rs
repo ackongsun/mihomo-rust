@@ -179,6 +179,7 @@ enum ProxyKind {
     Shadowsocks,
     Vmess,
     Vless,
+    Trojan,
 }
 
 enum ProxyRead {
@@ -536,6 +537,18 @@ impl Relay {
                     )
                     .await;
             }
+            UdpRoute::Trojan { route, target } => {
+                return self
+                    .send_proxy(
+                        ProxyKind::Trojan,
+                        route,
+                        target,
+                        response_source,
+                        payload_start..length,
+                        plan,
+                    )
+                    .await;
+            }
         };
         let target = canonical_address(target);
         let (upstream, bind_ip) = if target.is_ipv4() {
@@ -637,6 +650,7 @@ impl Relay {
                     ProxyKind::Shadowsocks => UdpRoute::Shadowsocks { route, target },
                     ProxyKind::Vmess => UdpRoute::Vmess { route, target },
                     ProxyKind::Vless => UdpRoute::Vless { route, target },
+                    ProxyKind::Trojan => UdpRoute::Trojan { route, target },
                 };
                 let proxy = match tokio::time::timeout(
                     PROXY_SETUP_TIMEOUT,

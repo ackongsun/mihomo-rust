@@ -1,8 +1,12 @@
 # mihomo-rust
 
-本批接入 DNS-over-TLS：`tls://`上游默认端口853，复用现有rustls与DNS TCP消息边界，支持域名独立引导、各解析角色、policy/fallback及`respect-rules`。强制证书校验，不新增依赖或后台连接池。功能与分层验收见[兼容记录](COMPATIBILITY.md)。
+本批接入Trojan TCP/UDP出站及TLS/WSS，复用现有rustls、WebSocket和SOCKS地址编解码，使用RustCrypto SHA224。支持原域名SNI、证书验证、自定义ALPN、多目标UDP和early-data；`udp:false`保持失败关闭，不复制Go跳过规则后DIRECT回退的行为。
 
-`./build.sh check` **2040项Rust**、**546项Python设施**及相关五库 **ASan1167项**通过。DoT Go/Rust **9组共同场景、18项严格检查**通过；本轮九工具覆盖 **541项严格、19项策略**，另有fallback **64组共同对照**（不同统计单位，不重复合并）。Release与ARM64 musl通过，静态主程序 **13,007,256B（约12.40MiB）**。**TSan1166通过、1失败、1处errno报告，仍未通过**；未访问或部署路由器。
+最终`./build.sh check` **2066项Rust**、**562项Python设施**及相关四库 **ASan920项**通过。Trojan Go/Rust **52项共同严格检查、2项Rust策略、2项Go观察**通过；十工具合计 **593项严格、21项策略**，另有fallback **64组共同对照**。**TSan920项断言全部通过，但报告1处errno竞争并退出101，仍未通过**。Release与ARM64 musl构建通过，静态主程序 **13,077,472B（约12.47MiB）**。本批未访问或部署路由器，验收与产物见[兼容记录](COMPATIBILITY.md)。
+
+前一DoT批次接入 DNS-over-TLS：`tls://`上游默认端口853，复用现有rustls与DNS TCP消息边界，支持域名独立引导、各解析角色、policy/fallback及`respect-rules`。强制证书校验，不新增依赖或后台连接池。功能与分层验收见[兼容记录](COMPATIBILITY.md)。
+
+该DoT批次`./build.sh check` **2040项Rust**、**546项Python设施**及相关五库 **ASan1167项**通过。DoT Go/Rust **9组共同场景、18项严格检查**通过；本轮九工具覆盖 **541项严格、19项策略**，另有fallback **64组共同对照**（不同统计单位，不重复合并）。Release与ARM64 musl通过，静态主程序 **13,007,256B（约12.40MiB）**。**TSan1166通过、1失败、1处errno报告，仍未通过**；未访问或部署路由器。
 
 前一 HTTP/2 嗅探批次为 `sniffer.sniff.HTTP` 接入明文 HTTP/2 prior-knowledge 的 `:authority`/`host` 嗅探，复用有界 HPACK 解码、原有入口/策略、1+1秒截止和精确字节重放。支持 CONTINUATION、padding/priority、Huffman及动态表；这不表示提供HTTP/2代理传输、gRPC、h2c Upgrade或TLS解密。
 
@@ -336,13 +340,17 @@ log:
 
 mixed/HTTP/SOCKS 与透明 TCP 共用 256 个连接额度。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析每角色最多 16 项在途工作，单查询 5 秒、最多 64 个结果；DNS 服务最多 32 个请求和 16 个 TCP 客户端，显式上游各角色共用最多 16 个网络尝试、每角色最多 8 个端点。调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。未实现代理组策略会明确拒绝；REDIR、TPROXY与TUN仅在上文明确的私有拓扑范围验收。其他 UDP 代理出站、https 绝对 URL 转发、尚未列出的加密代理协议、proxy-provider、完整控制面和完整 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
 
-SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，与 TPROXY/REDIR/TUN UDP 共用全局 32 个关联/流额度，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联的 DIRECT 路径最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。SOCKS5、SS、VMess、VLESS 每关联共用最多 4 条 UDP 通道，每槽有 64 KiB 接收缓冲及最多 64 个授权目标；SOCKS5/SS 使用 connected UDP socket；SOCKS5 另持有 TCP 控制连接，SS 不需要控制连接；按活跃时间淘汰、空闲 60 秒回收。代理握手上限 10 秒，失败静默丢弃而不直连。合法下行也更新来源有效期，连续回包不再被最后一次上行后的 60 秒期限切断。
+SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，与 TPROXY/REDIR/TUN UDP 共用全局 32 个关联/流额度，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联的 DIRECT 路径最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。SOCKS5、SS、VMess、VLESS、Trojan 每关联共用最多 4 条 UDP 通道，每槽有 64 KiB 接收缓冲及最多 64 个授权目标；SOCKS5/SS 使用 connected UDP socket；SOCKS5 另持有 TCP 控制连接，SS 不需要控制连接；按活跃时间淘汰、空闲 60 秒回收。代理握手上限 10 秒，失败静默丢弃而不直连。合法下行也更新来源有效期，连续回包不再被最后一次上行后的 60 秒期限切断。
 
 Fake-IP UDP 的回复别名也纳入上述四槽：DIRECT 按真实目标与 Fake-IP 别名隔离 connected socket，代理通道缓存键包含别名，避免两个域名落到同一真实端点时互相覆盖。先按真实来源授权，再恢复客户端看到的 Fake-IP；四槽满时按活跃时间淘汰，不能视为无上限 NAT。
 
 透明 UDP 按来源与原始目标的完整地址对隔离流，每流一个串行任务和容量 1 的入站队列；满额/满队列立即丢弃，不逐包建任务。成功上行或经授权下行刷新 60 秒空闲期限；未知 Fake-IP、拒绝和失败不会回退 DIRECT 或改用其他回复源。每 listener 最多复用 64 个 64 KiB 入站载荷缓冲；单入口双栈两个 listener 加共享32流接收缓冲为 **162×65536B=10.125MiB**；TPROXY与REDIR同时双栈最多4个listener，为 **292×65536B=18.25MiB**。这是按需分配的载荷容量，不含协议/TLS、内核、TUN或其他服务，不是RSS或全进程内存上限。回复 socket 当前采用未 connect 的 `send_to`，与 Go 的 connected socket＋接收入包循环不同；同流连续包、双客户端及延迟回复已在设备loopback-uid/NAT隔离拓扑验证；Rust保持两个Fake-IP别名，Go基线返回首别名的差异单列。LAN/veth和其他部署路径仍需验收。
 
 HTTP/SOCKS5 节点可设置 `tls: true`，支持 TLS 1.2/1.3 和 SOCKS5 UDP 的 TLS 控制连接；UDP 数据仍使用标准 SOCKS5 UDP 报文。默认使用系统证书加内置根进行校验；可显式设置 `skip-cert-verify: true`，握手签名仍验证。HTTP 可用 `sni` 覆盖服务器名，SOCKS5 按 Go 固定使用 `server`。系统信任加载失败会在监听前终止启动，`-t` 不读取信任资源；客户端 TLS 配置共享、禁用会话缓存，16 KiB 发送缓冲限制不代表 TLS 总内存。mTLS 和特殊证书指纹尚未接入；VLESS Reality 使用下述独立传输。
+
+Trojan 节点使用 `type: trojan`、服务器地址/端口和 `password`，始终启用TLS，支持 `sni`、`skip-cert-verify`、`alpn`及 `network: ws` / `ws-opts`。缺省/空密码按Go对空字节求SHA224。默认验证证书，TCP默认ALPN为h2/http/1.1、WSS为http/1.1；`alpn: []`关闭声明，列表最多16项/2048B。WebSocket支持有界early-data；普通client-fingerprint请求回退Rustls，证书pin/mTLS及gRPC等未接线选项仍隔离。
+
+显式 `udp: true` 开启Trojan多目标UDP，复用上述四槽和来源授权。每帧最多8192B；更大的发送拆成独立数据报，8193B会得到8192B和1B两包，不重组。发送最多65527B；拒绝畸形帧、域名回复源和未授权来源。`udp: false`在Rust中拒绝转发；Go基线可能跳过该UDP规则后回退DIRECT，这项差异单列。当前没有Trojan入站或设备运行验收。
 
 Shadowsocks 节点使用 `type: ss`、`cipher`、非空 `password` 与服务器地址/端口，支持 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 的 TCP 和显式 `udp: true`。TCP 保留远端域名，UDP 目标由共享 DNS 解析；无密码确认应答，错误密码在读响应时失败。UDP 与 SOCKS5 共用每关联 4 条通道预算，无额外 TCP 控制连接，坏包静默丢弃。每快照懒建并共享约 90 KiB 的有限盐重放过滤器。AEAD2022、其他 cipher、插件、UOT、smux 及额外协议选项仍隔离；本批未开放 SS 入站。
 
