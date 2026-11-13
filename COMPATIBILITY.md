@@ -754,3 +754,23 @@ workspace Release、ARM64 musl Release及设备库harness构建通过。主机�
 失败与修正均保留：首轮门禁因新增测试未用import被Clippy拒绝，删除后通过；原子mode定向筛选首次命中0项，不计通过，修正筛选后1项通过。首轮设备4.7秒采集器仅收到两条DEBUG，第三次操作仍204，且临时变量覆盖了报告的生产身份基线，该轮不据此认定生产前后身份一致。后续延长采集器期限并记录单次触发时序，三事件均收到，但独立date揭示产品真实缺口：设备TZ未设、localtime悬空，chrono输出UTC，比`/etc/TZ=CST-8`的系统时间少8小时。补齐POSIX回退前先成组编写5项边界测试（原实现3通过/2失败），再实现并集中验收。修复后的设备日志套件仍有1/13失败，原测试也使用会回退UTC的chrono作oracle；改用独立系统date后保留原时间窗口断言并续验通过，没有放宽本地时间要求。最终采集中三次触发的总开销约9.9/11.4秒，采集器有界20.7秒；这些时序属于本轮，不能反推首轮每次操作的精确耗时。
 
 最终汇总为`target/logs-final-acceptance.json`，独立产物保存在`target/accepted-logs-6da9e5aa86d0/`。最终证据含`target/logs-accepted-{check-final.log,frozen-inputs.json,api-asan.log,api-tsan.log,device-summary.json}`、`target/logs-clock-{artifacts.json,regressions-summary.json,asan-final.log,tsan-final.log,device-summary.json}`及对应原始日志/JSONL；三次设备未通过记录为`target/logs-device-final-summary.json`、`target/logs-device-cli-summary.json`、`target/logs-clock-device-summary.json`。分项早期记录及原子筛选0项日志继续保留，旧时区产物独立保存在`target/logs-preclock-artifacts/`；不沿用6b319f9统计流产物hash或旧绿色。配置重载、内部DNS/资源连接展示及完整Nikki/LAN/IPv6生产接管仍未完成；不连接真实节点，不以主机测试代替OpenWrt验收，历史TCP/UDP/VMess/Reality未归因失败继续保留。
+
+
+## 2026-11-13：配置重载的运行代与共享连接基础
+
+**完整公开重载尚未实现，`PUT /configs`继续501。** 本批引入core RuntimeGenerations/RuntimeGeneration，复用Arc/Mutex/Weak和既有认证crate，编译快照、认证及General/runtime/log小型视图成组发布，不保留整份原始Config、不新增第三方依赖或任务。候选编译纯粹，app仍负责必需资源初始化；expected过期、容量不足、不同进程注册表或旧对象重新发布均拒绝，现役代和旧连接不变。共享ConnectionRegistry保留UUID、应用字节累计、RSS缓存和关闭通知，默认独立Snapshot构造语义不变。
+
+普通TCP入口已在协议首字节后捕获认证、SOCKS握手后取得选路代并持有至relay/DROP/半关闭结束。最多四个仍持有Snapshot或Authenticator的退休代，单独克隆内部Arc也计入；释放引用后下次提交回收弱记录。ever_published仅在初始/成功发布置位，禁止A→B→A重新发布旧对象后误接收stale候选。容量不等于RSS上界，也不代替退休后台资源的关闭。
+
+- 最终`./build.sh check`的fmt、Clippy `-D warnings`及workspace **1636项Rust通过**，0失败/忽略，含core新增13项与app新增4项。17项覆盖真实TCP跨代连接可见/取消、累计量、规则/组选择独立、编译失败不改现役状态、认证/路由成组发布、旧pin存活、容量及独立组件Arc、ABA、并发读者/发布者、旧隧道双向/半关闭、新REJECT、首字节前换认证及握手跨发布后选路。既有Python396项设施源码未改，未为Rust变化重复执行；不把临时Go-only脚本称为新Python设施回归。
+- workspace Release、ARM64 musl主程序及六包Linux库harness构建通过；534份源码/manifest/工具输入在验证期间逐文件核对未变。主机 **11,766,704B**，SHA256 `cee9368e93955b497b85ca135133a1852748b3a5cdd0258930bfb247153d3e14`；ARM64 musl **11,775,840B（约11.23MiB）**，SHA256 `b42c8b1566d35dcbb20f319936635ca2e924101ef42e6b46fcc0d2f736ddaef6`，ELF64/AArch64、无INTERP/NEEDED。
+- 十包config/dns/rule-provider/transport/routing/outbound/core/api/app/log的ASan、TSan各 **1104项通过**，nightly重建std、RUSTFLAGS/RUSTDOCFLAGS匹配，无新增忽略或豁免。仍不宣称第三方C/汇编全插桩、全workspace或设备sanitizer覆盖。
+- 新Release的既有功能Go/Rust回归 **513项严格检查、19项Rust策略检查通过**：日志18、周期流16、TCP连接20、UDP连接16、普通TCP176、HTTP30、controller176、UDP61。它们验证现有已实现功能不回归，不是Rust公开reload互通。
+- 固定Go另有 **5组Go-only重载合同观察通过**：旧SOCKS隧道/半关闭、新规则拒绝、通过新控制视图关闭旧tracker并保留累计、首字节前已connect后换认证、greeting完成后换规则再CONNECT，以及force=false保留实际mixed监听（部分断言归入同组）。每个功能动作只执行一次，使用native post-up ready；Go无accept ACK，连接后100ms quiet不证明服务端已经accept，明确保留此边界。该脚本与输出均为临时证据，不声称Rust已经通过这五组公开接口对照。
+- miwifi私有namespace **43项库测试、9项CLI检查通过**，库测试包括全部17项新增及TCP/UDP连接API、controller平台、日志流/本地时钟回归；CLI校验合成配置、connections GET/DELETE、两种日志及非法级别/未授权，并验证PUT configs为501。两种日志各单次触发三条debug/debug/info、文件silent仍0B，structured时间与独立设备date一致。私有资源清理完成，生产PID13785、可执行文件及宿主网络前后不变；没有切换Nikki、修改UCI/宿主防火墙路由、读取真实订阅或连接真实节点。
+
+审查发现的两个基础漏洞先加入成组红测：仅Weak<Generation>追踪退休代可被独立Snapshot/Auth Arc绕过，以及允许退休对象重用会形成ABA；首次9项中7通过/2失败，随后分别改为追踪实际组件Weak及单次发布位，最终完整门禁通过。保留`target/reload-generation-retention-red.log`，不放宽断言或跳过失败用例；首次定向`generation`筛选命中20项（含既有同名用例）通过，不能把20都算作新增。
+
+最终汇总`target/reload-generation-acceptance.json`，独立产物`target/accepted-runtime-generations-b42c8b1566d3/`。原始证据包括`target/reload-generation-{first,check-final,release,cross,asan,tsan,device-acceptance}.log`、`target/reload-generation-{frozen-inputs,artifacts,regressions-summary,device-summary}.json`及各互通JSONL/stderr；Go合同在`target/reload-go-generation-oracle{.py,-first.jsonl,-first.stderr}`，未把target或真实配置纳入提交。
+
+后续仍需完整app重载协调器：当前HTTP会话与UDP ASSOCIATE仍固定原快照，DNS/TUN/provider/API、自动组及持久化任务仍属于启动资源，TERM也只回收启动resolver；测试手工清理候选不是生产生命周期接线。应完成候选资源预检与隔离、force监听复用/更换且保留已accept流、DNS/Fake-IP继承、全局预算/统计、持久化代际隔离、并发/取消/TERM及退休资源排空，再开放PUT并进行完整Go/OpenWrt验收。Go HTTP旧认证/上游池、来源UDP NAT和Fake-IP克隆的具体差异不能被“所有请求固定整代”替代。内部DNS/资源连接展示、完整Nikki/LAN/IPv6接管及负载长稳仍未完成；历史未归因失败继续保留。

@@ -2,6 +2,8 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
+配置热重载的运行代基础已落地：共享进程级连接记录/累计量，原子发布认证与路由快照，旧隧道继续传输；退休代有界，并拒绝过期候选与旧对象重新发布。1636项Rust、十包ASan/TSan各1104项通过，现有功能Go/Rust回归513项严格检查通过；另有5组Go-only重载合同观察，不能当作Rust公开重载互通。miwifi私有环境43项库测试与9项CLI检查通过，ARM64静态主程序 **11,775,840B（约11.23MiB）**。完整资源协调器尚未接线，`PUT /configs`仍返回501；范围及证据见[兼容记录](COMPATIBILITY.md)，未切换生产Nikki。
+
 日志事件流批次已接线：`GET /logs`支持HTTP逐行JSON和WebSocket、级别过滤及普通/结构化格式；tracing仅投影已审计模板，文件`silent`仍可订阅DEBUG，不读取或回放日志文件。补齐OpenWrt仅有`/etc/TZ`时的本地时间。1619项Rust、396项Python、十包ASan/TSan各1087项通过；Go/Rust及回归513项严格检查通过，miwifi私有环境68项库测试和8项CLI检查通过。ARM64静态主程序 **11,794,616B（约11.25MiB）**，原始失败与验收边界见[兼容记录](COMPATIBILITY.md)；未切换生产Nikki。配置重载及内部DNS/资源连接展示仍待迁移。
 
 前一控制面周期流批次已接线：`/connections` WebSocket立即推送快照并按`interval`更新，`/traffic`与`/memory`支持HTTP逐行JSON及WebSocket。流量采用共享一秒采样窗口与实时累计，内存来自真实进程RSS；连接升级后仍由原owner持有并受预算和关闭监督。1588项Rust、387项Python、九包ASan/TSan各1056项通过；Go/Rust对照与相关回归495项严格检查通过，miwifi私有namespace52项库测试及7项CLI检查通过。ARM64静态主程序 **11,690,448B（约11.15MiB）**，边界与历史失败见[兼容记录](COMPATIBILITY.md)；未切换生产Nikki；该批时日志事件流尚未接入，本批另列。

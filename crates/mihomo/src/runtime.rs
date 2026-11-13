@@ -7,7 +7,7 @@ use std::time::Duration;
 use mihomo_auth::Authenticator;
 use mihomo_common::{BoundedBuffer, Destination, FlowMetadata, Network};
 use mihomo_config::Config;
-use mihomo_core::{ConnectionContext, RuntimeSnapshot, TrackedTcp};
+use mihomo_core::{ConnectionContext, RuntimeGenerations, RuntimeSnapshot, TrackedTcp};
 use mihomo_inbound::{
     detect, Advance, InboundProtocol, Socks4Advance, Socks4Handshake, Socks5Handshake,
 };
@@ -45,7 +45,7 @@ enum ListenerKind {
 pub struct ProxyServer {
     listeners: Vec<(TcpListener, ListenerKind)>,
     snapshot: Arc<RuntimeSnapshot>,
-    authenticator: Arc<Authenticator>,
+    generations: RuntimeGenerations,
     dns: Option<mihomo_dns::DnsServer>,
     tproxy_udp: Vec<crate::transparent_udp::TransparentUdpServer>,
     redir_udp: Vec<crate::transparent_udp::TransparentUdpServer>,
@@ -66,13 +66,8 @@ impl ProxyServer {
         Self::compile(config).map(|_| ())
     }
 
-    fn compile(config: &Config) -> anyhow::Result<(Arc<RuntimeSnapshot>, Arc<Authenticator>)> {
-        let snapshot = Arc::new(RuntimeSnapshot::from_config(config)?);
-        let authenticator = Arc::new(
-            Authenticator::from_credentials(&config.authentication)
-                .map_err(|_| anyhow::anyhow!("invalid inbound authentication entry"))?,
-        );
-        Ok((snapshot, authenticator))
+    fn compile(config: &Config) -> anyhow::Result<RuntimeGenerations> {
+        Ok(RuntimeGenerations::from_config(config)?)
     }
 
     /// Compile configuration and bind every enabled TCP listener.
@@ -82,8 +77,9 @@ impl ProxyServer {
 
     /// Initialize required local resources relative to the configured run directory.
     pub async fn bind_in_dir(config: &Config, directory: &std::path::Path) -> anyhow::Result<Self> {
-        let (snapshot, authenticator) = Self::compile(config)?;
-        let result = Self::bind_compiled(config, directory, snapshot.clone(), authenticator).await;
+        let generations = Self::compile(config)?;
+        let snapshot = generations.pin()?.snapshot().clone();
+        let result = Self::bind_compiled(config, directory, snapshot.clone(), generations).await;
         if result.is_err() {
             snapshot.shutdown_resolver().await;
         }
@@ -94,7 +90,7 @@ impl ProxyServer {
         config: &Config,
         directory: &std::path::Path,
         snapshot: Arc<RuntimeSnapshot>,
-        authenticator: Arc<Authenticator>,
+        generations: RuntimeGenerations,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
         snapshot
@@ -310,7 +306,7 @@ impl ProxyServer {
         Ok(Self {
             listeners,
             snapshot,
-            authenticator,
+            generations,
             dns,
             tproxy_udp,
             redir_udp,
@@ -426,8 +422,7 @@ impl ProxyServer {
             }));
         }
         for (listener, kind) in self.listeners {
-            let snapshot = self.snapshot.clone();
-            let authenticator = self.authenticator.clone();
+            let generations = self.generations.clone();
             let udp_budget = udp_budget.clone();
             let local_ips = self.transparent_local_ips.clone();
             let self_targets = self.transparent_targets.clone();
@@ -440,8 +435,7 @@ impl ProxyServer {
                 budget.clone(),
                 shutdown,
                 move |socket| {
-                    let snapshot = snapshot.clone();
-                    let authenticator = authenticator.clone();
+                    let generations = generations.clone();
                     let udp_budget = udp_budget.clone();
                     let local_ips = local_ips.clone();
                     let self_targets = self_targets.clone();
@@ -449,8 +443,7 @@ impl ProxyServer {
                         let _ = handle_connection(
                             socket,
                             kind,
-                            snapshot,
-                            authenticator,
+                            generations,
                             udp_budget,
                             local_ips,
                             self_targets,
@@ -676,8 +669,7 @@ fn transparent_self_target(
 async fn handle_connection(
     mut socket: TcpStream,
     kind: ListenerKind,
-    snapshot: Arc<RuntimeSnapshot>,
-    auth: Arc<Authenticator>,
+    generations: RuntimeGenerations,
     udp_budget: Arc<Semaphore>,
     local_ips: Arc<[IpAddr]>,
     self_targets: Arc<[SocketAddr]>,
@@ -697,14 +689,17 @@ async fn handle_connection(
         } else {
             "TProxy"
         };
-        return crate::transparent_tcp::serve_tcp(
+        let generation = generations.pin()?;
+        let result = crate::transparent_tcp::serve_tcp(
             socket,
             target,
             listen.port(),
             inbound_type,
-            snapshot,
+            generation.snapshot().clone(),
         )
         .await;
+        drop(generation);
+        return result;
     }
     let source = socket.peer_addr()?;
     let inbound_addr = socket.local_addr()?;
@@ -728,23 +723,45 @@ async fn handle_connection(
     ) {
         return Ok(());
     }
+    // Authentication is captured when the protocol handler starts, not when
+    // TCP accept completes. A socket waiting for its first byte pins no config.
+    let authentication = generations.pin()?;
     if protocol == InboundProtocol::Http {
         let name = if matches!(kind, ListenerKind::Mixed) {
             "DEFAULT-MIXED"
         } else {
             "DEFAULT-HTTP"
         };
-        return crate::http_forward::serve(socket, Vec::new(), snapshot, auth, name).await;
+        let result = crate::http_forward::serve(
+            socket,
+            Vec::new(),
+            authentication.snapshot().clone(),
+            authentication.authenticator().clone(),
+            name,
+        )
+        .await;
+        drop(authentication);
+        return result;
     }
     let mut buffer = BoundedBuffer::with_capacity(HANDSHAKE_CAPACITY);
     let Some(request) = tokio::time::timeout_at(
         deadline,
-        negotiate(&mut socket, protocol, &auth, &mut buffer),
+        negotiate(
+            &mut socket,
+            protocol,
+            authentication.authenticator(),
+            &mut buffer,
+        ),
     )
     .await??
     else {
         return Ok(());
     };
+    drop(authentication);
+    // Route selection occurs after the SOCKS handshake. Hold this generation
+    // for the complete established flow, including DROP and half-close.
+    let generation = generations.pin()?;
+    let snapshot = generation.snapshot().clone();
     let request = match request {
         Negotiated::Connect(request) => request,
         Negotiated::UdpAssociate { user } => {
@@ -754,7 +771,9 @@ async fn handle_connection(
             // the authenticated control identity available to this owner.
             context.inbound_name = "DEFAULT-SOCKS".into();
             context.inbound_user = user;
-            return crate::udp_relay::associate(socket, snapshot, udp_budget, context).await;
+            let result = crate::udp_relay::associate(socket, snapshot, udp_budget, context).await;
+            drop(generation);
+            return result;
         }
     };
     let flow = FlowMetadata::new(Network::Tcp, request.destination, request.port)
@@ -814,12 +833,17 @@ async fn handle_connection(
         _ = guard.cancelled() => {}
         result = mihomo_transport::relay_bidirectional(socket, upstream) => { result?; }
     }
+    drop(generation);
     Ok(())
 }
 
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "generation_runtime_tests.rs"]
+mod generation_tests;
 
 #[cfg(test)]
 mod provider_runtime_tests {

@@ -1,0 +1,257 @@
+use super::*;
+use crate::RoutingMode;
+use mihomo_config::parse_config_str;
+use std::sync::Arc;
+
+fn config(mode: &str, password: &str) -> Config {
+    parse_config_str(&format!(
+        "mode: {mode}\nauthentication: ['fixture:{password}']\nrules: ['MATCH,DIRECT']"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn replacement_publishes_authentication_and_routing_as_one_pinned_value() {
+    let runtime = RuntimeGenerations::from_config(&config("rule", "old-secret")).unwrap();
+    let old = runtime.pin().unwrap();
+    let candidate = runtime
+        .compile_candidate(&config("direct", "new-secret"))
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        old.snapshot().connections(),
+        candidate.snapshot().connections()
+    ));
+    let retired = runtime.try_commit(&old, candidate.clone()).unwrap();
+    assert!(Arc::ptr_eq(&old, &retired));
+    assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &candidate));
+    assert_eq!(old.snapshot().mode(), RoutingMode::Rule);
+    assert!(old.authenticator().authenticate("fixture", "old-secret"));
+    assert!(!old.authenticator().authenticate("fixture", "new-secret"));
+    let current = runtime.pin().unwrap();
+    assert_eq!(current.snapshot().mode(), RoutingMode::Direct);
+    assert!(current
+        .authenticator()
+        .authenticate("fixture", "new-secret"));
+    assert!(!current
+        .authenticator()
+        .authenticate("fixture", "old-secret"));
+}
+
+#[test]
+fn stale_or_foreign_candidates_cannot_replace_the_current_runtime() {
+    let runtime = RuntimeGenerations::from_config(&config("rule", "original")).unwrap();
+    let expected = runtime.pin().unwrap();
+    let first = runtime
+        .compile_candidate(&config("direct", "first"))
+        .unwrap();
+    let late = runtime
+        .compile_candidate(&config("global", "late"))
+        .unwrap();
+    drop(runtime.try_commit(&expected, first.clone()).unwrap());
+    assert!(matches!(
+        runtime.try_commit(&expected, late),
+        Err(GenerationCommitError::Stale)
+    ));
+    let foreign = RuntimeGenerations::from_config(&config("global", "foreign")).unwrap();
+    assert!(matches!(
+        runtime.try_commit(&first, foreign.pin().unwrap()),
+        Err(GenerationCommitError::ForeignConnections)
+    ));
+    assert!(matches!(
+        runtime.try_commit(&first, first.clone()),
+        Err(GenerationCommitError::SameGeneration)
+    ));
+    assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &first));
+}
+
+#[test]
+fn retired_generation_limit_rejects_without_disrupting_pins_and_reaps_released_values() {
+    let runtime = RuntimeGenerations::from_config(&config("rule", "original")).unwrap();
+    let mut pinned = Vec::new();
+    for _ in 0..MAX_RETIRED_GENERATIONS {
+        let old = runtime.pin().unwrap();
+        let candidate = runtime
+            .compile_candidate(&config("rule", "replacement"))
+            .unwrap();
+        drop(runtime.try_commit(&old, candidate).unwrap());
+        pinned.push(old);
+    }
+    let current = runtime.pin().unwrap();
+    let candidate = runtime
+        .compile_candidate(&config("direct", "next"))
+        .unwrap();
+    assert!(matches!(
+        runtime.try_commit(&current, candidate.clone()),
+        Err(GenerationCommitError::RetainedLimit)
+    ));
+    assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &current));
+    for old in &pinned {
+        assert_eq!(old.snapshot().mode(), RoutingMode::Rule);
+    }
+    drop(pinned.remove(0));
+    drop(runtime.try_commit(&current, candidate.clone()).unwrap());
+    assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &candidate));
+}
+
+#[test]
+fn cloned_snapshot_or_authentication_cannot_bypass_the_retired_generation_limit() {
+    for retain_authentication in [false, true] {
+        let runtime = RuntimeGenerations::from_config(&config("rule", "initial")).unwrap();
+        let mut snapshots = Vec::new();
+        let mut authenticators = Vec::new();
+        for _ in 0..MAX_RETIRED_GENERATIONS {
+            let old = runtime.pin().unwrap();
+            if retain_authentication {
+                authenticators.push(old.authenticator().clone());
+            } else {
+                snapshots.push(old.snapshot().clone());
+            }
+            let candidate = runtime
+                .compile_candidate(&config("rule", "candidate"))
+                .unwrap();
+            drop(runtime.try_commit(&old, candidate).unwrap());
+        }
+        let current = runtime.pin().unwrap();
+        let candidate = runtime
+            .compile_candidate(&config("direct", "after-release"))
+            .unwrap();
+        assert!(matches!(
+            runtime.try_commit(&current, candidate.clone()),
+            Err(GenerationCommitError::RetainedLimit)
+        ));
+        if retain_authentication {
+            authenticators.pop();
+        } else {
+            snapshots.pop();
+        }
+        drop(runtime.try_commit(&current, candidate.clone()).unwrap());
+        assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &candidate));
+    }
+}
+
+#[test]
+fn a_retired_value_cannot_be_republished_to_make_an_old_expected_value_current_again() {
+    let runtime = RuntimeGenerations::from_config(&config("rule", "initial")).unwrap();
+    let original = runtime.pin().unwrap();
+    let late = runtime
+        .compile_candidate(&config("global", "stale"))
+        .unwrap();
+    let replacement = runtime
+        .compile_candidate(&config("direct", "replacement"))
+        .unwrap();
+    drop(runtime.try_commit(&original, replacement.clone()).unwrap());
+    assert!(matches!(
+        runtime.try_commit(&replacement, original.clone()),
+        Err(GenerationCommitError::AlreadyPublished)
+    ));
+    assert!(matches!(
+        runtime.try_commit(&original, late),
+        Err(GenerationCommitError::Stale)
+    ));
+    assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &replacement));
+}
+
+#[test]
+fn concurrent_publishers_with_one_expected_value_have_exactly_one_commit() {
+    let runtime = RuntimeGenerations::from_config(&config("rule", "initial")).unwrap();
+    let expected = runtime.pin().unwrap();
+    let first = runtime
+        .compile_candidate(&config("direct", "first"))
+        .unwrap();
+    let second = runtime
+        .compile_candidate(&config("global", "second"))
+        .unwrap();
+    let start = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        let one = scope.spawn(|| {
+            start.wait();
+            runtime.try_commit(&expected, first)
+        });
+        let two = scope.spawn(|| {
+            start.wait();
+            runtime.try_commit(&expected, second)
+        });
+        start.wait();
+        let results = [one.join().unwrap(), two.join().unwrap()];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(GenerationCommitError::Stale)))
+                .count(),
+            1
+        );
+    });
+}
+
+#[test]
+fn failed_preparation_and_debug_output_do_not_expose_credentials_or_change_current_state() {
+    let runtime =
+        RuntimeGenerations::from_config(&config("rule", "sensitive-fixture-secret")).unwrap();
+    let before = runtime.pin().unwrap();
+    let mut bad = config("direct", "not-published");
+    bad.authentication = vec!["sensitive-malformed-auth".into()];
+    let error = runtime.compile_candidate(&bad).unwrap_err();
+    let diagnostic = format!("{before:?} {error:?} {error}");
+    assert!(!diagnostic.contains("sensitive-fixture-secret"));
+    assert!(!diagnostic.contains("sensitive-malformed-auth"));
+    assert!(Arc::ptr_eq(&runtime.pin().unwrap(), &before));
+    assert!(before
+        .authenticator()
+        .authenticate("fixture", "sensitive-fixture-secret"));
+}
+
+#[test]
+fn concurrent_readers_never_pair_authentication_with_another_published_configuration() {
+    let runtime = RuntimeGenerations::from_config(&config("rule", "rule-password")).unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            let runtime = runtime.clone();
+            scope.spawn(move || {
+                for _ in 0..2000 {
+                    let current = runtime.pin().unwrap();
+                    match current.snapshot().mode() {
+                        RoutingMode::Rule => assert!(current
+                            .authenticator()
+                            .authenticate("fixture", "rule-password")),
+                        RoutingMode::Direct => assert!(current
+                            .authenticator()
+                            .authenticate("fixture", "direct-password")),
+                        _ => panic!("unexpected mode"),
+                    }
+                }
+            });
+        }
+        for index in 0..100 {
+            let old = runtime.pin().unwrap();
+            let (mode, password) = if index % 2 == 0 {
+                ("direct", "direct-password")
+            } else {
+                ("rule", "rule-password")
+            };
+            let candidate = runtime.compile_candidate(&config(mode, password)).unwrap();
+            drop(runtime.try_commit(&old, candidate).unwrap());
+        }
+    });
+}
+
+#[test]
+fn pinned_views_survive_candidate_listener_and_budget_changes() {
+    let mut first = config("rule", "old");
+    first.general.mixed_port = Some(12345);
+    first.runtime.tcp_max_connections = 2;
+    first.log.log_level = Some("silent".into());
+    let runtime = RuntimeGenerations::from_config(&first).unwrap();
+    let old = runtime.pin().unwrap();
+    first.general.mixed_port = Some(12346);
+    first.runtime.tcp_max_connections = 3;
+    first.log.log_level = Some("debug".into());
+    let candidate = runtime.compile_candidate(&first).unwrap();
+    drop(runtime.try_commit(&old, candidate.clone()).unwrap());
+    assert_eq!(old.general().mixed_port, Some(12345));
+    assert_eq!(old.runtime_options().tcp_max_connections, 2);
+    assert_eq!(old.log_config().log_level.as_deref(), Some("silent"));
+    assert_eq!(candidate.general().mixed_port, Some(12346));
+    assert_eq!(candidate.runtime_options().tcp_max_connections, 3);
+    assert_eq!(candidate.log_config().log_level.as_deref(), Some("debug"));
+}

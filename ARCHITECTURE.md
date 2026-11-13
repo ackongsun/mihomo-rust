@@ -238,6 +238,15 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - TCP EOF无法区分合法SHUT_WR与full-close，因此HTTP日志不因读EOF误关合法半关闭订阅；无可交付事件60秒后以`Connection: close`结束响应，防止豁免普通30秒寿命的连接被继续复用。只有匹配级别且可交付的事件重置期限，过滤事件和lag不续命；静默HTTP断开最多受此idle期限约束，不声称即时识别full-close。WS静默订阅无60秒强制退出，Ping/Close/EOF和服务shutdown/cancel由原连接owner回收预算与receiver。
 - Go在WS101之后才Subscribe且无协议订阅ack。工具使用一次100ms无事件观察后单次触发，明确不把该窗口称为严格ready屏障，不自动重连或重放功能请求。Rust资源测试使用receiver_count及预算作可观察屏障。主机、Go对照、sanitizer和OpenWrt证据分开记录；日志接线不等于配置重载、内部DNS/资源连接展示或完整Nikki接管已完成。
 
+## 配置重载的运行代基础（2026-11-13）
+
+- core的`RuntimeGenerations`把`RuntimeSnapshot`、编译后的入站认证器及General/runtime/log小型只读视图放在一个`Arc<RuntimeGeneration>`中。复用标准库Arc/Mutex/Weak和既有mihomo-auth，不增加第三方依赖、运行时、后台任务或每读者队列；锁只覆盖Arc复制、比较与发布，不跨await或资源初始化。候选编译不读文件、绑端口或保留整份原始Config，必需资源仍由app初始化。
+- `RuntimeSnapshot::from_config_with_connections`允许后续运行代复用进程级ConnectionRegistry；原`from_config`仍创建独立注册表。连接UUID、应用字节累计、采样源和关闭通知不随运行代替换而重置，规则、组选择和mode仍属于各自快照。
+- 发布检查expected对象身份，旧expected拒绝；每代的ever_published标记只在成功发布时设置，已发布的旧对象不能再次作为候选，避免A→B→A使旧expected重新生效。容量拒绝和stale不消费候选，也不取消旧连接。最多保留四个仍存活的退休代，独立克隆的Snapshot或Authenticator也通过各自Weak计入，不能释放外层generation后绕过容量；释放旧引用后下一次发布回收弱记录。该限制不等于RSS上界，也不负责初始化、关闭或回滚后台资源。
+- 普通TCP接收路径已使用该基础：协议首字节到达后捕获认证器，SOCKS完成握手后再捕获选路代，保留到relay、DROP或半关闭结束。已拨通隧道不会因内部发布重新拨号。真实loopback测试可直接驱动内部发布以验证上述前提；生产入口尚无发布调用。
+- **公共`PUT /configs`继续返回501，完整热重载未支持。** HTTP会话仍固定原快照，UDP ASSOCIATE仍在控制握手后固定快照；DNS/TUN/provider/API、自动组及持久化owner仍绑定启动快照，TERM仍只监督启动资源。测试显式清理候选resolver不代表生产退休生命周期已接线。下一阶段必须由app有界协调器统一候选资源预检、监听复用/增删、日志配置、DNS/Fake-IP继承、持久化隔离、取消及退休资源回收后，才能开放接口；不能只替换ApiState或成功返回而保留旧数据面。
+- 固定Go的合同另行记录：已dial的TCP保持旧上游；已connect但尚无协议字节不等于认证已固定。HTTP认证在会话开始固定，但路由只在新上游dial时读取当前配置，已有池连接可保留旧路线；UDP NAT按来源固定既有PacketConn；force=false保留普通监听地址但仍更新规则/认证/DNS/TUN。Go-only合同观察、Rust内部发布测试和未来公开reload互通不能混为同一份验收。
+
 ## HTTP 生态选型与兼容边界（2026-11-07）
 
 - 采用 `hyper`（仅 `client/server/http1`）、`hyper-util`（仅 `tokio`）和 `http-body-util`，均为 MIT 许可生态组件，兼容项目 GPL；不启用 HTTP/2、TLS、legacy client pool 或第二运行时。当前锁定版本分别为 1.12.0、0.1.21、0.1.5；以 Cargo.lock 为准。
@@ -388,7 +397,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` + transport 上游交换 | 🟡 普通 UDP/TCP、显式角色、IPv4 Fake-IP/filter/快照及 redir-host 已接线；DoH/字面根 bootstrap/有序 policy 与 RULE-SET 选择已接线；普通缓存采用有界存储、owned 刷新及代际隔离，DoT/DoQ、GeoSite 未实现，分平台证据见兼容记录 |
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-rule-provider` 内容/注册表；core 选路；app 文件/HTTP/调度 | 🟡 file/http/inline rule-provider、MRS、初载/刷新/原子缓存发布及控制 API 已接线；proxy-provider 动态成员待实现 |
 | `controller` | HTTP REST、认证/CORS、公共视图与选择 | `mihomo-api` | 🟡 REST/本地UI与规则资源库存/更新已接线；connections WS及traffic/memory周期流已验限定范围；日志HTTP/WS已验限定范围，重载待实现 |
-| `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT/SOCKS5 UDP 决策与节点隔离已接线；客户端TCP/UDP连接REST跟踪已接线，内部DNS/资源连接及原子重载待接入 |
+| `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT/SOCKS5 UDP 决策与节点隔离已接线；客户端TCP/UDP连接REST跟踪已接线，运行代发布/共享连接基础已接入；内部DNS/资源连接及完整原子重载待接入 |
 | `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mihomo-sniff` | 🟡 TLS SNI + HTTP Host 已实现+测试（QUIC 待接入） |
 | `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geodata` | 🟡 有界只读 GeoIP2/sing/Meta MMDB 已接线；资源启动前加载、坏记录错误传播；GeoIP.dat/GeoSite/地理资源下载更新待实现；MRS 规则资源由 provider 承接 |
 | `storage`（bbolt） | Fake-IP/selected 持久化，Go cache.db 兼容 | Fake-IP 在 `mihomo-dns`；selected 在 `mihomo-core`/app writer | 🟡 Fake-IP 原子快照前批已验；独立 selected-cache 本批重启短测通过，Go bbolt 文件兼容未实现 |
@@ -403,7 +412,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 2. OpenWrt 必需入口：mixed、redir、TPROXY、TUN，补齐 TCP/UDP 和认证。
 3. 常用出站：SOCKS5、HTTP、Shadowsocks、VMess、VLESS、Trojan，并建立协议互操作测试。
 4. 根据 miwifi 已下载订阅，在当前 REST/手动选择持久化/主动探测已验子集上继续补 UI/重载与Nikki集成、实际DNS/IPv6接管、DoH/策略的后续兼容范围与 DoT/DoQ、proxy-provider 动态成员、自动组/规则资源的后续兼容范围与其他进程规则。TPROXY/REDIR与基本TUN已验各自私有loopback-uid路径，LAN/Nikki仍需单独验收；gRPC/H2 代理传输因实际订阅未使用而后排。
-5. 在已验日志事件流基础上继续热更新、内部连接展示与Nikki服务集成；已有日志、周期统计、客户端连接跟踪和本地UI按分批边界保留。
+5. 以运行代发布与共享连接基础继续接线有界重载协调器、内部连接展示与Nikki服务集成；完整PUT仍拒绝，已有日志、周期统计、客户端连接跟踪和本地UI按分批边界保留。
 6. 长尾协议、server listener；在目标路由器执行 RSS、吞吐、延迟和长稳测试。
 
 ## 规则资源与 RULE-SET 运行时（2026-11-13）

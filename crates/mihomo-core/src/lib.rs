@@ -35,7 +35,9 @@ mod dns_policy;
 #[cfg(test)]
 mod dns_respect_tests;
 mod dns_routing;
+mod generation;
 mod geoip;
+pub use generation::{GenerationCommitError, RuntimeGeneration, RuntimeGenerations};
 #[cfg(test)]
 mod health_feedback_tests;
 #[cfg(test)]
@@ -52,6 +54,8 @@ pub use providers::{
 };
 #[cfg(test)]
 mod redir_host_tests;
+#[cfg(test)]
+mod reload_registry_tests;
 mod selected;
 mod ss;
 mod udp;
@@ -167,6 +171,16 @@ impl fmt::Debug for RuntimeSnapshot {
 impl RuntimeSnapshot {
     /// Validate and compile the complete name space before listeners start.
     pub fn from_config(config: &Config) -> Result<Self, CoreError> {
+        Self::from_config_with_connections(config, Arc::new(ConnectionRegistry::new()))
+    }
+
+    /// Compile a replacement generation while retaining process-wide client
+    /// observations and cumulative traffic. Compilation does not modify the
+    /// supplied registry or publish the resulting snapshot to any listener.
+    pub fn from_config_with_connections(
+        config: &Config,
+        connections: Arc<ConnectionRegistry>,
+    ) -> Result<Self, CoreError> {
         config.validate()?;
         if config.dns.enable {
             mihomo_dns::DnsRuntime::validate(&config.dns).map_err(|_| {
@@ -284,7 +298,7 @@ impl RuntimeSnapshot {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            connections: Arc::new(ConnectionRegistry::new()),
+            connections,
             rules,
             providers,
             rule_routes,
