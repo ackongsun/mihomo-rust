@@ -1,8 +1,12 @@
 # mihomo-rust
 
-本批接入Trojan TCP/UDP出站及TLS/WSS，复用现有rustls、WebSocket和SOCKS地址编解码，使用RustCrypto SHA224。支持原域名SNI、证书验证、自定义ALPN、多目标UDP和early-data；`udp:false`保持失败关闭，不复制Go跳过规则后DIRECT回退的行为。
+本批接入 SS2022 TCP/UDP 出站：支持三种 `2022-blake3-*` method，AES 支持最多 7 个 EIH，复用固定生态版本的公共 v2 crypto，并以薄 framing 限制连接缓冲和关联状态。
 
-最终`./build.sh check` **2066项Rust**、**562项Python设施**及相关四库 **ASan920项**通过。Trojan Go/Rust **52项共同严格检查、2项Rust策略、2项Go观察**通过；十工具合计 **593项严格、21项策略**，另有fallback **64组共同对照**。**TSan920项断言全部通过，但报告1处errno竞争并退出101，仍未通过**。Release与ARM64 musl构建通过，静态主程序 **13,077,472B（约12.47MiB）**。本批未访问或部署路由器，验收与产物见[兼容记录](COMPATIBILITY.md)。
+Rust 门禁 **2097项**、Python **583项**、相关四包 **ASan/TSan各945项**及 Release 通过；SS2022 互通 **117项严格检查、6项Rust策略**通过，另有19项观察。原生 Go CLI 与独立 Go 库 fixture 分开验收，后者覆盖 EIH 和 Rust 完整 UDP 边界；12工具原生回归共794项严格、33项策略，另有fallback64组共同对照。ARM64 musl静态主程序 **13,220,888B（约12.61MiB）**，较上一Trojan批次增加143,416B。当前TSan无诊断，但不关闭前批errno报告的未归因问题；本批没有Rust SS入站或设备运行验收，范围见[兼容记录](COMPATIBILITY.md)。
+
+前一Trojan批次接入TCP/UDP出站及TLS/WSS，复用现有rustls、WebSocket和SOCKS地址编解码，使用RustCrypto SHA224。支持原域名SNI、证书验证、自定义ALPN、多目标UDP和early-data；`udp:false`保持失败关闭，不复制Go跳过规则后DIRECT回退的行为。
+
+该Trojan批次`./build.sh check` **2066项Rust**、**562项Python设施**及相关四库 **ASan920项**通过。Trojan Go/Rust **52项共同严格检查、2项Rust策略、2项Go观察**通过；十工具合计 **593项严格、21项策略**，另有fallback **64组共同对照**。**TSan920项断言全部通过，但报告1处errno竞争并退出101，仍未通过**。Release与ARM64 musl构建通过，静态主程序 **13,077,472B（约12.47MiB）**。本批未访问或部署路由器，验收与产物见[兼容记录](COMPATIBILITY.md)。
 
 前一DoT批次接入 DNS-over-TLS：`tls://`上游默认端口853，复用现有rustls与DNS TCP消息边界，支持域名独立引导、各解析角色、policy/fallback及`respect-rules`。强制证书校验，不新增依赖或后台连接池。功能与分层验收见[兼容记录](COMPATIBILITY.md)。
 
@@ -64,7 +68,7 @@ DNS、透明UDP、TUN与controller已绑定入口改为按请求/新流取得当
 
 前一本地 UI 批次提供已安装资源、分离公开 UI 与认证 REST，并保留连接/文件操作上限。1113项Rust、246项Python、ASan/TSan各660项通过；主机Go对照51组共同严格，miwifi私有实例53组共同严格及Linux单元156项通过。其ARM64 musl主程序9,058,064B；自动下载/升级仍未实现。
 
-> 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础/GEOIP 规则和 select 组已接入 DIRECT、SOCKS5/HTTP、经典 Shadowsocks AEAD、VMess AEAD 与 VLESS/Reality 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT/SOCKS5/经典 Shadowsocks AEAD/VMess/XUDP 出站。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
+> 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础/GEOIP 规则和 select 组已接入 DIRECT、SOCKS5/HTTP、经典 Shadowsocks AEAD/SS2022、VMess AEAD 与 VLESS/Reality 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT/SOCKS5/经典 Shadowsocks AEAD/SS2022/VMess/XUDP 出站。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
 Linux REDIR 本批已完成 TCP REDIRECT 原始目标恢复与同端口 UDP TPROXY：私有 namespace 双栈 DIRECT/SOCKS 矩阵88次功能尝试、76共同严格/13Rust策略/6Go观察（Rust项含另5项启动及2项TERM），另2项地址族回归通过，三轮身份清理及宿主网络不变检查通过。1057项Rust门禁、207项Python设施、十包ASan/TSan各604项、Linux库493项及独立probe12项通过；普通12工具Go回归1752严格/59Rust策略/4Go观察通过。ARM64 musl主程序 **8,701,592B（约8.70MB）**。UDP NAT REDIRECT仍不支持，LAN/veth、生产Nikki接管、实际加密节点和负载长稳仍待验，详见[兼容记录](COMPATIBILITY.md)。
 
@@ -111,7 +115,7 @@ mihomo-rust/
 │   ├── mihomo-dns/            # DNS 服务、过滤、共享 IPv4 Fake-IP 与原子快照
 │   ├── mihomo-routing/        # 代理组图、手动成员选择
 │   ├── mihomo-outbound/       # 注册表、SOCKS5/HTTP 客户端握手
-│   ├── mihomo-shadowsocks/    # 经典 AEAD 生态适配、UDP 和有界重放过滤
+│   ├── mihomo-shadowsocks/    # 经典 AEAD/SS2022、UDP 和有界重放状态
 │   ├── mihomo-vmess/          # VMess AEAD、固定目标 UDP 隧道
 │   ├── mihomo-vless/          # VLESS、Vision、有界多目标 XUDP
 │   ├── mihomo-tls/            # 共享有界 TLS 记录与双向独立 raw 交接
@@ -352,7 +356,9 @@ Trojan 节点使用 `type: trojan`、服务器地址/端口和 `password`，始�
 
 显式 `udp: true` 开启Trojan多目标UDP，复用上述四槽和来源授权。每帧最多8192B；更大的发送拆成独立数据报，8193B会得到8192B和1B两包，不重组。发送最多65527B；拒绝畸形帧、域名回复源和未授权来源。`udp: false`在Rust中拒绝转发；Go基线可能跳过该UDP规则后回退DIRECT，这项差异单列。当前没有Trojan入站或设备运行验收。
 
-Shadowsocks 节点使用 `type: ss`、`cipher`、非空 `password` 与服务器地址/端口，支持 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 的 TCP 和显式 `udp: true`。TCP 保留远端域名，UDP 目标由共享 DNS 解析；无密码确认应答，错误密码在读响应时失败。UDP 与 SOCKS5 共用每关联 4 条通道预算，无额外 TCP 控制连接，坏包静默丢弃。每快照懒建并共享约 90 KiB 的有限盐重放过滤器。AEAD2022、其他 cipher、插件、UOT、smux 及额外协议选项仍隔离；本批未开放 SS 入站。
+Shadowsocks 节点使用 `type: ss`、`cipher`、非空 `password` 与服务器地址/端口。支持经典 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`，以及 `2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305` 的 TCP 和显式 `udp: true` 出站。SS2022 密码为带 padding 的标准 Base64 PSK，解码长度分别严格为16、32、32字节，不做密码散列或截短；按 Go `StdEncoding` 接受 CR/LF 与非零尾部 padding bits，拒绝空格、URL-safe 和缺少 padding 的编码。AES 可按 `身份密钥:…:用户密钥` 顺序提供最多8个总密钥，即最多7个EIH；ChaCha只接受单密钥。
+
+TCP 保留远端域名，UDP 目标由共享 DNS 解析；连接建立不表示服务端已确认密钥。UDP 与 SOCKS5 共用每关联4条通道预算，无额外TCP控制连接，坏包静默丢弃且不续期，禁用UDP不回退直连。经典AEAD每快照共享约90KiB的有限盐重放过滤器；SS2022每关联只保留两个服务端会话及固定重放窗口。UDP完整wire上限65507B，超限整报丢弃。其他cipher、插件、UOT、smux及额外协议选项仍隔离，SS入站尚未开放；原生Go CLI与独立Go库fixture的互通范围分列于兼容记录。
 
 VMess 节点使用 `type: vmess`、`uuid`，支持 TCP 和 `tls: true`，TLS 可配 `servername`、`skip-cert-verify`。仅支持 AEAD 请求头和 `alterId: 0`，`cipher` 可选 `auto`（默认）、`aes-128-gcm`、`chacha20-poly1305`、`none`、`zero`，可配 `global-padding`；显式 `udp: true` 开放固定目标 UDP 隧道。每个目标占用一个共享 UDP 缓存槽，不复用到其他目标；`none`/`zero` 空 UDP 明确拒绝；AEAD 空包可送达目标，但固定 Go 回程不返回空包，相关送达/恢复行为单独验收。H2/gRPC、旧 alterId 与 authenticated-length 尚未接入，相关节点隔离。
 

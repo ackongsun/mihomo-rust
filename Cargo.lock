@@ -1631,6 +1631,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
 
 [[package]]
+name = "lru_time_cache"
+version = "0.11.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9106e1d747ffd48e6be5bb2d97fa706ed25b144fbee4d5c02eae110cd8d6badd"
+
+[[package]]
 name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1704,6 +1710,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "blake3",
+ "bytes",
  "caseless",
  "etherparse",
  "file-rotate",
@@ -1735,6 +1742,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "serde_yaml",
+ "shadowsocks",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -1966,6 +1974,11 @@ dependencies = [
 name = "mihomo-shadowsocks"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "base64 0.22.1",
+ "blake3",
+ "bytes",
+ "getrandom 0.4.3",
  "mihomo-common",
  "mihomo-protocol",
  "shadowsocks",
@@ -2893,6 +2906,7 @@ version = "1.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "482831bf9d55acf3c98e211b6c852c3dfdf1d1b0d23fdf1d887c5a4b2acad4e4"
 dependencies = [
+ "aes",
  "base64 0.22.1",
  "blake3",
  "bloomfilter",
@@ -2903,8 +2917,10 @@ dependencies = [
  "futures",
  "libc",
  "log 0.4.35",
+ "lru_time_cache",
  "percent-encoding",
  "pin-project",
+ "rand 0.9.5",
  "sealed",
  "sendfd",
  "serde",
@@ -2927,7 +2943,10 @@ version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d038a3d17586f1c1ab3c1c3b9e4d5ef8fba98fb3890ad740c8487038b2e2ca5"
 dependencies = [
+ "aes",
  "aes-gcm",
+ "blake3",
+ "bytes",
  "cfg-if",
  "chacha20poly1305",
  "hkdf",

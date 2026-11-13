@@ -462,7 +462,7 @@ async fn run_flow<B, S>(
                     if length >= DATAGRAM_CAPACITY {
                         return Ok(false);
                     }
-                    let Some((route, channel)) = &channel else {
+                    let Some((route, channel)) = &mut channel else {
                         return Ok(false);
                     };
                     let Some((source, payload)) = channel.decode(&mut buffer[..length]) else {

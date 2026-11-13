@@ -107,7 +107,7 @@ impl UdpChannel {
     }
 
     fn encode(
-        &self,
+        &mut self,
         target: SocketAddr,
         buffer: &mut [u8],
         payload: Range<usize>,
@@ -118,8 +118,8 @@ impl UdpChannel {
                 Some(payload.len())
             }
             Self::Shadowsocks(proxy) => proxy
-                .context
-                .encode_udp(&proxy.config, target, buffer, payload.start, payload.end)
+                .session
+                .encode_udp(target, buffer, payload.start, payload.end)
                 .ok(),
             Self::Socks5(_) => {
                 let header =
@@ -165,14 +165,14 @@ impl UdpChannel {
     }
 
     /// Decode only; the inbound must still authorize the claimed source.
-    pub fn decode(&self, buffer: &mut [u8]) -> Option<(SocketAddr, Range<usize>)> {
+    pub fn decode(&mut self, buffer: &mut [u8]) -> Option<(SocketAddr, Range<usize>)> {
         match self {
             Self::Direct { target, .. } => Some((*target, 0..buffer.len())),
             Self::Vmess(proxy) => Some((proxy.target, 0..buffer.len())),
             Self::Vless { source, .. } | Self::Trojan { source, .. } => {
                 source.map(|source| (source, 0..buffer.len()))
             }
-            Self::Shadowsocks(proxy) => proxy.context.decode_udp(&proxy.config, buffer).ok(),
+            Self::Shadowsocks(proxy) => proxy.session.decode_udp(buffer).ok(),
             Self::Socks5(_) => {
                 let packet = parse_socks5_udp_datagram(buffer)?;
                 let Destination::Ip(ip) = socks_address_to_destination(&packet.address)? else {

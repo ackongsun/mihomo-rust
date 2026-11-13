@@ -1307,3 +1307,105 @@ async fn tracked_udp_close_cancels_a_second_targets_pending_proxy_setup() {
     table.stop().await;
     state.shutdown_resolver().await;
 }
+
+#[tokio::test]
+async fn ss2022_shared_flow_uses_session_replay_state_and_tracks_only_fresh_payloads() {
+    use bytes::BytesMut;
+    use shadowsocks::config::ServerType;
+    use shadowsocks::context::Context;
+    use shadowsocks::relay::udprelay::crypto_io::{decrypt_client_payload, encrypt_server_payload};
+    use shadowsocks::relay::udprelay::options::UdpSocketControlData;
+    use shadowsocks::{crypto::CipherKind, ServerConfig};
+    let test = async {
+        for (method, password) in [
+            ("2022-blake3-aes-128-gcm", "AAAAAAAAAAAAAAAAAAAAAA=="),
+            (
+                "2022-blake3-aes-256-gcm",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ),
+            (
+                "2022-blake3-chacha20-poly1305",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ),
+        ] {
+            let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = proxy.local_addr().unwrap();
+            let config =
+                ServerConfig::new(address, password, method.parse::<CipherKind>().unwrap())
+                    .unwrap();
+            let server = tokio::spawn(async move {
+                let context = Context::new(ServerType::Local);
+                let mut bytes = vec![0; 65536];
+                let mut prior: Option<Vec<u8>> = None;
+                let mut client_id = None;
+                for expected in 0..3 {
+                    let (size, peer) = proxy.recv_from(&mut bytes).await.unwrap();
+                    let (length, target, control) = decrypt_client_payload(
+                        &context,
+                        config.method(),
+                        config.key(),
+                        &mut bytes[..size],
+                        None,
+                    )
+                    .unwrap();
+                    let control = control.unwrap();
+                    if let Some(id) = client_id {
+                        assert_eq!(control.client_session_id, id);
+                    } else {
+                        client_id = Some(control.client_session_id);
+                    }
+                    assert_eq!(control.packet_id, expected);
+                    let mut response = UdpSocketControlData::default();
+                    response.client_session_id = control.client_session_id;
+                    response.server_session_id = 42;
+                    response.packet_id = expected;
+                    let mut wire = BytesMut::new();
+                    encrypt_server_payload(
+                        &context,
+                        config.method(),
+                        config.key(),
+                        &target,
+                        &response,
+                        &bytes[..length],
+                        &mut wire,
+                    );
+                    if let Some(old) = &prior {
+                        proxy.send_to(old, peer).await.unwrap();
+                    }
+                    proxy.send_to(&wire, peer).await.unwrap();
+                    prior = Some(wire.to_vec());
+                }
+            });
+            let state=snapshot(&format!("proxies: [{{name: node, type: ss, server: 127.0.0.1, port: {}, cipher: {method}, password: '{password}', udp: true}}]\nrules: ['MATCH,node']",address.port()));
+            let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = origin.local_addr().unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let budget = Arc::new(Budget::new(4));
+            let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
+            for payload in [b"first".as_slice(), b"", b"last"] {
+                assert!(table.dispatch(client.local_addr().unwrap(), target, payload));
+                assert_eq!(receive(&client).await.0, payload);
+            }
+            server.await.unwrap();
+            let view = state.connections().snapshot();
+            assert_eq!(view.connections.len(), 1);
+            assert_eq!(
+                (view.connections[0].upload, view.connections[0].download),
+                (9, 9)
+            );
+            table.stop().await;
+            assert_eq!(budget.available_permits(), 4);
+            assert!(state.connections().snapshot().connections.is_empty());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), origin.recv(&mut [0; 1]))
+                    .await
+                    .is_err(),
+                "SS2022 proxy traffic must not fall through DIRECT"
+            );
+            state.shutdown_resolver().await;
+        }
+    };
+    tokio::time::timeout(WAIT, test)
+        .await
+        .expect("SS2022 shared flow deadline");
+}

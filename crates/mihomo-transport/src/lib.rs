@@ -21,6 +21,7 @@ mod tcp_liveness;
 pub mod tcp_server;
 pub mod tls;
 pub mod transparent;
+mod udp_buffers;
 pub mod websocket;
 
 pub use address_resolver::AddressResolver;
@@ -29,4 +30,5 @@ pub use tcp_dial::connect_destination;
 pub use tcp_liveness::configure as configure_tcp_liveness;
 pub use tcp_server::{serve, serve_with_shutdown};
 pub use tls::{valid_tls_server_name, ProxyStream, TlsClient};
+pub use udp_buffers::configure as configure_udp_buffers;
 pub use websocket::{WebSocketConfig, WebSocketStream};

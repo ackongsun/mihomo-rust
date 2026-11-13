@@ -123,9 +123,10 @@ impl DnsDatagram for RoutedDatagram {
                 ));
             }
             // Allow room for the existing SOCKS/SS encoders without retaining a
-            // maximum-size packet for small DNS requests.
+            // maximum-size packet for small DNS requests. Seven SS2022
+            // identity headers plus an IPv6 target need at most 174 bytes.
             self.scratch
-                .resize((wire.len() + 128).min(DATAGRAM_CAPACITY), 0);
+                .resize((wire.len() + 192).min(DATAGRAM_CAPACITY), 0);
             self.scratch[..wire.len()].copy_from_slice(wire);
             if !self
                 .channel

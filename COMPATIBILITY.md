@@ -6,7 +6,7 @@
 
 ## 当前状态（2026-11-13）
 
-最新Trojan批次接通TCP/UDP及TLS/WSS，Rust门禁2066项、Python562项、相关四库ASan920项通过；TSan虽920项断言通过但仍有1处errno报告并非零退出。Trojan原生对照与全部限制见文末。以下历史批次的数字和设备范围保留各自时点。
+最新SS2022批次接通三method的TCP/UDP出站及AES最多7个EIH；Rust门禁2097项、Python583项、相关四包ASan/TSan各945项、Release与ARM64 musl静态构建通过。SS2022互通117项严格、6项Rust策略通过，另19项观察；原生Go CLI和独立Go库fixture分列，设备及Rust入站未验收。以下历史批次的数字和设备范围保留各自时点，最新结果见文末。
 
 动态容量与探测退休的本批行为见文末同名章节；下列历史批次的固定容量、旧后台排空及验收数字保持各自时点，不表示该 Rust 扩展已取得 Go 原生等价或设备运行验收。
 
@@ -26,7 +26,7 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 当前2066项Rust、562项Python；相关四库ASan920项通过，TSan未通过；workspace Release与ARM64 musl通过；各批互通及设备范围另列 |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 当前2097项Rust、583项Python；相关四包ASan/TSan各945项、workspace Release及ARM64 musl静态构建通过；历史TSan问题与各批互通及设备范围另列 |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 12 项测试；容量检查、紧凑、复用，source_port/with_source_addr |
 | config | Go 顶层 port/socks-port/mixed-port/tproxy-port/redir-port、tun、controller、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 本批128项config库测试；TUN仅Linux基本子集，三mode大小写规范化、secret/CORS与profile；4MiB文档上限及集合容量，旧general嵌套拒绝；rule-provider已接线；非空proxy-provider等明确拒绝，其他未建模顶层仍有容忍范围 |
 | config | DNS/profile 子集 | 🟡 主机全量回归通过 | normal/fake-ip/redir-host、普通 IP 上游/角色、IPv6 真实解析选项、filter、store-fake-ip；Vec<String> 严格拒绝数值/bool，未支持选项明确拒绝 |
@@ -34,7 +34,7 @@
 | 日志 | tracing + file-rotate 大小滚动 | 🟡 主机验证通过，设备待验收 | 开源库直接负责大小切分/数字备份；默认 1 MiB / 2 备份，支持路径和保留数量配置；1024 条异步队列，满时丢弃。正常 I/O 按字节切分；日志级别和第三方过滤保持不变，异常存储故障不保证日志完整或自动退出 |
 | inbound | mixed、HTTP CONNECT、SOCKS4/4a/5 TCP | 🟡 主机全量回归通过 | 77 项值握手测试，另有运行时端到端测试；纯 HTTP/SOCKS 端口拒绝异类协议；成功应答时机/BND/HTTP 版本已对齐下述固定 Go 契约 |
 | inbound | HTTP absolute-form forward、keep-alive、101 Upgrade | 🟡 本地真实 Go 互通通过 | Hyper 流式 body、chunked/trailers、Host 选路、认证缓存及取消；不支持 https 绝对 URL；资源策略差异单独记录 |
-| inbound | SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 已接入 mixed/SOCKS 认证、规则/select → DIRECT/REJECT/SOCKS5/经典 SS/VMess/XUDP；双栈/域名/空报文；32 关联、60 秒空闲、客户端及上游源过滤 |
+| inbound | SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 已接入 mixed/SOCKS 认证、规则/select → DIRECT/REJECT/SOCKS5/经典 SS/SS2022/VMess/XUDP；双栈/域名/空报文；32 关联、60 秒空闲、客户端及上游源过滤 |
 | inbound | Linux TPROXY TCP＋UDP，同端口原始目标入口 | 🟡 设备隔离内核路径与Go对照通过 | 前批设备平台11及启动6项、loopback-uid/NAT矩阵76共同严格＋2Rust策略＋2Go观察通过；非LAN/veth/Nikki或加密透明验收；TUN与本批REDIR单独列示 |
 | inbound | Linux REDIR TCP＋同端口透明UDP | 🟡 私有内核路径与Go对照通过 | 双栈TCP NAT REDIRECT＋UDP TPROXY，76共同严格/13Rust策略/6Go观察，另2项地址族回归；原始目标失败不回退，必需绑定原子回滚；UDP NAT REDIRECT未支持；非LAN/veth/Nikki/真实加密节点或长稳验收 |
 | inbound | Linux TUN基本TCP/UDP、DNS劫持、本地ICMP echo | 🟡 私有内核矩阵与Go对照通过 | dd7f932/2af694…，loopback UID下DIRECT/SOCKS、stack:mixed；MTU9000完整224次尝试/168共同严格，MTU1280边界48次/16共同严格；Rust过MTU回包已验，Go未验；非生产/LAN接管、自动路由、设备分片重叠或IPv6扩展头验收 |
@@ -64,7 +64,7 @@
 | rule-provider | inline/file/http、YAML/text/MRS、RULE-SET、初载/刷新/API | 🟡 本地Go对照及设备隔离验收通过 | TCP 34组/UDP 12组共同严格；按流pin、classical懒DNS、src/no-resolve、缓存事务与资源预算；设备库79项＋CLI11项。明确Go策略差异、元数据轮询与串行IO边界，非生产/负载长稳 |
 | rules | PROCESS-NAME | 🟡 主机及Linux设备定向通过 | Linux本机TCP/UDP来源查询，未知及转发来源继续后续规则；miwifi真实本机socket识别2项通过；ASCII忽略大小写，非Linux平台查询、完整Unicode及缓存未实现 |
 | outbound | Trojan TCP/UDP、TLS/WSS、early-data | 🟡 本地真实Go互通通过 | SHA224复用sha2，TLS默认验证、ALPN有界、多目标UDP显式开启；8192B帧与大报文独立拆包，Rust拒绝udp:false回退；52严格/2策略/2Go观察，设备及Trojan入站未验收或未实现 |
-| 其他加密代理 | SS2022 | ⬜ 未实现 | SS2022仍未实现；REDIR、TPROXY与TUN基本子集及其设备边界分别列示 |
+| outbound | SS2022 TCP/UDP | 🟡 本地Go CLI及独立Go库互通通过 | 三method、AES最多7个EIH；原生CLI单用户54严格，独立Go库63严格（含EIH36）；另6Rust策略/19观察；原生CLI EIH、Rust SS入站及设备未验收 |
 | OpenWrt | aarch64 musl构建与隔离设备基本运行 | 🟡 构建及私有内核矩阵通过 | 本批bfa205…/a6b153…完成REDIR私有内核矩阵、地址族回归及清理；miwifi旧HTTP/SOCKS/CONNECT/GEOIP、TCP DNS/Fake-IP持久化及TPROXY短测保留；dd7f932/2af694…通过loopback UID的TUN完整/MTU1280矩阵，含双栈基本TCP/UDP与DNS劫持；旧54平台/3启动专项另属原阶段；LAN/veth/Nikki、生产IPv6/DNS接管、设备TLS/真实加密节点/真实数据库及负载长稳未验收 |
 
 ## 固定 Go 基线与已知差异
@@ -1086,3 +1086,16 @@ Go的空闲连接复用、复用失败重试、TLS证书名覆盖、skip-cert-ve
 初次门禁在Clippy发现新测试的loop可写成while-let，未进入功能测试；只改该测试循环后门禁通过。首轮四库ASan **919通过/1失败，无ASan诊断**：新增ALPN成功fixture发完半关闭后立即释放客户端，却要求服务端发送TLS关闭成功，存在生命周期缺口；原错误具体io::Error未打印，不能补造BrokenPipe。保留所有断言，改为完整读取对端关闭再drop客户端并增强错误诊断，相关两项ASan定向通过，最终全门禁2066及四库ASan920通过。产品TLS与协议代码没有因此修改。所有初始日志、源码快照与哈希清单保留，未跳过用例或增加超时来掩盖该问题。
 
 UDP每帧<=8192B，大报文按Go拆成独立数据报，不重组；发送总载荷<=65527B，缓冲和取消语义见架构。严格CRLF、域名source拒绝、短output可重试及65527上限的某些低层API行为是已说明的Rust/cpp资源策略；native最大包界只验8193，65527由库测试覆盖。core域名UDP在首头前已解析IP，不宣称该首头与Go保留Host字节相同。没有Trojan入站、gRPC、证书pin/mTLS、uTLS指纹或专用Trojan重载矩阵结论。汇总与独立哈希归档为`target/trojan-stage-acceptance.json`、`target/accepted-trojan-094d43dedf86/`；TSan与整体迁移目标均未标完成。
+
+## SS2022 出站阶段验证（2026-11-13）
+
+- 支持`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`的TCP及显式`udp: true`。PSK解码长度严格为16/32/32B，带padding标准Base64接受CR/LF及Go默认decoder允许的非零尾部bits；拒绝raw/URL-safe及空格。AES最多8个总密钥/7个EIH，ChaCha只接受单密钥；插件/UOT/smux/TLS等额外语义继续隔离。
+- `./build.sh check`最终58个suite、**2097通过/0失败/0忽略**，fmt及clippy `-D warnings`通过；新增31项（SS25/core3/transport2/app1）。覆盖精确key、TCP碎片/65535B帧/部分I/O/背压/取消/半关闭/独立读写waker、UDP认证后提交/replay精确边界/双SID/单调60秒quiet/墙钟跳变/容量及DNS scratch接线。Python设施**583项通过**，workspace Release通过；相关四包ASan/TSan各 **945通过/0失败/0忽略，退出0**，本轮TSan无诊断，driver未配置抑制、降低并发或重试；启动时继承的ASAN_OPTIONS/LSAN_OPTIONS/RUST_TEST_THREADS未单独快照。该结果不解释或关闭前批Trojan/DoT等历史errno报告的未归因问题。最终gate后仅Go fixture经gofmt，Rust输入不变，见`target/ss2022-stage-post-gate-format.json`。
+- `tools/ss2022_interop.py`最终退出0：**117项严格通过、6项Rust策略通过、19项观察、0失败**。原生Go CLI **54严格（Go27＋Rust27）**；独立Go库fixture **63严格（Go28＋Rust35）**，其中AES EIH子集 **36严格（Go16＋Rust20）**，子集不重复相加。Go-only预检55严格/16观察不重复计入。明细见`target/ss2022-stage-native-ss2022-result.json`。
+- 原生CLI基线`ac017cdd`：客户端`sing-shadowsocks2 v0.2.7`、原生单用户服务端`sing-shadowsocks v0.2.12`。三method覆盖SOCKS/HTTP、域名/server-first/70001B流/半关闭、回复密文碎片、HTTP CL/chunked/trailers、UDP IPv4/IPv6/域名/空包/8192B/同关联多目标及错误key不达origin。固定Go请求头也有单次Read限制，因此bridge仅拆回复；不宣称Go请求分片验收。原生listener没有MultiService/身份用户，**未验收原生CLI EIH入站**。
+- 独立fixture `tools/fixtures/ss2022_fixture.go`直接使用同版公共`NewService`/`NewRelayService`，不实现或修改密码学，属于独立Go库证明而非mihomo CLI服务端验收。每组新建有界loopback relay链，验证AES的1/7个EIH、TCP/banner/半关闭、空UDP/同关联多目标、错误用户/身份key不达origin，以及Rust 32768B和精确wire最大边界。原生Go CLI有16KiB UDP接收缓冲，实际大包探针与Go出站到库的大包均未完整送达，仅列为观察；不以库结果声称完整CLI 64KiB互通。完整大包严格检查使用IPv4 loopback；IPv6为较小原生报文及库边界测试，不宣称完整IPv6大包互通。单密钥最大单向请求比最大完整echo多8B，其编码正边界由库测试覆盖，未另做native origin-only送达验证；身份链原生验收为1/7个EIH，不宣称逐个中间链长或中间密钥变异已验收。
+- Rust六项单侧策略确认每method的错误key/`udp:false`不回退直连，且同关联下一报命中DIRECT可恢复。Go观察为错误key后不逐报恢复、禁用UDP可能DIRECT，另有13项大报文能力观察；观察不折算成严格通过，不重试功能请求掩盖失败。
+- 资源边界：复用`shadowsocks 1.24.0`/`shadowsocks-crypto 0.6.2`公共v2 crypto，以薄framing处理上游TCP首头单Read碎片假设及高层UDP每线程102400项cache。上游outbound `generate_nonce(..., false)`不插入nonce集合，不将其误述为nonce_set增长。TCP最大明文帧65535B；UDP每关联最多两个服务端SID、每SID `[u64; 128]` replay窗口、previous至少60秒单调quiet，坏包不提交状态或续期。UDP buffer65536B/wire65507B，IPv6＋7EIH请求开销最多174B，DNS scratch预留192B。私有socket队列仅向上请求131072B，不改sysctl，不等于RSS。
+- 同一Release完成12工具原生矩阵：**794项严格、33项Rust策略**，另有fallback **64组共同对照**（统计单位不同，不相加）；全部退出0且有效，源码/二进制哈希核对通过，子进程重试0。SS2022的117/6包含在合计内，工具与逐项结果见`target/ss2022-stage-native-summary.json`。主机Release为13,369,248B，较13,217,744B基线增加151,504B（约148KiB）；不据此推断musl体积或设备RSS。
+- ARM64 musl构建退出0，ELF machine183（AArch64），无PT_INTERP/PT_DYNAMIC；主程序 **13,220,888B（约12.61MiB）**，较上一Trojan13,077,472B增加143,416B，SHA256 `f6fb963bc6e52e0a23846fa3c28d0ca2cddb5fe0370eded01365973b70e4c29a`。主机Release SHA256 `06d00049cd97bb4eb79aa5ead994d4dfab83cdf8a98a8751e66734e6b0e9a56f`；产物见`target/ss2022-stage-musl.json`及`target/ss2022-stage-binaries.json`。runtime tree按精确crate名核对无aws-lc/async-std/smol额外runtime，唯一Tokio1.54.1；`sha1_smol`仅SHA1实现，证据见`target/ss2022-stage-runtime-tree.json`。
+- 本批未访问或部署路由器；Rust SS入站、原生CLI EIH、设备加密节点/内存/长稳均未验收。旧经典SS的历史限制保留其批次时点，不替代本批独立库完整UDP边界结果。门禁、Release、Python及ASan/TSan记录为`target/ss2022-stage-*-exit.json`，协议结果另见上述JSON。

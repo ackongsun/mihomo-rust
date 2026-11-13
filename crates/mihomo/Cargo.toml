@@ -45,6 +45,8 @@ tun-rs.workspace = true
 caseless.workspace = true
 
 [dev-dependencies]
+bytes = "1"
+shadowsocks.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 rustls.workspace = true

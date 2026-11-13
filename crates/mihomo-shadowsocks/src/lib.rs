@@ -1,6 +1,5 @@
-//! Classic Shadowsocks AEAD transport, using the maintained ecosystem TCP
-//! codec and crypto primitives. DNS, sockets, deadlines and task ownership stay
-//! with the caller. No plugin, AEAD2022 or extra runtime is enabled.
+//! Classic and SS2022 Shadowsocks transports. DNS, sockets, deadlines and
+//! task ownership stay with the caller; no plugin or extra runtime is enabled.
 
 use std::fmt;
 use std::future::poll_fn;
@@ -24,6 +23,9 @@ use shadowsocks::{ProxyClientStream, ServerAddr, ServerConfig};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+mod ss2022;
+pub use ss2022::udp::SsUdpSession;
+
 const MAX_UDP_WIRE: usize = 65507;
 const MAX_UDP_BUFFER: usize = 65536;
 
@@ -32,12 +34,13 @@ const MAX_UDP_BUFFER: usize = 65536;
 #[derive(Clone)]
 pub struct SsConfig {
     inner: ServerConfig,
+    pub(crate) aead2022: Option<Arc<ss2022::Keys>>,
 }
 
 impl fmt::Debug for SsConfig {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.debug_struct("SsConfig")
-            .field("cipher", &self.inner.method())
+            .field("cipher", &self.inner.method().to_string())
             .finish_non_exhaustive()
     }
 }
@@ -48,6 +51,9 @@ impl SsConfig {
             "aes-128-gcm" => CipherKind::AES_128_GCM,
             "aes-256-gcm" => CipherKind::AES_256_GCM,
             "chacha20-ietf-poly1305" => CipherKind::CHACHA20_POLY1305,
+            "2022-blake3-aes-128-gcm" => CipherKind::AEAD2022_BLAKE3_AES_128_GCM,
+            "2022-blake3-aes-256-gcm" => CipherKind::AEAD2022_BLAKE3_AES_256_GCM,
+            "2022-blake3-chacha20-poly1305" => CipherKind::AEAD2022_BLAKE3_CHACHA20_POLY1305,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -70,15 +76,19 @@ impl SsConfig {
                 return Err(invalid_input("Shadowsocks server name is invalid"));
             }
         };
-        let inner = ServerConfig::new(address, password, method)
+        let aead2022 = ss2022::Keys::parse(cipher, password)?.map(Arc::new);
+        let canonical = aead2022.as_ref().map(|keys| keys.password());
+        let inner = ServerConfig::new(address, canonical.as_deref().unwrap_or(password), method)
             .map_err(|_| invalid_input("Shadowsocks configuration is invalid"))?;
-        Ok(Self { inner })
+        Ok(Self { inner, aead2022 })
     }
 }
 
 /// Shared, bounded client replay filter. All clones share the same Local
 /// context: two 5,000-entry Bloom filters, roughly 90 KiB total. There is no
-/// timer, background task, per-peer map or server-sized filter.
+/// timer, background task, per-peer map or server-sized filter. The upstream
+/// SS2022 salt set stays empty: our outbound codec uses request-salt binding
+/// and never inserts SS2022 salts into this classic replay context.
 #[derive(Clone)]
 pub struct SsContext {
     inner: Arc<CryptoContext>,
@@ -124,6 +134,14 @@ impl SsContext {
         };
         let local = stream.local_addr()?;
         let peer = stream.peer_addr()?;
+        if let Some(keys) = &config.aead2022 {
+            let inner = ss2022::tcp::Stream::connect(stream, keys.clone(), &target).await?;
+            return Ok(SsStream {
+                inner: SsInner::Aead2022(Box::new(inner)),
+                local,
+                peer,
+            });
+        }
         let mut inner =
             ProxyClientStream::from_stream(self.inner.clone(), stream, &config.inner, target);
         // AsyncWriteExt::write_all([]) does not poll. The ecosystem codec
@@ -133,7 +151,11 @@ impl SsContext {
         poll_fn(|cx| Pin::new(&mut inner).poll_write(cx, &[]))
             .await
             .map_err(stream_error)?;
-        Ok(SsStream { inner, local, peer })
+        Ok(SsStream {
+            inner: SsInner::Classic(Box::new(inner)),
+            local,
+            peer,
+        })
     }
 
     /// Encode an IP-target packet within the caller's initialized storage.
@@ -148,6 +170,9 @@ impl SsContext {
         payload_start: usize,
         payload_end: usize,
     ) -> io::Result<usize> {
+        if config.aead2022.is_some() {
+            return Err(invalid_input("Shadowsocks 2022 UDP requires a session"));
+        }
         if target.port() == 0
             || buffer.len() > MAX_UDP_BUFFER
             || payload_start > payload_end
@@ -187,6 +212,9 @@ impl SsContext {
         config: &SsConfig,
         buffer: &mut [u8],
     ) -> io::Result<(SocketAddr, Range<usize>)> {
+        if config.aead2022.is_some() {
+            return Err(invalid_input("Shadowsocks 2022 UDP requires a session"));
+        }
         let method = config.inner.method();
         let salt_len = method.salt_len();
         let tag_len = method.tag_len();
@@ -221,13 +249,17 @@ impl SsContext {
     }
 }
 
-/// An owned encrypted TCP stream. The ecosystem codec bounds classic frames
-/// to 0x3fff bytes; it intentionally rejects the larger Go extension. Drop and
-/// cancellation release the socket with no detached work.
+/// An owned encrypted TCP stream. Classic frames are bounded to 0x3fff bytes;
+/// SS2022 frames to 0xffff bytes. Drop releases all state without detached work.
 pub struct SsStream {
-    inner: ProxyClientStream<TcpStream>,
+    inner: SsInner,
     local: SocketAddr,
     peer: SocketAddr,
+}
+
+enum SsInner {
+    Classic(Box<ProxyClientStream<TcpStream>>),
+    Aead2022(Box<ss2022::tcp::Stream<TcpStream>>),
 }
 
 impl fmt::Debug for SsStream {
@@ -252,9 +284,11 @@ impl AsyncRead for SsStream {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner)
-            .poll_read(cx, out)
-            .map_err(stream_error)
+        match &mut self.get_mut().inner {
+            SsInner::Classic(inner) => Pin::new(inner).poll_read(cx, out),
+            SsInner::Aead2022(inner) => Pin::new(inner).poll_read(cx, out),
+        }
+        .map_err(stream_error)
     }
 }
 
@@ -264,21 +298,27 @@ impl AsyncWrite for SsStream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner)
-            .poll_write(cx, data)
-            .map_err(stream_error)
+        match &mut self.get_mut().inner {
+            SsInner::Classic(inner) => Pin::new(inner).poll_write(cx, data),
+            SsInner::Aead2022(inner) => Pin::new(inner).poll_write(cx, data),
+        }
+        .map_err(stream_error)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner)
-            .poll_flush(cx)
-            .map_err(stream_error)
+        match &mut self.get_mut().inner {
+            SsInner::Classic(inner) => Pin::new(inner).poll_flush(cx),
+            SsInner::Aead2022(inner) => Pin::new(inner).poll_flush(cx),
+        }
+        .map_err(stream_error)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner)
-            .poll_shutdown(cx)
-            .map_err(stream_error)
+        match &mut self.get_mut().inner {
+            SsInner::Classic(inner) => Pin::new(inner).poll_shutdown(cx),
+            SsInner::Aead2022(inner) => Pin::new(inner).poll_shutdown(cx),
+        }
+        .map_err(stream_error)
     }
 }
 

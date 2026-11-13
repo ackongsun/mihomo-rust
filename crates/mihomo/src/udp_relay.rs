@@ -49,6 +49,10 @@ pub(crate) async fn associate(
             return Err(error);
         }
     };
+    if let Err(error) = mihomo_transport::configure_udp_buffers(&endpoint) {
+        reply(&mut control, 1, bound).await?;
+        return Err(error);
+    }
     reply(&mut control, 0, endpoint.local_addr()?).await?;
     let mut relay = Relay {
         endpoint,

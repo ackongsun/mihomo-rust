@@ -1086,6 +1086,9 @@ mod tcp_tests;
 mod ss_tests;
 
 #[cfg(test)]
+mod ss2022_tests;
+
+#[cfg(test)]
 mod vless_tests;
 #[cfg(test)]
 mod vmess_tests;

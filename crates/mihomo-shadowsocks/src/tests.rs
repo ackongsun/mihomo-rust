@@ -45,13 +45,7 @@ fn configuration_is_explicit_and_debug_hides_credentials() {
         assert!(!debug.contains("synthetic-password"));
         assert!(!debug.contains("proxy.invalid"));
     }
-    for method in [
-        "none",
-        "plain",
-        "aes-128-cfb",
-        "2022-blake3-aes-128-gcm",
-        "unknown",
-    ] {
+    for method in ["none", "plain", "aes-128-cfb", "unknown"] {
         assert_eq!(
             SsConfig::new(&Destination::Ip(target().ip()), 8388, method, "secret")
                 .unwrap_err()

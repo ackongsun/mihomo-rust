@@ -6,7 +6,7 @@ use mihomo_common::{Destination, FlowMetadata, Network};
 use mihomo_config::ProxyNode;
 use mihomo_outbound::{Kind, RouteId, TunnelStream, FIRST_ADAPTER_ROUTE};
 use mihomo_protocol::valid_endpoint_host;
-use mihomo_shadowsocks::{SsConfig, SsContext};
+use mihomo_shadowsocks::{SsConfig, SsContext, SsUdpSession};
 use mihomo_transport::{connect_destination, ProxyStream};
 use tokio::net::UdpSocket;
 
@@ -26,6 +26,7 @@ pub struct SsUdpProxy {
     pub socket: UdpSocket,
     pub context: SsContext,
     pub config: Arc<SsConfig>,
+    pub(crate) session: Box<SsUdpSession>,
 }
 
 impl RuntimeSnapshot {
@@ -87,11 +88,15 @@ impl RuntimeSnapshot {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         };
         let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+        mihomo_transport::configure_udp_buffers(&socket)?;
         socket.connect(SocketAddr::new(ip, settings.port)).await?;
+        let context = self.ss_context().clone();
+        let session = Box::new(SsUdpSession::new(context.clone(), settings.config.clone())?);
         Ok(SsUdpProxy {
             socket,
-            context: self.ss_context().clone(),
+            context,
             config: settings.config.clone(),
+            session,
         })
     }
 }
@@ -129,8 +134,12 @@ pub(super) fn compile_ss(node: &ProxyNode) -> TcpAdapter {
         .parse::<IpAddr>()
         .map(Destination::Ip)
         .unwrap_or_else(|_| Destination::Domain(host.to_string()));
-    let Ok(config) = SsConfig::new(&server, port, cipher, password) else {
-        return unsupported("Shadowsocks cipher is not supported");
+    let config = match SsConfig::new(&server, port, cipher, password) {
+        Ok(config) => config,
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            return unsupported("Shadowsocks cipher is not supported");
+        }
+        Err(_) => return unsupported("Shadowsocks cipher or key is invalid"),
     };
     TcpAdapter::Shadowsocks(SsSettings {
         server,

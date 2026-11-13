@@ -49,6 +49,7 @@ thiserror = "1"
 anyhow = "1"
 ipnet = "2"
 base64 = "0.22"
+aes = "0.8"
 subtle = "2"
 serde_json = "1"
 url = "2"
@@ -77,7 +78,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls-native-certs = "0.8"
 webpki-roots = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
-shadowsocks = { version = "=1.24.0", default-features = false, features = ["aead-cipher", "security-replay-attack-detect"] }
+shadowsocks = { version = "=1.24.0", default-features = false, features = ["aead-cipher", "aead-cipher-2022", "security-replay-attack-detect"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 memory-stats = { version = "=1.2.0", default-features = false, features = ["always_use_statm"] }
