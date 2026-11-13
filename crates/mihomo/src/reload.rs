@@ -191,7 +191,36 @@ type ListenerUpdate = (
     crate::tcp_listeners::Control,
     crate::tcp_listeners::Prepared,
 );
-type WorkResult = Result<(RunningGenerationResources, Config, Option<ListenerUpdate>), ReloadError>;
+type DnsUpdate = (
+    mihomo_dns::DnsListenerControl,
+    mihomo_dns::PreparedDnsListeners,
+);
+#[derive(Clone, Default)]
+struct ListenerControls {
+    tcp: Option<crate::tcp_listeners::Control>,
+    dns: Option<mihomo_dns::DnsListenerControl>,
+}
+#[derive(Default)]
+struct ListenerUpdates {
+    tcp: Option<ListenerUpdate>,
+    dns: Option<DnsUpdate>,
+}
+impl ListenerUpdates {
+    async fn install(self, stop: &watch::Sender<bool>) -> io::Result<()> {
+        if !*stop.borrow() {
+            if let Some((control, prepared)) = self.tcp {
+                control.install(prepared)?.await?;
+            }
+        }
+        if !*stop.borrow() {
+            if let Some((control, prepared)) = self.dns {
+                control.install(prepared)?.await?;
+            }
+        }
+        Ok(())
+    }
+}
+type WorkResult = Result<(RunningGenerationResources, Config, ListenerUpdates), ReloadError>;
 struct Work {
     job: JoinHandle<WorkResult>,
     cancel: watch::Sender<bool>,
@@ -254,7 +283,7 @@ pub(crate) struct Supervisor {
     generations: RuntimeGenerations,
     config: Config,
     directory: PathBuf,
-    listeners: Option<crate::tcp_listeners::Control>,
+    listeners: ListenerControls,
     #[cfg(test)]
     commit_hook: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -279,14 +308,19 @@ impl Supervisor {
             generations,
             config,
             directory,
-            listeners: None,
+            listeners: ListenerControls::default(),
             #[cfg(test)]
             commit_hook: None,
         }
     }
 
     pub(crate) fn with_listeners(mut self, listeners: crate::tcp_listeners::Control) -> Self {
-        self.listeners = Some(listeners);
+        self.listeners.tcp = Some(listeners);
+        self
+    }
+
+    pub(crate) fn with_dns_listener(mut self, listener: mihomo_dns::DnsListenerControl) -> Self {
+        self.listeners.dns = Some(listener);
         self
     }
 
@@ -415,14 +449,7 @@ impl Supervisor {
                 // Sockets were prepared before publication. Installing only
                 // replaces the manager's accept plan; old handlers stay owned.
                 // Retain both resource owners even if shutdown wins this ACK.
-                let installed = match listeners {
-                    Some((control, prepared)) if !*stop.borrow() => match control.install(prepared)
-                    {
-                        Ok(receipt) => receipt.await,
-                        Err(error) => Err(error),
-                    },
-                    _ => Ok(()),
-                };
+                let installed = listeners.install(stop).await;
                 let mut retired = {
                     let mut stopped = stop.subscribe();
                     let stopping = async {
@@ -543,7 +570,7 @@ async fn prepare_reload(
     current: Config,
     generations: RuntimeGenerations,
     directory: PathBuf,
-    listeners: Option<crate::tcp_listeners::Control>,
+    listeners: ListenerControls,
     signals: Cancellation,
     #[cfg(test)] hook: Option<Box<dyn FnOnce() + Send>>,
 ) -> WorkResult {
@@ -557,8 +584,9 @@ async fn prepare_reload(
     let compile_stop = stopped.clone();
     let compiling = generations.clone();
     let path = directory.clone();
-    let can_rebind = listeners.is_some();
-    let (config, candidate, rebind) = tokio::task::spawn_blocking(move || {
+    let can_rebind = listeners.tcp.is_some();
+    let can_rebind_dns = listeners.dns.is_some();
+    let (config, candidate, rebind, dns_changed) = tokio::task::spawn_blocking(move || {
         crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
         let (config, rebind) = match input {
             Input::Config(config) => (*config, false),
@@ -573,9 +601,17 @@ async fn prepare_reload(
         let candidate = compiling
             .compile_candidate(&config)
             .map_err(|_| ReloadError::InvalidConfig)?;
-        crate::http_reload::validate(&current, &config, &path, rebind && can_rebind)?;
+        crate::http_reload::validate(
+            &current,
+            &config,
+            &path,
+            rebind && can_rebind,
+            can_rebind_dns,
+        )?;
+        let dns_changed = crate::reload_policy::dns_address(&current)?
+            != crate::reload_policy::dns_address(&config)?;
         crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
-        Ok::<_, ReloadError>((config, candidate, rebind))
+        Ok::<_, ReloadError>((config, candidate, rebind, dns_changed))
     })
     .await
     .map_err(|_| ReloadError::Unavailable)??;
@@ -588,7 +624,7 @@ async fn prepare_reload(
     if gate.load(Ordering::Acquire) == CANCELLED {
         return Err(ReloadError::Stopped);
     }
-    let listeners = match listeners.filter(|_| rebind) {
+    let tcp = match listeners.tcp.filter(|_| rebind) {
         Some(control) => {
             let prepared = control
                 .prepare(&config.general)
@@ -598,6 +634,17 @@ async fn prepare_reload(
         }
         None => None,
     };
+    let dns = match listeners.dns.filter(|_| dns_changed) {
+        Some(control) => {
+            let prepared = control
+                .prepare(crate::reload_policy::dns_address(&config)?)
+                .await
+                .map_err(|_| ReloadError::PreparationFailed)?;
+            Some((control, prepared))
+        }
+        None => None,
+    };
+    let listeners = ListenerUpdates { tcp, dns };
     let resources = GenerationResources::prepare_until(
         &config,
         &directory,

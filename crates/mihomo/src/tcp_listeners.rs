@@ -364,3 +364,22 @@ fn stopped() -> io::Error {
 #[cfg(test)]
 #[path = "tcp_listeners_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+impl Control {
+    // Inspect actual socket coverage for the Linux transparent-loop regression.
+    // This accessor never clones a listening FD or changes the accept plan.
+    pub(crate) fn test_listener_coverage(&self) -> io::Result<Vec<Vec<SocketAddr>>> {
+        let current = self
+            .shared
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current
+            .bindings
+            .iter()
+            .flatten()
+            .map(|binding| mihomo_transport::transparent::tcp_listener_addresses(&binding.listener))
+            .collect()
+    }
+}

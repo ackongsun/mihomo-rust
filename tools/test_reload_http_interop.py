@@ -108,13 +108,9 @@ class ReadinessTests(unittest.TestCase):
 
 
 class BoundaryTests(unittest.TestCase):
-    def test_resource_changes_reach_binding_policy_with_valid_dns_and_tun_shapes(self):
-        changes = subject.fixed_resource_changes(12001)
-        dns, = [change["dns"] for change, _ in changes if "dns" in change]
-        self.assertEqual(dns["nameserver"], ["127.0.0.1:9"])
-        self.assertEqual(dns["listen"], "127.0.0.1:12001")
-        self.assertFalse(dns["use-hosts"])
-        self.assertFalse(dns["use-system-hosts"])
+    def test_remaining_fixed_resource_changes_have_valid_tun_shape(self):
+        changes = subject.fixed_resource_changes()
+        self.assertFalse(any("dns" in change for change, _ in changes))
         tun, = [change["tun"] for change, _ in changes if "tun" in change]
         self.assertTrue(tun["enable"])
         self.assertLessEqual(len(tun["device"]), 15)
@@ -124,7 +120,7 @@ class BoundaryTests(unittest.TestCase):
     def test_enabled_tun_rejection_is_exactly_platform_specific(self):
         for platform in ["linux", "darwin", "win32"]:
             with self.subTest(platform=platform), patch.object(subject.sys, "platform", platform):
-                changes = subject.fixed_resource_changes(12001)
+                changes = subject.fixed_resource_changes()
             tun = [(change, status) for change, status in changes if "tun" in change]
             self.assertEqual(len(tun), 1)
             self.assertEqual(tun[0][1], 409 if platform == "linux" else 400)

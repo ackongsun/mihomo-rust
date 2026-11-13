@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod connection_api_tests;
+#[cfg(all(test, unix))]
+mod dns_reload_tests;
 mod generation_resources;
 mod generation_source;
 mod group_health;

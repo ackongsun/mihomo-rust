@@ -14,6 +14,30 @@ pub(crate) fn validate(
     candidate: &Config,
     directory: &Path,
 ) -> Result<(), ReloadError> {
+    validate_bindings(current, candidate, directory, false, false)
+}
+
+pub(crate) fn dns_address(config: &Config) -> Result<Option<std::net::SocketAddr>, ReloadError> {
+    if config.dns.enable {
+        config
+            .dns
+            .listen_address()
+            .map_err(|_| ReloadError::RequiresRestart)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Permit only the listener plans whose process-owned managers are available.
+/// Compare TUN derivations against the original DNS configurations, never a
+/// clone with the candidate's DNS policy copied over the live policy.
+pub(crate) fn validate_bindings(
+    current: &Config,
+    candidate: &Config,
+    directory: &Path,
+    tcp_rebind: bool,
+    dns_rebind: bool,
+) -> Result<(), ReloadError> {
     if current.controller != candidate.controller {
         return Err(ReloadError::RequiresRestart);
     }
@@ -34,23 +58,33 @@ pub(crate) fn validate(
             *port = port.filter(|port| *port != 0);
         }
     }
+    let transparent = |config: &Config| {
+        [config.general.redir_port, config.general.tproxy_port]
+            .into_iter()
+            .any(|port| port.is_some_and(|port| port != 0))
+    };
+    let guarded = transparent(current) || transparent(candidate);
+    if tcp_rebind {
+        let mut adjusted = old_general.clone();
+        adjusted.port = new_general.port;
+        adjusted.socks_port = new_general.socks_port;
+        adjusted.mixed_port = new_general.mixed_port;
+        adjusted.allow_lan = new_general.allow_lan;
+        adjusted.bind_address.clone_from(&new_general.bind_address);
+        // Transparent self-loop targets still describe the startup bindings.
+        if guarded && old_general != adjusted {
+            return Err(ReloadError::RequiresRestart);
+        }
+        old_general = adjusted;
+    }
     let mut old_runtime = current.runtime.clone();
     let mut new_runtime = candidate.runtime.clone();
     old_runtime.health_check_interval = None;
     new_runtime.health_check_interval = None;
-    let dns_address = |config: &Config| {
-        if config.dns.enable {
-            config
-                .dns
-                .listen_address()
-                .map_err(|_| ReloadError::RequiresRestart)
-        } else {
-            Ok(None)
-        }
-    };
+    let dns_changed = dns_address(current)? != dns_address(candidate)?;
     if old_general != new_general
         || old_runtime != new_runtime
-        || dns_address(current)? != dns_address(candidate)?
+        || (dns_changed && (!dns_rebind || guarded))
         || current.resolved_log_file(directory) != candidate.resolved_log_file(directory)
         || current.log.log_level.as_deref().unwrap_or("info")
             != candidate.log.log_level.as_deref().unwrap_or("info")
@@ -106,6 +140,76 @@ mod tests {
         assert_eq!(error.to_string(), ReloadError::RequiresRestart.to_string());
         for private in ["private-secret", "private-path", "synthetic/reload-runtime"] {
             assert!(!format!("{error:?} {error}").contains(private));
+        }
+    }
+
+    #[test]
+    fn dns_binding_changes_are_independent_of_conventional_tcp_force() {
+        let current = config("mixed-port: 17890\ndns: {enable: true, enhanced-mode: normal, nameserver: ['127.0.0.1:9']}");
+        let mut changed = current.clone();
+        changed.dns.listen = "127.0.0.1:1053".into();
+        let check = |candidate: &Config, tcp, dns| {
+            validate_bindings(&current, candidate, Path::new(DIRECTORY), tcp, dns)
+        };
+        assert_eq!(
+            check(&changed, true, false),
+            Err(ReloadError::RequiresRestart)
+        );
+        assert!(check(&changed, false, true).is_ok());
+        changed.general.mixed_port = Some(17891);
+        assert_eq!(
+            check(&changed, false, true),
+            Err(ReloadError::RequiresRestart)
+        );
+        assert!(check(&changed, true, true).is_ok());
+        for redir in [true, false] {
+            let mut guarded = current.clone();
+            if redir {
+                guarded.general.redir_port = Some(17892);
+            } else {
+                guarded.general.tproxy_port = Some(17892);
+            }
+            let mut candidate = guarded.clone();
+            candidate.dns.listen = "127.0.0.1:1053".into();
+            assert_eq!(
+                validate_bindings(&guarded, &candidate, Path::new(DIRECTORY), true, true),
+                Err(ReloadError::RequiresRestart)
+            );
+            candidate.dns.listen.clone_from(&guarded.dns.listen);
+            assert!(
+                validate_bindings(&guarded, &candidate, Path::new(DIRECTORY), true, true).is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn dns_rebinding_keeps_original_active_tun_derivation_and_other_resource_guards() {
+        let mut current = config("dns: {enable: true, listen: '127.0.0.1:1053', enhanced-mode: fake-ip, fake-ip-range: 198.18.0.1/24, nameserver: ['127.0.0.1:9']}");
+        current.tun.enable = true;
+        let mut candidate = current.clone();
+        candidate.dns.listen = "127.0.0.1:1054".into();
+        assert!(validate_bindings(&current, &candidate, Path::new(DIRECTORY), false, true).is_ok());
+        candidate.dns.fake_ip_range = Some("198.19.0.1/24".into());
+        assert_eq!(
+            validate_bindings(&current, &candidate, Path::new(DIRECTORY), true, true),
+            Err(ReloadError::RequiresRestart)
+        );
+        for mutation in 0..4 {
+            let mut candidate = current.clone();
+            candidate.dns.listen = "127.0.0.1:1054".into();
+            match mutation {
+                0 => candidate.runtime.tcp_max_connections = 128,
+                1 => candidate.log.log_file = Some("other.log".into()),
+                2 => {
+                    candidate.controller.secret =
+                        config("secret: synthetic-change").controller.secret
+                }
+                _ => candidate.tun.enable = false,
+            }
+            assert_eq!(
+                validate_bindings(&current, &candidate, Path::new(DIRECTORY), true, true),
+                Err(ReloadError::RequiresRestart)
+            );
         }
     }
 

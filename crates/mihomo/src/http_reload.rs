@@ -99,31 +99,10 @@ pub(crate) fn validate(
     candidate: &Config,
     directory: &Path,
     rebind: bool,
+    dns_rebind: bool,
 ) -> Result<(), ReloadError> {
-    if !rebind {
+    if !rebind && !dns_rebind {
         return crate::reload_policy::validate(current, candidate, directory);
     }
-    let mut comparable = current.clone();
-    comparable.general.port = candidate.general.port;
-    comparable.general.socks_port = candidate.general.socks_port;
-    comparable.general.mixed_port = candidate.general.mixed_port;
-    comparable.general.allow_lan = candidate.general.allow_lan;
-    comparable
-        .general
-        .bind_address
-        .clone_from(&candidate.general.bind_address);
-    // Transparent loop guards currently contain the initial socket plan.
-    // Changing conventional endpoints while they are active needs their own
-    // dynamic guard transaction; never silently permit a new proxy loop.
-    let transparent = |config: &Config| {
-        [config.general.redir_port, config.general.tproxy_port]
-            .into_iter()
-            .any(|port| port.is_some_and(|port| port != 0))
-    };
-    if (transparent(current) || transparent(candidate))
-        && crate::reload_policy::validate(current, &comparable, directory).is_err()
-    {
-        return Err(ReloadError::RequiresRestart);
-    }
-    crate::reload_policy::validate(&comparable, candidate, directory)
+    crate::reload_policy::validate_bindings(current, candidate, directory, rebind, dns_rebind)
 }

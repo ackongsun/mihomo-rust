@@ -5,7 +5,7 @@ Eight shared groups cover payload/path precedence, exact force semantics,
 traditional TCP listener migration, same-port SOCKS to mixed reassignment, default-file identity,
 controller retention and malformed YAML. Rust-only path/body/transaction/resource
 policies are counted separately. This is not full Go reload equivalence: logger,
-DNS binding and capacity changes still require restart in Rust; enabling TUN
+capacity changes still require restart in Rust; enabling TUN
 requires restart on Linux and is invalid on other platforms. No device,
 real subscription or external endpoint is used. Functional requests never retry;
 only labelled marker plus authenticated health-nonce readiness probes repeat.
@@ -221,13 +221,11 @@ def same_port_configuration(moved, identity):
     return config
 
 
-def fixed_resource_changes(dns_port):
+def fixed_resource_changes():
     # The config parser rejects enabled TUN on non-Linux before reload policy.
     tun_status = 409 if sys.platform == "linux" else 400
     return [({"log": {"log-level": "debug"}}, 409),
             ({"log": {"log-file": "alternate.log"}}, 409),
-            ({"dns": {"enable": True, "listen": f"127.0.0.1:{dns_port}",
-                      "nameserver": ["127.0.0.1:9"], "use-hosts": False, "use-system-hosts": False}}, 409),
             ({"tun": {"enable": True, "device": "syn-reload-tun", "auto-route": False}}, tun_status),
             ({"runtime": {"tcp-max-connections": 128}}, 409),
             ({"runtime": {"udp-max-connections": 32}}, 409),
@@ -272,7 +270,7 @@ def rust_policies(suite, candidate, current, origin, stack, config_for):
     suite.policy.case("rust/occupied-listener-transaction-rollback", occupied)
 
     def fixed_resources():
-        for change, expected in fixed_resource_changes(free_port()):
+        for change, expected in fixed_resource_changes():
             attempted = copy.deepcopy(current)
             attempted.update(change)
             put(candidate, payload=attempted, force="true", expected=expected)
@@ -451,9 +449,9 @@ def main():
     emit("SCOPE", endpoints="synthetic loopback only", functional_request_retries=0,
          readiness_probes="repeatable API marker plus authenticated dedicated health nonce",
          readiness_counted_as_strict=False, full_go_reload_equivalence=False,
-         rust_policies="secure paths; 64KiB body; occupied-port 503 transaction; logger/DNS/budgets 409",
+         rust_policies="secure paths; 64KiB body; occupied-port 503 transaction; logger/budgets 409",
          rust_enabled_tun_status=409 if sys.platform == "linux" else 400,
-         unsupported_reload_resources=["logger", "DNS binding", "TUN", "capacity budgets"],
+         unsupported_reload_resources=["logger", "TUN", "capacity budgets"],
          go_204_alone_is_listener_activation=False, same_port_direction="SOCKS to mixed",
          mixed_to_socks_go_equivalence=False, same_port_old_go_flow_reset="separate observation")
     with tempfile.TemporaryDirectory(prefix="mihomo-http-reload-interop-") as temporary:

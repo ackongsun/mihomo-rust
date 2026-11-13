@@ -52,7 +52,8 @@ pub struct ProxyServer {
     listeners: Vec<(TcpListener, ListenerKind)>,
     snapshot: Arc<RuntimeSnapshot>,
     generations: RuntimeGenerations,
-    dns: Option<mihomo_dns::DnsServer<crate::generation_source::SnapshotSource>>,
+    dns: mihomo_dns::DnsListenerManager<crate::generation_source::SnapshotSource>,
+    dns_control: mihomo_dns::DnsListenerControl,
     tproxy_udp: Vec<crate::transparent_udp::TransparentUdpServer>,
     redir_udp: Vec<crate::transparent_udp::TransparentUdpServer>,
     transparent_local_ips: Arc<[IpAddr]>,
@@ -277,23 +278,19 @@ impl ProxyServer {
             }
         }
         check_stopped(stopped)?;
-        let dns = if snapshot.dns_runtime()?.is_some() {
-            match config.dns.listen_address()? {
-                Some(address) => Some(
-                    mihomo_dns::DnsServer::bind_with_source_limits(
-                        address,
-                        crate::generation_source::SnapshotSource::from(generations.clone()),
-                        dns_work,
-                        dns_clients,
-                    )
-                    .await
-                    .context("binding required DNS listeners")?,
-                ),
-                None => None,
-            }
+        let dns_address = if snapshot.dns_runtime()?.is_some() {
+            config.dns.listen_address()?
         } else {
             None
         };
+        let (dns_control, dns) = mihomo_dns::DnsListenerManager::bind(
+            dns_address,
+            crate::generation_source::SnapshotSource::from(generations.clone()),
+            dns_work,
+            dns_clients,
+        )
+        .await
+        .context("binding required DNS listeners")?;
         check_stopped(stopped)?;
         let ui = mihomo_api::PreparedUi::prepare(&config.controller.ui, directory)
             .await
@@ -328,10 +325,8 @@ impl ProxyServer {
             for listener in tproxy_udp.iter().chain(redir_udp.iter()) {
                 udp_targets.push(listener.local_addr()?);
             }
-            if let Some(dns) = &dns {
-                targets.extend(dns.tcp_listener_addresses()?);
-                udp_targets.extend(dns.udp_listener_addresses()?);
-            }
+            targets.extend(dns_control.tcp_listener_addresses()?);
+            udp_targets.extend(dns_control.udp_listener_addresses()?);
             if let Some(controller) = &controller {
                 targets.extend(controller.tcp_listener_addresses()?);
             }
@@ -387,6 +382,7 @@ impl ProxyServer {
             snapshot,
             generations,
             dns,
+            dns_control,
             tproxy_udp,
             redir_udp,
             transparent_local_ips,
@@ -423,10 +419,7 @@ impl ProxyServer {
     }
 
     pub fn dns_addr(&self) -> io::Result<Option<SocketAddr>> {
-        self.dns
-            .as_ref()
-            .map(mihomo_dns::DnsServer::local_addr)
-            .transpose()
+        self.dns_control.local_addr()
     }
 
     pub fn controller_addr(&self) -> io::Result<Option<SocketAddr>> {
@@ -472,6 +465,7 @@ impl ProxyServer {
             self.directory,
         )
         .with_listeners(self.tcp_control)
+        .with_dns_listener(self.dns_control)
         .run(self.reload_requests, stop.clone());
         let reload_control = self.reload;
         tokio::pin!(supervisor);
@@ -520,12 +514,10 @@ impl ProxyServer {
                 let _ = stopped.changed().await;
             }));
         }
-        if let Some(dns) = self.dns {
-            let mut stopped = stopped.clone();
-            listeners.spawn(dns.serve(async move {
-                let _ = stopped.changed().await;
-            }));
-        }
+        let mut dns_stopped = stopped.clone();
+        listeners.spawn(self.dns.serve(async move {
+            let _ = dns_stopped.changed().await;
+        }));
         for listener in self.tproxy_udp.into_iter().chain(self.redir_udp) {
             let snapshots = self.generations.clone();
             let budget = udp_budget.clone();

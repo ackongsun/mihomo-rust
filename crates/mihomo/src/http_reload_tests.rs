@@ -571,16 +571,12 @@ async fn occupied_candidate_port_preserves_old_listeners_rules_and_provider_cach
 }
 
 #[tokio::test]
-async fn changes_to_dns_tun_budgets_and_logging_require_restart_even_when_forced() {
+async fn changes_to_tun_budgets_and_logging_require_restart_even_when_forced() {
     let fixture = Fixture::new("").await;
     // Non-Linux parsing rejects enabled TUN before reload policy runs. Keep
     // that platform boundary rather than admitting an unsupported candidate.
     let tun_status = if cfg!(target_os = "linux") { 409 } else { 400 };
     for (extra, expected) in [
-        (
-            "dns: {enable: true, listen: '127.0.0.1:1053', nameserver: ['127.0.0.1:9']}\n",
-            409,
-        ),
         ("tun: {enable: true}\n", tun_status),
         ("runtime: {tcp-max-connections: 128}\n", 409),
         ("runtime: {udp-max-connections: 32}\n", 409),
@@ -625,12 +621,14 @@ fn force_true_listener_changes_require_restart_with_an_active_transparent_self_l
         let mut changed = current.clone();
         changed.general.mixed_port = Some(17894);
         assert_eq!(
-            crate::http_reload::validate(&current, &changed, directory, true),
+            crate::http_reload::validate(&current, &changed, directory, true, false),
             Err(crate::ReloadError::RequiresRestart)
         );
         let mut routing_only = current.clone();
         routing_only.general.mode = "direct".into();
-        assert!(crate::http_reload::validate(&current, &routing_only, directory, true).is_ok());
+        assert!(
+            crate::http_reload::validate(&current, &routing_only, directory, true, false).is_ok()
+        );
     }
     // Pure admission still rejects active TUN changes on every host; enabled
     // TUN's parser and actual device construction keep their Linux boundary.
@@ -639,7 +637,7 @@ fn force_true_listener_changes_require_restart_with_an_active_transparent_self_l
     let mut changed = current.clone();
     changed.tun.mtu = current.tun.mtu + 1;
     assert_eq!(
-        crate::http_reload::validate(&current, &changed, directory, true),
+        crate::http_reload::validate(&current, &changed, directory, true, false),
         Err(crate::ReloadError::RequiresRestart)
     );
 }

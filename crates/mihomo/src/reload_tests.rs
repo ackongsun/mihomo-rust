@@ -88,6 +88,19 @@ impl Fixture {
         hook: Option<Box<dyn FnOnce() + Send>>,
         listeners: Option<crate::tcp_listeners::Control>,
     ) -> Self {
+        Self::with_controls(
+            hook,
+            ListenerControls {
+                tcp: listeners,
+                dns: None,
+            },
+        )
+        .await
+    }
+    async fn with_controls(
+        hook: Option<Box<dyn FnOnce() + Send>>,
+        listeners: ListenerControls,
+    ) -> Self {
         let directory = Directory::new();
         let initial = config("rule");
         let generations = RuntimeGenerations::from_config(&initial).unwrap();
@@ -111,8 +124,12 @@ impl Fixture {
             Some(hook) => supervisor.with_commit_hook(hook),
             None => supervisor,
         };
-        let supervisor = match listeners {
+        let supervisor = match listeners.tcp {
             Some(control) => supervisor.with_listeners(control),
+            None => supervisor,
+        };
+        let supervisor = match listeners.dns {
+            Some(control) => supervisor.with_dns_listener(control),
             None => supervisor,
         };
         let mut jobs = JoinSet::new();
@@ -606,6 +623,70 @@ async fn shutdown_during_forced_commit_does_not_install_listeners_or_fail_normal
         assert!(TcpStream::connect(address).await.is_err());
         drop(old);
         drop(current);
+        exit.finish().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stopped_dns_manager_does_not_turn_an_admitted_commit_into_a_shutdown_failure() {
+    timeout(WAIT, async {
+        let source = crate::generation_source::SnapshotSource::from(
+            RuntimeGenerations::from_config(&parse_config_str("{}").unwrap()).unwrap(),
+        );
+        let (control, manager) = mihomo_dns::DnsListenerManager::bind(
+            None,
+            source,
+            Arc::new(tokio::sync::Semaphore::new(32)),
+            Arc::new(tokio::sync::Semaphore::new(16)),
+        )
+        .await
+        .unwrap();
+        let (manager_stop, mut stopped) = watch::channel(false);
+        let manager = tokio::spawn(manager.serve(async move {
+            let _ = stopped.changed().await;
+        }));
+        let (entered, inside) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let mut fixture = Fixture::with_controls(
+            Some(Box::new(move || {
+                entered.send(()).unwrap();
+                released.recv_timeout(WAIT).unwrap();
+            })),
+            ListenerControls {
+                tcp: None,
+                dns: Some(control.clone()),
+            },
+        )
+        .await;
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let udp = tokio::net::UdpSocket::bind(address).await.unwrap();
+        drop((tcp, udp));
+        let mut candidate = config("direct");
+        candidate.dns.listen = address.to_string();
+        let old = fixture.generations.pin().unwrap();
+        let receipt = fixture.handle.reload(candidate).unwrap();
+        inside.await.unwrap();
+        fixture.handle.close();
+        fixture.stop.send_replace(true);
+        manager_stop.send_replace(true);
+        manager.await.unwrap().unwrap();
+        assert_eq!(
+            control.local_addr().unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        release.send(()).unwrap();
+        let exit = fixture.jobs.join_next().await.unwrap().unwrap();
+        receipt.await.unwrap();
+        let current = fixture.generations.pin().unwrap();
+        assert_eq!(current.snapshot().mode(), RoutingMode::Direct);
+        dns_alive(old.snapshot()).await;
+        dns_alive(current.snapshot()).await;
+        assert!(TcpStream::connect(address).await.is_err());
+        drop(tokio::net::UdpSocket::bind(address).await.unwrap());
+        drop((old, current));
         exit.finish().await.unwrap();
     })
     .await

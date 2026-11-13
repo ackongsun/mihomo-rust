@@ -11,7 +11,7 @@ use hickory_resolver::proto::serialize::binary::{
 };
 use mihomo_transport::dns_exchange::decode_message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 
 const WIRE_LIMIT: usize = 65535;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -102,7 +102,7 @@ where
 /// Pin the source only after a complete valid query has arrived, and retain
 /// that lease through its response. TCP keepalive never pins a retired runtime.
 pub async fn serve_tcp_with_source<S, R>(
-    mut socket: S,
+    socket: S,
     source: R,
     work: Arc<Semaphore>,
 ) -> io::Result<()>
@@ -110,21 +110,51 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     R: DnsRuntimeSource,
 {
+    let (_keep_alive, retired) = watch::channel(false);
+    serve_tcp_with_source_until(socket, source, work, retired).await
+}
+
+/// Retiring a listener ends idle/partial frames immediately. An admitted query
+/// retains its lease through its bounded response, then closes the session.
+pub async fn serve_tcp_with_source_until<S, R>(
+    mut socket: S,
+    source: R,
+    work: Arc<Semaphore>,
+    mut retired: watch::Receiver<bool>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: DnsRuntimeSource,
+{
     let mut buffer = vec![0; WIRE_LIMIT];
     loop {
-        let length = match tokio::time::timeout(FRAME_TIMEOUT, async {
-            let mut prefix = [0; 2];
-            let first = socket.read(&mut prefix[..1]).await?;
-            if first == 0 {
-                return Ok(None);
+        let frame = async {
+            tokio::time::timeout(FRAME_TIMEOUT, async {
+                let mut prefix = [0; 2];
+                let first = socket.read(&mut prefix[..1]).await?;
+                if first == 0 {
+                    return Ok(None);
+                }
+                socket.read_exact(&mut prefix[1..]).await?;
+                let length = usize::from(u16::from_be_bytes(prefix));
+                socket.read_exact(&mut buffer[..length]).await?;
+                Ok::<_, io::Error>(Some(length))
+            })
+            .await
+        };
+        let retiring = async {
+            while !*retired.borrow() {
+                if retired.changed().await.is_err() {
+                    break;
+                }
             }
-            socket.read_exact(&mut prefix[1..]).await?;
-            let length = usize::from(u16::from_be_bytes(prefix));
-            socket.read_exact(&mut buffer[..length]).await?;
-            Ok::<_, io::Error>(Some(length))
-        })
-        .await
-        {
+        };
+        let received = tokio::select! {
+            biased;
+            _ = retiring => Ok(Ok(None)),
+            result = frame => result,
+        };
+        let length = match received {
             Ok(result) => match result? {
                 Some(length) => length,
                 None => {

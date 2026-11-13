@@ -1,6 +1,8 @@
 # mihomo-rust
 
-`PUT /configs` 已接入受监督重载：支持内存 YAML、运行目录内的配置文件和固定默认文件；非空 `payload` 优先。缺省 `force=false` 更新认证、规则等配置并保留实际传统监听，`force=true` 支持 HTTP/SOCKS/mixed 端口迁移、关闭、再启用及原端口协议交换，旧连接继续传输。新增端口预绑定失败时保留旧运行代；成功响应等待监听安装确认。controller 保留原地址、认证和 CORS。DNS/TUN、容量、日志及透明入口的完整动态切换仍待实现，不能据此称完整 Go 重载或 OpenWrt 验收完成。
+独立 DNS 的 UDP/TCP 监听已支持动态启用、迁移和关闭，HTTP无需 `force`，SIGHUP与库入口也已接线。同址更新保留TCP会话；迁移完成旧查询并释放旧端口后才确认成功，绑定冲突保留旧配置。**1847项Rust**、**446项Python**、相关三包 **ASan/TSan各599项**通过；Go/Rust含新增DNS对照合计 **739项严格检查、27项策略**通过。miwifi私有环境完成 **23项新增库测试、1项既有Linux回归及7条CLI记录**，现役Nikki与宿主网络未变。ARM64静态主程序 **12,745,216B（约12.15MiB）**；验收范围及原始失败见[兼容记录](COMPATIBILITY.md)。TUN、日志、容量及透明入口完整重绑仍待推进。
+
+前一 HTTP 批次将 `PUT /configs` 接入受监督重载：支持内存 YAML、运行目录内的配置文件和固定默认文件；非空 `payload` 优先。缺省 `force=false` 更新认证、规则等配置并保留实际传统监听，`force=true` 支持 HTTP/SOCKS/mixed 端口迁移、关闭、再启用及原端口协议交换，旧连接继续传输。新增端口预绑定失败时保留旧运行代；成功响应等待监听安装确认。controller 保留原地址、认证和 CORS。该批次的 DNS/TUN、容量、日志及透明入口完整动态切换尚未实现；独立 DNS 监听现由本批继续接线，仍不能称完整 Go 重载。
 
 本批 **1824项Rust**、**431项Python设施**、相关app/API **ASan/TSan各471项**通过；新HTTP重载Go/Rust **16项严格检查、4项策略**及既有回归通过，合计 **727项严格检查、24项策略**。ARM64静态主程序 **12,718,112B（约12.13MiB）**；首轮夹具失败及仍未归因的TUN设施事件保留在[兼容记录](COMPATIBILITY.md)。本批未部署路由器。
 
@@ -157,9 +159,9 @@ python3 -W error -m unittest discover -s tools -p 'test_*.py'
 ./target/debug/mihomo -d <run-dir>
 ```
 
-Unix 下向已启动进程发送 `kill -HUP <pid>` 可重读同一 `<run-dir>/config.yaml`。SIGHUP 当前支持不改变已绑定资源的规则、认证、节点/组、provider、模式及兼容 DNS 策略更新；端口、controller、活动 TUN、并发容量和有效日志设置变化返回固定的需要重启错误，继续保留旧配置。重复信号在重载进行时被拒绝，不排队覆盖；结果写入配置的滚动日志。
+Unix 下向已启动进程发送 `kill -HUP <pid>` 可重读同一 `<run-dir>/config.yaml`。SIGHUP 支持规则、认证、节点/组、provider、模式及兼容 DNS 策略更新，现也支持独立 DNS 监听迁移；端口、controller、活动 TUN、并发容量和有效日志设置变化返回固定的需要重启错误，继续保留旧配置。重复信号在重载进行时被拒绝，不排队覆盖；结果写入配置的滚动日志。
 
-HTTP `PUT /configs` 与 SIGHUP 共用单飞协调器，body 可为 `{"payload":"<完整 YAML>"}`、`{"path":"<运行目录内的绝对配置路径>"}` 或 `{}`（重读固定默认文件）。非空 payload 优先于 path，不写回文件。缺省保留传统监听；`/configs?force=true` 可切换常规 HTTP/SOCKS/mixed 监听并保留旧连接，响应204表示资源提交及监听安装已确认。HTTP始终保留现有controller地址、secret/CORS/UI；DNS监听、活动TUN、容量、日志及透明入口的完整动态变化仍需后续实现，返回400/409/503时响应使用固定原因。HTTP body 上限64KiB，文件读取上限4MiB，显式文件路径不允许目录穿越、symlink或FIFO；这与Go的外部SAFE_PATHS扩展不同。
+HTTP `PUT /configs` 与 SIGHUP 共用单飞协调器，body 可为 `{"payload":"<完整 YAML>"}`、`{"path":"<运行目录内的绝对配置路径>"}` 或 `{}`（重读固定默认文件）。非空 payload 优先于 path，不写回文件。缺省保留传统监听；`/configs?force=true` 可切换常规 HTTP/SOCKS/mixed 监听并保留旧连接，响应204表示资源提交及监听安装已确认。HTTP始终保留现有controller地址、secret/CORS/UI；独立DNS监听无需force即可变更，同地址保留TCP会话，迁移/关闭时完成已准入查询后关闭旧会话，成功响应等待旧端口释放。活动TUN、容量、日志及透明入口的完整动态变化仍需后续实现，返回400/409/503时响应使用固定原因。HTTP body 上限64KiB，文件读取上限4MiB，显式文件路径不允许目录穿越、symlink或FIFO；这与Go的外部SAFE_PATHS扩展不同。
 
 最小 `config.yaml`（端口位于顶层，旧 `general:` 嵌套配置会明确拒绝）：
 

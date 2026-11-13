@@ -4,6 +4,7 @@
 mod fakeip;
 mod fallback;
 mod filter;
+mod listener_manager;
 pub mod policy;
 mod redir_host;
 mod runtime;
@@ -11,6 +12,9 @@ mod server;
 pub mod wire;
 
 pub use fakeip::FakeIpPool;
+pub use listener_manager::{
+    DnsListenerControl, DnsListenerManager, DnsListenerReceipt, PreparedDnsListeners,
+};
 pub use runtime::{DnsRuntime, DnsRuntimeResources};
 pub use server::{DnsRuntimeSource, DnsServer};
 

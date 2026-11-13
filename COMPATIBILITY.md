@@ -904,3 +904,21 @@ HTTP文件读取复用已有nix/openat的O_NOFOLLOW、O_NONBLOCK及普通文件/
 - 新Release的九个既有工具首轮 **703项严格、19项策略通过**；上一批原生SIGHUP回归 **8项严格、1项策略通过**。与新HTTP工具合计 **727项严格检查、24项策略**，所有11个工具真实退出0、无功能重试，产物及工具前后完整SHA不变。既有15项观察和日志1项限制不计严格；UDP 24000B仍受宿主EMSGSIZE限制，不能称超大报文路径通过。Go参考仍为Go1.27.3、revision `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`、modified=false。
 
 汇总 `target/reload-http-acceptance.json` 及独立产物/原始证据归档 `target/accepted-reload-http-a164dc8efe0c/` 保留全部门禁失败、夹具诊断、最终回归、sanitizer、ELF与冻结输入。本批未SSH、切换生产Nikki、修改UCI/防火墙、读取真实订阅或连接真实节点；尚无新的OpenWrt设备功能验收。构建产物、真实配置和凭据不纳入提交。
+
+## 2026-11-13：独立 DNS 双协议监听动态重载及私有设备验收
+
+HTTP配置重载现在可启用、迁移和关闭独立DNS UDP/TCP监听，不受force控制；SIGHUP及库handle也使用同一DNS资源计划，传统TCP的force政策不变。复用Tokio、标准Arc/Mutex及已有wire处理，无新增依赖。单manager共用原32请求、16 TCP会话预算及跨全部修订的48任务上限，TUN继续使用同一预算；候选先完整预绑定UDP/TCP，任一失败释放候选，Core、缓存及旧监听不变。同地址复用原socket并逐query取得新代；地址变更/关闭停止旧recv/accept，闲置和半帧TCP立即退休，已完整准入查询保留旧lease并完成回复，随后关闭会话，UDP从旧socket回复。
+
+DNS安装ACK等待旧绑定的全部任务被JoinSet回收，之后旧端口才可立即复用；任务Id与独立Arc身份的48槽元数据不持监听FD，不为每代新增任务集或预算。旧查询排空期间新计划可处理新流量，与Go先Shutdown后新bind的具体时序不同；成功响应均确认旧查询完成及旧端口释放。Core发布、普通TCP安装和DNS安装并非一个原子操作。单pending ACK加容量1更新队列保持有界；全局停止优先拒绝ACK再取消/join任务，已准入Core提交仍由supervisor保留并等待，不在停机后迟到安装。无法安全迁移的Fake-IP池/模式变化继续拒绝；活动透明入口的静态自环guard、活动TUN及其派生、日志/容量/controller约束仍检查原始current/candidate。策略比较不再为调整监听克隆整份Config，也不把候选DNS覆盖到旧配置而掩盖TUN派生变化。
+
+- 最终 `./build.sh check` 真实退出0：fmt、Clippy `-D warnings`、**1847项Rust**通过，54个suite、0失败/忽略。新增23项：DNS manager12、真实app DNS8、绑定/TUN原配置政策2、已准入提交与DNS manager先停止1。覆盖同址、迁移、empty/0、normal enable开关、旧TCP/UDP在途、独立force、文件重读、两协议占用503保旧auth/route/DNS、共享预算/48任务、队列/过期/身份、观察者丢弃及停机回收。首轮仅root测试把Secret按普通字符串构造而编译失败，改用已验证配置解析生成Secret，未放开生产Secret API。
+- 首轮ARM64 library编译另发现Linux专属旧夹具仍访问拆分前的 `server.dns.as_ref()`；普通TCP manager接线后旧 `server.listeners[0]`也不再是mixed。适配为DNS control及实际mixed socket coverage，保留IPv4/IPv6自环断言。只增加cfg(test,Linux)只读检查入口及调整该Linux测试；随后完整host门禁、Release、cross和两包musl测试程序构建通过。修订前后515份输入另存两版，仅上述两个测试相关文件变化，最终验证后逐文件一致。主机Release SHA不变，既有互通证据仍对应实际最终二进制。
+- **446项Python设施**在`-Werror`下退出0，新增DNS工具15项；上批HTTP工具不再把DNS变化当409，新的成功/事务失败矩阵接替该过时断言。相关app/API/DNS三个library的最终 **ASan/TSan各599项通过**（345+137+117），两轮真实退出0、无诊断。nightly重建std，RUSTFLAGS/RUSTDOCFLAGS匹配，TSan使用`--no-fail-fast`；未增加suppression、降低测试并发或失败取绿。Linux夹具适配前的两轮599项结果也保留，最终两轮使用最终冻结输入。范围不是全workspace/C汇编全插桩或设备sanitizer，此前Darwin errno/TLS报告和Python TUN睡眠夹具未归因事件仍单列，不能称已修复。
+- 主机workspace Release、ARM64 musl主程序及DNS/app两包library测试程序均真实退出0。主机 **12,733,680B**，SHA256 `a24d7db66e5e807553bd5d799a7953906de6494f40eb06c7a0c7ca86a970a391`；musl **12,745,216B（约12.15MiB）**，SHA256 `2458904e7182e90207339a271926625f5c5f59250f2e132106deb06522755bb9`，ELF64/AArch64，无INTERP/NEEDED。DNS harness SHA `b9713b86b82b7e36911e110e09ed02ea961f7ec24c8403350d6f511f249fdf9d`，app harness SHA `9fa6597d5436ff06cfe8b7d148beac034f1950352e72d7569465be11d2ca941b`。
+- 新原生DNS Go/Rust对照首轮退出0：**6组共同合同，两端12项严格检查、3项Rust策略通过**，功能无重试。同址旧TCP在途时204可返回，旧答后同会话下一query新代；force=false/true迁移完成旧UDP/TCP回复并关闭旧TCP，独立DNS禁用/再启用、normal enable开关、ACK后旧端口立即重绑均通过。Go迁移时同步Shutdown等待旧请求，因此工具把PUT放在有界单HTTP提交线程，先看独立API marker，再释放旧上游，最后收204；不以等待204后才释放构造死锁，也不把marker计严格通过。Rust单列TCP/UDP占用503保旧与Fake-IP不兼容拒绝。Go/Rust功能上游查询分别19/23，额外4次为Rust策略；每端7项readiness另列。
+- 新Release的11个既有工具首轮 **727项严格、24项策略通过**，与新DNS工具合计 **739项严格检查、27项策略**，12个真实工具均退出0，产物及工具前后SHA保持。既有15项观察、HTTP同口旧流2项观察及日志1项限制单列；UDP24000B仍因本机EMSGSIZE未执行，8192B基线通过不能算24KB通过。Go参考仍为Go1.27.3、revision `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`、modified=false。
+- miwifi私有loopback namespace首次执行 **23项新增库测试 + 1项既有Linux IPv6 coverage回归**全部通过，六个lane均观测真实退出0，未降低libtest线程数。所有24项名称、stdout/stderr及上传产物SHA保留，TMPDIR和timer的工作目录均在本次私有目录内。独立CLI另有 **7条记录**：配置校验exit0；初始和迁移后UDP/TCP各一条IN A查询；force=false HTTP迁移204；身份检查后TERM并确认进程退出。legacy CLI探针只校验198.18/16及host offset至少4，未暴露精确IP或证明CLI映射跨迁移保持；TERM未采集退出码，不能写成设备主程序exit0。设备库测试、CLI检查和host Go差分分别计数，不冒充设备Go互通。
+
+设备总监督器真实exit0、耗时67.84秒、attempts=1；清理完整，生产PID/exe/start-time/软链接及宿主routes/rules/addr/link指纹前后相等。未切Nikki、改UCI/宿主防火墙路由、安装veth、读取真实订阅或连接真实节点；本批仍不覆盖LAN/Nikki生产接管、IPv6真实DNS流量、TUN动态重绑或负载长稳。临时验收设施运行前修正了timer只允许私有目录ELF的调用方式，不以env作为timer child；产物、脚本、日志及24项明细保留在target，不纳入提交。
+
+验收汇总 `target/reload-dns-acceptance.json`，独立产物和完整证据归档 `target/accepted-reload-dns-2458904e7182/`；包含Secret编译失败、首轮Linux夹具编译失败、最终门禁、两版输入、前后sanitizer、native互通、设备记录和清理审计。完整TUN/日志/容量及透明入口重载仍待推进。

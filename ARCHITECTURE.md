@@ -240,7 +240,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## 配置重载的运行代基础（2026-11-13）
 
-本节及随后缓存隔离、后台所有权、启动取消三节记录各基础批次完成时的状态；其中“尚未接线”属于当时边界。当前生产重载入口与关闭合同见下述“受监督的固定监听资源重载”及“HTTP 配置重载与常规 TCP 监听切换”。
+本节及随后缓存隔离、后台所有权、启动取消三节记录各基础批次完成时的状态；其中“尚未接线”属于当时边界。当前生产重载入口与关闭合同见下述“受监督的固定监听资源重载”“HTTP 配置重载与常规 TCP 监听切换”及“独立 DNS 监听的动态重载”。
 
 - core的`RuntimeGenerations`把`RuntimeSnapshot`、编译后的入站认证器及General/runtime/log小型只读视图放在一个`Arc<RuntimeGeneration>`中。复用标准库Arc/Mutex/Weak和既有mihomo-auth，不增加第三方依赖、运行时、后台任务或每读者队列；锁只覆盖Arc复制、比较与发布，不跨await或资源初始化。候选编译不读文件、绑端口或保留整份原始Config，必需资源仍由app初始化。
 - `RuntimeSnapshot::from_config_with_connections`允许后续运行代复用进程级ConnectionRegistry；原`from_config`仍创建独立注册表。连接UUID、应用字节累计、采样源和关闭通知不随运行代替换而重置，规则、组选择和mode仍属于各自快照。
@@ -295,7 +295,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## HTTP 配置重载与常规 TCP 监听切换（2026-11-13）
 
-本节更新生产HTTP入口的当前合同。前述SIGHUP批次及文末运行代基础批次中的“PUT仍501”“监听仍固定”等描述保留各自完成时点，不表示本批接线后的状态；SIGHUP与Rust嵌入式`reload(Config)`仍采用原固定绑定策略。
+本节记录生产HTTP入口首次接线时的合同。前述SIGHUP批次及文末运行代基础批次中的“PUT仍501”“监听仍固定”等描述保留各自完成时点，不表示本批接线后的状态；本批SIGHUP与Rust嵌入式`reload(Config)`仍采用原固定绑定策略。后续DNS监听放开范围见下一节，常规TCP监听仍由HTTP force控制。
 
 - `mihomo-api`定义中性的`ConfigReloader`、请求、固定错误枚举及只观察结果的receipt；app为`ReloadHandle`实现该trait，经`ApiServer::with_config_reloader`注入运行时controller。依赖方向保持app→API，API不反向依赖app。已接线的`PUT /configs`及`/configs/`通过原认证、64KiB body与5秒body读取期限后进入同一单飞supervisor；重载操作期限31秒，实际HTTP连接可延至35秒，未安装回调的静态API仍返回501。HTTP断开、超时或丢弃receipt不取消已接纳的事务。
 - body接受JSON object或null，`path`/`payload`字段名按ASCII忽略大小写，未知字段跳过，重复字符串字段以后值覆盖，null不覆盖已有字符串。查询参数仅第一个`force`值严格等于`true`时启用强制模式；JSON尾随内容拒绝，较Go单次Decode更严格。成功204，坏配置/路径400，要求重启、忙或stale返回409，准备/激活/容量/停止/恢复等失败503；回复使用固定消息，不返回提交的YAML、路径或凭据。
@@ -307,6 +307,20 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - supervisor在Core与缓存事务成功发布后先接管新资源owner，再安装已准备的socket计划并等待manager ACK，随后排空旧后台并回复。Core发布与监听安装不是同一个原子操作；发布后安装真正失败返回`CommittedButStopped`并停止服务，不能声称旧配置已回滚。全局停止已先到时不提交新accept计划；停止与ACK交错导致manager正常关闭时按正常停机收敛，保留已提交owner供最终排空，manager自身故障仍由serve任务传播。
 - 实际DNS监听、TUN配置/派生地址/MTU/DNS hijack、TCP/UDP/测速容量及有效日志路径/级别/大小/备份数仍固定，变化返回`RequiresRestart`。redir/tproxy未支持动态切换；透明入口的自环guard仍基于初始socket计划，启用时也拒绝改变常规端点。相同端口从wildcard改为重叠显式IP等无法与旧socket同时预绑定的迁移会准备失败并保留旧监听，不通过先停旧口再冒险重绑来放开。
 - 本批限上述HTTP合同与常规TCP监听切换，不宣称完整Go reload、崩溃/断电原子性、任意future abort安全或OpenWrt/Nikki实机验收。文件IO仍可能延长准备和停止时间；主机、真实Go互通、sanitizer与设备证据分别记录于COMPATIBILITY.md，不由实现合同推导通过结论。
+
+## 独立 DNS 监听的动态重载（2026-11-13）
+
+本节更新前两批的“DNS监听固定”边界。生产`PUT /configs`可新增、迁移或关闭独立DNS UDP/TCP监听，无需`force=true`；SIGHUP与Rust嵌入式重载使用同一DNS监听能力。HTTP的force仍只决定是否放开常规HTTP/SOCKS/Mixed监听，SIGHUP与嵌入式入口的这些常规端点继续固定。DNS策略及Fake-IP状态的兼容准备仍独立执行，开放监听不代表可任意迁移DNS语义。
+
+- `mihomo-dns::DnsListenerManager<S: DnsRuntimeSource>`持一个可关闭的UDP/TCP绑定计划和一个owned JoinSet，`DnsListenerControl`提供地址查询、prepare及install回执。复用Tokio socket/channel/watch与标准库Arc/Mutex，无新crate、运行时、每监听accept worker或每查询后台协调任务；关闭全部DNS监听仍保留manager以便以后启用，丢弃最后一个Control只结束更新入口，不停止现役收包。
+- prepare按有效`SocketAddr`复用同址UDP/TCP的Arc；新地址先绑定UDP，再绑定相同端口的TCP，任一失败释放尚未发布的socket并保留现役计划。嵌入测试的端口0由UDP分配，TCP绑定同一实际端口。Prepared携带owner弱身份与revision，拒绝跨manager或过期安装；预绑定可进入内核缓冲/backlog，安装前不处理候选流量，不承诺预绑定阶段对外不可见。
+- 单任务外层优先处理全局停止、已排空ACK及更新，内层公平选择UDP receive与TCP accept，及时reap完成任务并传播handler panic及监听receive/accept错误。所有绑定代共用原32个DNS工作permit、16个TCP client permit及最多48个owned任务；这些预算也与TUN等DNS入口共享，不因新增或迁移监听再分配一套容量。wire校验、应答、分帧与原有5秒查询/写回期限继续复用，预算满时拒绝新增工作。
+- 同地址更新保留现有TCP会话，每条完整合法query仍独立从source pin当前运行代。更换地址或关闭监听时，先停止旧receive/accept并通知旧TCP绑定退休；idle及尚未读完帧的会话立即结束，已完整准入的TCP query继续持原lease完成有界应答后关闭，不再处理下一条query。旧UDP query只持自己的原UdpSocket Arc及lease，仍从原端口完成应答；TCP任务只持source与退休receiver，不持旧TCP监听socket。
+- install先安装新接收计划，再等旧绑定全部已准入任务真正结束才成功ACK。manager以JoinSet task Id和最多48项`(Id, Arc<()>绑定身份)`关联任务，元数据不保活socket；仅在join/reap确认旧身份任务全部退出、旧UDP/TCP资源已释放后回复。因此成功HTTP 204或DNS安装回执后可立即复用旧端口，不能把“已切换accept计划”冒充排空完成。单个pending ACK加容量1更新通道保持有界，排空中额外更新明确返回忙；观察者断开或丢弃receipt不取消已安装计划或旧查询的排空。
+- 全局停止优先于已就绪的成功ACK，关闭更新入口及当前监听，使pending与排队回执返回停止错误，再abort/join全部owned任务并回收permit。manager不关闭调用方持有的工作/client semaphore，也不关闭source引用的resolver；运行代资源仍由app在全局业务排空后统一清理。HTTP断开不能替代该清理过程，任意丢弃serve future也不等于异步排空。
+- app在Core及缓存事务发布前准备所需DNS和常规TCP socket，成功发布后先接管新资源owner，再依次安装常规TCP及DNS计划并等待对应ACK。Core发布与两种监听ACK并非同一个原子操作；真正的发布后安装失败触发`CommittedButStopped`及服务停止，保留新旧owner供最终清理，不能声称回滚了已发布代。正常全局停止先到时跳过尚未安装的计划，安装ACK与正常停止交错也按关闭路径收敛，不提前销毁已提交owner。
+- `reload_policy::validate_bindings`只放开有manager支持的绑定变化，不克隆整份Config并用候选DNS覆盖现役DNS来掩盖检查。controller、有效日志配置、连接及测速预算保持原守卫；TUN配置、地址及DNS hijack派生值分别依据原始现役/候选DNS计算并比较。透明redir/tproxy的自环guard仍固定，启用时拒绝改变DNS或常规端点；完整TUN重建、日志/预算动态调整及跨Fake-IP池语义迁移仍未实现。
+- 同端口跨监听交换、wildcard与重叠显式地址等无法在旧socket仍存活时预绑定的变更继续准备失败：HTTP返回503，现役监听与未发布配置保持原状态；不先停现役socket再冒险重绑。本节只陈述运行时合同，不改写历史验收数字，也不宣称完整Go reload、断电原子性或OpenWrt/Nikki设备已验，分层证据由COMPATIBILITY.md另行记录。
 
 ## HTTP 生态选型与兼容边界（2026-11-07）
 

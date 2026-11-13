@@ -1691,11 +1691,12 @@ async fn transparent_target_snapshot_preserves_actual_ipv6_socket_coverage() {
     config.controller.address = Some(*controller);
     drop(reserved);
     let server = ProxyServer::bind(&config).await.unwrap();
-    let mixed_socket = &server.listeners[0].0;
-    let dns_server = server.dns.as_ref().unwrap();
+    let mut mixed_coverage = server.tcp_control.test_listener_coverage().unwrap();
+    assert_eq!(mixed_coverage.len(), 1);
+    let dns_server = &server.dns_control;
     let controller_server = server.controller.as_ref().unwrap();
     for coverage in [
-        mihomo_transport::transparent::tcp_listener_addresses(mixed_socket).unwrap(),
+        mixed_coverage.remove(0),
         dns_server.tcp_listener_addresses().unwrap(),
         controller_server.tcp_listener_addresses().unwrap(),
     ] {
