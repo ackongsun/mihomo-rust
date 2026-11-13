@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mihomo_auth::Authenticator;
+use mihomo_budget::Budget;
 use mihomo_common::{BoundedBuffer, Destination, FlowMetadata, Network};
 use mihomo_config::Config;
 use mihomo_core::{ConnectionContext, RuntimeGenerations, RuntimeSnapshot, TrackedTcp};
@@ -62,8 +63,8 @@ pub struct ProxyServer {
     controller: Option<mihomo_api::ApiServer>,
     resources: crate::generation_resources::GenerationResources,
     tun: Option<crate::tun_runtime::TunRuntime>,
-    tcp_budget: Arc<Semaphore>,
-    udp_budget: Arc<Semaphore>,
+    tcp_budget: Arc<Budget>,
+    udp_budget: Arc<Budget>,
 }
 
 impl ProxyServer {
@@ -164,8 +165,8 @@ impl ProxyServer {
             }
         };
         check_stopped(stopped)?;
-        let tcp_budget = Arc::new(Semaphore::new(config.runtime.tcp_max_connections));
-        let udp_budget = Arc::new(Semaphore::new(config.runtime.udp_max_connections));
+        let tcp_budget = Arc::new(Budget::new(config.runtime.tcp_max_connections));
+        let udp_budget = Arc::new(Budget::new(config.runtime.udp_max_connections));
         let dns_work = Arc::new(Semaphore::new(32));
         let dns_clients = Arc::new(Semaphore::new(16));
         let tun = if config.tun.enable {
@@ -495,7 +496,11 @@ impl ProxyServer {
             self.directory,
         )
         .with_listeners(self.tcp_control)
-        .with_dns_listener(self.dns_control);
+        .with_dns_listener(self.dns_control)
+        .with_capacity(crate::capacity::Control::new(
+            budget.clone(),
+            udp_budget.clone(),
+        ));
         let supervisor = match self.logging {
             Some(logging) => supervisor.with_logging(logging),
             None => supervisor,
@@ -812,7 +817,7 @@ async fn handle_connection(
     mut socket: TcpStream,
     kind: ListenerKind,
     generations: RuntimeGenerations,
-    udp_budget: Arc<Semaphore>,
+    udp_budget: Arc<Budget>,
     local_ips: Arc<[IpAddr]>,
     self_targets: Arc<[SocketAddr]>,
 ) -> io::Result<()> {

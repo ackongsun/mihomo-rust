@@ -249,12 +249,9 @@ async fn group_deadline_includes_waiting_for_shared_slots_and_all_queued_members
     let members: Vec<_> = names.iter().map(String::as_str).collect();
     let state = api(&[("chosen", &members)]);
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let occupied = state
-        .health
-        .budget
-        .acquire_many(MAX_PROBES as u32)
-        .await
-        .unwrap();
+    let occupied: Vec<_> = (0..MAX_PROBES)
+        .map(|_| state.health.budget.clone().try_acquire_owned().unwrap())
+        .collect();
     tokio::time::pause();
     let start = Instant::now();
     let mut probe = Box::pin(group_delay(

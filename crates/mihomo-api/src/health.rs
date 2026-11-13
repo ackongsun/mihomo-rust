@@ -12,6 +12,7 @@ use axum::{
     response::Response,
 };
 use futures_util::{stream::FuturesUnordered, StreamExt};
+use mihomo_budget::{Budget, Permit};
 use mihomo_common::{Destination, FlowMetadata, Network};
 use mihomo_core::RuntimeSnapshot;
 use mihomo_transport::TlsClient;
@@ -19,7 +20,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::Semaphore,
     time::{timeout_at, Instant},
 };
 
@@ -50,7 +51,7 @@ impl HealthProbeUrl {
 }
 
 /// Shared HEAD probe implementation for controller requests and automatic
-/// proxy groups. Both share the snapshot probe budget; callers own scheduling
+/// proxy groups. All generations share one probe budget; callers own scheduling
 /// and health state.
 pub struct HealthProbe {
     snapshot: Arc<RuntimeSnapshot>,
@@ -98,7 +99,7 @@ impl HealthProbe {
         name: &str,
         url: &HealthProbeUrl,
         deadline: Instant,
-        _permit: OwnedSemaphorePermit,
+        _permit: Permit,
     ) -> io::Result<Duration> {
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -120,7 +121,7 @@ impl HealthProbe {
 pub(crate) struct HealthState {
     snapshot: Arc<RuntimeSnapshot>,
     tls: TlsClient,
-    budget: Arc<Semaphore>,
+    budget: Arc<Budget>,
     groups: Arc<Semaphore>,
     histories: Arc<Mutex<HistoryStore>>,
 }
@@ -130,7 +131,7 @@ pub(crate) struct HealthState {
 pub(crate) struct CachedHealth {
     snapshot: Weak<RuntimeSnapshot>,
     tls: TlsClient,
-    budget: Arc<Semaphore>,
+    budget: Arc<Budget>,
     groups: Arc<Semaphore>,
     histories: Arc<Mutex<HistoryStore>>,
 }
@@ -328,7 +329,7 @@ impl HealthState {
         expected: &'a Expected,
         deadline: Instant,
     ) -> (&'a str, ProbeResult) {
-        let result = match timeout_at(deadline, self.budget.acquire()).await {
+        let result = match timeout_at(deadline, self.budget.clone().acquire_owned()).await {
             Ok(Ok(_permit)) => self.probe(name, url, expected, deadline).await,
             _ => {
                 self.record(name, &url.key, None, false);
@@ -565,7 +566,7 @@ pub(crate) async fn proxy_delay(
         state.health.record(&name, &query.url.key, None, false);
         return error(StatusCode::GATEWAY_TIMEOUT, "Timeout");
     }
-    let Ok(_permit) = state.health.budget.try_acquire() else {
+    let Ok(_permit) = state.health.budget.clone().try_acquire_owned() else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Health check capacity exhausted",

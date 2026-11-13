@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ipnet::IpNet;
+use mihomo_budget::Budget;
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{CongestionControl, Socket, SocketBuffer, State};
@@ -210,7 +211,7 @@ pub struct Stack {
     options: StackOptions,
     pub(crate) shared: Arc<Mutex<Shared>>,
     notify: Arc<Notify>,
-    tcp_budget: Arc<Semaphore>,
+    tcp_budget: Arc<Budget>,
     tcp_sender: mpsc::Sender<TcpConnection>,
     udp_sender: mpsc::Sender<Datagram>,
     udp_budget: Arc<Semaphore>,
@@ -223,7 +224,7 @@ pub struct Stack {
 
 pub fn stack(
     options: StackOptions,
-    tcp_budget: Arc<Semaphore>,
+    tcp_budget: Arc<Budget>,
 ) -> io::Result<(Stack, TcpListener, UdpReceiver, UdpSender)> {
     if !(1280..=65535).contains(&options.mtu)
         || options.addresses.is_empty()
@@ -929,7 +930,7 @@ mod tests {
             let source = source.parse().unwrap();
             let destination = destination.parse().unwrap();
             let (driver, _tcp, mut incoming, _sender) =
-                stack(crate::tests::options(1280), Arc::new(Semaphore::new(1))).unwrap();
+                stack(crate::tests::options(1280), Arc::new(Budget::new(1))).unwrap();
             let (input, input_rx) = mpsc::channel(4);
             let (output, _output_rx) = mpsc::channel(4);
             let polls = Arc::new(AtomicUsize::new(0));
@@ -1006,7 +1007,7 @@ mod tests {
 
     #[test]
     fn global_socket_limit_precedes_allocation_even_with_a_larger_external_budget() {
-        let budget = Arc::new(Semaphore::new(MAX_TCP + 1));
+        let budget = Arc::new(Budget::new(MAX_TCP + 1));
         let (driver, _listener, _, _) = stack(crate::tests::options(1500), budget.clone()).unwrap();
         let mut packets = Packets::new();
         let mut decoded = vec![0; MAX_PACKET];

@@ -145,7 +145,7 @@ pub struct RuntimeSnapshot {
     automatic_groups: Vec<AutomaticGroupPlan>,
     group_probe_notify: Arc<tokio::sync::Notify>,
     health_check_concurrency: usize,
-    health_probe_budget: Arc<tokio::sync::Semaphore>,
+    health_probe_budget: Arc<mihomo_budget::Budget>,
     adapters: Vec<TcpAdapter>,
     unsupported: Vec<UnsupportedProxy>,
     control: AtomicU8,
@@ -183,13 +183,18 @@ impl RuntimeSnapshot {
         config: &Config,
         connections: Arc<ConnectionRegistry>,
     ) -> Result<Self, CoreError> {
-        Self::from_config_with_context(config, connections, ResourceEpoch::active())
+        config.validate()?;
+        let budget = Arc::new(mihomo_budget::Budget::new(
+            config.runtime.health_check_concurrency,
+        ));
+        Self::from_config_with_context(config, connections, ResourceEpoch::active(), budget)
     }
 
     fn from_config_with_context(
         config: &Config,
         connections: Arc<ConnectionRegistry>,
         resource_epoch: ResourceEpoch,
+        health_probe_budget: Arc<mihomo_budget::Budget>,
     ) -> Result<Self, CoreError> {
         config.validate()?;
         if config.dns.enable {
@@ -318,9 +323,7 @@ impl RuntimeSnapshot {
             automatic_groups,
             group_probe_notify: Arc::new(tokio::sync::Notify::new()),
             health_check_concurrency: config.runtime.health_check_concurrency,
-            health_probe_budget: Arc::new(tokio::sync::Semaphore::new(
-                config.runtime.health_check_concurrency,
-            )),
+            health_probe_budget,
             adapters,
             unsupported,
             control: AtomicU8::new(
@@ -1302,3 +1305,7 @@ mod tests {
 
 #[cfg(test)]
 mod dns_advanced_tests;
+
+#[cfg(test)]
+#[path = "health_budget_tests.rs"]
+mod health_budget_tests;

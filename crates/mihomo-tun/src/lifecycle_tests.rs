@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use etherparse::PacketBuilder;
+use mihomo_budget::Budget;
 use smoltcp::socket::tcp::State;
 use smoltcp::wire::{TcpPacket, UdpPacket};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::packet::{Fragments, Packets, MAX_PACKET};
 use crate::tests::{options, udp, Device};
@@ -25,7 +26,7 @@ struct Harness {
     shared: Arc<Mutex<crate::stream::Shared>>,
 }
 impl Harness {
-    fn new(mtu: usize, budget: Arc<Semaphore>) -> Self {
+    fn new(mtu: usize, budget: Arc<Budget>) -> Self {
         let (driver, listener, receiver, sender) = stack(options(mtu), budget).unwrap();
         let shared = driver.shared.clone();
         let (input, input_rx) = mpsc::channel(128);
@@ -165,7 +166,7 @@ async fn handshake(
 #[tokio::test]
 async fn tcp_streams_preserve_both_families_data_and_client_half_close() {
     for v6 in [false, true] {
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let mut harness = Harness::new(1500, budget.clone());
         let (mut connection, source, destination, server_seq) = handshake(&mut harness, v6).await;
         assert_eq!(connection.source, source);
@@ -222,7 +223,7 @@ async fn tcp_streams_preserve_both_families_data_and_client_half_close() {
 #[tokio::test(start_paused = true)]
 async fn healthy_idle_keepalive_acks_preserve_streams_and_write_half_close() {
     for v6 in [false, true] {
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let mut harness = Harness::new(1500, budget.clone());
         let (mut connection, source, destination, server_seq) = handshake(&mut harness, v6).await;
         for _ in 0..4 {
@@ -291,7 +292,7 @@ async fn healthy_idle_keepalive_acks_preserve_streams_and_write_half_close() {
 async fn silent_clients_expire_and_cancel_owners_even_with_unread_client_data() {
     for v6 in [false, true] {
         for unread in [false, true] {
-            let budget = Arc::new(Semaphore::new(1));
+            let budget = Arc::new(Budget::new(1));
             let mut harness = Harness::new(1500, budget.clone());
             let (connection, source, destination, server_seq) = handshake(&mut harness, v6).await;
             if unread {
@@ -344,7 +345,7 @@ async fn silent_clients_expire_and_cancel_owners_even_with_unread_client_data() 
 #[tokio::test]
 async fn reset_cancels_owned_work_but_invalid_reset_and_fin_do_not() {
     for v6 in [false, true] {
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let mut harness = Harness::new(1500, budget.clone());
         let (connection, source, destination, server_seq) = handshake(&mut harness, v6).await;
         harness
@@ -378,7 +379,7 @@ async fn reset_cancels_owned_work_but_invalid_reset_and_fin_do_not() {
 
 #[tokio::test]
 async fn syn_retransmission_does_not_allocate_or_accept_a_duplicate_flow() {
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let mut harness = Harness::new(1500, budget.clone());
     let (source, destination) = endpoints(false);
     let syn = tcp(source, destination, 1000, None, SYN, &[]);
@@ -420,7 +421,7 @@ async fn syn_retransmission_does_not_allocate_or_accept_a_duplicate_flow() {
 
 #[tokio::test(start_paused = true)]
 async fn incomplete_syn_expires_and_driver_cancellation_wakes_streams_and_releases_permits() {
-    let budget = Arc::new(Semaphore::new(2));
+    let budget = Arc::new(Budget::new(2));
     let mut harness = Harness::new(1500, budget.clone());
     let (source, destination) = endpoints(false);
     harness
@@ -472,7 +473,7 @@ async fn incomplete_syn_expires_and_driver_cancellation_wakes_streams_and_releas
 #[tokio::test]
 async fn fragmented_initial_syn_is_admitted_only_after_complete_checked_reassembly() {
     for v6 in [false, true] {
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let mut harness = Harness::new(1500, budget.clone());
         let (source, destination) = endpoints(v6);
         let packet = tcp(source, destination, 1000, None, SYN, &[]);
@@ -528,7 +529,7 @@ async fn large_udp_replies_fragment_and_round_trip_without_losing_original_alias
 {
     for v6 in [false, true] {
         for length in [0, 4097, if v6 { 65527 } else { 65507 }] {
-            let mut harness = Harness::new(1280, Arc::new(Semaphore::new(1)));
+            let mut harness = Harness::new(1280, Arc::new(Budget::new(1)));
             let (client, original) = endpoints(v6);
             let payload: Vec<_> = (0..length).map(|index| (index % 251) as u8).collect();
             let expected = payload.clone();
@@ -562,7 +563,7 @@ async fn large_udp_replies_fragment_and_round_trip_without_losing_original_alias
 #[tokio::test]
 async fn udp_burst_retains_both_budgeted_datagrams_before_receiver_runs_in_both_families() {
     for v6 in [false, true] {
-        let mut harness = Harness::new(1500, Arc::new(Semaphore::new(0)));
+        let mut harness = Harness::new(1500, Arc::new(Budget::new(0)));
         let (source, destination) = endpoints(v6);
         let second_source = SocketAddr::new(source.ip(), source.port() + 1);
         let third_source = SocketAddr::new(source.ip(), source.port() + 2);
@@ -644,7 +645,7 @@ async fn udp_burst_retains_both_budgeted_datagrams_before_receiver_runs_in_both_
 
 #[tokio::test]
 async fn held_udp_payloads_apply_a_finite_budget_without_ending_receiver_on_drop() {
-    let mut harness = Harness::new(1500, Arc::new(Semaphore::new(1)));
+    let mut harness = Harness::new(1500, Arc::new(Budget::new(1)));
     let (source, destination) = endpoints(false);
     harness
         .input
@@ -692,7 +693,7 @@ async fn disabled_family_and_wire_mapped_addresses_are_rejected_before_syn_admis
     configured
         .addresses
         .retain(|address| address.addr().is_ipv4());
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let (driver, mut listener, _, mut outgoing) = stack(configured, budget.clone()).unwrap();
     let (input, input_rx) = mpsc::channel(4);
     let (output, _output_rx) = mpsc::channel(8);
@@ -739,7 +740,7 @@ async fn disabled_family_and_wire_mapped_addresses_are_rejected_before_syn_admis
 
 #[tokio::test]
 async fn accept_queue_one_does_not_prevent_two_parallel_syn_handshakes() {
-    let budget = Arc::new(Semaphore::new(2));
+    let budget = Arc::new(Budget::new(2));
     let mut harness = Harness::new(1500, budget.clone());
     let (first, destination) = endpoints(false);
     let second = SocketAddr::new(first.ip(), first.port() + 1);
@@ -798,7 +799,7 @@ async fn accept_queue_one_does_not_prevent_two_parallel_syn_handshakes() {
 #[tokio::test]
 async fn fake_icmp_echo_uses_the_original_destination_for_both_families_without_a_tcp_permit() {
     for v6 in [false, true] {
-        let mut harness = Harness::new(1500, Arc::new(Semaphore::new(0)));
+        let mut harness = Harness::new(1500, Arc::new(Budget::new(0)));
         let (source, destination) = endpoints(v6);
         let mut bytes = Vec::new();
         match (source.ip(), destination.ip()) {
@@ -843,7 +844,7 @@ async fn fake_icmp_echo_uses_the_original_destination_for_both_families_without_
 
 #[tokio::test]
 async fn tcp_write_backpressure_is_bounded_by_the_sixteen_kib_socket_window() {
-    let mut harness = Harness::new(1500, Arc::new(Semaphore::new(1)));
+    let mut harness = Harness::new(1500, Arc::new(Budget::new(1)));
     let (mut connection, source, destination, server_seq) = handshake(&mut harness, false).await;
     let bytes = vec![0xa5; 32769];
     let first = bounded(connection.stream.write(&bytes)).await.unwrap();
@@ -909,7 +910,7 @@ impl crate::PacketIo for ControlledDevice {
 #[tokio::test]
 async fn stalled_device_does_not_spin_and_shutdown_releases_pending_udp_and_tcp_owners() {
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let (driver, listener, receiver, sender) = stack(options(1280), budget.clone()).unwrap();
     let shared = driver.shared.clone();
     let (input, input_rx) = mpsc::channel(128);
@@ -968,7 +969,7 @@ async fn stalled_device_does_not_spin_and_shutdown_releases_pending_udp_and_tcp_
 async fn partial_packet_send_is_a_driver_failure_and_does_not_send_a_second_tail_packet() {
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     let (driver, _listener, _receiver, mut sender) =
-        stack(options(1500), Arc::new(Semaphore::new(1))).unwrap();
+        stack(options(1500), Arc::new(Budget::new(1))).unwrap();
     let (_input, input_rx) = mpsc::channel(1);
     let (output, _output_rx) = mpsc::channel(1);
     let polls = Arc::new(AtomicUsize::new(0));
@@ -995,7 +996,7 @@ async fn partial_packet_send_is_a_driver_failure_and_does_not_send_a_second_tail
 
 #[tokio::test]
 async fn stale_stream_owner_cannot_abort_a_reused_tuple_or_socket_handle() {
-    let mut harness = Harness::new(1500, Arc::new(Semaphore::new(1)));
+    let mut harness = Harness::new(1500, Arc::new(Budget::new(1)));
     let (old, source, destination, server_seq) = handshake(&mut harness, false).await;
     harness
         .input
@@ -1016,7 +1017,7 @@ async fn stale_stream_owner_cannot_abort_a_reused_tuple_or_socket_handle() {
 
 #[tokio::test]
 async fn malformed_syn_flags_and_checksums_never_consume_a_connection_permit() {
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let mut harness = Harness::new(1500, budget.clone());
     let (source, destination) = endpoints(false);
     for flags in [SYN | FIN, SYN | RST] {
@@ -1037,4 +1038,100 @@ async fn malformed_syn_flags_and_checksums_never_consume_a_connection_permit() {
     assert_eq!(budget.available_permits(), 1);
     assert!(harness.shared.lock().unwrap().entries.is_empty());
     harness.finish().await;
+}
+
+#[tokio::test]
+async fn resized_tcp_budget_keeps_established_stream_and_changes_only_syn_admission() {
+    let budget = Arc::new(Budget::new(2));
+    let other_inbound = budget.clone().try_acquire_owned().unwrap();
+    let mut harness = Harness::new(1500, budget.clone());
+    let (mut connection, source, destination, server_seq) = handshake(&mut harness, false).await;
+    budget.set_limit(1);
+    assert_eq!(budget.in_use(), 2);
+    assert_eq!(budget.available_permits(), 0);
+    harness
+        .input
+        .send(tcp(
+            source,
+            destination,
+            1001,
+            Some(server_seq),
+            0,
+            b"retained",
+        ))
+        .await
+        .unwrap();
+    let mut payload = [0; 8];
+    bounded(connection.stream.read_exact(&mut payload))
+        .await
+        .unwrap();
+    assert_eq!(&payload, b"retained");
+
+    let next = SocketAddr::new(source.ip(), source.port() + 1);
+    harness
+        .input
+        .send(tcp(next, destination, 2000, None, SYN, &[]))
+        .await
+        .unwrap();
+    harness
+        .input
+        .send(udp(source, destination, b"barrier"))
+        .await
+        .unwrap();
+    assert_eq!(
+        bounded(harness.receiver.recv())
+            .await
+            .unwrap()
+            .payload
+            .as_ref(),
+        b"barrier"
+    );
+    assert_eq!(harness.shared.lock().unwrap().entries.len(), 1);
+    // Returning one global permit only settles the shrink debt; the
+    // existing TUN stream still occupies the complete new limit.
+    drop(other_inbound);
+    assert_eq!(budget.in_use(), 1);
+    harness
+        .input
+        .send(tcp(next, destination, 2000, None, SYN, &[]))
+        .await
+        .unwrap();
+    harness
+        .input
+        .send(udp(source, destination, b"settled"))
+        .await
+        .unwrap();
+    assert_eq!(
+        bounded(harness.receiver.recv())
+            .await
+            .unwrap()
+            .payload
+            .as_ref(),
+        b"settled"
+    );
+    assert_eq!(harness.shared.lock().unwrap().entries.len(), 1);
+    budget.set_limit(2);
+    harness
+        .input
+        .send(tcp(next, destination, 2000, None, SYN, &[]))
+        .await
+        .unwrap();
+    harness
+        .input
+        .send(udp(source, destination, b"expanded"))
+        .await
+        .unwrap();
+    assert_eq!(
+        bounded(harness.receiver.recv())
+            .await
+            .unwrap()
+            .payload
+            .as_ref(),
+        b"expanded"
+    );
+    assert_eq!(harness.shared.lock().unwrap().entries.len(), 2);
+    assert_eq!(budget.in_use(), 2);
+    drop(connection);
+    harness.finish().await;
+    assert_eq!(budget.available_permits(), 2);
 }

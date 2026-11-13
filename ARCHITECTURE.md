@@ -280,6 +280,8 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## 受监督的固定监听资源重载（2026-11-13）
 
+本节保留首次接线时的固定资源合同；后续HTTP/DNS与日志章节更新相应能力。连接/测速容量及旧后台排空的当前合同见文末“跨运行代动态容量与探测退休”，不再以本节的容量固定和全部旧后台先排空作为现状。
+
 - app的`reload::Supervisor`现已接入真实`ProxyServer::serve`，持有当前`RunningGenerationResources`、最多四个退休资源owner、当前已接受的解析配置及固定运行目录。`RuntimeGenerations`仍只负责core快照与写权限发布；候选资源准备、阻塞作业、后台停止和resolver关闭由app监督。不新增crate、运行时或每连接线程，复用既有Tokio channel/watch/JoinHandle与标准库Arc/Mutex/原子位。
 - `ProxyServer::reload_handle`提供`reload(Config)`及`reload_from_file()`；容量1的channel和贯穿排队、准备、提交、退休的单个semaphore permit共同保证单飞，忙时立即返回`Busy`。确认前先释放permit，避免紧随成功回执的下一次请求误报忙；丢弃`ReloadReceipt`只放弃观察结果，不取消已接纳作业。该限制约束请求数量，不把调用方构造的任意Config大小或全部代资源称为RSS上界。
 - main在初始化前注册SIGHUP，运行时只通过同一handle重读固定`-d`运行目录的`config.yaml`，资源相对路径也保持该根，不接受重载请求自带的文件路径。main继续poll原`serve` future并观察最多一个pending receipt；重复HUP返回`Busy`。成功与拒绝分别记录固定message `runtime configuration reloaded`、`runtime configuration reload rejected`，拒绝reason来自不含配置、路径和凭据的`ReloadError`固定枚举。SIGINT/SIGTERM仍沿用初始化前建立的同一shutdown future；等待重载回执不会丢弃服务future。
@@ -295,7 +297,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## HTTP 配置重载与常规 TCP 监听切换（2026-11-13）
 
-本节记录生产HTTP入口首次接线时的合同。前述SIGHUP批次及文末运行代基础批次中的“PUT仍501”“监听仍固定”等描述保留各自完成时点，不表示本批接线后的状态；本批SIGHUP与Rust嵌入式`reload(Config)`仍采用原固定绑定策略。后续DNS监听放开范围见下一节，常规TCP监听仍由HTTP force控制。
+本节记录生产HTTP入口首次接线时的合同。前述SIGHUP批次及文末运行代基础批次中的“PUT仍501”“监听仍固定”等描述保留各自完成时点，不表示本批接线后的状态；本批SIGHUP与Rust嵌入式`reload(Config)`仍采用原固定绑定策略。后续DNS监听放开范围见下一节，常规TCP监听仍由HTTP force控制。历史固定容量及旧后台排空说明由文末“跨运行代动态容量与探测退休”更新。
 
 - `mihomo-api`定义中性的`ConfigReloader`、请求、固定错误枚举及只观察结果的receipt；app为`ReloadHandle`实现该trait，经`ApiServer::with_config_reloader`注入运行时controller。依赖方向保持app→API，API不反向依赖app。已接线的`PUT /configs`及`/configs/`通过原认证、64KiB body与5秒body读取期限后进入同一单飞supervisor；重载操作期限31秒，实际HTTP连接可延至35秒，未安装回调的静态API仍返回501。HTTP断开、超时或丢弃receipt不取消已接纳的事务。
 - body接受JSON object或null，`path`/`payload`字段名按ASCII忽略大小写，未知字段跳过，重复字符串字段以后值覆盖，null不覆盖已有字符串。查询参数仅第一个`force`值严格等于`true`时启用强制模式；JSON尾随内容拒绝，较Go单次Decode更严格。成功204，坏配置/路径400，要求重启、忙或stale返回409，准备/激活/容量/停止/恢复等失败503；回复使用固定消息，不返回提交的YAML、路径或凭据。
@@ -310,7 +312,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## 独立 DNS 监听的动态重载（2026-11-13）
 
-本节更新前两批的“DNS监听固定”边界。生产`PUT /configs`可新增、迁移或关闭独立DNS UDP/TCP监听，无需`force=true`；SIGHUP与Rust嵌入式重载使用同一DNS监听能力。HTTP的force仍只决定是否放开常规HTTP/SOCKS/Mixed监听，SIGHUP与嵌入式入口的这些常规端点继续固定。DNS策略及Fake-IP状态的兼容准备仍独立执行，开放监听不代表可任意迁移DNS语义。
+本节更新前两批的“DNS监听固定”边界。生产`PUT /configs`可新增、迁移或关闭独立DNS UDP/TCP监听，无需`force=true`；SIGHUP与Rust嵌入式重载使用同一DNS监听能力。HTTP的force仍只决定是否放开常规HTTP/SOCKS/Mixed监听，SIGHUP与嵌入式入口的这些常规端点继续固定。DNS策略及Fake-IP状态的兼容准备仍独立执行，开放监听不代表可任意迁移DNS语义。本节的日志/容量固定说明属于当时边界，日志由后续专节更新，容量及探测退休见文末“跨运行代动态容量与探测退休”。
 
 - `mihomo-dns::DnsListenerManager<S: DnsRuntimeSource>`持一个可关闭的UDP/TCP绑定计划和一个owned JoinSet，`DnsListenerControl`提供地址查询、prepare及install回执。复用Tokio socket/channel/watch与标准库Arc/Mutex，无新crate、运行时、每监听accept worker或每查询后台协调任务；关闭全部DNS监听仍保留manager以便以后启用，丢弃最后一个Control只结束更新入口，不停止现役收包。
 - prepare按有效`SocketAddr`复用同址UDP/TCP的Arc；新地址先绑定UDP，再绑定相同端口的TCP，任一失败释放尚未发布的socket并保留现役计划。嵌入测试的端口0由UDP分配，TCP绑定同一实际端口。Prepared携带owner弱身份与revision，拒绝跨manager或过期安装；预绑定可进入内核缓冲/backlog，安装前不处理候选流量，不承诺预绑定阶段对外不可见。
@@ -429,9 +431,9 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## 长时间运行后的恢复与预算（2026-11-10）
 
-- `runtime` 原生段：`tcp-max-connections` 默认/最大 256（1..256），`udp-max-connections` 默认/最大 64（1..64），`health-check-concurrency` 默认/最大 8（1..8）。所有入口共享对应信号量；TUN TCP 的 TCB/任务额外受 256 上限约束。`health-check-interval` 可选 30..86400 秒，设置时覆盖自动组周期；缺省保留各组显式周期。`/configs` 公开有效预算，启动 INFO 记录预算。
+- `runtime` 是 Rust 扩展配置段：`tcp-max-connections` 默认/最大 256（1..256），`udp-max-connections` 默认/最大 64（1..64），`health-check-concurrency` 默认/最大 8（1..8）。生产完整 PUT/SIGHUP 可在原范围内调整三项容量，所有对应入口和运行代共享唯一可调整预算；缩小只限制新准入，存量工作保留。TUN TCP 的 TCB/handler 及其内部固定边界另行保留，不随额度扩大。`health-check-interval` 可选 30..86400 秒，设置时覆盖自动组周期；缺省保留各组显式周期。`/configs` 公开配置额度，启动 INFO 记录预算；准确提交与退休合同见文末，不将本扩展当作 Go 原生等价。
 - 自动组每条边保留单调时间戳。超过有效周期两倍加探测超时的成功记录按 Unknown 排序，新鲜 Alive 优先，已知 Dead 必须经成功探测恢复。普通代理建连或流 IO 的 30 秒内五次网络失败（连接拒绝立即）请求祖先组复测，不直接将节点判死。请求按组以一个 pending 位合并、交付间隔至少 30 秒；冷却期的子组恢复请求保留到下次交付。显式测速及内部 DNS 不回灌失败，防止探测反馈循环。控制面组视图公开 `health-stale` 和最近一次探测年龄 `last-probe-age-ms`，不暴露地址或凭据。
-- 后台与控制面测速共享 Snapshot 的 Tokio 信号量。调度器按组串行轮次，合并相同成员、URL 和超时的在途探测，使用现有 `lru` crate 保留最多 512 个结果、5 秒跨组共享窗口；同组后续轮次必须重新测量。每 5 秒扫描空闲过期组，先取得全局额度再启动网络超时，容量等待不污染节点健康。取消时排空有限任务，无新增线程或运行时。
+- 后台与控制面测速跨 Snapshot/运行代共享 `mihomo-budget::Budget`，候选编译不创建第二套额度或提前调整现役限额。调度器按组串行轮次，合并相同成员、URL 和超时的在途探测，使用现有 `lru` crate 保留最多 512 个结果、5 秒跨组共享窗口；同组后续轮次必须重新测量。每 5 秒扫描空闲过期组，先取得全局额度再启动网络超时，容量等待不污染节点健康。旧代退休停止新探测但按原期限排空已准入工作，全局停机取消并 join；无新增线程或运行时。
 - UDP 成功发送不再无限延长同一通道的寿命。持续 60 秒无授权回复，在下一包前重建；不重放已发送包、不因无回复将节点判死。SOCKS 每关联四槽通道应用相同规则，保留来源核验。每监听器包缓冲预算固定 64，先取得缓冲再准入流；加大全局流额度不会同比加大回收池。四透明监听器加 64 全局流的载荷缓冲上界估算为 `(4×(64+1)+64)×65536 = 20.25 MiB`，不包括协议/TUN状态、分配器和其他资源，不是进程 RSS 上界。
 - 复用 `socket2` 设置 TCP keepalive：空闲 60 秒、间隔 15 秒、支持平台四次重试；Linux 额外设置 90 秒 `TCP_USER_TIMEOUT`。保活探测正常获 ACK 的长连接可持续空闲；不设置应用层固定空闲断开时间。TUN 入站复用 smoltcp 的 60 秒保活、120 秒无有效入站响应超时；定时关闭触发既有 owner 取消和额度回收，包括存在未读数据的情况。正常 FIN/ACK、TIME-WAIT 和写半关闭保持原生命周期。内核出口保活不能单独验证已离开 Wi-Fi 的 LAN 客户端。
 
@@ -557,7 +559,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 
 ## 文件日志路径与轮转配置的受监督重载（2026-11-13）
 
-本节更新前述批次中“日志路径/大小/备份数固定”的历史边界。附加生产 `logging::Control` 后，HTTP `PUT /configs`、SIGHUP 与库重载入口均可更新有效 `log.log-file`、`log.log-max-size`、`log.log-max-backups` 及级别，无需 HTTP force。未附加 control 的嵌入方式继续拒绝日志变更；仅有 filter control 而没有文件 sink 时，只开放级别。本节记录完整重载的 sink 合同；当前 PATCH 另支持文末所述 mode/级别轻量修改，不修改路径或轮转参数。其他监听、TUN 与连接预算的守卫继续独立生效。
+本节更新前述批次中“日志路径/大小/备份数固定”的历史边界。附加生产 `logging::Control` 后，HTTP `PUT /configs`、SIGHUP 与库重载入口均可更新有效 `log.log-file`、`log.log-max-size`、`log.log-max-backups` 及级别，无需 HTTP force。未附加 control 的嵌入方式继续拒绝日志变更；仅有 filter control 而没有文件 sink 时，只开放级别。本节记录完整重载的 sink 合同；当前 PATCH 另支持文末所述 mode/级别轻量修改，不修改路径或轮转参数。其他监听与TUN守卫继续独立生效；连接预算的当前动态能力见文末“跨运行代动态容量与探测退休”。
 
 - 继续复用 `tracing`、`tracing-subscriber` 的 per-layer reload filter、`tracing-appender` 与 `file-rotate 0.8.0`。唯一异步文件 worker 和容量1024的 lossy 队列不重建，不增加 worker、队列、记录封装或运行时。`logging_sink::Writer` 的 clone 共享 `Arc<Mutex<State>>`，State 持一个现役 `FileRotate<AppendCount>` 及路径/轮转设置；worker 写入与 sink 替换由同一互斥锁串行化。独立 LogBus 的 filter 和 DEBUG 订阅不受文件 silent 影响。
 - 在 `crates/mihomo-log/vendor/file-rotate` 保留上游源码、原测试与 LICENSE，通过 Cargo patch 维护最小 fallible fork，不重写轮转算法。保留兼容 `new`，生产改用 `try_new`；目录/后缀扫描、打开、重新打开及运行期目录重建返回 I/O 错误，打开后确认普通文件，数字后缀递增使用 checked addition。默认 open options 添加 `O_NOFOLLOW | O_NONBLOCK`，调用者传入的 custom flags 原样保留；应用 sink 自己明确提供安全打开标志。仍使用 `ContentLimit::Bytes`、`Compression::None`，依赖原有 chrono/flate2 与 Unix libc，无额外后台任务。
@@ -580,4 +582,20 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 - supervisor 先取得当前 control；请求的有效级别变化时，先让真实文件 filter reload 成功，再以一次 packed CAS 发布 mode/级别，最后同步内存 `CurrentConfig` 中的对应字符串，供后续完整 PUT/HUP 的差异比较使用。filter 更新是此路径唯一可失败的修改；失败保留原 mode、级别及完整重载基线，不因为混合请求中的 mode 有效就提前应用。相同级别不重复 reload filter。GET `/configs` 用同一次 `control_state` load 覆盖两个公共字段，不从不可变 generation.log_config 读取已过期的级别。
 - 缺少实际 `logging::Control` 时，非 null 的级别请求返回501，即使请求值与当前相同；同一混合请求的 mode 也不改变。生产服务仍允许 mode-only，已有 control 仅持 filter 而没有文件 sink 时也可修改级别。没有 reloader 的静态 API 保留 mode-only 的原地更新方式，日志级别仍返回501；reload-only trait 实现的默认 patch 也明确返回501。空/null字段 no-op 不要求日志能力或占用 supervisor 准入。
 - 轻量 PATCH 不编译或发布新 generation，不初始化 provider/DNS、读写配置源、准备缓存批次或创建退休 owner；现役 generation、DNS owner 与 provider 状态保持原身份，因此四个退休槽均被 pin 也不阻止 PATCH。它不修改磁盘 YAML、日志路径、大小或备份数，不预检/打开日志文件或替换 sink；正常异步写入与轮转仍可继续，原文件输出、vendor OFF 指令、独立 LogBus 与排队日志的合同继续有效。
-- packed mode/级别的元数据是一次原子发布，但真实 filter 与 core 不是跨组件的瞬时原子事务：filter 已切换而元数据尚未发布的短暂窗口内，并发观察可见旧 control，已排队记录仍按既有 worker 语义处理。成功回执确认本次 filter、control 与 CurrentConfig 均已应用，不代表日志队列排空、磁盘同步、配置持久化或任意请求观察同一全局时刻。完整重载及停机仍由原 supervisor 所有权合同承接，本节不扩展 TUN、监听或连接预算的动态能力；验收证据单独记录于 COMPATIBILITY.md。
+- packed mode/级别的元数据是一次原子发布，但真实 filter 与 core 不是跨组件的瞬时原子事务：filter 已切换而元数据尚未发布的短暂窗口内，并发观察可见旧 control，已排队记录仍按既有 worker 语义处理。成功回执确认本次 filter、control 与 CurrentConfig 均已应用，不代表日志队列排空、磁盘同步、配置持久化或任意请求观察同一全局时刻。完整重载及停机仍由原 supervisor 所有权合同承接，本PATCH入口不修改 TUN、监听或连接预算；后续完整重载的容量能力见下节，验收证据单独记录于 COMPATIBILITY.md。
+
+
+## 跨运行代动态容量与探测退休（2026-11-13）
+
+生产完整 `PUT /configs`、SIGHUP 与库重载入口可在原校验范围内调整 `runtime.tcp-max-connections`、`udp-max-connections` 和 `health-check-concurrency`，无需 HTTP force。`runtime` 是 Rust 扩展，不宣称是 Go 原生配置或资源策略的等价实现。本节更新前述批次中“容量固定”及“回复前排空全部旧后台”的历史说明；不扩大默认值或最大值，也不放开 TUN 重建、透明自环 guard 迁移、配置派生地址或其他资源边界。
+
+- 新增独立的 `mihomo-budget` crate，复用 Tokio `Semaphore` 的 FIFO 等待和 RAII 许可，在其上只承接可调整额度；不把 Tokio 引入保持纯类型/配置职责的 common、config。每个 `Budget` 只有一个共享 semaphore，以及保存 `limit`、已准入 `active`、原生许可总数 `total` 和永久关闭位的 `Mutex`，没有新增运行时、任务、线程或队列。缩小时先回收空闲 token，未能立即回收的 `total - limit` 形成收缩欠额，随已有许可释放逐步归还；不撤销已返回的 `Permit`。
+- 已分给 Tokio 等待者、但其 future 尚未 poll 到返回的原生 token，必须再在状态锁下检查当前额度才算准入。缩小后不允许这类迟到 token 绕过新上限；没有剩余额度时回收 token 后继续 FIFO 等待。`try_acquire_owned` 同样检查关闭位及当前 active/limit。增长与许可释放可能触发 waker，唤醒均在预算状态锁外完成；`close` 永久拒绝新准入并唤醒等待者，`set_limit` 不会重新打开已关闭预算。已经返回或被调度器预留的 `Permit` 都属于已准入工作，即使持有者尚未开始网络 IO，也不被缩容撤销。
+- app 持有唯一 TCP 和 UDP 数据面预算。普通 HTTP/SOCKS/Mixed、redir/TPROXY 与 TUN TCP 均使用同一 TCP 预算；SOCKS UDP association、透明及 TUN UDP flow 均使用同一 UDP 预算。发布候选不会为新 listener 或新 flow 另建一套容量，旧连接/association/flow 继续持自己的许可和运行代。调小至低于现有占用时，新准入等待或按入口原策略拒绝，直到占用低于新额度；放大只增加后续可准入数量。TUN 内部额外 TCB/handler 上界、包队列、每监听器缓冲池、DNS work/client 及 API 输出等独立限制保持原值。
+- `RuntimeGenerations::Shared` 持有唯一健康探测预算，初代、候选及所有退休 snapshot 共享同一个 `Arc<Budget>`。API 单节点/组测速、`HealthProbe` 与自动组调度全部通过它准入；每代健康历史及 API 组请求的额外门禁仍按原合同保留。候选编译仅携带目标配置，不改变当前额度；独立创建的 `RuntimeSnapshot` 自建预算，不意外跨独立服务共享状态。自动组仍先取得许可再开始原网络期限，容量等待不标记节点失败，不把一次探测重放为重试。
+- 数据面预算由 `capacity::Control`（数据预算 control）的 `apply` 安装：同一 owned blocking 激活事务先完成 provider/selected 文件批次及全部可失败日志提交，成功后才调整 TCP/UDP 额度。Core 在 `try_commit_with` 的激活回调成功后，于同一 ResourceEpoch 写栅栏内调整健康额度，再发布候选；健康 `set_limit` 在取得 published 锁之前执行，避免增长时同步唤醒者调用 `pin` 重入该锁。配置校验、准备、stale、退休容量或激活失败不改变实际额度；没有增加额度变化后仍可能正常失败的步骤。合同只覆盖既有 Tokio 任务唤醒，不扩展为任意自定义 waker 重入同一 epoch 写栅栏的保证。
+- 各预算、配置元数据、日志 filter 和快照发布是有序安装，不是跨组件的瞬时原子操作。ACK 前的旧 pin 可短暂看到新的共享额度，TCP/UDP 与健康额度也不是同一条原子指令更新；成功回执确认本次有效额度和配置视图均已安装。缩容不取消存量工作或强行腾位，也不承诺 ACK 时所有占用已经降到新限额；原连接期限、背压、空闲回收及半关闭继续生效。
+- `RunningGenerationResources` 分别持退休与全局停止两个 watch bool，并记录旧健康任务的 JoinSet ID 和一次性退休 ACK。退休先停止 provider/selected/DNS persistence 等周期工作，等待已开始的文件提交结束；健康调度器先停止新调度、丢弃预算等待 future 与未使用的预留许可，再发送准入已停的 oneshot ACK。owner 只等待这些屏障，不等待已入网健康探测结束，因此原网络期限不会被退休重置或延长。已知调度失败不发送成功 ACK，owner 会 join 并传播原错误。
+- 已准入健康 tasks 留在旧 owner 的 JoinSet 中继续完成原探测并更新旧代结果，不启动下一轮。supervisor 的退休列表和 reaper 保持拥有并收割这些任务，不以收到退休 ACK 代替任务完成。全局停止则同时通知所有当前/退休 owner，取消并 join 尚在途的探测和其他后台；观察者丢回执不取消已接纳重载。旧 resolver 只有在后台全部结束、该代不再 current，且消耗式 `Arc::try_unwrap` 确认无业务 pin 后才关闭，不因容量变化或退休 ACK 提前销毁。
+
+本节只陈述实现合同，主机门禁、sanitizer、Go 差分、ARM64 构建与设备运行证据仍分别记录于 COMPATIBILITY.md；不能据此宣称设备接管、负载长稳或整体迁移完成。

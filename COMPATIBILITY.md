@@ -6,6 +6,8 @@
 
 ## 当前状态（2026-11-13）
 
+动态容量与探测退休的本批行为见文末同名章节；下列历史批次的固定容量、旧后台排空及验收数字保持各自时点，不表示该 Rust 扩展已取得 Go 原生等价或设备运行验收。
+
 最新RULE-SET运行时批次：workspace **1435项Rust**、**312项Python**、六包ASan/TSan各**669项**通过，Zstd C解码代码继续显式插桩；workspace Release与ARM64 musl构建通过。inline/file/http规则集初载、更新、缓存、TCP/UDP路由与API已接线；主机Go/Rust **TCP 34组、UDP 12组共同严格对照**通过，另有Rust策略6项及Go差异观察。miwifi私有namespace **79项库测试＋11项真实CLI功能检查**通过，生产核心、配置和宿主网络保持不变并完成清理。musl主程序 **10,215,904B（约9.74MiB）**，CLI单样本RSS7520KiB/5threads；非生产Nikki/LAN、真实代理节点或负载长稳验收，详见末节。
 
 最新普通DNS fallback批次已完成配置、服务/内部角色与资源初始化接线：**1189项Rust、300项Python、十二包ASan/TSan各795项**通过，Release/musl与Linux严格clippy通过。固定二进制主机Go/Rust **64组共同严格对照**，原DNS190/GeoIP122/TCP80严格回归通过；miwifi私有CLI五条路径各UDP/TCP/HTTP、两项资源启动策略及Linux库**497项**通过，两轮清理与宿主网络不变。musl主程序**9,097,088B（约8.68MiB）**。仅普通literal-IP UDP/TCP fallback，非生产Nikki或完整DNS兼容，证据与局限见末节。
@@ -977,3 +979,28 @@ CLI通过同一supervisor支持完整HTTP PUT、SIGHUP和库handle改变有效�
 本批**没有PATCH的OpenWrt运行、设备CLI、LAN、真实节点或生产功能验收**，只完成ARM64构建。子代理在交叉审查时误续旧部署任务，执行了三次与本批无关的设备只读查询（Nikki/init辅助脚本及旧部署status），已纠正；未部署、重启、写UCI/配置、读取真实profile或请求真实代理。该偏差单列于`target/patch-log-incidental-device-read.json`，不作为PATCH设备通过证据。构建前仅清理旧增量编译缓存，源码、二进制、归档和原始日志保留。
 
 汇总`target/patch-log-acceptance.json`及归档`target/accepted-patch-log-2708a696db55/`包含冻结输入、文档、全部失败与最终记录、诊断、两平台产物和哈希。TUN、容量、透明入口完整重绑及其他迁移缺口继续推进，本批不标记整体迁移或设备接管完成。
+
+
+## 2026-11-13：动态容量与探测退休行为
+
+完整 HTTP `PUT /configs`、SIGHUP 与库重载入口可更新 `runtime.tcp-max-connections`、`runtime.udp-max-connections` 和 `runtime.health-check-concurrency`，无需 HTTP force。`runtime` 是 Rust 扩展，不作为 Go 原生字段或资源策略的等价支持。TCP 默认/最大仍为256（1..256），UDP为64（1..64），健康探测并发为8（1..8）；超范围配置继续拒绝。本节更新此前“容量变化需重启”和“回复前排空全部旧后台”的行为边界，历史验收记录不因此重算。
+
+- 复用 Tokio FIFO semaphore 的独立 `mihomo-budget` 保存可调整额度、已准入占用及收缩欠额。TCP 预算覆盖普通、透明和 TUN 数据入口；UDP预算覆盖 SOCKS association、透明与 TUN flow。所有相关 listener、新旧 flow/连接持同一预算，不因重载另分配容量。已返回或由调度器预留的许可属于已准入工作，缩容不撤销；当前占用超过新额度时，新工作继续按入口原有拒绝/等待策略受限，随旧许可释放恢复准入，不主动断开旧连接或重放数据。TUN内部额外上界、包队列、DNS work/client、每监听器缓冲及API输出等独立限制不随这三项额度调整。
+- 健康预算由 `RuntimeGenerations::Shared` 持有，初始、候选及退休 snapshot 共享同一 `Arc<Budget>`；API 单节点/组测速与自动组均通过它准入。候选编译不改变现役额度，完整重载额度不变时也不会让新旧代各获得一套容量。单节点 delay 满载返回503，组 delay 在原请求 deadline 内等待；自动组先获得许可，再开始原网络 deadline，不能因本地容量等待发布节点失败。各代历史状态和组请求的额外门禁保留原合同。
+- 退休与全局停止分开处理。旧健康调度器停止新调度，释放未使用的预留许可及预算等待 future，再确认准入已经停止；已知调度错误不能发成功退休确认。owner 等待周期 provider/persistence 等后台和已开始的文件提交结束，但不等待已入网健康探测完成才回复重载。原探测在旧 owner 中按原 deadline 继续完成，不续期、重试或进入下一轮，由退休 reaper 保持拥有并收割。全局停止取消并 join 当前及所有退休代的在途探测；旧 resolver 必须等后台结束且无业务 pin 后才关闭。
+- 同一激活事务先完成缓存文件和最后可失败的日志提交，随后安装实际 TCP/UDP 额度；Core 在激活回调成功后、ResourceEpoch 栅栏内且 published 锁外安装健康额度，再发布候选配置。配置、准备、stale、退休容量或激活失败保留旧限额。实际预算、日志、配置元数据和运行代是有序安装，不是跨组件瞬时原子操作；ACK 前旧 pin 可短暂观察新额度，成功回执确认本批有效额度与配置视图均已安装。缩容 ACK 不代表存量工作已结束或当前占用已降至新阈值。
+
+本节不新增 PATCH 容量字段、不放开默认硬上限，不实现活动 TUN 重建或透明入口静态自环 guard 迁移。行为说明不替代分层验收证据，不宣称本批设备 CLI/LAN/Nikki生产接管、真实节点、负载长稳或完整 Go 重载等价；最终门禁、产物及实际运行范围另行记录。
+
+
+本批验证与保留问题：
+
+- 最终 `./build.sh check` 的 fmt、Clippy `-D warnings` 与 **1968项Rust（56个suite，0失败/忽略）**通过，源码530个冻结输入保持不变；相较前批增加32项。`-Werror` Python设施最终 **495项**通过。workspace Release与ARM64 musl构建通过，静态ELF主程序 **12,848,504B（约12.25MiB）**，无动态解释器或动态段；主机Release **12,983,712B**。
+- 对budget/transport/TUN/config/core/API/DNS/app八个library运行nightly build-std，编译/doc sanitizer flags匹配。**ASan 1317通过、0失败/忽略、无诊断；TSan 1315通过、2失败、2份errno报告，退出101，未通过**。不使用suppression、降低测试并发、跳过失败或延长deadline。范围不是全workspace、第三方C/汇编全插桩或设备sanitizer。
+- 固定产物运行15个原生工具：新增Rust容量4组覆盖真实HTTP隧道和半关闭、SOCKS UDP双向、跨代单节点503/组排队、完整PUT/SIGHUP和失败provider保持实际旧额度；既有13个Go/Rust工具合计 **757项严格、30项策略**，另有Rust文件日志4组，全都通过。容量是Rust扩展，不宣称Go原生额度等价；UDP新增原生验收仅SOCKS association，TPROXY/TUN的数据面额度由主机库测试覆盖，未作为设备运行通过。测速未准入判断仅150ms有限负观察，发送事件不作为服务端已准入屏障。功能请求无重试，readiness/只读观察另列。
+
+首轮编译的遗漏类型/导入已修正，原始编译失败和修复前1967项门禁保留。原生容量工具在执行前只读审查时纠正了把单节点delay误当排队的oracle，设施用例同步补齐，不能称原生二进制先失败后修复。Python两轮分别在旧TUN设施的sleep标记和mv stub标记等待处失败；原3秒窗口混合了helper超时回收与子进程启动，随后在未确认完整标记时读文件。改为按helper完成、标记完整发布分阶段等待，保留原3秒/2秒阶段界、整数sleep、文件0600、原子可见性及子进程回收断言；sleep记录原子发布。没有改变生产TUN工具、业务重试或网络期限。最终495项全量通过；所有失败原文保留。旧HTTP工具移除过时的容量409期待，由新成功/失败事务矩阵接替，并修正SCOPE元数据。
+
+TSan的两项失败分别是准备资源路径校验错误和provider取消夹具等待origin超时；两份报告都显示新blocking线程在std `fs::metadata`读取errno，与已经结束的独立fixture线程在`ReadDir/remove_dir_all`写同址errno冲突。用同一nightly、重建std与TSan参数再次运行无项目依赖/unsafe的纯std小项目：2048个短命线程，实际输出`wrong_not_found=1`、`first_raw_errno=25`并报2份errno竞争、退出信号6，独立复现缺失文件被误分类。证据支持外部Darwin工具链/TLS生命周期问题方向，不能据此证明本项目两次实际错误也是25，亦不能把TSan标绿；项目的固定脱敏错误未保留原始errno。定向诊断只单列，不覆盖原始全量失败，也没有通过容忍资源校验失败或修改生产逻辑取绿。
+
+本批没有SSH、真实订阅/节点访问、设备运行或生产服务切换；ARM64构建不代表OpenWrt/LAN/Nikki接管验收。为完成验证仅清理本批前的非活动增量缓存，保留源码、当前缓存、二进制、归档与原始日志。汇总与失败原文见`target/capacity-reload-acceptance.json`，独立哈希归档为`target/accepted-capacity-reload-b1f74124634c/`。TSan未解决问题、活动TUN/透明入口完整重绑及其他迁移缺口继续保留。

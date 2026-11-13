@@ -110,11 +110,12 @@ pub(crate) fn validate(
     rebind: bool,
     dns_rebind: bool,
     logging: Option<&crate::logging::Control>,
+    capacity: bool,
 ) -> Result<(), ReloadError> {
-    if !rebind && !dns_rebind && logging.is_none() {
+    if !rebind && !dns_rebind && logging.is_none() && !capacity {
         return crate::reload_policy::validate(current, candidate, directory);
     }
     crate::reload_policy::validate_bindings(
-        current, candidate, directory, rebind, dns_rebind, logging,
+        current, candidate, directory, rebind, dns_rebind, logging, capacity,
     )
 }

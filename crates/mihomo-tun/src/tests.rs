@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use etherparse::PacketBuilder;
-use tokio::sync::{mpsc, Semaphore};
+use mihomo_budget::Budget;
+use tokio::sync::mpsc;
 
 use crate::{stack, PacketIo, StackOptions};
 
@@ -64,14 +65,14 @@ pub(crate) fn udp(source: SocketAddr, destination: SocketAddr, payload: &[u8]) -
 #[test]
 fn invalid_options_are_rejected_before_starting_any_driver() {
     for mtu in [0, 1279, 65536, usize::MAX] {
-        assert!(stack(options(mtu), Arc::new(Semaphore::new(1))).is_err());
+        assert!(stack(options(mtu), Arc::new(Budget::new(1))).is_err());
     }
     assert!(stack(
         StackOptions {
             addresses: vec![],
             mtu: 1500
         },
-        Arc::new(Semaphore::new(1))
+        Arc::new(Budget::new(1))
     )
     .is_err());
 }
@@ -84,8 +85,7 @@ async fn udp_preserves_original_endpoints_empty_payload_and_checksum_validation(
     ] {
         let source: SocketAddr = source.parse().unwrap();
         let destination: SocketAddr = destination.parse().unwrap();
-        let (driver, _, mut incoming, _) =
-            stack(options(1500), Arc::new(Semaphore::new(1))).unwrap();
+        let (driver, _, mut incoming, _) = stack(options(1500), Arc::new(Budget::new(1))).unwrap();
         let (input, input_rx) = mpsc::channel(4);
         let (output, _output_rx) = mpsc::channel(4);
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -118,7 +118,7 @@ async fn udp_preserves_original_endpoints_empty_payload_and_checksum_validation(
 #[tokio::test]
 async fn stopping_a_driver_closes_accept_and_datagram_receivers() {
     let (driver, mut listener, mut incoming, mut outgoing) =
-        stack(options(1500), Arc::new(Semaphore::new(1))).unwrap();
+        stack(options(1500), Arc::new(Budget::new(1))).unwrap();
     let (_input, input_rx) = mpsc::channel(1);
     let (output, _output_rx) = mpsc::channel(1);
     driver

@@ -5,8 +5,8 @@ Nine shared groups cover payload/path precedence, exact force semantics,
 traditional TCP listener migration, same-port SOCKS to mixed reassignment, default-file identity,
 controller retention, malformed YAML and log-level updates. Rust-only
 path/body/transaction/resource and drained-file filtering policies are counted
-separately. Invalid/conflicting log destinations fail transactionally; capacity changes
-still require restart in Rust; enabling TUN
+separately. Invalid/conflicting log destinations fail transactionally; Rust-only
+capacity changes are verified by reload_capacity_interop.py; enabling TUN
 requires restart on Linux and is invalid on other platforms. No device,
 real subscription or external endpoint is used. Functional requests never retry;
 only labelled marker plus authenticated health-nonce readiness probes repeat.
@@ -295,10 +295,7 @@ def same_port_configuration(moved, identity):
 def fixed_resource_changes():
     # The config parser rejects enabled TUN on non-Linux before reload policy.
     tun_status = 409 if sys.platform == "linux" else 400
-    return [({"tun": {"enable": True, "device": "syn-reload-tun", "auto-route": False}}, tun_status),
-            ({"runtime": {"tcp-max-connections": 128}}, 409),
-            ({"runtime": {"udp-max-connections": 32}}, 409),
-            ({"runtime": {"health-check-concurrency": 4}}, 409)]
+    return [({"tun": {"enable": True, "device": "syn-reload-tun", "auto-route": False}}, tun_status)]
 
 
 def invalid_log_candidates(current):
@@ -560,9 +557,9 @@ def main():
     emit("SCOPE", endpoints="synthetic loopback only", functional_request_retries=0,
          readiness_probes="repeatable API marker plus authenticated dedicated health nonce",
          readiness_counted_as_strict=False, full_go_reload_equivalence=False,
-         rust_policies="secure paths; 64KiB body; occupied-port/invalid-log-path 503; budgets 409; drained file DEBUG/INFO filtering",
+         rust_policies="secure paths; 64KiB body; occupied-port/invalid-log-path 503; drained file DEBUG/INFO filtering",
          rust_enabled_tun_status=409 if sys.platform == "linux" else 400,
-         unsupported_reload_resources=["TUN", "capacity budgets"],
+         unsupported_reload_resources=["TUN"],
          log_level_cycle=list(LOG_LEVEL_CYCLE), go_file_filter_claim=False,
          go_204_alone_is_listener_activation=False, same_port_direction="SOCKS to mixed",
          mixed_to_socks_go_equivalence=False, same_port_old_go_flow_reset="separate observation")

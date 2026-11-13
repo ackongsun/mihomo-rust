@@ -37,7 +37,7 @@ async fn new_udp_flows_use_published_rules_while_old_flow_and_its_lease_survive(
         let old_weak = Arc::downgrade(old.snapshot());
         let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let budget = Arc::new(Semaphore::new(2));
+        let budget = Arc::new(Budget::new(2));
         let mut table = FlowTable::new(generations.clone(), budget.clone(), None, sink);
         let source = client.local_addr().unwrap();
         let target = origin.local_addr().unwrap();
@@ -92,7 +92,7 @@ async fn dispatch_captures_its_generation_before_the_flow_task_is_first_polled()
         let old = generations.pin().unwrap();
         let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let mut table = FlowTable::new(generations.clone(), budget.clone(), None, sink);
         assert!(table.dispatch(
             client.local_addr().unwrap(),

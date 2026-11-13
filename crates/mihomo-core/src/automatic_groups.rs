@@ -121,7 +121,7 @@ impl RuntimeSnapshot {
         self.health_check_concurrency
     }
 
-    pub fn health_probe_budget(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+    pub fn health_probe_budget(&self) -> std::sync::Arc<mihomo_budget::Budget> {
         std::sync::Arc::clone(&self.health_probe_budget)
     }
 }

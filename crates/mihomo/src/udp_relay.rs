@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::udp_channel::{discard_control, UdpChannel, DATAGRAM_CAPACITY};
+use mihomo_budget::Budget;
 use mihomo_common::{Destination, FlowMetadata, Network};
 use mihomo_core::{
     ConnectionCancellation, ConnectionContext, ConnectionGuard, RuntimeSnapshot, UdpRoute,
@@ -19,7 +20,6 @@ use mihomo_protocol::{
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -31,7 +31,7 @@ const MAX_PROXY_SESSIONS: usize = 4;
 pub(crate) async fn associate(
     mut control: TcpStream,
     snapshot: Arc<RuntimeSnapshot>,
-    budget: Arc<Semaphore>,
+    budget: Arc<Budget>,
     context: ConnectionContext,
 ) -> io::Result<()> {
     let Ok(_permit) = budget.try_acquire_owned() else {

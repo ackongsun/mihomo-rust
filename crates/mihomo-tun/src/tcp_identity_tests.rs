@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use etherparse::{PacketBuilder, TcpOptionElement};
+use mihomo_budget::Budget;
 use smoltcp::wire::{Ipv4Packet, Ipv6Packet, TcpPacket};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::tests::{options, udp, Device};
 use crate::{stack, TcpListener, UdpReceiver};
@@ -21,7 +22,7 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(budget: Arc<Semaphore>) -> Self {
+    fn new(budget: Arc<Budget>) -> Self {
         let (driver, listener, udp, _sender) = stack(options(1500), budget).unwrap();
         let (input, input_rx) = mpsc::channel(8);
         let (output, output_rx) = mpsc::channel(8);
@@ -157,7 +158,7 @@ async fn assert_next_connection_identity(
     harness: &mut Harness,
     source: SocketAddr,
     target: SocketAddr,
-    budget: &Semaphore,
+    budget: &Budget,
 ) {
     harness
         .input
@@ -195,7 +196,7 @@ async fn assert_next_connection_identity(
 
 async fn reset_half_open_identity(v6: bool) {
     let (first, second, target) = endpoints(v6);
-    let budget = Arc::new(Semaphore::new(2));
+    let budget = Arc::new(Budget::new(2));
     let mut harness = Harness::new(budget.clone());
     harness
         .input
@@ -225,7 +226,7 @@ async fn reset_half_open_identity(v6: bool) {
 
 async fn rejected_zero_mss_identity(v6: bool) {
     let (first, second, target) = endpoints(v6);
-    let budget = Arc::new(Semaphore::new(2));
+    let budget = Arc::new(Budget::new(2));
     let mut harness = Harness::new(budget.clone());
     harness
         .input

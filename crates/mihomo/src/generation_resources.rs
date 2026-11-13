@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use mihomo_config::Config;
 use mihomo_core::{GenerationCommitError, RuntimeGeneration, RuntimeGenerations, RuntimeSnapshot};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::preparation::check_stopped;
@@ -41,6 +41,7 @@ pub(crate) struct GenerationResources {
     selected: bool,
     background_stop: Option<watch::Receiver<bool>>,
     logging: Option<crate::logging::Prepared>,
+    capacity: Option<(crate::capacity::Control, mihomo_config::RuntimeOptions)>,
 }
 
 /// Internal publication request. The serving coordinator must retain and
@@ -55,6 +56,9 @@ pub(crate) struct RunningGenerationResources {
     snapshot: Arc<RuntimeSnapshot>,
     selected: bool,
     stop: watch::Sender<bool>,
+    retiring: watch::Sender<bool>,
+    health_task: Option<tokio::task::Id>,
+    health_retired: Option<oneshot::Receiver<()>>,
     tasks: JoinSet<io::Result<()>>,
 }
 
@@ -241,6 +245,7 @@ impl GenerationResources {
             selected,
             background_stop: None,
             logging: None,
+            capacity: None,
         })
     }
 
@@ -292,6 +297,15 @@ impl GenerationResources {
 
     pub(crate) fn with_logging(mut self, logging: Option<crate::logging::Prepared>) -> Self {
         self.logging = logging;
+        self
+    }
+
+    pub(crate) fn with_capacity(
+        mut self,
+        control: Option<crate::capacity::Control>,
+        limits: mihomo_config::RuntimeOptions,
+    ) -> Self {
+        self.capacity = control.map(|control| (control, limits));
         self
     }
 
@@ -396,6 +410,11 @@ impl GenerationResources {
                     return Err(error);
                 }
             }
+            // All fallible activation, including the logger, succeeded.
+            // Resizing keeps existing leases and cannot revoke publication.
+            if let Some((capacity, limits)) = &self.capacity {
+                capacity.apply(limits);
+            }
             activation = batch;
             Ok(())
         };
@@ -441,14 +460,21 @@ impl GenerationResources {
     }
 
     fn start_tasks(self, stopping: bool) -> RunningGenerationResources {
-        let (stop, stopped) = watch::channel(false);
+        let (stop, cancelled) = watch::channel(false);
+        let (retiring, stopped) = watch::channel(false);
+        let mut health_task = None;
+        let mut health_retired = None;
         let mut tasks = JoinSet::new();
         if stopping {
             stop.send_replace(true);
+            retiring.send_replace(true);
             return RunningGenerationResources {
                 snapshot: self.snapshot,
                 selected: self.selected,
                 stop,
+                retiring,
+                health_task,
+                health_retired,
                 tasks,
             };
         }
@@ -456,7 +482,13 @@ impl GenerationResources {
             tasks.spawn(providers.serve(stopped.clone()));
         }
         if let Some(health) = self.health {
-            tasks.spawn(health.serve(stopped.clone()));
+            let (acknowledge, receipt) = oneshot::channel();
+            health_retired = Some(receipt);
+            health_task = Some(
+                tasks
+                    .spawn(health.serve_retiring(stopped.clone(), cancelled, acknowledge))
+                    .id(),
+            );
         }
         if self.selected {
             tasks.spawn(crate::selected_persistence::serve(
@@ -471,20 +503,84 @@ impl GenerationResources {
             snapshot: self.snapshot,
             selected: self.selected,
             stop,
+            retiring,
+            health_task,
+            health_retired,
             tasks,
         }
     }
 }
 
 impl RunningGenerationResources {
+    #[cfg(test)]
+    pub(crate) fn add_background(
+        &mut self,
+        task: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
+    ) {
+        self.tasks.spawn(task);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.tasks.is_empty()
     }
 
     pub(crate) async fn join_next(&mut self) -> Option<io::Result<()>> {
-        self.tasks.join_next().await.map(|result| {
-            result.unwrap_or_else(|_| Err(io::Error::other("runtime generation task failed")))
-        })
+        let joined = self.tasks.join_next_with_id().await?;
+        Some(self.joined(joined))
+    }
+
+    fn joined(
+        &mut self,
+        joined: Result<(tokio::task::Id, io::Result<()>), tokio::task::JoinError>,
+    ) -> io::Result<()> {
+        let id = match &joined {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
+        if self.health_task == Some(id) {
+            self.health_task = None;
+        }
+        joined
+            .map(|(_, result)| result)
+            .unwrap_or_else(|_| Err(io::Error::other("runtime generation task failed")))
+    }
+
+    pub(crate) fn stop_handle(&self) -> impl Fn() + Send + Sync + 'static {
+        let stop = self.stop.clone();
+        let retiring = self.retiring.clone();
+        move || {
+            stop.send_replace(true);
+            retiring.send_replace(true);
+        }
+    }
+
+    /// Stop periodic work and confirm the health admission barrier, leaving
+    /// admitted network probes owned by this retired generation until done.
+    pub(crate) async fn retire(&mut self) -> io::Result<()> {
+        self.retiring.send_replace(true);
+        let acknowledged = match self.health_retired.take() {
+            Some(receipt) => receipt.await.is_ok(),
+            None => true,
+        };
+        let mut result = Ok(());
+        while self.tasks.len() > usize::from(acknowledged && self.health_task.is_some()) {
+            if let Some(stopped) = self.join_next().await {
+                if result.is_ok() {
+                    result = self.retirement_result(stopped);
+                }
+            }
+        }
+        result
+    }
+
+    /// Keep the owner in the supervisor if background retirement fails; only
+    /// global cleanup after serving flows join may close that old resolver.
+    pub(crate) fn reap_background(&mut self) -> io::Result<()> {
+        while let Some(joined) = self.tasks.try_join_next_with_id() {
+            let result = self.joined(joined);
+            self.retirement_result(result)?;
+        }
+        Ok(())
     }
 
     /// Signal cancellation without waiting for listener or flow shutdown.
@@ -492,6 +588,7 @@ impl RunningGenerationResources {
         // Retain the stop bit even when this owner had no background tasks
         // and therefore no watch receivers. Retirement still requires stop.
         self.stop.send_replace(true);
+        self.retiring.send_replace(true);
     }
 
     /// Retire periodic/network work and await started blocking commits. The
@@ -524,7 +621,7 @@ impl RunningGenerationResources {
     /// The atomic unwrap also prevents a concurrent Weak upgrade from racing
     /// resolver shutdown. Failure returns the same owner for a later attempt.
     pub(crate) async fn try_finish_retired(self) -> Result<io::Result<()>, Self> {
-        let stopped = *self.stop.borrow();
+        let stopped = *self.retiring.borrow();
         if !stopped
             || !self.tasks.is_empty()
             || !matches!(self.snapshot.resource_epoch().is_current(), Ok(false))
@@ -535,6 +632,9 @@ impl RunningGenerationResources {
             snapshot,
             selected,
             stop,
+            retiring,
+            health_task,
+            health_retired,
             tasks,
         } = self;
         match Arc::try_unwrap(snapshot) {
@@ -548,6 +648,9 @@ impl RunningGenerationResources {
                 snapshot,
                 selected,
                 stop,
+                retiring,
+                health_task,
+                health_retired,
                 tasks,
             }),
         }

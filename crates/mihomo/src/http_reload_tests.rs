@@ -571,16 +571,13 @@ async fn occupied_candidate_port_preserves_old_listeners_rules_and_provider_cach
 }
 
 #[tokio::test]
-async fn changes_to_tun_budgets_and_logging_require_restart_even_when_forced() {
+async fn changes_to_tun_and_unattached_logging_require_restart_even_when_forced() {
     let fixture = Fixture::new("").await;
     // Non-Linux parsing rejects enabled TUN before reload policy runs. Keep
     // that platform boundary rather than admitting an unsupported candidate.
     let tun_status = if cfg!(target_os = "linux") { 409 } else { 400 };
     for (extra, expected) in [
         ("tun: {enable: true}\n", tun_status),
-        ("runtime: {tcp-max-connections: 128}\n", 409),
-        ("runtime: {udp-max-connections: 32}\n", 409),
-        ("runtime: {health-check-concurrency: 2}\n", 409),
         ("log: {log-level: debug}\n", 409),
         ("log: {log-file: alternate.log}\n", 409),
         ("log: {log-max-size: 65536}\n", 409),
@@ -598,6 +595,25 @@ async fn changes_to_tun_budgets_and_logging_require_restart_even_when_forced() {
         assert!(!String::from_utf8_lossy(&reply.body).contains(NEW));
     }
     drop(direct(fixture.ports.address(fixture.ports.mixed), OLD).await);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn runtime_capacities_apply_without_force_and_get_reports_installed_limits() {
+    let fixture = Fixture::new("").await;
+    for limit in [2, 1, 3] {
+        let candidate = format!("{}runtime: {{tcp-max-connections: {limit}, udp-max-connections: {limit}, health-check-concurrency: {limit}}}\n", configuration(fixture.ports, OLD, "rule", "DIRECT"));
+        assert_eq!(fixture.put("/configs", &candidate).await.status, 204);
+        let view = fixture.view().await;
+        for field in [
+            "tcp-max-connections",
+            "udp-max-connections",
+            "health-check-concurrency",
+        ] {
+            assert_eq!(view["runtime"][field], limit);
+        }
+        drop(direct(fixture.ports.address(fixture.ports.mixed), OLD).await);
+    }
     fixture.stop().await;
 }
 
@@ -621,7 +637,7 @@ fn force_true_listener_changes_require_restart_with_an_active_transparent_self_l
         let mut changed = current.clone();
         changed.general.mixed_port = Some(17894);
         assert_eq!(
-            crate::http_reload::validate(&current, &changed, directory, true, false, None),
+            crate::http_reload::validate(&current, &changed, directory, true, false, None, false),
             Err(crate::ReloadError::RequiresRestart)
         );
         let mut routing_only = current.clone();
@@ -632,7 +648,8 @@ fn force_true_listener_changes_require_restart_with_an_active_transparent_self_l
             directory,
             true,
             false,
-            None
+            None,
+            false
         )
         .is_ok());
     }
@@ -643,7 +660,7 @@ fn force_true_listener_changes_require_restart_with_an_active_transparent_self_l
     let mut changed = current.clone();
     changed.tun.mtu = current.tun.mtu + 1;
     assert_eq!(
-        crate::http_reload::validate(&current, &changed, directory, true, false, None),
+        crate::http_reload::validate(&current, &changed, directory, true, false, None, false),
         Err(crate::ReloadError::RequiresRestart)
     );
 }

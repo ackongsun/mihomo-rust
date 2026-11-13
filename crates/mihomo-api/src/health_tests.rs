@@ -298,12 +298,10 @@ async fn controller_and_automatic_probes_share_snapshot_budget() {
         &controller.budget,
         &snapshot.health_probe_budget()
     ));
-    let held = controller
-        .budget
-        .clone()
-        .acquire_many_owned(2)
-        .await
-        .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.push(controller.budget.clone().acquire_owned().await.unwrap());
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = HealthProbeUrl::parse(&format!("http://{}/health", listener.local_addr().unwrap()))
         .unwrap();
@@ -342,4 +340,117 @@ async fn controller_and_automatic_probes_share_snapshot_budget() {
         .unwrap();
     server.await.unwrap();
     assert_eq!(controller.budget.available_permits(), 2);
+}
+
+#[tokio::test]
+async fn old_controller_and_new_automatic_probe_share_capacity_after_generation_resize() {
+    let initial = parse_config_str(
+        "runtime: {health-check-concurrency: 2}\nprofile: {store-selected: false}",
+    )
+    .unwrap();
+    let generations = mihomo_core::RuntimeGenerations::from_config(&initial).unwrap();
+    let old = generations.pin().unwrap();
+    old.snapshot().initialize_resolver().unwrap();
+    let controller = Arc::new(HealthState::with_tls(
+        old.snapshot().clone(),
+        TlsClient::from_roots(rustls::RootCertStore::empty()).unwrap(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let controller_job = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            let url = HealthUrl::parse(&format!("http://{address}/old")).unwrap();
+            controller
+                .queued_probe(
+                    "DIRECT",
+                    &url,
+                    &Expected::parse("204").unwrap(),
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .await
+                .1
+        })
+    };
+    let (mut old_socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut head = [0; 1024];
+    let mut used = 0;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !head[..used].ends_with(b"\r\n\r\n") {
+            let read = old_socket.read(&mut head[used..]).await.unwrap();
+            assert!(read > 0);
+            used += read;
+        }
+    })
+    .await
+    .unwrap();
+    let mut changed = initial.clone();
+    changed.runtime.health_check_concurrency = 1;
+    let candidate = generations.compile_candidate(&changed).unwrap();
+    candidate.snapshot().initialize_resolver().unwrap();
+    drop(generations.try_commit(&old, candidate.clone()).unwrap());
+    let new_controller =
+        HealthState::with_tls(candidate.snapshot().clone(), controller.tls.clone());
+    assert!(Arc::ptr_eq(&controller.budget, &new_controller.budget));
+    assert!(Arc::ptr_eq(
+        &controller.budget,
+        &new_controller.cached().budget
+    ));
+    assert_eq!(controller.budget.limit(), 1);
+    assert_eq!(controller.budget.in_use(), 1);
+    let probe = HealthProbe::new(candidate.snapshot().clone(), false).unwrap();
+    let url = HealthProbeUrl::parse(&format!("http://{address}/new")).unwrap();
+    assert_eq!(
+        probe
+            .check("DIRECT", &url, Instant::now() + Duration::from_millis(20))
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(!controller_job.is_finished());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
+    old_socket
+        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), controller_job)
+            .await
+            .unwrap()
+            .unwrap(),
+        ProbeResult::Success(_)
+    ));
+    let backend = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = [0; 1024];
+        let mut used = 0;
+        while !bytes[..used].ends_with(b"\r\n\r\n") {
+            let read = socket.read(&mut bytes[used..]).await.unwrap();
+            assert!(read > 0);
+            used += read;
+        }
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    probe
+        .check("DIRECT", &url, Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), backend)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(controller.budget.available_permits(), 1);
+    old.snapshot().shutdown_resolver().await;
+    candidate.snapshot().shutdown_resolver().await;
 }

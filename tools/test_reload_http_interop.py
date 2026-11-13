@@ -120,9 +120,25 @@ class ReadinessTests(unittest.TestCase):
 
 
 class BoundaryTests(unittest.TestCase):
-    def test_file_settings_are_not_part_of_the_remaining_fixed_resource_matrix(self):
-        logs = [change["log"] for change, status in subject.fixed_resource_changes() if "log" in change]
-        self.assertEqual(logs, [])
+    def test_file_and_runtime_settings_have_dedicated_behavioral_tools_not_restart_expectations(self):
+        changes = subject.fixed_resource_changes()
+        self.assertFalse(any("log" in change or "runtime" in change for change, _ in changes))
+        self.assertEqual(subject.COMMON_GROUPS, 9)
+
+    def test_scope_metadata_only_lists_tun_as_unsupported_not_dynamic_capacity(self):
+        class StopAfterScope(Exception):
+            pass
+        def capture(kind, **fields):
+            self.assertEqual(kind, "SCOPE")
+            self.assertEqual(fields["unsupported_reload_resources"], ["TUN"])
+            self.assertNotIn("budgets 409", fields["rust_policies"])
+            raise StopAfterScope()
+        with patch.object(subject.sys, "argv", ["reload", "--rust-binary", "synthetic-rust",
+                                                "--go-binary", "synthetic-go"]), \
+             patch.object(subject, "binary_path", side_effect=Path), \
+             patch.object(subject, "emit", side_effect=capture), \
+             self.assertRaises(StopAfterScope):
+            subject.main()
 
     def test_invalid_log_candidates_retain_exact_resource_and_provider_collision_intent(self):
         current = subject.configuration(12001, 12002, 12003, 12004, "controller")
@@ -152,7 +168,7 @@ class BoundaryTests(unittest.TestCase):
             tun = [(change, status) for change, status in changes if "tun" in change]
             self.assertEqual(len(tun), 1)
             self.assertEqual(tun[0][1], 409 if platform == "linux" else 400)
-            self.assertTrue(all(status == 409 for change, status in changes if "tun" not in change))
+            self.assertEqual(changes, tun)
 
     def test_http_connect_sends_once_and_owns_both_sockets(self):
         stream, upstream = Mock(), Mock()

@@ -271,8 +271,8 @@ impl mihomo_tun::PacketIo for Device {
 async fn runtime_supervisor_shutdown_and_driver_failure_join_all_subsystems() {
     for fail in [false, true] {
         let context = context("rules: ['MATCH,REJECT']");
-        let tcp_budget = Arc::new(Semaphore::new(1));
-        let udp_budget = Arc::new(Semaphore::new(1));
+        let tcp_budget = Arc::new(Budget::new(1));
+        let udp_budget = Arc::new(Budget::new(1));
         let parts = mihomo_tun::stack(
             StackOptions {
                 addresses: vec!["198.18.0.1/30".parse().unwrap()],
@@ -424,7 +424,7 @@ fn decode_udp(packet: &[u8]) -> (SocketAddr, SocketAddr, &[u8]) {
 }
 
 fn packet_parts(
-    tcp_budget: Arc<Semaphore>,
+    tcp_budget: Arc<Budget>,
 ) -> (
     StackParts,
     ChannelDevice,
@@ -455,8 +455,8 @@ fn packet_parts(
 #[tokio::test]
 async fn packet_driver_dns_hijack_uses_shared_wire_service_and_original_fake_reply_source() {
     let context = fake_context();
-    let tcp_budget = Arc::new(Semaphore::new(1));
-    let udp_budget = Arc::new(Semaphore::new(1));
+    let tcp_budget = Arc::new(Budget::new(1));
+    let udp_budget = Arc::new(Budget::new(1));
     let (parts, device, input, mut output) = packet_parts(tcp_budget.clone());
     let (stop, stopped) = oneshot::channel();
     let running = tokio::spawn(serve_parts(
@@ -492,8 +492,8 @@ async fn packet_driver_dns_hijack_uses_shared_wire_service_and_original_fake_rep
 #[tokio::test]
 async fn packet_driver_udp_reuses_flow_routing_and_cancels_live_channel_on_shutdown() {
     let context = context("rules: ['SRC-IP-CIDR,192.0.2.0/24,DIRECT', 'MATCH,REJECT']");
-    let tcp_budget = Arc::new(Semaphore::new(1));
-    let udp_budget = Arc::new(Semaphore::new(1));
+    let tcp_budget = Arc::new(Budget::new(1));
+    let udp_budget = Arc::new(Budget::new(1));
     let origin = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = origin.local_addr().unwrap();
     let source = "192.0.2.7:32123".parse().unwrap();
@@ -631,8 +631,8 @@ async fn packet_driver_dns_tcp_client_fin_returns_complete_response_and_server_f
         let source: SocketAddr = source.parse().unwrap();
         let destination: SocketAddr = destination.parse().unwrap();
         let context = fake_context();
-        let tcp_budget = Arc::new(Semaphore::new(1));
-        let udp_budget = Arc::new(Semaphore::new(1));
+        let tcp_budget = Arc::new(Budget::new(1));
+        let udp_budget = Arc::new(Budget::new(1));
         let parts = mihomo_tun::stack(
             StackOptions {
                 addresses: vec![

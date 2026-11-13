@@ -46,7 +46,7 @@ where
 #[tokio::test]
 async fn repeated_flow_uses_one_channel_and_preserves_every_payload() {
     let state = snapshot("rules: ['MATCH,DIRECT']");
-    let budget = Arc::new(Semaphore::new(32));
+    let budget = Arc::new(Budget::new(32));
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
@@ -79,7 +79,7 @@ async fn repeated_flow_uses_one_channel_and_preserves_every_payload() {
 #[tokio::test]
 async fn sources_and_original_destinations_are_separate_flow_keys() {
     let state = snapshot("rules: ['MATCH,DIRECT']");
-    let budget = Arc::new(Semaphore::new(32));
+    let budget = Arc::new(Budget::new(32));
     let first_origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let second_origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let first_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -118,7 +118,7 @@ async fn reject_unknown_fake_and_invalid_metadata_never_bind_reply_sockets() {
         let state = snapshot(yaml);
         let binds = Arc::new(AtomicUsize::new(0));
         let seen = binds.clone();
-        let budget = Arc::new(Semaphore::new(32));
+        let budget = Arc::new(Budget::new(32));
         let mut table = FlowTable::new(state.clone(), budget.clone(), None, move |target| {
             seen.fetch_add(1, Ordering::Relaxed);
             local_reply(target)
@@ -160,7 +160,7 @@ async fn reject_unknown_fake_and_invalid_metadata_never_bind_reply_sockets() {
 #[tokio::test]
 async fn shared_budget_and_full_inbox_drop_without_waiting_or_losing_live_flow() {
     let state = snapshot("rules: ['MATCH,DIRECT']");
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let socks_owner = budget.clone().acquire_owned().await.unwrap();
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -187,9 +187,48 @@ async fn shared_budget_and_full_inbox_drop_without_waiting_or_losing_live_flow()
 }
 
 #[tokio::test]
+async fn resizing_shared_flow_budget_preserves_live_udp_and_controls_only_new_flows() {
+    let state = snapshot("rules: ['MATCH,DIRECT']");
+    let budget = Arc::new(Budget::new(2));
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let third = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let destination = origin.local_addr().unwrap();
+    let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
+    for client in [&first, &second] {
+        assert!(table.dispatch(client.local_addr().unwrap(), destination, b"before"));
+        let (payload, peer) = receive(&origin).await;
+        assert_eq!(payload, b"before");
+        origin.send_to(b"before-reply", peer).await.unwrap();
+        assert_eq!(receive(client).await.0, b"before-reply");
+    }
+    budget.set_limit(1);
+    assert_eq!(budget.in_use(), 2);
+    assert_eq!(budget.available_permits(), 0);
+    for client in [&first, &second] {
+        assert!(table.dispatch(client.local_addr().unwrap(), destination, b"retained"));
+        let (payload, peer) = receive(&origin).await;
+        assert_eq!(payload, b"retained");
+        origin.send_to(b"retained-reply", peer).await.unwrap();
+        assert_eq!(receive(client).await.0, b"retained-reply");
+    }
+    assert!(!table.dispatch(third.local_addr().unwrap(), destination, b"rejected"));
+    assert_eq!(table.flows.len(), 2);
+    budget.set_limit(3);
+    assert!(table.dispatch(third.local_addr().unwrap(), destination, b"expanded"));
+    assert_eq!(receive(&origin).await.0, b"expanded");
+    assert_eq!(budget.in_use(), 3);
+    assert_eq!(table.flows.len(), 3);
+    table.stop().await;
+    assert_eq!(budget.available_permits(), 3);
+    state.shutdown_resolver().await;
+}
+
+#[tokio::test]
 async fn idle_and_cancellation_release_flows_inboxes_and_socket_ownership() {
     let state = snapshot("rules: ['MATCH,DIRECT']");
-    let budget = Arc::new(Semaphore::new(32));
+    let budget = Arc::new(Budget::new(32));
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
@@ -213,7 +252,7 @@ async fn idle_and_cancellation_release_flows_inboxes_and_socket_ownership() {
 #[tokio::test]
 async fn reply_socket_failure_never_falls_back_to_an_unrelated_source() {
     let state = snapshot("rules: ['MATCH,DIRECT']");
-    let budget = Arc::new(Semaphore::new(32));
+    let budget = Arc::new(Budget::new(32));
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut table = FlowTable::new(state.clone(), budget.clone(), None, |_| {
@@ -241,7 +280,7 @@ async fn reply_socket_failure_never_falls_back_to_an_unrelated_source() {
 #[tokio::test]
 async fn sixty_four_flows_recycle_bounded_packets_and_admit_again_after_shutdown() {
     let state = snapshot("rules: ['MATCH,DIRECT']");
-    let budget = Arc::new(Semaphore::new(64));
+    let budget = Arc::new(Budget::new(64));
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = origin.local_addr().unwrap();
     let mut clients = Vec::new();
@@ -315,7 +354,7 @@ async fn fake_domains_same_real_peer_keep_original_reply_sources_when_replies_ar
     let observed = live.clone();
     let mut table = FlowTable::new(
         state.clone(),
-        Arc::new(Semaphore::new(32)),
+        Arc::new(Budget::new(32)),
         None,
         move |original| {
             assert!([original_first, original_second].contains(&original));
@@ -388,7 +427,7 @@ async fn socks_channel_checks_source_envelope_and_closes_control_on_cancellation
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let origin_guard = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = origin_guard.local_addr().unwrap();
-    let budget = Arc::new(Semaphore::new(32));
+    let budget = Arc::new(Budget::new(32));
     let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
     assert!(table.dispatch(client.local_addr().unwrap(), target, b"payload"));
     let (bytes, peer) = receive(&proxy_udp).await;
@@ -434,12 +473,7 @@ async fn authenticated_shadowsocks_replies_require_the_exact_sent_target() {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let origin_guard = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = origin_guard.local_addr().unwrap();
-        let mut table = FlowTable::new(
-            state.clone(),
-            Arc::new(Semaphore::new(32)),
-            None,
-            local_reply,
-        );
+        let mut table = FlowTable::new(state.clone(), Arc::new(Budget::new(32)), None, local_reply);
         assert!(table.dispatch(client.local_addr().unwrap(), target, b"payload"));
         let (mut bytes, peer) = receive(&proxy).await;
         let config = SsConfig::new(
@@ -486,7 +520,7 @@ async fn cancellation_during_proxy_setup_releases_the_owned_job_and_packet_buffe
     let state = snapshot(&format!(
         "proxies: [{{name: local, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}]\nrules: ['MATCH,local']"
     ));
-    let budget = Arc::new(Semaphore::new(32));
+    let budget = Arc::new(Budget::new(32));
     let binds = Arc::new(AtomicUsize::new(0));
     let seen = binds.clone();
     let mut table = FlowTable::new(state.clone(), budget.clone(), None, move |target| {
@@ -574,7 +608,7 @@ async fn memory_sink_preserves_original_tuple_and_cancellation_releases_backpres
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = origin.local_addr().unwrap();
     let source = "192.0.2.7:32123".parse().unwrap();
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let live = Arc::new(AtomicUsize::new(0));
     let observed = live.clone();
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -622,7 +656,7 @@ async fn memory_sink_preserves_original_tuple_and_cancellation_releases_backpres
 #[tokio::test]
 async fn exhausted_packet_budget_does_not_admit_an_empty_flow() {
     let state = snapshot("rules: ['MATCH,DIRECT']");
-    let budget = Arc::new(Semaphore::new(64));
+    let budget = Arc::new(Budget::new(64));
     let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
     let held = table
         .packet_budget
@@ -646,7 +680,7 @@ async fn exhausted_packet_budget_does_not_admit_an_empty_flow() {
 #[tokio::test]
 async fn continuous_one_way_flow_reopens_channel_without_replaying_payloads() {
     let state = snapshot("rules: ['MATCH,DIRECT']");
-    let budget = Arc::new(Semaphore::new(64));
+    let budget = Arc::new(Budget::new(64));
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
@@ -689,12 +723,7 @@ async fn authorized_downstream_activity_keeps_a_live_channel_past_its_open_age()
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
     let destination = origin.local_addr().unwrap();
-    let mut table = FlowTable::new(
-        state.clone(),
-        Arc::new(Semaphore::new(64)),
-        None,
-        local_reply,
-    );
+    let mut table = FlowTable::new(state.clone(), Arc::new(Budget::new(64)), None, local_reply);
     assert!(table.dispatch(source, destination, b"initial"));
     let (_, first) = receive(&origin).await;
     for _ in 0..2 {
@@ -723,12 +752,7 @@ async fn refused_udp_proxy_setup_requests_automatic_group_recheck() {
     let state = snapshot(&format!(
         "proxies: [{{name: local, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}]\nproxy-groups: [{{name: auto, type: url-test, proxies: [local]}}]\nrules: ['MATCH,auto']"
     ));
-    let mut table = FlowTable::new(
-        state.clone(),
-        Arc::new(Semaphore::new(64)),
-        None,
-        local_reply,
-    );
+    let mut table = FlowTable::new(state.clone(), Arc::new(Budget::new(64)), None, local_reply);
     assert!(table.dispatch(
         "127.0.0.1:12345".parse().unwrap(),
         "127.0.0.1:12346".parse().unwrap(),
@@ -755,7 +779,7 @@ async fn flow_table_uses_listener_port_and_tun_keeps_unknown_inbound_port() {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut table = FlowTable::new(
             state.clone(),
-            Arc::new(Semaphore::new(1)),
+            Arc::new(Budget::new(1)),
             inbound_port,
             local_reply,
         );
@@ -797,7 +821,7 @@ async fn tracked_udp_sources_share_targets_counts_first_metadata_and_empty_datag
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
-    let budget = Arc::new(Semaphore::new(8));
+    let budget = Arc::new(Budget::new(8));
     let listener: SocketAddr = "0.0.0.0:43210".parse().unwrap();
     let mut context = mihomo_core::ConnectionContext::new("TProxy", Some(listener));
     context.inbound_name = "DEFAULT-TPROXY".into();
@@ -874,12 +898,7 @@ async fn tracked_udp_mapped_unicast_shares_the_native_source_flow() {
     let mapped_target = format!("[::ffff:127.0.0.1]:{}", target.port())
         .parse()
         .unwrap();
-    let mut table = FlowTable::new(
-        state.clone(),
-        Arc::new(Semaphore::new(4)),
-        None,
-        local_reply,
-    );
+    let mut table = FlowTable::new(state.clone(), Arc::new(Budget::new(4)), None, local_reply);
     let mut first_peer = None;
     for (from, destination, payload) in [
         (mapped_source, mapped_target, b"mapped".as_slice()),
@@ -919,7 +938,7 @@ async fn tracked_udp_close_fans_out_and_immediate_packet_survives_old_completion
     let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
     let destination = first.local_addr().unwrap();
-    let budget = Arc::new(Semaphore::new(8));
+    let budget = Arc::new(Budget::new(8));
     let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
     for (from, origin) in [(&client, &first), (&client, &second), (&other, &first)] {
         assert!(table.dispatch(
@@ -1000,7 +1019,7 @@ async fn tracked_udp_dispatch_captures_existing_generation_before_worker_first_p
     let channel = UdpChannel::open(&state, plan.route).await.unwrap();
     let guard = plan.register().unwrap();
     let old = state.connections().snapshot().connections[0].id.clone();
-    let budget = Arc::new(Semaphore::new(4));
+    let budget = Arc::new(Budget::new(4));
     let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
     assert!(table.dispatch(source, destination, b"must-not-send"));
     assert!(state.connections().close(&old));
@@ -1032,7 +1051,7 @@ async fn tracked_udp_cross_tables_share_source_and_release_only_last_owner() {
     let destination = origin.local_addr().unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
-    let budget = Arc::new(Semaphore::new(8));
+    let budget = Arc::new(Budget::new(8));
     let mut tun = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
     let mut context =
         mihomo_core::ConnectionContext::new("TProxy", Some("0.0.0.0:43210".parse().unwrap()));
@@ -1079,7 +1098,7 @@ async fn tracked_udp_close_cancels_reply_backpressure_without_counting_unsent_by
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = "192.0.2.7:32123".parse().unwrap();
     let destination = origin.local_addr().unwrap();
-    let budget = Arc::new(Semaphore::new(4));
+    let budget = Arc::new(Budget::new(4));
     let live = Arc::new(AtomicUsize::new(0));
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempting = Arc::new(tokio::sync::Notify::new());
@@ -1137,7 +1156,7 @@ async fn tracked_udp_close_cancels_a_second_targets_pending_proxy_setup() {
     ));
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
-    let budget = Arc::new(Semaphore::new(4));
+    let budget = Arc::new(Budget::new(4));
     let mut table = FlowTable::new(state.clone(), budget.clone(), None, local_reply);
     assert!(table.dispatch(source, direct.local_addr().unwrap(), b"live"));
     receive(&direct).await;

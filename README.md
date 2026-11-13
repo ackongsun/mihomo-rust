@@ -1,10 +1,14 @@
 # mihomo-rust
 
-本批接通 `PATCH /configs` 的 `mode` 与 `log-level` 联合更新：复用现有日志过滤器和重载准入，失败保留两项旧值，GET及后续PUT/文件重载保持一致；不新建运行代或重读provider/DNS。**1936项Rust**、**475项Python**、相关五库 **ASan/TSan各1089项**通过；新增Go/Rust PATCH **8组共同场景、16项严格检查**通过，连同既有工具合计 **757项严格、30项策略**，另有Rust文件日志4项。ARM64静态主程序 **12,827,256B（约12.23MiB）**。本批没有PATCH设备功能验收或生产部署；macOS原生信任库曾间歇报错，失败与诊断保留，尚未精确归因。完整范围见[兼容记录](COMPATIBILITY.md)。
+本批接通运行时容量调整：完整 HTTP `PUT /configs`、SIGHUP 和库重载入口可修改 TCP 连接、UDP association/flow 及健康探测并发限额。缩容只限制新准入，不撤销已准入连接或探测；健康预算跨新旧运行代共享。旧自动组退休先停止新探测，已入网探测按原 deadline 排空，全局停机仍取消并回收。`runtime` 是 Rust 扩展，原默认值及硬上限保持；实际预算与配置视图按顺序安装，成功回执确认安装完成，不承诺跨组件瞬时原子切换。行为范围见下文及[兼容记录](COMPATIBILITY.md)，本说明不作为设备验收或 Go 原生等价结论。
 
-前一文件日志批次接通路径与轮转热更新：完整 HTTP `PUT /configs`、SIGHUP 和已附加文件日志 control 的库入口可更新 `log.log-file`、`log.log-max-size`、`log.log-max-backups` 及级别。复用单个 tracing-appender worker，日志提交失败回滚候选缓存，保护配置、provider 和 GeoIP 文件。**1909项Rust**、**464项Python**、相关三包 **ASan/TSan各669项**通过；12个原生Go/Rust工具 **741项严格检查、29项策略**通过，另有Rust实际文件轮转4项及SIGHUP验收。miwifi私有环境 **58项库测试**通过，未切换生产Nikki；没有设备CLI或LAN接管验收。ARM64静态主程序 **12,821,920B（约12.23MiB）**。当时的 PATCH 日志级别缺口由本批补齐；TUN、容量及透明入口完整重绑仍待推进；证据与边界见[兼容记录](COMPATIBILITY.md)。
+本批 `./build.sh check` **1968项Rust**、**495项Python设施**、相关八库 **ASan 1317项**通过；实际二进制新增容量4组通过，既有Go/Rust回归 **757项严格检查、30项策略**及Rust文件日志4组通过。Release与ARM64 musl构建通过，静态主程序 **12,848,504B（约12.25MiB）**。**TSan 1315通过、2失败并报告2处errno竞争，未通过**；相同工具链纯std复现缺失文件错误分类污染，原因与证据边界见[兼容记录](COMPATIBILITY.md)。本批未访问设备或切换Nikki。
 
-前一独立 DNS 批次支持 UDP/TCP 监听动态启用、迁移和关闭，HTTP无需 `force`，SIGHUP与库入口也已接线。同址更新保留TCP会话；迁移完成旧查询并释放旧端口后才确认成功，绑定冲突保留旧配置。**1847项Rust**、**446项Python**、相关三包 **ASan/TSan各599项**通过；Go/Rust含新增DNS对照合计 **739项严格检查、27项策略**通过。miwifi私有环境完成 **23项新增库测试、1项既有Linux回归及7条CLI记录**，现役Nikki与宿主网络未变。ARM64静态主程序 **12,745,216B（约12.15MiB）**；验收范围及原始失败见[兼容记录](COMPATIBILITY.md)。该DNS批次之后的日志更新见上文；TUN、容量及透明入口完整重绑仍待推进。
+前一 PATCH 批次接通 `PATCH /configs` 的 `mode` 与 `log-level` 联合更新：复用现有日志过滤器和重载准入，失败保留两项旧值，GET及后续PUT/文件重载保持一致；不新建运行代或重读provider/DNS。**1936项Rust**、**475项Python**、相关五库 **ASan/TSan各1089项**通过；新增Go/Rust PATCH **8组共同场景、16项严格检查**通过，连同既有工具合计 **757项严格、30项策略**，另有Rust文件日志4项。ARM64静态主程序 **12,827,256B（约12.23MiB）**。本批没有PATCH设备功能验收或生产部署；macOS原生信任库曾间歇报错，失败与诊断保留，尚未精确归因。完整范围见[兼容记录](COMPATIBILITY.md)。
+
+前一文件日志批次接通路径与轮转热更新：完整 HTTP `PUT /configs`、SIGHUP 和已附加文件日志 control 的库入口可更新 `log.log-file`、`log.log-max-size`、`log.log-max-backups` 及级别。复用单个 tracing-appender worker，日志提交失败回滚候选缓存，保护配置、provider 和 GeoIP 文件。**1909项Rust**、**464项Python**、相关三包 **ASan/TSan各669项**通过；12个原生Go/Rust工具 **741项严格检查、29项策略**通过，另有Rust实际文件轮转4项及SIGHUP验收。miwifi私有环境 **58项库测试**通过，未切换生产Nikki；没有设备CLI或LAN接管验收。ARM64静态主程序 **12,821,920B（约12.23MiB）**。当时的 PATCH 日志级别缺口由后续 PATCH 批次补齐；容量现由本批接线，TUN及透明入口完整重绑仍待推进；证据与边界见[兼容记录](COMPATIBILITY.md)。
+
+前一独立 DNS 批次支持 UDP/TCP 监听动态启用、迁移和关闭，HTTP无需 `force`，SIGHUP与库入口也已接线。同址更新保留TCP会话；迁移完成旧查询并释放旧端口后才确认成功，绑定冲突保留旧配置。**1847项Rust**、**446项Python**、相关三包 **ASan/TSan各599项**通过；Go/Rust含新增DNS对照合计 **739项严格检查、27项策略**通过。miwifi私有环境完成 **23项新增库测试、1项既有Linux回归及7条CLI记录**，现役Nikki与宿主网络未变。ARM64静态主程序 **12,745,216B（约12.15MiB）**；验收范围及原始失败见[兼容记录](COMPATIBILITY.md)。该DNS批次之后的日志与容量更新见上文；TUN及透明入口完整重绑仍待推进。
 
 前一 HTTP 批次将 `PUT /configs` 接入受监督重载：支持内存 YAML、运行目录内的配置文件和固定默认文件；非空 `payload` 优先。缺省 `force=false` 更新认证、规则等配置并保留实际传统监听，`force=true` 支持 HTTP/SOCKS/mixed 端口迁移、关闭、再启用及原端口协议交换，旧连接继续传输。新增端口预绑定失败时保留旧运行代；成功响应等待监听安装确认。controller 保留原地址、认证和 CORS。该批次的 DNS/TUN、容量、日志及透明入口完整动态切换尚未实现；独立 DNS 监听现由本批继续接线，仍不能称完整 Go 重载。
 
@@ -163,9 +167,19 @@ python3 -W error -m unittest discover -s tools -p 'test_*.py'
 ./target/debug/mihomo -d <run-dir>
 ```
 
-Unix 下向已启动进程发送 `kill -HUP <pid>` 可重读同一 `<run-dir>/config.yaml`。SIGHUP 支持规则、认证、节点/组、provider、模式及兼容 DNS 策略更新，现也支持独立 DNS 监听迁移及文件日志级别、路径和轮转更新；传统代理端口、controller、活动 TUN 和并发容量变化返回固定的需要重启错误，继续保留旧配置。重复信号在重载进行时被拒绝，不排队覆盖；结果写入配置的滚动日志。
+Unix 下向已启动进程发送 `kill -HUP <pid>` 可重读同一 `<run-dir>/config.yaml`。SIGHUP 支持规则、认证、节点/组、provider、模式及兼容 DNS 策略更新，现也支持独立 DNS 监听迁移、文件日志级别/路径/轮转及 runtime 并发容量更新；传统代理端口、controller 和活动 TUN 变化返回固定的需要重启错误，继续保留旧配置。重复信号在重载进行时被拒绝，不排队覆盖；结果写入配置的滚动日志。
 
-HTTP `PUT /configs` 与 SIGHUP 共用单飞协调器，body 可为 `{"payload":"<完整 YAML>"}`、`{"path":"<运行目录内的绝对配置路径>"}` 或 `{}`（重读固定默认文件）。非空 payload 优先于 path，不写回文件。缺省保留传统监听；`/configs?force=true` 可切换常规 HTTP/SOCKS/mixed 监听并保留旧连接，响应204表示资源提交及监听安装已确认。HTTP始终保留现有controller地址、secret/CORS/UI；独立DNS监听无需force即可变更，同地址保留TCP会话，迁移/关闭时完成已准入查询后关闭旧会话，成功响应等待旧端口释放。文件日志级别、路径和轮转参数可随完整PUT更新，不受force限制；活动TUN、容量及透明入口的完整动态变化仍需后续实现，返回400/409/503时响应使用固定原因。HTTP body 上限64KiB，文件读取上限4MiB，显式文件路径不允许目录穿越、symlink或FIFO；这与Go的外部SAFE_PATHS扩展不同。
+HTTP `PUT /configs` 与 SIGHUP 共用单飞协调器，body 可为 `{"payload":"<完整 YAML>"}`、`{"path":"<运行目录内的绝对配置路径>"}` 或 `{}`（重读固定默认文件）。非空 payload 优先于 path，不写回文件。缺省保留传统监听；`/configs?force=true` 可切换常规 HTTP/SOCKS/mixed 监听并保留旧连接，响应204表示资源提交及监听安装已确认。HTTP始终保留现有controller地址、secret/CORS/UI；独立DNS监听无需force即可变更，同地址保留TCP会话，迁移/关闭时完成已准入查询后关闭旧会话，成功响应等待旧端口释放。文件日志级别、路径和轮转参数可随完整PUT更新，不受force限制；活动TUN及透明入口的完整动态变化仍需后续实现，返回400/409/503时响应使用固定原因。HTTP body 上限64KiB，文件读取上限4MiB，显式文件路径不允许目录穿越、symlink或FIFO；这与Go的外部SAFE_PATHS扩展不同。
+
+完整 PUT/SIGHUP 还可调整以下 `runtime` 选项，不受 HTTP force 限制；PATCH 不接收这些字段。这些是 Rust 扩展，不能直接视作 Go 原生配置等价：
+
+| 选项 | 默认值与硬上限 | 有效范围 |
+|---|---:|---:|
+| `tcp-max-connections` | 256 | 1..256 |
+| `udp-max-connections` | 64 | 1..64 |
+| `health-check-concurrency` | 8 | 1..8 |
+
+TCP 额度覆盖普通、透明及 TUN 入口；UDP 额度覆盖 SOCKS association、透明及 TUN flow。已有许可继续持有，缩容到低于当前占用时只拒绝或等待新工作，不主动断开存量连接。内部包队列、DNS、每监听器缓冲等独立限制保持。控制面和自动组测速在所有运行代间共用一个健康预算：单节点 delay 满载返回503，组 delay 在原请求 deadline 内排队；自动组先获许可再开始网络 deadline，容量等待不将节点判死。旧代退休确认停止新探测后允许原在途探测按原期限排空，全局停止才取消并 join。预算、日志与配置元数据是有序安装，成功回执后均已生效，但不要求 ACK 时存量占用已低于新限额。
 
 `PATCH /configs` 支持 `{"mode":"direct","log-level":"debug"}`，可只提供一个字段；字符串值的 ASCII 大小写不敏感，GET 返回规范小写。支持字段为 null 或 `{}` 时不修改对应状态。先验证整个请求，再应用实际文件过滤与模式；非法组合不会部分修改。实际更新与 PUT/SIGHUP 共用单飞准入，忙时409，过滤器失效503；未附加日志 control 的库嵌入对非 null 级别返回501。PATCH 不写回 YAML，不更改日志路径或轮转参数，不准备新运行代或重读 provider/DNS，也不关闭已有连接。未知字段仍501，重复字段、尾随JSON和错误类型仍400，这些是与Go分别记录的严格策略。
 
@@ -181,7 +195,7 @@ rules:
 
 可配置 `port`（HTTP 转发与 CONNECT）、`socks-port`、`authentication: ["user:password"]`，以及普通 `http`/`socks5` 代理节点和静态 `select` 组。普通 SOCKS5 节点显式设置 `udp: true` 后支持 UDP 代理出站。默认规则未匹配时 DIRECT；本批通过控制 API 接入手动选择，具体支持范围如下。
 
-自动代理组支持 `url-test`、`fallback` 和 `load-balance`，可嵌套在手动 `select` 中。`url-test` 使用成功 HEAD 探测的延迟选择成员，并按 `tolerance`（毫秒）保留相近的当前成员；`fallback` 按配置顺序选择可用成员；`load-balance.strategy` 支持 `consistent-hashing`、`round-robin`、`sticky-sessions`。一致哈希采用 rendezvous 算法，保持目的地址分配稳定，但不承诺与 Go 选择相同节点。`url` 支持 HTTP/HTTPS，`interval` 为秒（默认 300），`timeout` 为毫秒（默认及最大 5000）；探测仅在服务运行后启动，全局最多 8 个，关闭时取消并排空。首次探测前允许使用候选，全部失败则拒绝连接；成员/URL配置保持静态，proxy-provider、lazy 和其他未列选项仍不支持。
+自动代理组支持 `url-test`、`fallback` 和 `load-balance`，可嵌套在手动 `select` 中。`url-test` 使用成功 HEAD 探测的延迟选择成员，并按 `tolerance`（毫秒）保留相近的当前成员；`fallback` 按配置顺序选择可用成员；`load-balance.strategy` 支持 `consistent-hashing`、`round-robin`、`sticky-sessions`。一致哈希采用 rendezvous 算法，保持目的地址分配稳定，但不承诺与 Go 选择相同节点。`url` 支持 HTTP/HTTPS，`interval` 为秒（默认 300），`timeout` 为毫秒（默认及最大 5000）；探测仅在服务运行后启动，跨代共享 `runtime.health-check-concurrency` 额度（默认及最大 8），旧代退休按原期限排空在途探测，全局关闭时取消并回收。首次探测前允许使用候选，全部失败则拒绝连接；成员/URL配置保持静态，proxy-provider、lazy 和其他未列选项仍不支持。
 
 `NETWORK,tcp|udp,目标`、`SRC-PORT,端口表达式,目标`、`DST-PORT,端口表达式,目标`、`IN-PORT,端口表达式,目标` 支持 TCP/UDP，按原规则顺序首个匹配生效。端口可写 `53/80/443/1000-2000`，闭区间支持倒序、最多28个 `/` 片段，值域0..65535；这些规则不触发DNS。`IN-PORT` 使用逻辑代理监听端口，SOCKS UDP使用SOCKS/mixed配置端口，`SRC-PORT`使用实际UDP发送方端口。TUN没有代理监听端口，按0匹配（与Go不同TUN栈的内部端口存在策略差异）。Rust拒绝溢出端口及多余修饰符，详见兼容记录。
 

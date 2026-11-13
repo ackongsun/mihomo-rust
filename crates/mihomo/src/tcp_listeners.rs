@@ -9,9 +9,10 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
+use mihomo_budget::Budget;
 use mihomo_config::General;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,7 +209,7 @@ impl Manager {
 
     pub(crate) async fn serve<F, Fut, S>(
         mut self,
-        budget: Arc<Semaphore>,
+        budget: Arc<Budget>,
         shutdown: S,
         handler: F,
     ) -> io::Result<()>

@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mihomo_budget::Budget;
 use mihomo_config::{Config, TunDnsHijack};
 use mihomo_dns::DnsRuntimeSource;
 use mihomo_tun::{Stack, StackOptions, TcpListener, UdpReceiver, UdpSender};
@@ -41,7 +42,7 @@ pub(crate) struct TunRuntime {
     name: String,
     parts: StackParts,
     context: Arc<InboundContext>,
-    udp_budget: Arc<Semaphore>,
+    udp_budget: Arc<Budget>,
 }
 
 impl TunRuntime {
@@ -50,8 +51,8 @@ impl TunRuntime {
     pub(crate) fn bind(
         config: &Config,
         snapshot: impl Into<SnapshotSource>,
-        tcp_budget: Arc<Semaphore>,
-        udp_budget: Arc<Semaphore>,
+        tcp_budget: Arc<Budget>,
+        udp_budget: Arc<Budget>,
         dns_work: Arc<Semaphore>,
         dns_clients: Arc<Semaphore>,
     ) -> io::Result<Self> {
@@ -117,7 +118,7 @@ async fn serve_parts(
     (stack, tcp, udp, sender): StackParts,
     device: impl mihomo_tun::PacketIo + 'static,
     context: Arc<InboundContext>,
-    udp_budget: Arc<Semaphore>,
+    udp_budget: Arc<Budget>,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
     let (stop, receiver) = watch::channel(false);
@@ -287,7 +288,7 @@ async fn serve_udp(
     mut receiver: UdpReceiver,
     sender: UdpSender,
     context: Arc<InboundContext>,
-    budget: Arc<Semaphore>,
+    budget: Arc<Budget>,
     stopped_receiver: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let reply_sender = sender.clone();

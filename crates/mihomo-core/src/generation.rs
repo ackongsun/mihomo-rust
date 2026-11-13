@@ -30,11 +30,13 @@ impl RuntimeGeneration {
         config: &Config,
         connections: Arc<ConnectionRegistry>,
         resource_epoch: ResourceEpoch,
+        health_probe_budget: Arc<mihomo_budget::Budget>,
     ) -> Result<Arc<Self>, CoreError> {
         let snapshot = Arc::new(RuntimeSnapshot::from_config_with_context(
             config,
             connections,
             resource_epoch,
+            health_probe_budget,
         )?);
         let authenticator = Arc::new(
             Authenticator::from_credentials(&config.authentication).map_err(|_| {
@@ -92,6 +94,7 @@ struct Retired {
 
 struct Shared {
     connections: Arc<ConnectionRegistry>,
+    health_probe_budget: Arc<mihomo_budget::Budget>,
     resource_epoch: ResourceEpoch,
     published: Mutex<Published>,
 }
@@ -127,14 +130,23 @@ impl RuntimeGenerations {
     /// Pure compilation, matching the CLI's validation path. Required runtime
     /// resources must still be initialized by their owner before serving.
     pub fn from_config(config: &Config) -> Result<Self, CoreError> {
+        config.validate()?;
+        let health_probe_budget = Arc::new(mihomo_budget::Budget::new(
+            config.runtime.health_check_concurrency,
+        ));
         let connections = Arc::new(ConnectionRegistry::new());
         let resource_epoch = ResourceEpoch::active();
-        let current =
-            RuntimeGeneration::compile(config, connections.clone(), resource_epoch.clone())?;
+        let current = RuntimeGeneration::compile(
+            config,
+            connections.clone(),
+            resource_epoch.clone(),
+            health_probe_budget.clone(),
+        )?;
         current.ever_published.store(true, Ordering::Relaxed);
         Ok(Self {
             shared: Arc::new(Shared {
                 connections,
+                health_probe_budget,
                 resource_epoch,
                 published: Mutex::new(Published {
                     current,
@@ -162,6 +174,7 @@ impl RuntimeGenerations {
             config,
             self.shared.connections.clone(),
             self.shared.resource_epoch.candidate(),
+            self.shared.health_probe_budget.clone(),
         )
     }
 
@@ -281,6 +294,13 @@ impl RuntimeGenerations {
         // publisher can change current or consume retired capacity here. Keep
         // the pin lock short, and never report a new fallible step after file
         // activation succeeded. Ordinary pinning executes no user callbacks.
+        // Expansion wakes admission waiters. Keep the pin lock free while
+        // waking them; a synchronous waker may inspect the current generation.
+        // The epoch fence still excludes other publishers. Until publication,
+        // an old pin may briefly observe the new process-wide admission limit.
+        self.shared
+            .health_probe_budget
+            .set_limit(candidate.runtime.health_check_concurrency);
         let mut state = self
             .shared
             .published

@@ -367,9 +367,29 @@ os.replace(source, destination)
             environment = dict(os.environ, PATH=directory + os.pathsep + os.environ.get("PATH", ""))
             process, helper_pid = self.start_supervisor(root, 1, environment=environment)
             try:
+                # Separate the helper's deadline/reap from startup of the
+                # Python mv stub; neither phase borrows the other's deadline.
+                pending = root / "status.tmp"
                 deadline = time.monotonic() + 3
-                while not publishing.exists() and time.monotonic() < deadline:
+                while process.poll() is None and time.monotonic() < deadline:
+                    try:
+                        if pending.read_text() == "124\n":
+                            break
+                    except FileNotFoundError:
+                        pass
                     time.sleep(0.01)
+                self.assertEqual(pending.read_text(), "124\n")
+                ready = False
+                deadline = time.monotonic() + 3
+                while process.poll() is None and time.monotonic() < deadline:
+                    try:
+                        if publishing.read_text() == "ready":
+                            ready = True
+                            break
+                    except FileNotFoundError:
+                        pass
+                    time.sleep(0.01)
+                self.assertTrue(ready, "mv stub did not publish its complete ready record")
                 self.assertTrue(publishing.exists())
                 self.assertFalse((root / "status").exists())
                 self.assertEqual((root / "status.tmp").read_text().strip(), "124")
@@ -478,18 +498,37 @@ except subprocess.TimeoutExpired:
             sleep.write_text(f'''#!/bin/sh
 case "$1" in *.*) printf rejected > '{fractional}'; exit 1 ;; esac
 test "$1" = 1 || exit 1
-printf '%s:%s\\n' "$$" "$1" > '{sleeping}'
+printf '%s:%s\\n' "$$" "$1" > '{sleeping}.tmp'
+mv '{sleeping}.tmp' '{sleeping}'
 exec /bin/sleep "$1"
 ''')
             sleep.chmod(0o700)
             environment = dict(os.environ, PATH=directory + os.pathsep + os.environ.get("PATH", ""))
             process, helper_pid = self.start_supervisor(root, 1, environment=environment)
             try:
+                # The helper deadline must finish before the hold child can
+                # start. Observe that event before timing its startup phase.
+                status = root / "status"
                 deadline = time.monotonic() + 3
-                while not sleeping.exists() and not fractional.exists() and time.monotonic() < deadline:
+                while not status.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(status.exists(), "helper deadline did not publish status")
+                self.assertEqual(status.read_text().strip(), "124")
+                record = None
+                deadline = time.monotonic() + 3
+                while not fractional.exists() and process.poll() is None and time.monotonic() < deadline:
+                    try:
+                        value = sleeping.read_text()
+                    except FileNotFoundError:
+                        value = ""
+                    parts = value.rstrip("\n").split(":")
+                    if value.endswith("\n") and len(parts) == 2 and all(part.isdecimal() for part in parts):
+                        record = parts
+                        break
                     time.sleep(0.01)
                 self.assertFalse(fractional.exists())
-                sleep_pid, argument = sleeping.read_text().strip().split(":")
+                self.assertIsNotNone(record, "hold child did not publish a complete sleep record")
+                sleep_pid, argument = record
                 self.assertEqual(argument, "1")
                 self.assertIsNone(process.poll())
                 self.assert_pid_gone(helper_pid)

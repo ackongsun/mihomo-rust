@@ -9,6 +9,7 @@
 //! all active handlers before returning. Cancelling the server future also
 //! aborts its handlers through their task set.
 
+use mihomo_budget::Budget;
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
@@ -41,7 +42,7 @@ where
     }
     serve_with_shutdown(
         listener,
-        Arc::new(Semaphore::new(max_concurrent)),
+        Arc::new(Budget::new(max_concurrent)),
         std::future::pending(),
         handler,
     )
@@ -54,7 +55,7 @@ where
 /// Shutdown and accept failure abort and join all handlers before returning.
 pub async fn serve_with_shutdown<F, Fut, S>(
     listener: TcpListener,
-    budget: Arc<Semaphore>,
+    budget: Arc<Budget>,
     shutdown: S,
     handler: F,
 ) -> io::Result<()>
@@ -272,7 +273,7 @@ mod tests {
         let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let first_address = first_listener.local_addr().unwrap();
         let second_address = second_listener.local_addr().unwrap();
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let (started, mut started_rx) = tokio::sync::mpsc::channel(2);
         let handler = move |mut socket: TcpStream| {
             let started = started.clone();
@@ -348,7 +349,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let (started, mut started_rx) = tokio::sync::mpsc::channel(1);
         let (dropped, mut dropped_rx) = tokio::sync::oneshot::channel();
         let dropped = Arc::new(std::sync::Mutex::new(Some(dropped)));

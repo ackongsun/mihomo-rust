@@ -14,7 +14,7 @@ pub(crate) fn validate(
     candidate: &Config,
     directory: &Path,
 ) -> Result<(), ReloadError> {
-    validate_bindings(current, candidate, directory, false, false, None)
+    validate_bindings(current, candidate, directory, false, false, None, false)
 }
 
 pub(crate) fn dns_address(config: &Config) -> Result<Option<std::net::SocketAddr>, ReloadError> {
@@ -38,6 +38,7 @@ pub(crate) fn validate_bindings(
     tcp_rebind: bool,
     dns_rebind: bool,
     logging: Option<&crate::logging::Control>,
+    capacity: bool,
 ) -> Result<(), ReloadError> {
     if current.controller != candidate.controller {
         return Err(ReloadError::RequiresRestart);
@@ -82,6 +83,15 @@ pub(crate) fn validate_bindings(
     let mut new_runtime = candidate.runtime.clone();
     old_runtime.health_check_interval = None;
     new_runtime.health_check_interval = None;
+    // Every generation store owns one shared, resizable probe budget.
+    old_runtime.health_check_concurrency = 0;
+    new_runtime.health_check_concurrency = 0;
+    if capacity {
+        old_runtime.tcp_max_connections = 0;
+        new_runtime.tcp_max_connections = 0;
+        old_runtime.udp_max_connections = 0;
+        new_runtime.udp_max_connections = 0;
+    }
     let dns_changed = dns_address(current)? != dns_address(candidate)?;
     if old_general != new_general
         || old_runtime != new_runtime
@@ -160,7 +170,8 @@ mod tests {
                 Path::new(DIRECTORY),
                 false,
                 false,
-                Some(&control)
+                Some(&control),
+                false
             )
             .is_ok());
             for field in 0..3 {
@@ -177,7 +188,8 @@ mod tests {
                         Path::new(DIRECTORY),
                         true,
                         true,
-                        Some(&control)
+                        Some(&control),
+                        false
                     ),
                     Err(ReloadError::RequiresRestart)
                 );
@@ -191,7 +203,15 @@ mod tests {
         let mut changed = current.clone();
         changed.dns.listen = "127.0.0.1:1053".into();
         let check = |candidate: &Config, tcp, dns| {
-            validate_bindings(&current, candidate, Path::new(DIRECTORY), tcp, dns, None)
+            validate_bindings(
+                &current,
+                candidate,
+                Path::new(DIRECTORY),
+                tcp,
+                dns,
+                None,
+                false,
+            )
         };
         assert_eq!(
             check(&changed, true, false),
@@ -214,7 +234,15 @@ mod tests {
             let mut candidate = guarded.clone();
             candidate.dns.listen = "127.0.0.1:1053".into();
             assert_eq!(
-                validate_bindings(&guarded, &candidate, Path::new(DIRECTORY), true, true, None),
+                validate_bindings(
+                    &guarded,
+                    &candidate,
+                    Path::new(DIRECTORY),
+                    true,
+                    true,
+                    None,
+                    false
+                ),
                 Err(ReloadError::RequiresRestart)
             );
             candidate.dns.listen.clone_from(&guarded.dns.listen);
@@ -224,7 +252,8 @@ mod tests {
                 Path::new(DIRECTORY),
                 true,
                 true,
-                None
+                None,
+                false
             )
             .is_ok());
         }
@@ -242,12 +271,21 @@ mod tests {
             Path::new(DIRECTORY),
             false,
             true,
-            None
+            None,
+            false
         )
         .is_ok());
         candidate.dns.fake_ip_range = Some("198.19.0.1/24".into());
         assert_eq!(
-            validate_bindings(&current, &candidate, Path::new(DIRECTORY), true, true, None),
+            validate_bindings(
+                &current,
+                &candidate,
+                Path::new(DIRECTORY),
+                true,
+                true,
+                None,
+                false
+            ),
             Err(ReloadError::RequiresRestart)
         );
         for mutation in 0..4 {
@@ -263,7 +301,15 @@ mod tests {
                 _ => candidate.tun.enable = false,
             }
             assert_eq!(
-                validate_bindings(&current, &candidate, Path::new(DIRECTORY), true, true, None),
+                validate_bindings(
+                    &current,
+                    &candidate,
+                    Path::new(DIRECTORY),
+                    true,
+                    true,
+                    None,
+                    false
+                ),
                 Err(ReloadError::RequiresRestart)
             );
         }
@@ -333,16 +379,27 @@ mod tests {
     }
 
     #[test]
-    fn fixed_capacities_cannot_change_but_group_health_schedule_can() {
+    fn data_capacities_need_process_control_while_shared_health_and_schedule_can_change() {
         let current = config("{}");
         for candidate in [
             config("runtime: {tcp-max-connections: 128}"),
             config("runtime: {udp-max-connections: 32}"),
-            config("runtime: {health-check-concurrency: 4}"),
         ] {
             rejects(&current, &candidate);
             rejects(&candidate, &current);
         }
+        accepts(&current, &config("runtime: {health-check-concurrency: 4}"));
+        let resized = config("runtime: {tcp-max-connections: 128, udp-max-connections: 32, health-check-concurrency: 4}");
+        assert!(validate_bindings(
+            &current,
+            &resized,
+            Path::new(DIRECTORY),
+            false,
+            false,
+            None,
+            true
+        )
+        .is_ok());
         let scheduled = config("runtime: {health-check-interval: 300}");
         accepts(&current, &scheduled);
         accepts(&scheduled, &config("runtime: {health-check-interval: 600}"));

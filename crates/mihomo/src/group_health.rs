@@ -8,7 +8,11 @@ use std::{collections::HashMap, io, num::NonZeroUsize, sync::Arc, time::Duration
 use lru::LruCache;
 use mihomo_api::{HealthProbe, HealthProbeUrl};
 use mihomo_core::{AutomaticGroupPlan, RuntimeSnapshot};
-use tokio::{sync::watch, task::JoinSet, time::Instant};
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinSet,
+    time::Instant,
+};
 
 const MAX_PROBES: usize = 8;
 const MAX_TIMEOUT: Duration = Duration::from_secs(5);
@@ -150,19 +154,29 @@ impl Prepared {
         })
     }
 
-    pub(crate) async fn serve(self, mut stopped: watch::Receiver<bool>) -> io::Result<()> {
+    #[cfg(test)]
+    pub(crate) async fn serve(self, stopped: watch::Receiver<bool>) -> io::Result<()> {
+        let (retired, _receipt) = oneshot::channel();
+        self.serve_retiring(stopped.clone(), stopped, retired).await
+    }
+
+    /// Retirement stops admission immediately, then lets admitted probes use
+    /// their original deadlines. Process shutdown still cancels all probes.
+    pub(crate) async fn serve_retiring(
+        self,
+        mut retiring: watch::Receiver<bool>,
+        mut stopped: watch::Receiver<bool>,
+        retired: oneshot::Sender<()>,
+    ) -> io::Result<()> {
         let Self {
             snapshot,
             specs,
             keys,
             probe,
         } = self;
-        if *stopped.borrow() {
-            return Ok(());
-        }
         let plans = snapshot.automatic_group_plans();
-        if plans.is_empty() {
-            while !*stopped.borrow() && stopped.changed().await.is_ok() {}
+        if *stopped.borrow() || *retiring.borrow() || plans.is_empty() {
+            let _ = retired.send(());
             return Ok(());
         }
         let mut progress = plans
@@ -193,8 +207,13 @@ impl Prepared {
         stale_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut round_robin = 0;
         let mut result = Ok(());
+        let mut cancelling = false;
         loop {
-            if *stopped.borrow() {
+            if *stopped.borrow() || stopped.has_changed().is_err() {
+                cancelling = true;
+                break;
+            }
+            if *retiring.borrow() || retiring.has_changed().is_err() {
                 break;
             }
             let now = Instant::now();
@@ -235,6 +254,9 @@ impl Prepared {
             }
             let mut budget_blocked = false;
             loop {
+                if *retiring.borrow() || *stopped.borrow() {
+                    break;
+                }
                 let ready = (0..plans.len())
                     .map(|offset| (round_robin + offset) % plans.len())
                     .find(|&index| {
@@ -334,6 +356,12 @@ impl Prepared {
                 biased;
                 changed = stopped.changed() => {
                     if changed.is_err() || *stopped.borrow() {
+                        cancelling = true;
+                        break;
+                    }
+                }
+                changed = retiring.changed() => {
+                    if changed.is_err() || *retiring.borrow() {
                         break;
                     }
                 }
@@ -379,6 +407,41 @@ impl Prepared {
                     }
                 }
                 _ = tokio::time::sleep_until(wake) => {}
+            }
+        }
+        // The ACK is an admission barrier, not a network completion barrier.
+        // A pending acquire can already own capacity, so dispose it too before
+        // allowing the next generation's scheduler to start admitting work.
+        drop(admission);
+        drop(reserved_permit);
+        if result.is_ok() {
+            let _ = retired.send(());
+        } else {
+            // A known scheduling failure is not a successful retirement ACK.
+            // The owner joins this task and reports the original failure.
+            drop(retired);
+        }
+        while !cancelling && result.is_ok() && !tasks.is_empty() {
+            if *stopped.borrow() || stopped.has_changed().is_err() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                changed = stopped.changed() => {
+                    if changed.is_err() || *stopped.borrow() { break; }
+                }
+                finished = tasks.join_next() => {
+                    match finished {
+                        Some(Ok((key, delay))) => {
+                            let completed = subscribers.remove(&key).expect("drained health probe is in flight");
+                            for subscriber in completed.subscribers {
+                                publish(&snapshot, plans, &mut progress, subscriber, delay);
+                            }
+                        }
+                        Some(Err(_)) => result = Err(io::Error::other("automatic group health task failed")),
+                        None => {}
+                    }
+                }
             }
         }
         tasks.abort_all();

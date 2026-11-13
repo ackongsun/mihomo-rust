@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mihomo_budget::Budget;
 use mihomo_common::{Destination, FlowMetadata, Network};
 use mihomo_core::{
     ConnectionCancellation, ConnectionContext, ConnectionGuard, RuntimeSnapshot, UdpRoute,
@@ -87,7 +88,7 @@ struct Packet {
 // Steady-state packets reuse buffers; cancellation returns allocation permits.
 pub(crate) struct FlowTable<B> {
     snapshot: SnapshotSource,
-    budget: Arc<Semaphore>,
+    budget: Arc<Budget>,
     inbound_port: Option<u16>,
     context: ConnectionContext,
     bind_reply: B,
@@ -106,7 +107,7 @@ where
 {
     pub(crate) fn new(
         snapshot: impl Into<SnapshotSource>,
-        budget: Arc<Semaphore>,
+        budget: Arc<Budget>,
         inbound_port: Option<u16>,
         bind_reply: B,
     ) -> Self {
@@ -130,7 +131,7 @@ where
 
     pub(crate) fn with_context(
         snapshot: impl Into<SnapshotSource>,
-        budget: Arc<Semaphore>,
+        budget: Arc<Budget>,
         context: ConnectionContext,
         bind_reply: B,
     ) -> Self {

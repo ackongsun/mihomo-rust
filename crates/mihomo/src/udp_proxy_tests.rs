@@ -146,7 +146,7 @@ async fn proxy_envelopes_preserve_large_empty_and_ipv6_payloads_without_direct_f
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = origin.local_addr().unwrap();
     let yaml = configuration(&[("proxy", &proxy)], &["MATCH,proxy".into()]);
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let association = Association::ready(&yaml, budget.clone()).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let large: Vec<u8> = (0..9000).map(|index| (index % 251) as u8).collect();
@@ -170,7 +170,7 @@ async fn untrusted_proxy_envelopes_and_wrong_bound_sources_are_ignored_then_reco
     let proxy = FakeProxy::new().await;
     let target = SocketAddr::from(([127, 0, 0, 1], 48001));
     let yaml = configuration(&[("proxy", &proxy)], &["MATCH,proxy".into()]);
-    let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer = proxy_exchange(&association, &client, &proxy, target, b"register target").await;
     let valid = packet(&Destination::Ip(target.ip()), target.port(), b"valid reply");
@@ -226,7 +226,7 @@ async fn multiple_proxy_routes_and_direct_can_return_independently() {
             "MATCH,DIRECT".into(),
         ],
     );
-    let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     for (target, payload) in targets
         .iter()
@@ -294,7 +294,7 @@ async fn proxy_control_eof_evicts_only_that_route_and_the_next_packet_reconnects
             "MATCH,REJECT".into(),
         ],
     );
-    let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let old_peer =
         proxy_exchange(&association, &client, &first, targets[0], b"first session").await;
@@ -336,7 +336,7 @@ async fn proxy_control_eof_evicts_only_that_route_and_the_next_packet_reconnects
 async fn client_eof_cancels_a_stalled_proxy_setup() {
     let mut proxy = FakeProxy::bind(false).await;
     let yaml = configuration(&[("proxy", &proxy)], &["MATCH,proxy".into()]);
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let mut association = Association::ready(&yaml, budget.clone()).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     client
@@ -391,7 +391,7 @@ async fn cancelling_an_association_closes_every_cached_proxy_control_and_udp_soc
         .map(|index| format!("IP-CIDR,127.0.0.{}/32,proxy{index}", index + 10))
         .collect();
     let yaml = configuration(&nodes, &rules);
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let mut association = Association::ready(&yaml, budget.clone()).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut controls = Vec::new();
@@ -442,7 +442,7 @@ async fn four_proxy_channel_lru_evicts_the_oldest_untouched_route_without_direct
         .map(|index| format!("IP-CIDR,127.0.0.{}/32,proxy{index}", index + 10))
         .collect();
     let yaml = configuration(&nodes, &rules);
-    let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = |index| SocketAddr::from(([127, 0, 0, 10 + index], 49300 + u16::from(index)));
     let mut controls = Vec::new();
@@ -516,7 +516,7 @@ async fn an_idle_proxy_channel_expires_while_direct_keeps_the_association_alive(
         &[("proxy", &proxy)],
         &["IP-CIDR,127.0.0.2/32,proxy".into(), "MATCH,DIRECT".into()],
     );
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let association = Association::ready(&yaml, budget.clone()).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     proxy_exchange(
@@ -587,7 +587,7 @@ async fn downstream_stream_refreshes_peer_trust(proxied: bool) {
         Some(proxy) => configuration(&[("proxy", proxy)], &["MATCH,proxy".into()]),
         None => "rules: ['MATCH,DIRECT']".into(),
     };
-    let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let upstream = match proxy.as_ref() {
         Some(proxy) => {
@@ -656,7 +656,7 @@ async fn continuous_one_way_proxy_traffic_reopens_without_packet_replay() {
     let mut proxy = FakeProxy::new().await;
     let target = SocketAddr::from(([127, 0, 0, 2], 49501));
     let yaml = configuration(&[("proxy", &proxy)], &["MATCH,proxy".into()]);
-    let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut control = None;
     for (index, payload) in [b"first".as_slice(), b"second", b"third"]

@@ -166,7 +166,7 @@ async fn all_ciphers_preserve_large_empty_and_ipv6_datagrams_without_direct_or_t
         let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = origin.local_addr().unwrap();
         let yaml = configuration(&[("ss", &endpoint, true)], &["MATCH,ss".into()]);
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let association = Association::ready(&yaml, budget.clone()).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = ss_exchange(&association, &client, &mut endpoint, target, &large).await;
@@ -198,7 +198,7 @@ async fn bad_authentication_cannot_poison_a_salt_and_authenticated_replays_are_r
         let mut endpoint = SsEndpoint::new(cipher).await;
         let target = SocketAddr::from(([127, 0, 0, 1], 48001));
         let yaml = configuration(&[("ss", &endpoint, true)], &["MATCH,ss".into()]);
-        let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+        let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = ss_exchange(&association, &client, &mut endpoint, target, b"register").await;
         let length = endpoint.encode(target, b"authenticated reply");
@@ -223,7 +223,7 @@ async fn wrong_outer_sources_cannot_poison_salts_and_unknown_inner_peers_are_rej
     let mut endpoint = SsEndpoint::new(CIPHERS[0]).await;
     let target = SocketAddr::from(([127, 0, 0, 1], 48002));
     let yaml = configuration(&[("ss", &endpoint, true)], &["MATCH,ss".into()]);
-    let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer = ss_exchange(&association, &client, &mut endpoint, target, b"register").await;
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -261,7 +261,7 @@ async fn two_ss_channels_and_direct_return_independently_with_per_channel_peer_t
             "MATCH,DIRECT".into(),
         ],
     );
-    let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     send_request(&association, &client, targets[0], b"first").await;
     send_request(&association, &client, targets[1], b"second").await;
@@ -298,7 +298,7 @@ async fn udp_disabled_ss_fails_closed_and_a_later_direct_packet_still_works() {
         &[("ss", &endpoint, false)],
         &["DOMAIN,localhost,DIRECT".into(), "MATCH,ss".into()],
     );
-    let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     send_request(&association, &client, target, b"must not go direct").await;
     no_packet(&origin).await;
@@ -321,7 +321,7 @@ async fn eof_abort_and_idle_release_ss_sockets_endpoint_and_global_permit() {
     for termination in ["eof", "abort", "idle"] {
         let mut endpoint = SsEndpoint::new(CIPHERS[0]).await;
         let yaml = configuration(&[("ss", &endpoint, true)], &["MATCH,ss".into()]);
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let mut association = Association::ready(&yaml, budget.clone()).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = ss_exchange(
@@ -397,7 +397,7 @@ async fn five_ss_routes_share_four_lru_slots_and_evicted_routes_reopen() {
         .map(|index| format!("IP-CIDR,127.0.0.{}/32,ss{index}", index + 10))
         .collect();
     let yaml = configuration(&nodes, &rules);
-    let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = |index: u8| SocketAddr::from(([127, 0, 0, 10 + index], 49200 + u16::from(index)));
     let mut peers = Vec::new();
@@ -466,7 +466,7 @@ async fn downstream_only_ss_stream_refreshes_association_channel_and_peer_lifeti
     let mut endpoint = SsEndpoint::new(CIPHERS[2]).await;
     let target = SocketAddr::from(([127, 0, 0, 1], 49301));
     let yaml = configuration(&[("ss", &endpoint, true)], &["MATCH,ss".into()]);
-    let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer = ss_exchange(
         &association,

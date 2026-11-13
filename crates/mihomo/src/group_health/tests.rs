@@ -335,11 +335,10 @@ async fn shared_budget_wait_does_not_publish_false_failure_or_consume_probe_dead
     let snapshot = snapshot(&format!("  - {{name: auto, type: url-test, proxies: [DIRECT], url: 'http://{address}/', timeout: 5000}}"));
     let budget = snapshot.health_probe_budget();
     let capacity = snapshot.health_probe_concurrency();
-    let held = budget
-        .clone()
-        .acquire_many_owned(capacity as u32)
-        .await
-        .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..capacity {
+        held.push(budget.clone().acquire_owned().await.unwrap());
+    }
     let (stop, stopped) = watch::channel(false);
     let service = tokio::spawn(Prepared::new(snapshot.clone()).unwrap().serve(stopped));
     tokio::task::yield_now().await;
@@ -380,11 +379,10 @@ async fn shutdown_cancels_shared_budget_waiter_without_acquiring_capacity() {
         snapshot("  - {name: auto, type: url-test, proxies: [DIRECT], url: 'http://127.0.0.1:1/'}");
     let budget = snapshot.health_probe_budget();
     let capacity = snapshot.health_probe_concurrency();
-    let held = budget
-        .clone()
-        .acquire_many_owned(capacity as u32)
-        .await
-        .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..capacity {
+        held.push(budget.clone().acquire_owned().await.unwrap());
+    }
     let (stop, stopped) = watch::channel(false);
     let service = tokio::spawn(Prepared::new(snapshot.clone()).unwrap().serve(stopped));
     tokio::task::yield_now().await;
@@ -399,13 +397,15 @@ async fn shutdown_cancels_shared_budget_waiter_without_acquiring_capacity() {
         .unwrap();
     drop(held);
     assert_eq!(budget.available_permits(), capacity);
-    let _all = timeout(
-        Duration::from_secs(1),
-        budget.clone().acquire_many_owned(capacity as u32),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let mut all = Vec::new();
+    for _ in 0..capacity {
+        all.push(
+            timeout(Duration::from_secs(1), budget.clone().acquire_owned())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
     snapshot.shutdown_resolver().await;
 }
 
@@ -482,5 +482,205 @@ async fn requested_group_rechecks_after_joining_a_probe_started_before_its_reque
     .unwrap();
     stop.send(true).unwrap();
     service.await.unwrap().unwrap();
+    snapshot.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn retirement_ack_stops_new_probes_but_drains_admitted_checks() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = parse_config_str(&format!("runtime: {{health-check-concurrency: 1}}\nproxy-groups:\n  - {{name: auto, type: url-test, proxies: [DIRECT], url: 'http://{address}/first'}}\n  - {{name: other, type: url-test, proxies: [DIRECT], url: 'http://{address}/second'}}\nrules: ['MATCH,auto']")).unwrap();
+    let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
+    snapshot.initialize_resolver().unwrap();
+    let budget = snapshot.health_probe_budget();
+    let (retire, retiring) = watch::channel(false);
+    let (_stop, stopping) = watch::channel(false);
+    let (ack, retired) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(
+        Prepared::new(snapshot.clone())
+            .unwrap()
+            .serve_retiring(retiring, stopping, ack),
+    );
+    let (mut socket, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    retire.send(true).unwrap();
+    timeout(Duration::from_secs(2), retired)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!service.is_finished());
+    assert_eq!(budget.in_use(), 1);
+    assert!(timeout(Duration::from_millis(30), listener.accept())
+        .await
+        .is_err());
+    reply(&mut socket).await;
+    timeout(Duration::from_secs(2), service)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(budget.in_use(), 0);
+    assert!(
+        snapshot.group_last_probe_age("auto").is_some()
+            || snapshot.group_last_probe_age("other").is_some()
+    );
+    assert!(timeout(Duration::from_millis(30), listener.accept())
+        .await
+        .is_err());
+    snapshot.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn full_stop_cancels_checks_already_draining_after_retirement() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let snapshot = snapshot(&format!("  - {{name: auto, type: url-test, proxies: [DIRECT], url: 'http://{address}/', timeout: 5000}}"));
+    let budget = snapshot.health_probe_budget();
+    let (retire, retiring) = watch::channel(false);
+    let (stop, stopping) = watch::channel(false);
+    let (ack, retired) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(
+        Prepared::new(snapshot.clone())
+            .unwrap()
+            .serve_retiring(retiring, stopping, ack),
+    );
+    let (mut socket, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    retire.send(true).unwrap();
+    timeout(Duration::from_secs(2), retired)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!service.is_finished());
+    stop.send(true).unwrap();
+    timeout(Duration::from_secs(2), service)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(budget.in_use(), 0);
+    timeout(Duration::from_secs(2), async {
+        let mut bytes = [0; 1024];
+        loop {
+            match socket.read(&mut bytes).await {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    break
+                }
+                Err(error) => panic!("unexpected drain cancellation: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    snapshot.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn retirement_drops_budget_waiter_and_empty_scheduler_acknowledges() {
+    let snapshot =
+        snapshot("  - {name: auto, type: url-test, proxies: [DIRECT], url: 'http://127.0.0.1:1/'}");
+    let budget = snapshot.health_probe_budget();
+    let mut held = Vec::new();
+    for _ in 0..budget.limit() {
+        held.push(budget.clone().acquire_owned().await.unwrap());
+    }
+    let (retire, retiring) = watch::channel(false);
+    let (_stop, stopping) = watch::channel(false);
+    let (ack, retired) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(
+        Prepared::new(snapshot.clone())
+            .unwrap()
+            .serve_retiring(retiring, stopping, ack),
+    );
+    tokio::task::yield_now().await;
+    retire.send(true).unwrap();
+    timeout(Duration::from_secs(2), retired)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(2), service)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(held);
+    assert_eq!(budget.available_permits(), budget.limit());
+    assert!(snapshot.group_last_probe_age("auto").is_none());
+    snapshot.shutdown_resolver().await;
+
+    let empty = Arc::new(RuntimeSnapshot::from_config(&parse_config_str("{}").unwrap()).unwrap());
+    let (_retire, retiring) = watch::channel(false);
+    let (_stop, stopping) = watch::channel(false);
+    let (ack, retired) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(
+        Prepared::new(empty)
+            .unwrap()
+            .serve_retiring(retiring, stopping, ack),
+    );
+    timeout(Duration::from_secs(2), retired)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(2), service)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn retirement_keeps_the_original_inflight_probe_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let snapshot = snapshot(&format!("  - {{name: auto, type: url-test, proxies: [DIRECT], url: 'http://{address}/', timeout: 5000}}"));
+    let budget = snapshot.health_probe_budget();
+    let (retire, retiring) = watch::channel(false);
+    let (_stop, stopping) = watch::channel(false);
+    let (ack, retired) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(
+        Prepared::new(snapshot.clone())
+            .unwrap()
+            .serve_retiring(retiring, stopping, ack),
+    );
+    let (mut socket, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut head = [0; 1024];
+    let mut used = 0;
+    timeout(Duration::from_secs(2), async {
+        while !head[..used].ends_with(b"\r\n\r\n") {
+            let read = socket.read(&mut head[used..]).await.unwrap();
+            assert!(read > 0);
+            used += read;
+        }
+    })
+    .await
+    .unwrap();
+    // The HEAD proves that the original network deadline is already running.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    retire.send(true).unwrap();
+    retired.await.unwrap();
+    assert_eq!(budget.in_use(), 1);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    timeout(Duration::from_millis(10), service)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(budget.in_use(), 0);
+    assert!(snapshot.group_last_probe_age("auto").is_some());
     snapshot.shutdown_resolver().await;
 }

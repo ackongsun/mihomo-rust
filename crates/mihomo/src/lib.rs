@@ -1,5 +1,8 @@
 //! TCP proxy runtime assembled from independently testable protocol layers.
 
+mod capacity;
+#[cfg(test)]
+mod capacity_reload_tests;
 #[cfg(test)]
 mod connection_api_tests;
 #[cfg(all(test, unix))]

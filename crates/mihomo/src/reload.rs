@@ -207,6 +207,7 @@ type DnsUpdate = (
 );
 #[derive(Clone, Default)]
 struct ResourceControls {
+    capacity: Option<crate::capacity::Control>,
     tcp: Option<crate::tcp_listeners::Control>,
     dns: Option<mihomo_dns::DnsListenerControl>,
     logging: Option<crate::logging::Control>,
@@ -288,6 +289,14 @@ async fn joined(work: &mut Option<Work>) -> Result<WorkResult, JoinError> {
     }
 }
 
+async fn wait_stopped(mut stopped: watch::Receiver<bool>) {
+    while !*stopped.borrow() {
+        if stopped.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 struct Cancellation {
     local: watch::Receiver<bool>,
     process: watch::Receiver<bool>,
@@ -314,6 +323,15 @@ pub(crate) struct SupervisorExit {
 }
 
 impl Supervisor {
+    fn request_stop(&self) {
+        self.current.request_stop();
+        // Cancellation must reach every old probe before waiting for any
+        // owner's non-interruptible file work or another retirement barrier.
+        for retired in &self.retired {
+            retired.request_stop();
+        }
+    }
+
     pub(crate) fn new(
         current: RunningGenerationResources,
         generations: RuntimeGenerations,
@@ -342,6 +360,11 @@ impl Supervisor {
 
     pub(crate) fn with_dns_listener(mut self, listener: mihomo_dns::DnsListenerControl) -> Self {
         self.controls.dns = Some(listener);
+        self
+    }
+
+    pub(crate) fn with_capacity(mut self, capacity: crate::capacity::Control) -> Self {
+        self.controls.capacity = Some(capacity);
         self
     }
 
@@ -450,7 +473,7 @@ impl Supervisor {
         // drain while we finish an already-admitted blocking transaction.
         stop.send_replace(true);
         requests.close();
-        self.current.request_stop();
+        self.request_stop();
         if let Some(mut work) = work {
             work.cancel();
             let completed = (&mut work.job).await;
@@ -525,22 +548,30 @@ impl Supervisor {
                 // Sockets were prepared before publication. Installing only
                 // replaces the manager's accept plan; old handlers stay owned.
                 // Retain both resource owners even if shutdown wins this ACK.
-                let installed = listeners.install(stop).await;
-                let mut retired = {
-                    let mut stopped = stop.subscribe();
-                    let stopping = async {
-                        while !*stopped.borrow() {
-                            if stopped.changed().await.is_err() {
-                                break;
-                            }
+                let previous_stop = previous.stop_handle();
+                let installed = {
+                    let installing = listeners.install(stop);
+                    let stopping = wait_stopped(stop.subscribe());
+                    tokio::pin!(installing, stopping);
+                    tokio::select! {
+                        biased;
+                        _ = &mut stopping => {
+                            self.request_stop();
+                            previous_stop();
+                            installing.await
                         }
-                    };
-                    let draining = previous.stop();
+                        result = &mut installing => result,
+                    }
+                };
+                let mut retired = {
+                    let stopping = wait_stopped(stop.subscribe());
+                    let draining = previous.retire();
                     tokio::pin!(stopping, draining);
                     tokio::select! {
                         biased;
                         _ = &mut stopping => {
-                            self.current.request_stop();
+                            self.request_stop();
+                            previous_stop();
                             draining.await
                         }
                         result = &mut draining => result,
@@ -602,6 +633,7 @@ impl Supervisor {
     async fn reap(&mut self) -> io::Result<()> {
         let mut index = 0;
         while index < self.retired.len() {
+            self.retired[index].reap_background()?;
             let owner = self.retired.remove(index);
             match owner.try_finish_retired().await {
                 Ok(result) => result?,
@@ -663,6 +695,7 @@ async fn prepare_reload(
     let can_rebind = controls.tcp.is_some();
     let can_rebind_dns = controls.dns.is_some();
     let logging_control = controls.logging.clone();
+    let can_resize = controls.capacity.is_some();
     let old_snapshot = previous.snapshot().clone();
     let (config, candidate, rebind, dns_changed, logging, source) =
         tokio::task::spawn_blocking(move || {
@@ -702,6 +735,7 @@ async fn prepare_reload(
                 rebind && can_rebind,
                 can_rebind_dns,
                 logging_control.as_ref(),
+                can_resize,
             )?;
             // A library logger may have been attached at another path, and a
             // parent alias may since have moved. Protect the actual live sink.
@@ -784,7 +818,9 @@ async fn prepare_reload(
             ReloadError::PreparationFailed
         }
     })?;
-    let resources = resources.with_logging(logging);
+    let resources = resources
+        .with_logging(logging)
+        .with_capacity(controls.capacity, config.runtime.clone());
     if crate::preparation::check_stopped(&stopped).is_err()
         || gate
             .compare_exchange(PREPARING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+mihomo-budget.workspace = true
 blake3.workspace = true
 mihomo-rule-provider.workspace = true
 url.workspace = true

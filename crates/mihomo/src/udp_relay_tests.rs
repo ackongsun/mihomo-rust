@@ -1,4 +1,5 @@
 use super::*;
+use mihomo_budget::Budget;
 use mihomo_common::Destination;
 use mihomo_config::parse_config_str;
 use mihomo_core::RuntimeSnapshot;
@@ -11,7 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 const WAIT: Duration = Duration::from_secs(3);
@@ -25,11 +25,11 @@ struct Association {
 }
 
 impl Association {
-    async fn open(yaml: &str, budget: Arc<Semaphore>) -> Self {
+    async fn open(yaml: &str, budget: Arc<Budget>) -> Self {
         Self::open_on(yaml, budget, Ipv4Addr::LOCALHOST.into()).await
     }
 
-    async fn open_on(yaml: &str, budget: Arc<Semaphore>, ip: IpAddr) -> Self {
+    async fn open_on(yaml: &str, budget: Arc<Budget>, ip: IpAddr) -> Self {
         let snapshot =
             Arc::new(RuntimeSnapshot::from_config(&parse_config_str(yaml).unwrap()).unwrap());
         snapshot.initialize_dns(std::path::Path::new(".")).unwrap();
@@ -38,7 +38,7 @@ impl Association {
 
     async fn open_snapshot(
         snapshot: Arc<RuntimeSnapshot>,
-        budget: Arc<Semaphore>,
+        budget: Arc<Budget>,
         ip: IpAddr,
     ) -> Self {
         let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
@@ -90,7 +90,7 @@ impl Association {
         }
     }
 
-    async fn ready(yaml: &str, budget: Arc<Semaphore>) -> Self {
+    async fn ready(yaml: &str, budget: Arc<Budget>) -> Self {
         let association = Self::open(yaml, budget).await;
         assert_eq!(association.status, 0);
         association
@@ -185,7 +185,7 @@ async fn direct_ipv4_and_ipv6_payloads_and_empty_datagrams() {
             .await
             .expect("loopback family must be supported by the test host");
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let association = Association::ready("rules: ['MATCH,DIRECT']", budget.clone()).await;
         for payload in [b"udp payload\x00\xff".as_slice(), b"".as_slice()] {
             exchange(&association, &client, &origin, Destination::Ip(ip), payload).await;
@@ -201,7 +201,7 @@ async fn builtin_localhost_domain_is_routed_without_external_dns() {
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let association = Association::ready(
         "rules: ['DOMAIN,localhost,DIRECT', 'MATCH,REJECT']",
-        Arc::new(Semaphore::new(1)),
+        Arc::new(Budget::new(1)),
     )
     .await;
     exchange(
@@ -220,7 +220,7 @@ async fn malformed_datagrams_cannot_pin_the_client_port() {
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = origin.local_addr().unwrap();
     for kind in ["frag", "rsv", "zero-port", "truncated", "invalid-domain"] {
-        let association = Association::ready("{}", Arc::new(Semaphore::new(1))).await;
+        let association = Association::ready("{}", Arc::new(Budget::new(1))).await;
         let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let legitimate = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut malformed = packet(&Destination::Ip(target.ip()), target.port(), b"bad");
@@ -259,7 +259,7 @@ async fn pinned_client_port_rejects_other_udp_senders_without_ending_association
     let target = origin.local_addr().unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let association = Association::ready("{}", Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready("{}", Arc::new(Budget::new(1))).await;
     exchange(
         &association,
         &client,
@@ -294,7 +294,7 @@ async fn rejected_and_unsupported_routes_do_not_leak_to_direct() {
     let target = origin.local_addr().unwrap();
     for rejected in ["REJECT", "REJECT-DROP", "unsupported"] {
         let yaml = format!("proxies:\n- {{name: unsupported, type: ss, server: 127.0.0.1, port: 9}}\nrules: ['DOMAIN,blocked.invalid,{rejected}', 'MATCH,DIRECT']");
-        let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+        let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client
             .send_to(
@@ -327,7 +327,7 @@ async fn unrelated_remote_socket_cannot_reflect_through_the_association() {
     let target = origin.local_addr().unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let association = Association::ready("{}", Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready("{}", Arc::new(Budget::new(1))).await;
     let upstream = exchange(
         &association,
         &client,
@@ -347,7 +347,7 @@ async fn unrelated_remote_socket_cannot_reflect_through_the_association() {
 
 #[tokio::test]
 async fn tcp_eof_releases_the_udp_endpoint_and_shared_permit() {
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let association = Association::ready("{}", budget.clone()).await;
     let endpoint = association.endpoint;
     assert_eq!(budget.available_permits(), 0);
@@ -359,8 +359,44 @@ async fn tcp_eof_releases_the_udp_endpoint_and_shared_permit() {
 }
 
 #[tokio::test]
+async fn resized_association_budget_keeps_existing_udp_and_rejects_only_new_owners() {
+    let budget = Arc::new(Budget::new(2));
+    let first = Association::ready("rules: ['MATCH,DIRECT']", budget.clone()).await;
+    let second = Association::ready("rules: ['MATCH,DIRECT']", budget.clone()).await;
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = origin.local_addr().unwrap();
+    budget.set_limit(1);
+    assert_eq!(budget.in_use(), 2);
+    let rejected = Association::open("{}", budget.clone()).await;
+    assert_ne!(rejected.status, 0);
+    rejected.finish().await;
+    let encoded = packet(&Destination::Ip(target.ip()), target.port(), b"retained");
+    client.send_to(&encoded, first.endpoint).await.unwrap();
+    let (payload, peer) = receive(&origin).await;
+    assert_eq!(payload, b"retained");
+    origin.send_to(b"retained-reply", peer).await.unwrap();
+    let response = receive(&client).await.0;
+    assert_eq!(
+        parse_socks5_udp_datagram(&response).unwrap().payload,
+        b"retained-reply"
+    );
+    second.finish().await;
+    assert_eq!(budget.in_use(), 1);
+    let still_full = Association::open("{}", budget.clone()).await;
+    assert_ne!(still_full.status, 0);
+    still_full.finish().await;
+    budget.set_limit(2);
+    let admitted = Association::ready("{}", budget.clone()).await;
+    assert_eq!(budget.in_use(), 2);
+    admitted.finish().await;
+    first.finish().await;
+    assert_eq!(budget.available_permits(), 2);
+}
+
+#[tokio::test]
 async fn task_cancellation_releases_the_udp_endpoint_and_shared_permit() {
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let mut association = Association::ready("{}", budget.clone()).await;
     let task = association.task.take().unwrap();
     task.abort();
@@ -384,7 +420,7 @@ async fn task_cancellation_releases_the_udp_endpoint_and_shared_permit() {
 async fn idle_deadline_closes_the_control_udp_endpoint_and_permit() {
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let mut association = Association::ready("{}", budget.clone()).await;
     exchange(
         &association,
@@ -420,7 +456,7 @@ async fn idle_deadline_closes_the_control_udp_endpoint_and_permit() {
 
 #[tokio::test]
 async fn full_global_budget_rejects_the_second_association_and_recovers() {
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let first = Association::ready("{}", budget.clone()).await;
     let mut second = Association::open("{}", budget.clone()).await;
     assert_eq!(second.status, 1);
@@ -487,7 +523,7 @@ async fn peer_expiration_is_not_extended_by_membership_checks() {
 async fn control_connection_data_does_not_end_a_live_association() {
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let mut association = Association::ready("{}", budget.clone()).await;
     association
         .control
@@ -513,7 +549,7 @@ async fn control_connection_data_does_not_end_a_live_association() {
 async fn datagrams_larger_than_eight_kib_remain_complete() {
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let association = Association::ready("{}", Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready("{}", Arc::new(Budget::new(1))).await;
     // 9000 bytes exceeds an 8 KiB receive buffer while remaining below the
     // host macOS default UDP maxdgram limit (including the SOCKS envelope).
     let payload: Vec<u8> = (0..9000).map(|index| (index % 251) as u8).collect();
@@ -535,7 +571,7 @@ async fn ipv6_control_connection_binds_an_ipv6_udp_association() {
         .await
         .expect("IPv6 loopback must be available for this target");
     let client = UdpSocket::bind(SocketAddr::new(ip, 0)).await.unwrap();
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let association = Association::open_on("{}", budget.clone(), ip).await;
     assert_eq!(association.status, 0);
     assert!(association.endpoint.is_ipv6());
@@ -559,7 +595,7 @@ async fn malformed_rejected_and_unknown_remote_packets_do_not_extend_idle() {
         let target = origin.local_addr().unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let mut association = Association::ready(
             "rules: ['DOMAIN,blocked.invalid,REJECT', 'MATCH,DIRECT']",
             budget.clone(),
@@ -654,7 +690,7 @@ async fn fake_domains_sharing_one_real_endpoint_keep_reply_namespaces_separate()
             dns.send_to(&answer.to_vec().unwrap(), peer).await.unwrap();
         }
     });
-    let association=Association::ready(&format!("dns: {{enable: true, enhanced-mode: fake-ip, use-hosts: false, use-system-hosts: false, nameserver: ['{nameserver}']}}\nrules: ['MATCH,DIRECT']"),Arc::new(Semaphore::new(1))).await;
+    let association=Association::ready(&format!("dns: {{enable: true, enhanced-mode: fake-ip, use-hosts: false, use-system-hosts: false, nameserver: ['{nameserver}']}}\nrules: ['MATCH,DIRECT']"),Arc::new(Budget::new(1))).await;
     let pool = association
         .snapshot
         .dns_runtime()
@@ -760,7 +796,7 @@ async fn port_rules_use_actual_udp_sender_and_logical_socks_listener() {
             let config = parse_config_str(&format!("rules: ['SRC-PORT,{control_source},REJECT', '{rule},{payload},DIRECT', 'MATCH,REJECT']")).unwrap();
             let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
             let context = mihomo_core::ConnectionContext::new("Socks5", Some(server.local_addr().unwrap()));
-            let owner = tokio::spawn(associate(server, snapshot.clone(), Arc::new(Semaphore::new(1)), context));
+            let owner = tokio::spawn(associate(server, snapshot.clone(), Arc::new(Budget::new(1)), context));
             let mut response = [0; 10];
             control.read_exact(&mut response).await.unwrap();
             assert_eq!(&response[..4], &[5,0,0,1]);
@@ -795,8 +831,7 @@ async fn tracked_udp(snapshot: &RuntimeSnapshot, count: usize) -> Vec<mihomo_cor
 
 #[tokio::test]
 async fn tracking_starts_with_the_first_valid_send_and_keeps_one_identity_for_all_targets() {
-    let association =
-        Association::ready("rules: ['MATCH,DIRECT']", Arc::new(Semaphore::new(1))).await;
+    let association = Association::ready("rules: ['MATCH,DIRECT']", Arc::new(Budget::new(1))).await;
     assert!(association
         .snapshot
         .connections()
@@ -865,7 +900,7 @@ async fn tracking_excludes_policy_drops_malformed_and_unauthorized_datagrams() {
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let association = Association::ready(
         "rules: ['DOMAIN,blocked.invalid,REJECT', 'MATCH,DIRECT']",
-        Arc::new(Semaphore::new(1)),
+        Arc::new(Budget::new(1)),
     )
     .await;
     client
@@ -937,7 +972,7 @@ async fn tracking_control_close_resets_both_families_but_preserves_endpoint_cont
     let ipv6 = UdpSocket::bind("[::1]:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let mut association = Association::ready("rules: ['MATCH,DIRECT']", budget.clone()).await;
     let old4 = exchange(
         &association,
@@ -1007,7 +1042,7 @@ async fn tracking_close_cancels_pending_proxy_setup_and_allows_a_new_generation(
         let target = origin.local_addr().unwrap();
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = proxy.local_addr().unwrap();
-        let association = Association::ready(&format!("proxies: [{{name: pending, type: socks5, server: 127.0.0.1, port: {}, udp: true}}]\nrules: ['DST-PORT,9,pending', 'MATCH,DIRECT']", address.port()), Arc::new(Semaphore::new(1))).await;
+        let association = Association::ready(&format!("proxies: [{{name: pending, type: socks5, server: 127.0.0.1, port: {}, udp: true}}]\nrules: ['DST-PORT,9,pending', 'MATCH,DIRECT']", address.port()), Arc::new(Budget::new(1))).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         exchange(&association, &client, &origin, Destination::Ip(target.ip()), b"first").await;
         let initial = tracked_udp(&association.snapshot, 1).await.remove(0);
@@ -1027,7 +1062,7 @@ async fn tracking_close_cancels_pending_proxy_setup_and_allows_a_new_generation(
 async fn tracking_control_close_does_not_extend_the_association_idle_deadline() {
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let budget = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Budget::new(1));
     let mut association = Association::ready("rules: ['MATCH,DIRECT']", budget.clone()).await;
     exchange(
         &association,
@@ -1097,7 +1132,7 @@ async fn tracking_four_proxy_slots_share_one_payload_counter_and_close_all_contr
         }
         rules.push_str("- MATCH,DIRECT\n");
         yaml.push_str(&rules);
-        let association = Association::ready(&yaml, Arc::new(Semaphore::new(1))).await;
+        let association = Association::ready(&yaml, Arc::new(Budget::new(1))).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut first_id = None;
         for port in 1..=4 {
@@ -1159,7 +1194,7 @@ async fn tracking_same_udp_source_shares_identity_and_delete_fans_out_to_both_as
             .unwrap(),
     );
     snapshot.initialize_dns(std::path::Path::new(".")).unwrap();
-    let budget = Arc::new(Semaphore::new(2));
+    let budget = Arc::new(Budget::new(2));
     let first =
         Association::open_snapshot(snapshot.clone(), budget.clone(), Ipv4Addr::LOCALHOST.into())
             .await;
@@ -1214,7 +1249,7 @@ async fn tracking_close_cancels_pending_dns_without_replaying_the_old_datagram()
         let association = Association::ready(&format!(
             "dns: {{enable: true, use-hosts: false, use-system-hosts: false, nameserver: ['{}']}}\nrules: ['MATCH,DIRECT']",
             nameserver.local_addr().unwrap()
-        ), Arc::new(Semaphore::new(1))).await;
+        ), Arc::new(Budget::new(1))).await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         exchange(&association, &client, &origin, Destination::Ip(target.ip()), b"first").await;
         let initial = tracked_udp(&association.snapshot, 1).await.remove(0);
@@ -1243,7 +1278,7 @@ async fn tracking_failed_first_packet_borrows_cancellation_without_becoming_a_so
             )).unwrap();
             let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
             snapshot.initialize_dns(std::path::Path::new(".")).unwrap();
-            let budget = Arc::new(Semaphore::new(2));
+            let budget = Arc::new(Budget::new(2));
             let first = Association::open_snapshot(snapshot.clone(), budget.clone(), Ipv4Addr::LOCALHOST.into()).await;
             let mut second = Association::open_snapshot(snapshot.clone(), budget.clone(), Ipv4Addr::LOCALHOST.into()).await;
             let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();

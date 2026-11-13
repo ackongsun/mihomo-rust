@@ -91,6 +91,7 @@ impl Fixture {
         Self::with_controls(
             hook,
             ResourceControls {
+                capacity: None,
                 tcp: listeners,
                 dns: None,
                 logging: None,
@@ -516,6 +517,78 @@ async fn supervisor_stop_preserves_current_resolver_until_explicit_finish() {
 }
 
 #[tokio::test]
+async fn global_stop_cancels_retired_probe_before_waiting_for_current_file_work() {
+    timeout(WAIT, async {
+        let directory = Directory::new();
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let initial = parse_config_str(&format!(
+            "{}\nproxy-groups: [{{name: measured, type: url-test, proxies: [DIRECT], url: 'http://{}/health', interval: 3600, timeout: 5000}}]",
+            yaml("rule", INLINE), origin.local_addr().unwrap()
+        )).unwrap();
+        let generations = RuntimeGenerations::from_config(&initial).unwrap();
+        let old = generations.pin().unwrap();
+        let health = old.snapshot().health_probe_budget();
+        let resources = GenerationResources::prepare(
+            &initial, &directory.0, old.snapshot().clone(), None,
+        ).await.unwrap();
+        let mut previous = resources.start(None).await.unwrap();
+        let (mut old_probe, _) = origin.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            assert!(head.len() < 8192);
+            head.push(old_probe.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"HEAD "));
+        assert_eq!(health.in_use(), 1);
+
+        let next = config("direct");
+        let candidate = generations.compile_candidate(&next).unwrap();
+        let prepared = GenerationResources::prepare(
+            &next, &directory.0, candidate.snapshot().clone(), Some(old.snapshot()),
+        ).await.unwrap();
+        let mut current = prepared.start(Some(GenerationCommit {
+            generations: generations.clone(), previous: old.clone(), candidate,
+        })).await.unwrap();
+        previous.retire().await.unwrap();
+        assert_eq!(health.in_use(), 1, "retirement must retain the admitted HEAD probe");
+
+        let (release, blocked) = oneshot::channel();
+        let (entered, inside) = oneshot::channel();
+        current.add_background(async move {
+            entered.send(()).unwrap();
+            // Simulate an already admitted, non-cancellable filesystem job.
+            blocked.await.map_err(|_| io::Error::other("filesystem barrier dropped"))
+        });
+        let mut supervisor = Supervisor::new(current, generations.clone(), next, directory.0.clone());
+        supervisor.retired.push(previous);
+        let (_handle, requests) = channel();
+        let (stop, _stopped) = watch::channel(false);
+        let running = tokio::spawn(supervisor.run(requests, stop.clone()));
+        inside.await.unwrap();
+        stop.send_replace(true);
+
+        // Cancellation must precede the probe's own five-second network
+        // deadline; simply using WAIT would let timeout masquerade as cancel.
+        timeout(Duration::from_secs(1), async {
+            assert_eq!(old_probe.read(&mut [0; 1]).await.unwrap(), 0);
+            while health.in_use() != 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("retired probe must cancel without waiting for current filesystem work");
+        assert!(!running.is_finished(), "shutdown skipped an admitted filesystem job");
+        dns_alive(old.snapshot()).await;
+        release.send(()).unwrap();
+        let exit = running.await.unwrap();
+        dns_alive(old.snapshot()).await;
+        exit.finish().await.unwrap();
+        assert_eq!(health.in_use(), 0);
+        assert_eq!(old.snapshot().dns_runtime().unwrap().unwrap()
+            .answer(query("shutdown-finished.synthetic.test.")).await.unwrap_err().kind(),
+            io::ErrorKind::NotConnected);
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn shutdown_joins_an_admitted_commit_and_adopts_its_published_owner() {
     timeout(WAIT, async {
         let (entered, inside) = oneshot::channel();
@@ -568,7 +641,7 @@ async fn shutdown_during_forced_commit_does_not_install_listeners_or_fail_normal
         let (control, manager) = crate::tcp_listeners::Manager::new(Vec::new()).unwrap();
         let (manager_stop, mut stopped) = watch::channel(false);
         let manager = tokio::spawn(manager.serve(
-            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(mihomo_budget::Budget::new(1)),
             async move {
                 let _ = stopped.changed().await;
             },
@@ -656,6 +729,7 @@ async fn stopped_dns_manager_does_not_turn_an_admitted_commit_into_a_shutdown_fa
                 released.recv_timeout(WAIT).unwrap();
             })),
             ResourceControls {
+                capacity: None,
                 tcp: None,
                 dns: Some(control.clone()),
                 logging: None,

@@ -6,10 +6,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use mihomo_budget::Permit;
 use smoltcp::iface::{SocketHandle, SocketSet};
 use smoltcp::socket::tcp::{Socket, State};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{watch, Notify, OwnedSemaphorePermit};
+use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
@@ -21,7 +22,7 @@ pub(crate) struct FlowKey {
 pub(crate) struct Entry {
     pub handle: SocketHandle,
     pub generation: u64,
-    pub _permit: OwnedSemaphorePermit,
+    pub _permit: Permit,
     pub created: Instant,
     pub closing: Option<Instant>,
     pub abandoned: bool,

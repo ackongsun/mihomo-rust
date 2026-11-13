@@ -69,7 +69,7 @@ struct Fixture {
     control: Control,
     stop: oneshot::Sender<()>,
     jobs: JoinSet<io::Result<()>>,
-    budget: Arc<Semaphore>,
+    budget: Arc<Budget>,
     active: Arc<AtomicUsize>,
     capacity: usize,
 }
@@ -81,7 +81,7 @@ impl Fixture {
         }
         let (control, manager) = Manager::new(listeners).unwrap();
         let (stop, stopped) = oneshot::channel();
-        let budget = Arc::new(Semaphore::new(capacity));
+        let budget = Arc::new(Budget::new(capacity));
         let active = Arc::new(AtomicUsize::new(0));
         let count = active.clone();
         let mut jobs = JoinSet::new();
@@ -123,6 +123,37 @@ impl Fixture {
         assert_eq!(self.budget.available_permits(), self.capacity);
         assert!(self.control.local_addrs().is_err());
     }
+}
+
+#[tokio::test]
+async fn resize_connection_budget_preserves_handlers_across_listener_kinds() {
+    timeout(WAIT, async {
+        let fixture = Fixture::new(&[Kind::Mixed, Kind::Http, Kind::Socks], 2).await;
+        let mixed = address(&fixture.control, Kind::Mixed);
+        let http = address(&fixture.control, Kind::Http);
+        let socks = address(&fixture.control, Kind::Socks);
+        let mut first = peer(mixed, Kind::Mixed).await;
+        let second = peer(http, Kind::Http).await;
+        fixture.budget.set_limit(1);
+        assert_eq!(fixture.budget.in_use(), 2);
+        echo(&mut first, b"retained-above-limit").await;
+        let mut rejected = TcpStream::connect(socks).await.unwrap();
+        assert!(matches!(rejected.read(&mut [0]).await, Ok(0) | Err(_)));
+        drop(second);
+        while fixture.budget.in_use() != 1 {
+            tokio::task::yield_now().await;
+        }
+        let mut still_full = TcpStream::connect(socks).await.unwrap();
+        assert!(matches!(still_full.read(&mut [0]).await, Ok(0) | Err(_)));
+        echo(&mut first, b"retained-at-limit").await;
+        fixture.budget.set_limit(2);
+        let mut admitted = peer(socks, Kind::Socks).await;
+        echo(&mut admitted, b"expanded-admission").await;
+        assert_eq!(fixture.budget.in_use(), 2);
+        fixture.finish().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -323,7 +354,7 @@ async fn one_queued_update_is_bounded_and_dropping_all_controls_does_not_stop_ac
             io::ErrorKind::WouldBlock
         );
         let (stop, stopped) = oneshot::channel();
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let mut tasks = JoinSet::new();
         tasks.spawn(manager.serve(
             budget.clone(),
@@ -425,7 +456,7 @@ async fn handler_panic_releases_capacity_and_does_not_stop_the_manager() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (_control, manager) = Manager::new(vec![(listener, Kind::Mixed)]).unwrap();
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = calls.clone();
         let (started, mut starts) = mpsc::channel(1);
@@ -474,7 +505,7 @@ async fn shutdown_rejects_an_already_queued_install_and_releases_all_staged_sock
             .await
             .unwrap();
         let receipt = control.install(prepared).unwrap();
-        let budget = Arc::new(Semaphore::new(1));
+        let budget = Arc::new(Budget::new(1));
         manager
             .serve(budget.clone(), std::future::ready(()), |_, _| async {
                 panic!("shutdown must win before accept or install");

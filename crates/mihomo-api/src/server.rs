@@ -8,9 +8,11 @@ use std::time::Duration;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use mihomo_budget::Budget;
 use mihomo_config::Config;
 use mihomo_core::{RuntimeGenerations, RuntimeSnapshot};
 use tokio::net::{TcpListener, TcpSocket};
+#[cfg(test)]
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -105,7 +107,7 @@ impl ApiServer {
         };
         let result = mihomo_transport::serve_with_shutdown(
             self.listener,
-            Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            Arc::new(Budget::new(MAX_CONNECTIONS)),
             async {
                 tokio::select! {
                     _ = shutdown => {}

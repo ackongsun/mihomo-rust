@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+mihomo-budget.workspace = true
 mihomo-core.workspace = true
 mihomo-config.workspace = true
 mihomo-common.workspace = true

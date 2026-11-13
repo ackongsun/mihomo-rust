@@ -11,7 +11,7 @@ const WAIT: Duration = Duration::from_secs(3);
 struct Fixture {
     address: SocketAddr,
     generations: RuntimeGenerations,
-    budget: Arc<Semaphore>,
+    budget: Arc<Budget>,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<io::Result<()>>,
 }

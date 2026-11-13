@@ -5,12 +5,12 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use mihomo_budget::Budget;
 use mihomo_core::ConnectionContext;
 use mihomo_transport::transparent::{
     bind_tproxy_udp_reply, local_ip_addresses, TransparentUdpSocket,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::Semaphore;
 
 use crate::generation_source::SnapshotSource;
 use crate::udp_channel::DATAGRAM_CAPACITY;
@@ -52,7 +52,7 @@ impl TransparentUdpServer {
     pub(crate) async fn serve(
         self,
         snapshot: impl Into<SnapshotSource>,
-        budget: Arc<Semaphore>,
+        budget: Arc<Budget>,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
         // Go's redir UDP listener also uses the TProxy packet adapter; its
