@@ -16,6 +16,50 @@ ssh_options=(-o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1
   -o ServerAliveInterval=5 -o ServerAliveCountMax=2
   -o ControlMaster=no -o ControlPath=none)
 
+# SSH keepalives cannot bound a stalled remote command or SCP transfer. Use
+# a local process group so a timed-out SCP cannot leave its SSH child holding
+# the reply pipe open. No signal is sent to the detached router worker.
+bounded_transport() (
+  local limit=$1 remaining result=0 client_pid='' watchdog_pid=''
+  shift
+  if [[ -n "${transport_deadline:-}" ]]; then
+    remaining=$((transport_deadline - SECONDS))
+    [[ "$remaining" -gt 0 ]] || return 255
+    [[ "$remaining" -ge "$limit" ]] || limit=$remaining
+  fi
+  stop_transport() {
+    if [[ -n "$watchdog_pid" ]]; then
+      kill -TERM "$watchdog_pid" 2>/dev/null || true
+      wait "$watchdog_pid" 2>/dev/null || true
+    fi
+    [[ -z "$client_pid" ]] || kill -KILL -- "-$client_pid" 2>/dev/null || true
+  }
+  trap stop_transport EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  # Bash 3 (macOS) has no wait -n or bundled timeout. Job control assigns the
+  # local client its own group. Explicit stdin preserves sh -s heredocs.
+  set -m
+  "$@" <&0 &
+  client_pid=$!
+  set +m
+  (
+    timer_pid=''
+    trap 'if [[ -n "$timer_pid" ]]; then kill "$timer_pid" 2>/dev/null || true; wait "$timer_pid" 2>/dev/null || true; fi; exit 0' TERM INT HUP
+    sleep "$limit" &
+    timer_pid=$!
+    wait "$timer_pid" || exit 0
+    kill -KILL -- "-$client_pid" 2>/dev/null || true
+  ) </dev/null >/dev/null 2>&1 &
+  watchdog_pid=$!
+  wait "$client_pid" 2>/dev/null || result=$?
+  # Treat a watchdog kill like an SSH disconnect; remote validation failures
+  # retain their exit status and must never become retryable.
+  [[ "$result" -ne 137 ]] || result=255
+  return "$result"
+)
+
 fail() { printf 'mihomo deploy: %s\n' "$*" >&2; exit 1; }
 usage() {
   cat <<'HELP'
@@ -30,6 +74,7 @@ aarch64-unknown-linux-musl/release/mihomo.
 Preparation and transfers retry after temporary network loss. Service switching
 also reconnects for up to 600 seconds; MIHOMO_DEPLOY_WAIT_SECONDS sets 1..3600
 seconds for each of these two stages.
+Individual SSH commands and SCP transfers also have bounded local timeouts.
 Restarts use the router's cached profile without changing its saved UCI policy.
 Missing cache is rejected before stopping the service.
 --wait resumes observation without uploading or switching the core.
@@ -41,7 +86,7 @@ HELP
 
 # This branch only observes bounded status; it never needs an artifact/worker.
 remote_status() {
-  ssh "${ssh_options[@]}" -- "$router" sh -s <<'STATUS'
+  bounded_transport 15 ssh "${ssh_options[@]}" -- "$router" sh -s <<'STATUS'
 set -eu
 work=/tmp/mihomo-rust-deploy
 if [ ! -e "$work" ] && [ ! -L "$work" ]; then
@@ -110,8 +155,9 @@ query_status() {
 
 wait_for_result() {
   local expected="${1:-}" allow_launch="${2:-0}" expected_job="${3:-}" result=2 disconnected=0
-  local deadline next_launch
-  deadline=$((SECONDS + deployment_wait_seconds))
+  local deadline next_launch transport_deadline
+  deadline=${4:-$((SECONDS + deployment_wait_seconds))}
+  transport_deadline=$deadline
   next_launch=$((SECONDS + 5))
   while :; do
     result=0
@@ -158,7 +204,7 @@ wait_for_result() {
       fi
       return "$result"
     fi
-    sleep 2
+    sleep "$((deadline - SECONDS < 2 ? 1 : 2))"
   done
 }
 
@@ -237,14 +283,18 @@ launched=0
 work_inode=''
 backup_temp=''
 
+# Mutating remote bodies use a function so SSH must deliver the whole body
+# before any lock is acquired or file changed.
 # After a launch request, even an SSH failure must not cancel a live worker.
 cleanup() {
   local original_result=$?
   if [[ -n "$backup_temp" ]]; then rm -f -- "$backup_temp" || true; fi
   if [[ "$prepared" -eq 1 && "$launched" -eq 0 ]]; then
-    ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$work_inode" <<'CLEANUP' || true
+    bounded_transport 10 ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$work_inode" <<'CLEANUP' || true
+remote_main() {
 set -eu
 umask 077
+trap '' HUP
 work=/tmp/mihomo-rust-deploy
 [ "$(id -u)" = 0 ]
 [ -d "$work" ] && [ ! -L "$work" ] || exit 1
@@ -272,6 +322,8 @@ for stage in "$work"/upload-*; do
   rmdir "$stage" 2>/dev/null || true
 done
 rmdir "$work/lock"
+}
+remote_main "$@"
 CLEANUP
   fi
   return "$original_result"
@@ -297,7 +349,7 @@ newest_verified_backup() {
 }
 
 remote_link_state() {
-  ssh "${ssh_options[@]}" -- "$router" sh -s <<'LINKSTATE'
+  bounded_transport 30 ssh "${ssh_options[@]}" -- "$router" sh -s <<'LINKSTATE'
 set -eu
 link=/usr/libexec/mihomo
 work=/tmp/mihomo-rust-deploy
@@ -351,7 +403,8 @@ repair_remote_link() {
 # The private upload survives a lost repair acknowledgement. Every retry
 # checks whether the exact target is already installed before sending bytes.
 repair_remote_step() {
-  ssh "${ssh_options[@]}" -- "$router" sh -s -- "$1" "$repair_sha" "$prepare_token" "$upload_id" "$previous_id" <<'REPAIR'
+  bounded_transport 30 ssh "${ssh_options[@]}" -- "$router" sh -s -- "$1" "$repair_sha" "$prepare_token" "$upload_id" "$previous_id" <<'REPAIR'
+remote_main() {
 set -eu
 umask 077
 trap '' HUP
@@ -462,6 +515,8 @@ mv -f "$next" "$link"
 rm -f "$stage/artifact" "$stage"/upload-*
 rmdir "$stage"
 repair_reply done
+}
+remote_main "$@"
 REPAIR
 }
 
@@ -470,7 +525,7 @@ repair_remote_attempt() {
   repair_last_upload_id=$upload_id
   reply=$(repair_remote_step check) || return $?
   case "$reply" in done) return 0 ;; upload) ;; *) return 1 ;; esac
-  scp -O -q "${ssh_options[@]}" -- "$backup" \
+  bounded_transport 120 scp -O -q "${ssh_options[@]}" -- "$backup" \
     "$router:/tmp/mihomo-rust-repair-$prepare_token/upload-$upload_id" || result=$?
   # Legacy SCP reports some interrupted transfers as exit 1. Only transfer
   # failure is mapped to retryable transport failure, never remote validation.
@@ -481,7 +536,8 @@ repair_remote_attempt() {
 }
 
 prepare_remote() {
-  ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$artifact_kib" "$prepare_token" <<'PREPARE'
+  bounded_transport 30 ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$artifact_kib" "$prepare_token" <<'PREPARE'
+remote_main() {
 set -eu
 umask 077
 # Finish admission even if the client loses the reply. The same request can
@@ -583,6 +639,8 @@ mv -f "$work/lock/request.next" "$work/lock/request"
 # must not release the lock under a recovering client.
 trap - 0
 printf '%s %s\n' "$old_sha" "$inode"
+}
+remote_main "$@"
 PREPARE
 }
 
@@ -616,7 +674,7 @@ retry_transport() {
       return "$result"
     fi
     printf '%s 暂不可用，重连后继续原准备任务\n' "$label" >&2
-    sleep 2
+    sleep "$((transport_deadline - SECONDS < 2 ? 1 : 2))"
   done
 }
 
@@ -637,7 +695,7 @@ transfer_prepared() {
   # a write, even when the bytes being transferred are identical.
   [[ "$result" -ne 3 ]] || return 255
   [[ "$result" -eq 2 && "$status_state" == preparing && "$status_phase" == upload ]] || return 4
-  scp -O -q "${ssh_options[@]}" -- "$@"
+  bounded_transport 120 scp -O -q "${ssh_options[@]}" -- "$@"
 }
 
 # A failed SCP client does not prove its remote sink has exited. Never let
@@ -645,8 +703,9 @@ transfer_prepared() {
 # A sentinel also keeps empty-array expansion compatible with macOS Bash 3.
 abandoned_upload_ids=(none)
 stage_prepared_upload() {
-  ssh "${ssh_options[@]}" -- "$router" sh -s -- \
+  bounded_transport 30 ssh "${ssh_options[@]}" -- "$router" sh -s -- \
     "$1" "$sha" "$work_inode" "$2" "$3" "$4" "$5" "${abandoned_upload_ids[@]}" <<'UPLOAD'
+remote_main() {
 set -eu
 umask 077
 trap '' HUP
@@ -729,6 +788,8 @@ fi
 check_preparing || exit 1
 mv -f "$stage/payload" "$work/$name"
 rmdir "$stage"
+}
+remote_main "$@"
 UPLOAD
 }
 
@@ -774,7 +835,8 @@ retry_transport '核心上传' 2 upload_prepared "$artifact" artifact "$sha"
 retry_transport '部署脚本上传' 2 upload_prepared "$WORKER" worker.sh "$worker_sha"
 
 launch_remote() {
-  ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$old_sha" "$work_inode" <<'LAUNCH'
+  bounded_transport 30 ssh "${ssh_options[@]}" -- "$router" sh -s -- "$sha" "$old_sha" "$work_inode" <<'LAUNCH'
+remote_main() {
 set -eu
 trap '' HUP
 work=/tmp/mihomo-rust-deploy
@@ -810,14 +872,18 @@ size=$(LC_ALL=C ls -ln "$work/status" | awk '{print $5}')
 [ "$(dd if="$work/status" bs=161 count=1 2>/dev/null)" = "$expected" ]
 (trap '' HUP; exec setsid /bin/sh "$work/worker.sh" "$1" "$2" "$3") \
   </dev/null >>"$work/job.log" 2>&1 &
+}
+remote_main "$@"
 LAUNCH
 }
 
 launched=1
+# Switching starts a fresh observation budget, independent of upload time.
+transport_deadline=$((SECONDS + deployment_wait_seconds))
 printf '远端独立执行；断网后可继续等待：./build.sh deploy --wait %s\n' "$router"
 if ! launch_remote; then
   printf '%s\n' '启动回包丢失，正在重连确认原任务；不会重新上传或发起另一部署' >&2
 fi
 result=0
-wait_for_result "$sha" 1 "$work_inode" || result=$?
+wait_for_result "$sha" 1 "$work_inode" "$transport_deadline" || result=$?
 exit "$result"
