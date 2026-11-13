@@ -6,6 +6,7 @@ mod generation_resources;
 mod group_health;
 mod http_compat_io;
 mod http_forward;
+mod preparation;
 mod provider_http;
 mod provider_store;
 #[cfg(test)]

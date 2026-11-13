@@ -305,6 +305,67 @@ impl Drop for LogProcess {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn startup_signals_cancel_a_pending_provider_before_logging_or_listener_start() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    for signal in ["-TERM", "-INT"] {
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let address = origin.local_addr().unwrap();
+        let directory = RunDirectory::new(&format!(
+            "external-controller: '127.0.0.1:0'\nprofile: {{store-selected: true}}\nlog: {{log-file: logs/core.log}}\nrule-providers: {{pending: {{type: http, behavior: domain, format: text, path: pending.txt, url: 'http://{address}/rules'}}}}\nrules: ['MATCH,DIRECT']"
+        ));
+        let mut child = LogProcess::start(&directory);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut peer = loop {
+            match origin.accept() {
+                Ok((peer, _)) => break peer,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("provider fixture accept failed: {error}"),
+            }
+            if child.0.try_wait().unwrap().is_some() {
+                child.fail("process exited before its provider request");
+            }
+            if Instant::now() >= deadline {
+                child.fail("startup never reached the pending provider");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            assert!(head.len() < 8192);
+            let mut byte = [0];
+            peer.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        assert!(Command::new("kill")
+            .arg(signal)
+            .arg(child.0.id().to_string())
+            .status()
+            .unwrap()
+            .success());
+        assert!(
+            child.wait().success(),
+            "startup cancellation must exit normally"
+        );
+        let (stdout, stderr) = child.output();
+        assert!(
+            stdout.is_empty() && stderr.is_empty(),
+            "{stdout:?} {stderr:?}"
+        );
+        match peer.read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("startup signal retained its download socket: {other:?}"),
+        }
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+    }
+}
+
 #[test]
 fn logging_test_mode_validates_without_touching_the_log_path() {
     let directory = RunDirectory::new(

@@ -124,42 +124,66 @@ fn next_due(plan: &RuleProviderConfig, modified: Option<SystemTime>) -> Option<I
 }
 
 impl Prepared {
+    #[cfg(test)]
     pub(crate) async fn prepare(
         snapshot: Arc<RuntimeSnapshot>,
         directory: &Path,
         log_path: &Path,
     ) -> io::Result<Option<Self>> {
-        if !snapshot.resource_epoch().is_current()? {
-            return Self::prepare_candidate(snapshot, directory, log_path).await;
+        let (stop, stopped) = watch::channel(false);
+        let result = Self::prepare_until(snapshot, directory, log_path, stopped).await;
+        drop(stop);
+        result
+    }
+
+    /// Cooperatively stop preparation without dropping admitted blocking work.
+    /// The owner must keep polling this future until it returns after a stop.
+    pub(crate) async fn prepare_until(
+        snapshot: Arc<RuntimeSnapshot>,
+        directory: &Path,
+        log_path: &Path,
+        mut stopped: watch::Receiver<bool>,
+    ) -> io::Result<Option<Self>> {
+        crate::preparation::check_stopped(&stopped)?;
+        let candidate = !snapshot.resource_epoch().is_current()?;
+        let mut prepared =
+            Self::prepare_impl(snapshot, directory, log_path, candidate, &mut stopped).await?;
+        if !candidate {
+            if let Some(prepared) = &mut prepared {
+                // Recheck after asynchronous preparation: a retired owner must
+                // not be returned as the active startup resource.
+                prepared.activate_staged().await?;
+            }
         }
-        let mut prepared = Self::prepare_impl(snapshot, directory, log_path, false).await?;
-        if let Some(prepared) = &mut prepared {
-            // Recheck after asynchronous preparation: a retired owner must
-            // not be returned as the active startup resource.
-            prepared.activate_staged().await?;
-        }
+        crate::preparation::check_stopped(&stopped)?;
         Ok(prepared)
     }
 
     /// Initialize only the candidate catalog. Downloads go to an owned
     /// private directory; no live cache is created, replaced or touched.
+    #[cfg(test)]
     pub(crate) async fn prepare_candidate(
         snapshot: Arc<RuntimeSnapshot>,
         directory: &Path,
         log_path: &Path,
     ) -> io::Result<Option<Self>> {
-        Self::prepare_impl(snapshot, directory, log_path, true).await
+        let (stop, mut stopped) = watch::channel(false);
+        let result = Self::prepare_impl(snapshot, directory, log_path, true, &mut stopped).await;
+        drop(stop);
+        result
     }
 
-    async fn prepare_impl(
+    // Filesystem admission, private staging and native TLS trust are one
+    // synchronous phase. Its caller owns and awaits the blocking job even
+    // after cancellation, so no setup work can outlive preparation's return.
+    fn initialize(
         snapshot: Arc<RuntimeSnapshot>,
         directory: &Path,
         log_path: &Path,
         candidate: bool,
-    ) -> io::Result<Option<Self>> {
-        if snapshot.rule_provider_plans().is_empty() {
-            return Ok(None);
-        }
+        stopped: &watch::Receiver<bool>,
+    ) -> io::Result<(Self, mpsc::Sender<RuleProviderUpdateRequest>)> {
+        crate::preparation::check_stopped(stopped)?;
         let root = std::fs::canonicalize(directory).map_err(|error| failed(error.kind()))?;
         let log_absolute = if log_path.is_absolute() {
             log_path.to_path_buf()
@@ -181,6 +205,7 @@ impl Prepared {
         let mut paths = std::collections::BTreeMap::new();
         let mut states = Vec::new();
         for (_, plan) in snapshot.rule_provider_plans() {
+            crate::preparation::check_stopped(stopped)?;
             let path = provider_store::relative_path(plan);
             if let Some(path) = &path {
                 if candidate && plan.kind == RuleProviderType::Http {
@@ -249,12 +274,13 @@ impl Prepared {
                     .is_some_and(|url| url.scheme() == "https")
         });
         let fetcher = Fetcher::new(require_https)?;
+        crate::preparation::check_stopped(stopped)?;
         let writer = snapshot.take_rule_provider_writer()?;
         let (sender, requests) = mpsc::channel(UPDATE_QUEUE);
         let staging = candidate
             .then(|| Staging::new(&root).map(Arc::new))
             .transpose()?;
-        let mut prepared = Self {
+        let prepared = Self {
             snapshot,
             root,
             writer: Some(writer),
@@ -263,9 +289,33 @@ impl Prepared {
             requests,
             staging,
         };
+        Ok((prepared, sender))
+    }
+
+    async fn prepare_impl(
+        snapshot: Arc<RuntimeSnapshot>,
+        directory: &Path,
+        log_path: &Path,
+        candidate: bool,
+        stopped: &mut watch::Receiver<bool>,
+    ) -> io::Result<Option<Self>> {
+        crate::preparation::check_stopped(stopped)?;
+        if snapshot.rule_provider_plans().is_empty() {
+            return Ok(None);
+        }
+        let directory = directory.to_path_buf();
+        let log_path = log_path.to_path_buf();
+        let initializing = stopped.clone();
+        let (mut prepared, sender) = tokio::task::spawn_blocking(move || {
+            Self::initialize(snapshot, &directory, &log_path, candidate, &initializing)
+        })
+        .await
+        .map_err(|_| failed(io::ErrorKind::Other))??;
+        crate::preparation::check_stopped(stopped)?;
         let mut missing_http = Vec::new();
         // Seed every valid file/cache before any network dependency is used.
         for index in 0..prepared.states.len() {
+            crate::preparation::check_stopped(stopped)?;
             let kind = prepared.snapshot.rule_provider_plans()[index].1.kind;
             if kind == RuleProviderType::Inline {
                 continue;
@@ -275,6 +325,7 @@ impl Prepared {
                 .await
             {
                 Ok(()) => {
+                    crate::preparation::check_stopped(stopped)?;
                     let plan = &prepared.snapshot.rule_provider_plans()[index].1;
                     prepared.states[index].due = next_due(
                         plan,
@@ -284,8 +335,21 @@ impl Prepared {
                             .map(|stamp| stamp.modified),
                     );
                 }
-                Err(_) if kind == RuleProviderType::Http => missing_http.push(index),
+                Err(error)
+                    if kind == RuleProviderType::Http
+                        && error.kind() != io::ErrorKind::Interrupted =>
+                {
+                    // An absent/invalid HTTP cache is normally a soft miss.
+                    // A stop at this boundary must not start its download.
+                    crate::preparation::check_stopped(stopped)?;
+                    missing_http.push(index);
+                }
                 Err(error) => {
+                    if error.kind() == io::ErrorKind::Interrupted
+                        || crate::preparation::check_stopped(stopped).is_err()
+                    {
+                        return Err(error);
+                    }
                     if prepared
                         .snapshot
                         .rule_provider_reader()
@@ -296,12 +360,19 @@ impl Prepared {
                         return Err(error);
                     }
                     prepared.preflight_retained(index).await?;
+                    crate::preparation::check_stopped(stopped)?;
                     prepared.warn_once(index, &error);
                 }
             }
         }
         for index in missing_http {
-            if let Err(error) = prepared.update(index, None, true).await {
+            crate::preparation::check_stopped(stopped)?;
+            if let Err(error) = prepared.update(index, Some(&mut *stopped), true).await {
+                if error.kind() == io::ErrorKind::Interrupted
+                    || crate::preparation::check_stopped(stopped).is_err()
+                {
+                    return Err(error);
+                }
                 if prepared
                     .snapshot
                     .rule_provider_reader()
@@ -312,9 +383,12 @@ impl Prepared {
                     return Err(error);
                 }
                 prepared.preflight_retained(index).await?;
+                crate::preparation::check_stopped(stopped)?;
                 prepared.warn_once(index, &error);
             }
+            crate::preparation::check_stopped(stopped)?;
         }
+        crate::preparation::check_stopped(stopped)?;
         prepared
             .writer
             .as_mut()
@@ -322,6 +396,7 @@ impl Prepared {
             .mark_ready()
             .map_err(rule_provider_error)?;
         prepared.snapshot.install_rule_provider_updates(sender)?;
+        crate::preparation::check_stopped(stopped)?;
         Ok(Some(prepared))
     }
 
@@ -544,6 +619,13 @@ impl Prepared {
                         initial,
                     );
                     match stopped {
+                        Some(stopped) if initial => {
+                            tokio::select! {
+                                biased;
+                                error = crate::preparation::cancelled(stopped) => return Err(error),
+                                result = fetch => result,
+                            }
+                        }
                         Some(stopped) => {
                             if *stopped.borrow() {
                                 return Err(interrupted());
@@ -747,3 +829,7 @@ mod tests {
 #[cfg(test)]
 #[path = "provider_epoch_tests.rs"]
 mod epoch_tests;
+
+#[cfg(test)]
+#[path = "provider_prepare_cancel_tests.rs"]
+mod prepare_cancel_tests;

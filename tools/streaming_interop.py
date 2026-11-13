@@ -216,6 +216,16 @@ def validate_traffic(value):
     return value
 
 
+def validate_shared_traffic_samples(samples):
+    require(len(samples) == 4, 'shared traffic observation must contain four samples')
+    values = [validate_traffic(sample) for sample in samples]
+    require(all(value['upTotal'] == value['downTotal'] == 16 for value in values),
+            'TCP/UDP payload totals include overhead or omit data')
+    require(any(value['up'] > 0 for value in values) and any(value['down'] > 0 for value in values),
+            'shared sampler never published upload or download payload traffic')
+    require(values[-1]['up'] == values[-1]['down'] == 0, 'idle traffic did not return to zero')
+
+
 def validate_memory(value, *, first):
     require(isinstance(value, dict) and set(value) == {'inuse', 'oslimit'}, 'memory sample fields differ')
     require(all(connections.unsigned(item) for item in value.values()) and value['oslimit'] == 0, 'memory values or oslimit differ')
@@ -301,14 +311,17 @@ def shared_traffic_case(name, binary):
                     {'up': 0, 'down': 0, 'upTotal': 0, 'downTotal': 0}, 'shared traffic initial sample differs')
             with connections.open_tunnel(mixed, 'socks5', tcp.port, b'tcp-x'), Association(mixed) as association:
                 association.exchange(udp, b'udp-payload')
-                samples = []
+                http_samples, ws_samples = [], []
                 for _ in range(4):
-                    one, two = validate_traffic(http.next_json()), validate_traffic(ws.next_json())
-                    require(one == two, 'simultaneous subscribers observed different shared samples')
-                    require(one['upTotal'] == one['downTotal'] == 16, 'TCP/UDP payload totals include overhead or omit data')
-                    samples.append(one)
-                require(any(value['up'] > 0 and value['down'] > 0 for value in samples), 'shared sampler never published payload traffic')
-                require(samples[-1]['up'] == samples[-1]['down'] == 0, 'idle traffic did not return to zero')
+                    http_samples.append(http.next_json())
+                    ws_samples.append(ws.next_json())
+                # Go and Rust send each subscription on an independent timer.
+                # Ordinal frames can straddle the global sample tick, and a
+                # payload can span windows or directions. The paused-time
+                # Statistics tests prove exact shared windows/non-consuming
+                # reads; this wire case verifies each observed stream.
+                validate_shared_traffic_samples(http_samples)
+                validate_shared_traffic_samples(ws_samples)
                 require(udp.count() == 1, 'stream fixture repeated a functional datagram')
 
 

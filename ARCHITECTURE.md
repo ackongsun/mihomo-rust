@@ -267,6 +267,15 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 本批仍不是完整重载协调器：丢弃prepare/start/serve/finish future不等于异步排空，取消需要独立监督任务及blocking句柄；选择的活跃未落盘状态继承、文件激活事务/回滚、所有监听/HTTP/UDP/DNS/TUN/API与日志切换尚未接线。公共PUT继续501，不将内部owner测试当作公开重载验收。
 - 新增23项测试；1687项workspace、十一包ASan1168项、现有Go/Rust513项严格检查及19项Rust策略、miwifi私有环境90项库测试与9项CLI检查通过。TSan全部1168项断言完成，但命令因1项与既有独立复现相同的Darwin errno/TLS告警退出101，未记为全绿，未新增豁免或盲重跑。provider启动暂存漏激活由新增用例明确复现后修复；完整证据及剩余边界见COMPATIBILITY.md。
 
+## 启动准备的合作取消与 IO 回收（2026-11-13）
+
+- ProxyServer新增bind_in_dir_with_shutdown，持有同一binding future；shutdown先到时发送watch停止信号，再等待原准备及清理返回。私有Cancelled错误标记才映射None，真实IO Interrupted、其他初始化失败及panic仍传播。普通bind入口继续保持无取消sender至所有准备结束。
+- main在初始化前固定同一个SIGINT/SIGTERM future，传借用给binding，成功后继续用于serve；准备阶段取消正常退出0，不初始化日志。预先Ready的shutdown先于编译/缓存/监听副作用；每个绑定阶段及最终selected工作完成后检查停止，已创建的监听和TUN按原RAII路径释放，resolver显式关闭。
+- 运行代GeoIP/DNS/TLS/resolver/选择恢复、provider路径准入/TLS/staging、健康检查信任准备及末尾selected初始化均有受等待的blocking工作；取消不select掉这些句柄。已完成的真实IO错误优先，取消等待当前IO结束后才返回，因此慢/挂起文件系统可延长停止时间，没有硬取消SLA。
+- provider初始HTTP fetch用合作取消终止socket，初始取消不被HTTP cache/payload降级吞掉；publish/preflight等待完整工作。true或sender关闭表示取消，false通知不取消；原运行期更新调度保留既有语义。失败的候选不写现役下载cache，已建立的现役pool和写权限不变。
+- 本批没有把任意drop future变成异步排空：库调用方仍需保持并等待准备future；完整reload supervisor仍待接线。PreparedUi内部已有timeout可能丢弃Tokio FS future，不纳入本批“全部UI阻塞工作已回收”的保证；TUN/日志/监听提交、文件激活事务、活跃选择继承及完整Go公开重载仍未完成。PUT /configs继续501。
+- 本批1706项Rust、404项Python、ASan1186项及现有Go/Rust最终513项严格检查/19项Rust策略通过，设备分阶段108项库测试/11项CLI通过。TSan保留1185通过/1失败与2份errno报告；独立纯std程序复现缺失文件errno污染，不能把项目失败说成实测同一raw code或TSan全绿。工具同窗假设修正、首轮设备端口冲突及设施失败均保留，见COMPATIBILITY.md。
+
 ## HTTP 生态选型与兼容边界（2026-11-07）
 
 - 采用 `hyper`（仅 `client/server/http1`）、`hyper-util`（仅 `tokio`）和 `http-body-util`，均为 MIT 许可生态组件，兼容项目 GPL；不启用 HTTP/2、TLS、legacy client pool 或第二运行时。当前锁定版本分别为 1.12.0、0.1.21、0.1.5；以 Cargo.lock 为准。

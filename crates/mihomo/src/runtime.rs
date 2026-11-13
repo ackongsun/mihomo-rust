@@ -75,9 +75,46 @@ impl ProxyServer {
 
     /// Initialize required local resources relative to the configured run directory.
     pub async fn bind_in_dir(config: &Config, directory: &std::path::Path) -> anyhow::Result<Self> {
+        Self::bind_with_stop(config, directory, None).await
+    }
+
+    /// Cooperatively stop initialization without dropping its IO futures.
+    /// A shutdown request returns None only after owned preparation and
+    /// cleanup finish. This does not make dropping this future a drain.
+    pub async fn bind_in_dir_with_shutdown(
+        config: &Config,
+        directory: &std::path::Path,
+        shutdown: impl Future<Output = ()>,
+    ) -> anyhow::Result<Option<Self>> {
+        let (stop, stopped) = watch::channel(false);
+        let binding = Self::bind_with_stop(config, directory, Some(stopped));
+        tokio::pin!(binding, shutdown);
+        let result = tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                let _ = stop.send(true);
+                binding.await
+            }
+            result = &mut binding => result,
+        };
+        match result {
+            Err(error) if crate::preparation::is_cancelled(&error) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    async fn bind_with_stop(
+        config: &Config,
+        directory: &std::path::Path,
+        stopped: Option<watch::Receiver<bool>>,
+    ) -> anyhow::Result<Self> {
+        if let Some(stopped) = &stopped {
+            crate::preparation::check_stopped(stopped)?;
+        }
         let generations = Self::compile(config)?;
         let snapshot = generations.pin()?.snapshot().clone();
-        let result = Self::bind_compiled(config, directory, snapshot.clone(), generations).await;
+        let result =
+            Self::bind_compiled(config, directory, snapshot.clone(), generations, stopped).await;
         if result.is_err() {
             snapshot.shutdown_resolver().await;
         }
@@ -89,15 +126,36 @@ impl ProxyServer {
         directory: &std::path::Path,
         snapshot: Arc<RuntimeSnapshot>,
         generations: RuntimeGenerations,
+        requested_stop: Option<watch::Receiver<bool>>,
     ) -> anyhow::Result<Self> {
+        use crate::preparation::check_stopped;
         use anyhow::Context;
-        let resources = crate::generation_resources::GenerationResources::prepare(
-            config,
-            directory,
-            snapshot.clone(),
-            None,
-        )
-        .await?;
+        // Keep the uncancelled sender alive for the complete ordinary bind.
+        let (_keepalive, never_stopped) = watch::channel(false);
+        let stopped = requested_stop.as_ref().unwrap_or(&never_stopped);
+        check_stopped(stopped)?;
+        let resources = match requested_stop.as_ref() {
+            Some(stopped) => {
+                crate::generation_resources::GenerationResources::prepare_until(
+                    config,
+                    directory,
+                    snapshot.clone(),
+                    None,
+                    stopped.clone(),
+                )
+                .await?
+            }
+            None => {
+                crate::generation_resources::GenerationResources::prepare(
+                    config,
+                    directory,
+                    snapshot.clone(),
+                    None,
+                )
+                .await?
+            }
+        };
+        check_stopped(stopped)?;
         let tcp_budget = Arc::new(Semaphore::new(config.runtime.tcp_max_connections));
         let udp_budget = Arc::new(Semaphore::new(config.runtime.udp_max_connections));
         let dns_work = Arc::new(Semaphore::new(32));
@@ -117,6 +175,7 @@ impl ProxyServer {
         } else {
             None
         };
+        check_stopped(stopped)?;
         let ip: IpAddr = if !config.general.allow_lan {
             Ipv4Addr::LOCALHOST.into()
         } else if config.general.bind_address == "*" {
@@ -134,6 +193,7 @@ impl ProxyServer {
             (config.general.port, ListenerKind::Http),
             (config.general.socks_port, ListenerKind::Socks),
         ] {
+            check_stopped(stopped)?;
             if let Some(port) = port.filter(|port| *port != 0) {
                 let listener = TcpListener::bind((ip, port))
                     .await
@@ -156,6 +216,7 @@ impl ProxyServer {
             Arc::from([])
         };
         for (port, redir) in transparent_ports {
+            check_stopped(stopped)?;
             let Some(port) = port else { continue };
             let label = if redir { "REDIR" } else { "TPROXY" };
             let udp_listeners = if redir {
@@ -174,6 +235,7 @@ impl ProxyServer {
             };
             let mut unavailable = None;
             for address in addresses {
+                check_stopped(stopped)?;
                 match bind_transparent_pair(address, redir) {
                     Ok((tcp, udp)) => {
                         let kind = if redir {
@@ -208,6 +270,7 @@ impl ProxyServer {
                 .with_context(|| format!("binding required {label} TCP/UDP listeners"));
             }
         }
+        check_stopped(stopped)?;
         let dns = if let Some(runtime) = snapshot.dns_runtime()? {
             match config.dns.listen_address()? {
                 Some(address) => Some(
@@ -225,9 +288,11 @@ impl ProxyServer {
         } else {
             None
         };
+        check_stopped(stopped)?;
         let ui = mihomo_api::PreparedUi::prepare(&config.controller.ui, directory)
             .await
             .context("initializing required controller UI resources")?;
+        check_stopped(stopped)?;
         let controller = match config.controller.address {
             Some(address) => Some(
                 mihomo_api::ApiServer::bind(address, snapshot.clone(), config, ui)
@@ -263,13 +328,21 @@ impl ProxyServer {
         for udp in tproxy_udp.iter_mut().chain(redir_udp.iter_mut()) {
             udp.set_self_targets(udp_targets.clone());
         }
+        check_stopped(stopped)?;
         if let Some(tun) = &tun {
             tun.activate()
                 .context("activating the required TUN interface")?;
         }
         // No task is serving yet. Publish restored choices only after every
         // listener has bound, so a busy controller cannot overwrite a cache.
-        resources.initialize_selected(directory)?;
+        let path = directory.to_path_buf();
+        let resources = tokio::task::spawn_blocking(move || {
+            resources.initialize_selected(&path)?;
+            Ok::<_, anyhow::Error>(resources)
+        })
+        .await
+        .map_err(|_| io::Error::other("selected-group initialization worker failed"))??;
+        check_stopped(stopped)?;
         Ok(Self {
             listeners,
             snapshot,
@@ -784,6 +857,10 @@ mod tests;
 #[cfg(test)]
 #[path = "generation_runtime_tests.rs"]
 mod generation_tests;
+
+#[cfg(test)]
+#[path = "runtime_prepare_cancel_tests.rs"]
+mod prepare_cancel_tests;
 
 #[cfg(test)]
 mod provider_runtime_tests {

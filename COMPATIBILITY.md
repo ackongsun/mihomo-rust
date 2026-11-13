@@ -812,3 +812,25 @@ workspace Release、ARM64 musl Release及设备库harness构建通过。主机�
 最终汇总`target/reload-owner-acceptance.json`，独立产物及原始证据保存在`target/accepted-reload-owner-620ee177474d/`；包括首次1686项记录、provider新用例红测、最终门禁、ASan/TSan、Release/ELF、冻结输入、互通JSONL及设备结果。前批独立errno小项目与失败日志一并保留，明确它是沿用的诊断证据，本批未重新运行该复现。构建产物、真实配置与凭据均未纳入提交。
 
 仍需受监督的完整协调器：丢弃prepare/start/serve/finish future不能保证异步排空；取消必须保留并等待后台及blocking句柄。provider激活仍逐文件且发生在内部Core发布后，失败不保证回滚文件/运行代；候选选择仍需活跃未落盘状态继承及最终可写性预检。监听复用/变更、HTTP/UDP/DNS/TUN/API/日志切换、资源预算与退休旧流的完整生命周期、Go公开重载及OpenWrt生产验收尚未完成。本批未切换生产服务，也不把上述内部测试写成公开热重载支持。
+
+## 2026-11-13：启动准备的合作取消与阻塞工作回收
+
+ProxyServer新增bind_in_dir_with_shutdown：停止信号到达时发送watch取消，再继续等待原binding及清理，不通过select丢弃准备。只有私有Cancelled标记映射None；真实IO Interrupted、其他初始化错误及worker panic保留失败。main在初始化前固定同一INT/TERM future，成功后借给serve，启动取消正常退出0、不初始化日志。原bind无取消入口仍保留，false sender持有到准备结束。
+
+GeoIP/DNS/TLS/resolver/选择恢复、provider路径/TLS/staging、健康信任及最终selected初始化均经明确await的blocking工作，阶段边界检查true/closed取消，false通知不取消。初始HTTP fetch取消关闭连接，不能被HTTP cache/payload降级吞掉；publish/preflight等待已开始工作，完成错误优先于取消。绑定/UI/TUN阶段前后及最后一次await后复查停止，返回前释放已绑定资源并关闭resolver。完整reload supervisor、任意drop future的异步回收及提交事务仍未接线，**PUT /configs继续501**。
+
+- 首轮`./build.sh check`的fmt、Clippy `-D warnings`及workspace **1706项Rust通过**，53个suite、0失败/忽略。新增19项：marker/wait2、provider5、owner7、公开bind4、真实进程1（分别发INT和TERM）。覆盖预取消无副作用、sender关闭、false通知、HTTP头/体取消、payload不吞取消、候选保留现役状态、阻塞工作等待、真实IO错误及panic、信号future复用及正常退出。之后只改两份Python验证工具文件，Rust/manifest及主程序SHA保持未变，未重复编译Rust来代替工具诊断。
+- Python设施 **404项通过**，使用`-Werror`，含流量工具新增8项。最初八组Go/Rust回归有512通过/1失败，后纠正工具合同并复验完整streaming工具16项，连同其余七组最终 **513项严格检查、19项Rust策略通过**。未改超时或自动重试，原失败单列如下。
+- workspace Release、ARM64 musl主程序及八包Linux库harness构建通过；546份冻结输入保存工具修正前后两个版本，仅streaming工具及其测试变更，生产Rust/manifest逐文件一致。主机 **11,883,664B**，SHA256 `815279bb304d17410d92f9a395b189ffff6cf4060479067458569c1cb513ad6d`；ARM64 musl **11,886,624B（约11.34MiB）**，SHA256 `a48d47e5e15f3311caa852d999ed5dc970a4381eb87eb2ecd421b8d25955296e`，ELF64/AArch64、无INTERP/NEEDED。
+- 十一包library **ASan1186项通过**、退出0，无诊断；完整TSan使用`--no-fail-fast`运行，**1185通过、1失败、2项errno/TLS报告、退出101**，不能记作TSan全绿。失败是既有owner最终保存测试在DNS准备时得到cannot read Fake-IP cache，发生于首个std::errno报告处；没有放过缓存错误或更改产品降级。nightly重建std，RUSTFLAGS/RUSTDOCFLAGS匹配，无新增suppression、降低并发或盲重跑取绿；范围不是全workspace、第三方C/汇编全插桩或设备sanitizer。
+- miwifi私有namespace分阶段 **108项唯一库测试、11项CLI检查通过**。库补验17组覆盖全部18项新增library；CLI单独复验既有9项及两项真实进程取消：观测HTTP GET后向已验证namespace/exe/argv/start-time的核心发TERM/INT，均退出0、下载socket EOF、stdout/stderr空，未初始化日志或写下载cache。两种日志流、本地时钟及PUT configs=501仍通过。各轮私有资源清理完成，生产PID13785及`/usr/libexec/mihomo-rust-8d6cb156f312`、宿主网络前后不变；未切换Nikki、修改UCI/宿主防火墙路由、读取真实订阅或连接真实节点。
+
+流量回归原失败为Rust HTTP/WS同序号帧不相等。源码核对固定Go和Rust均为独立发送ticker加全局采样ticker，不提供同序号帧同窗保证；工具还不能假设一份TCP/UDP载荷必在同一窗、双向必同窗或同窗只能读一次。修正wire验收为分别检查四帧完整schema/无符号整数、总量精确16、速率不超过实际总量、每向见到正流量并最终归零，保留UDP只发送一次；单全局窗口及读取不consume由已有paused-time单测严格验证。新增8项验证工具测试覆盖错位、分窗、异向、重复快照及各种无效样本，不为通过修改产品ticker。原错误未记录实际样本；Go、新Rust、旧accepted Rust各一次诊断均通过，因此**仍不能精确归因原事件**，不以新绿色覆盖旧失败。
+
+TSan首报在File::open失败后、实际读取errno前插入__tsan_read4；两份报告均涉及已结束线程的errno地址复用。新增独立纯std小项目（无依赖/unsafe、2048个短命线程、目录只读、结果用原子收集）实际输出wrong_not_found=1、first_raw_errno=25（ENOTTY），伴随3份errno/TLS报告并退出134，直接复现缺失文件被误分类。该证据强力支持项目同类失败的工具链污染解释；项目read_error包装已丢失raw errno，不能宣称项目实测也是25。主TSan的1项断言失败及全部报告仍保留，不把单次重跑绿色当作解决。
+
+设备首轮在未改动的API日志套件中12通过/1失败，失败是结束后重绑端口AddrInUse，尚无精确归因；同一harness和2线程补验13项通过，未改测试断言/产品/并发。补验库108项通过后，新增CLI验收的/proc task children查询失败，调整临时设施为namespace/exe/argv身份发现，再单独完成11项CLI；未将该设施失败当成产品失败或删除原始记录。两次失败轮次均清理完私有资源，primary_failure_preserved=true。
+
+最终汇总`target/reload-cancel-acceptance.json`，独立产物及原始证据保存在`target/accepted-reload-cancel-a48d47e5e15f/`。包括原始门禁、Python、首轮/修正后流量对照、三版本单次诊断、ASan/TSan、纯std errno复现、Release/ELF、两份冻结输入及三轮设备记录；临时设施源码与构建命令保留，target/真实配置/凭据未纳入提交。
+
+本批只保证明确保留并等待的合作取消路径。丢弃prepare/start/serve/finish future仍不保证异步排空，完整协调器必须监督并保留句柄；慢文件系统不承诺硬停止期限。UI准备内部既有timeout会丢弃Tokio FS future，不纳入本批“全部UI工作已join”的保证。活跃选择继承、文件激活事务/回滚、所有监听/HTTP/UDP/DNS/TUN/API/日志切换及公开Go/OpenWrt重载验收仍待完成。

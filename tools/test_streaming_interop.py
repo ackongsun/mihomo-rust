@@ -109,6 +109,68 @@ class WireContracts(unittest.TestCase):
 
 
 class MetricContracts(unittest.TestCase):
+    @staticmethod
+    def burst_sample(up=0, down=0):
+        return {'up': up, 'down': down, 'upTotal': 16, 'downTotal': 16}
+
+    def test_shared_traffic_allows_subscribers_to_observe_adjacent_windows(self):
+        idle = self.burst_sample()
+        http = [self.burst_sample(16, 16), idle, idle, idle]
+        websocket = [idle, self.burst_sample(16, 16), idle, idle]
+        subject.validate_shared_traffic_samples(http)
+        subject.validate_shared_traffic_samples(websocket)
+
+    def test_shared_traffic_allows_split_bursts_and_asymmetric_direction_windows(self):
+        idle = self.burst_sample()
+        for samples in [
+            [self.burst_sample(5, 5), self.burst_sample(11, 11), idle, idle],
+            [self.burst_sample(5, 0), self.burst_sample(11, 5), self.burst_sample(0, 11), idle],
+        ]:
+            with self.subTest(samples=samples):
+                subject.validate_shared_traffic_samples(samples)
+
+    def test_shared_traffic_allows_repeated_reads_of_the_same_shared_window(self):
+        active, idle = self.burst_sample(16, 16), self.burst_sample()
+        subject.validate_shared_traffic_samples([active, active, idle, idle])
+
+    def test_shared_traffic_rejects_wrong_totals_even_when_rates_are_in_range(self):
+        for totals in [{'upTotal': 15}, {'downTotal': 17}, {'upTotal': 0, 'downTotal': 0}]:
+            samples = [self.burst_sample(16, 16), dict(self.burst_sample(), **totals),
+                       self.burst_sample(), self.burst_sample()]
+            with self.subTest(totals=totals), self.assertRaises(AssertionError):
+                subject.validate_shared_traffic_samples(samples)
+
+    def test_shared_traffic_rejects_rates_above_actual_payload_totals(self):
+        for rate in [{'up': 17}, {'down': 17}]:
+            samples = [dict(self.burst_sample(16, 16), **rate), self.burst_sample(),
+                       self.burst_sample(), self.burst_sample()]
+            with self.subTest(rate=rate), self.assertRaises(AssertionError):
+                subject.validate_shared_traffic_samples(samples)
+
+    def test_shared_traffic_requires_observed_upload_and_download_then_final_idle(self):
+        idle = self.burst_sample()
+        invalid = [[idle] * 4, [self.burst_sample(16, 0), idle, idle, idle],
+                   [self.burst_sample(0, 16), idle, idle, idle],
+                   [self.burst_sample(16, 16), idle, idle, self.burst_sample(1, 0)],
+                   [self.burst_sample(16, 16), idle, idle, self.burst_sample(0, 1)]]
+        for samples in invalid:
+            with self.subTest(samples=samples), self.assertRaises(AssertionError):
+                subject.validate_shared_traffic_samples(samples)
+
+    def test_shared_traffic_retains_complete_schema_and_unsigned_integer_checks(self):
+        base = self.burst_sample(16, 16)
+        invalid = [dict(base, up=True), dict(base, down=-1), dict(base, up='16'),
+                   dict(base, down=16.0), dict(base, upTotal=True), dict(base, extra=1),
+                   {key: value for key, value in base.items() if key != 'downTotal'}]
+        for sample in invalid:
+            with self.subTest(sample=sample), self.assertRaises(AssertionError):
+                subject.validate_shared_traffic_samples([sample] + [self.burst_sample()] * 3)
+
+    def test_shared_traffic_requires_the_bounded_four_sample_observation(self):
+        for count in [0, 3, 5]:
+            with self.subTest(count=count), self.assertRaises(AssertionError):
+                subject.validate_shared_traffic_samples([self.burst_sample(16, 16)] * count)
+
     def test_traffic_requires_exact_unsigned_fields_and_no_wire_overhead(self):
         sample = {'up': 12, 'down': 13, 'upTotal': 12, 'downTotal': 13}
         self.assertEqual(subject.validate_traffic(sample), sample)

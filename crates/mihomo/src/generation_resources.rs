@@ -13,6 +13,8 @@ use mihomo_core::RuntimeSnapshot;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::preparation::check_stopped;
+
 pub(crate) struct GenerationResources {
     snapshot: Arc<RuntimeSnapshot>,
     providers: Option<crate::rule_providers::Prepared>,
@@ -29,14 +31,47 @@ pub(crate) struct RunningGenerationResources {
 }
 
 impl GenerationResources {
-    /// Returned errors close initialized resolvers. Dropping this preparation
-    /// future does not asynchronously drain work; cancellation still requires
-    /// supervision by the future reload coordinator.
+    /// Prepare without cancellation. The sender stays alive until every
+    /// required preparation phase and its blocking work have completed.
     pub(crate) async fn prepare(
         config: &Config,
         directory: &Path,
         snapshot: Arc<RuntimeSnapshot>,
-        previous: Option<&RuntimeSnapshot>,
+        previous: Option<&Arc<RuntimeSnapshot>>,
+    ) -> anyhow::Result<Self> {
+        let (stop, stopped) = watch::channel(false);
+        let result = Self::prepare_until(config, directory, snapshot, previous, stopped).await;
+        drop(stop);
+        result
+    }
+
+    /// Cooperatively cancel network preparation and await already-started
+    /// blocking work before closing initialized resolvers. The caller must
+    /// retain this future until completion; dropping it does not drain work.
+    pub(crate) async fn prepare_until(
+        config: &Config,
+        directory: &Path,
+        snapshot: Arc<RuntimeSnapshot>,
+        previous: Option<&Arc<RuntimeSnapshot>>,
+        stopped: watch::Receiver<bool>,
+    ) -> anyhow::Result<Self> {
+        #[cfg(test)]
+        {
+            Self::prepare_until_impl(config, directory, snapshot, previous, stopped, None).await
+        }
+        #[cfg(not(test))]
+        {
+            Self::prepare_until_impl(config, directory, snapshot, previous, stopped).await
+        }
+    }
+
+    async fn prepare_until_impl(
+        config: &Config,
+        directory: &Path,
+        snapshot: Arc<RuntimeSnapshot>,
+        previous: Option<&Arc<RuntimeSnapshot>>,
+        stopped: watch::Receiver<bool>,
+        #[cfg(test)] initialized_hook: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
     ) -> anyhow::Result<Self> {
         // Validate before entering the error-cleanup path: a caller must not
         // be able to pass the current owner as a candidate and close it.
@@ -55,7 +90,22 @@ impl GenerationResources {
                 .context("preparing runtime generation resources");
             }
         }
-        let result = Self::prepare_inner(config, directory, snapshot.clone(), previous).await;
+        // Pre-cancellation does not adopt or close resources that the caller
+        // might already have initialized on this snapshot.
+        check_stopped(&stopped)?;
+        #[cfg(test)]
+        let result = Self::prepare_inner(
+            config,
+            directory,
+            snapshot.clone(),
+            previous,
+            stopped,
+            initialized_hook,
+        )
+        .await;
+        #[cfg(not(test))]
+        let result =
+            Self::prepare_inner(config, directory, snapshot.clone(), previous, stopped).await;
         if result.is_err() {
             snapshot.shutdown_resolver().await;
         }
@@ -66,47 +116,85 @@ impl GenerationResources {
         config: &Config,
         directory: &Path,
         snapshot: Arc<RuntimeSnapshot>,
-        previous: Option<&RuntimeSnapshot>,
+        previous: Option<&Arc<RuntimeSnapshot>>,
+        stopped: watch::Receiver<bool>,
+        #[cfg(test)] initialized_hook: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
     ) -> anyhow::Result<Self> {
-        snapshot
-            .initialize_geoip(directory)
-            .context("initializing GEOIP resources")?;
-        match previous {
-            Some(previous) => snapshot.initialize_dns_with_router_from(previous, directory),
-            None => snapshot.initialize_dns_with_router(directory),
-        }
-        .context("initializing DNS resources")?;
-        snapshot
-            .initialize_tls()
-            .context("initializing TLS trust resources")?;
-        snapshot
-            .initialize_resolver()
-            .context("initializing the system address resolver")?;
         let selected = config.controller.address.is_some() && config.profile.store_selected;
-        if selected && !snapshot.rule_provider_plans().is_empty() {
-            snapshot
-                .restore_selected_for_resources(directory)
-                .context("restoring selected routes for rule-provider initialization")?;
-        }
-        let providers = crate::rule_providers::Prepared::prepare(
+        let initializing = snapshot.clone();
+        let previous = previous.cloned();
+        let path = directory.to_path_buf();
+        let initializing_stop = stopped.clone();
+        // Never select cancellation against this handle: even after the
+        // caller requests stop, the worker retains its resources until its
+        // current IO completes and the next checkpoint can observe stop.
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            check_stopped(&initializing_stop)?;
+            initializing
+                .initialize_geoip(&path)
+                .context("initializing GEOIP resources")?;
+            check_stopped(&initializing_stop)?;
+            match previous {
+                Some(previous) => initializing.initialize_dns_with_router_from(&previous, &path),
+                None => initializing.initialize_dns_with_router(&path),
+            }
+            .context("initializing DNS resources")?;
+            check_stopped(&initializing_stop)?;
+            initializing
+                .initialize_tls()
+                .context("initializing TLS trust resources")?;
+            check_stopped(&initializing_stop)?;
+            initializing
+                .initialize_resolver()
+                .context("initializing the system address resolver")?;
+            #[cfg(test)]
+            if let Some(hook) = initialized_hook {
+                hook()?;
+            }
+            check_stopped(&initializing_stop)?;
+            if selected && !initializing.rule_provider_plans().is_empty() {
+                initializing
+                    .restore_selected_for_resources(&path)
+                    .context("restoring selected routes for rule-provider initialization")?;
+            }
+            check_stopped(&initializing_stop)?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| io::Error::other("runtime generation preparation worker failed"))??;
+        check_stopped(&stopped)?;
+        let providers = crate::rule_providers::Prepared::prepare_until(
             snapshot.clone(),
             directory,
             &config.resolved_log_file(directory),
+            stopped.clone(),
         )
         .await
         .context("initializing required rule providers")?;
+        check_stopped(&stopped)?;
         let health = if snapshot.automatic_group_plans().is_empty() {
             None
         } else {
+            let initializing = snapshot.clone();
+            let stopped = stopped.clone();
             Some(
-                crate::group_health::Prepared::new(snapshot.clone())
-                    .context("initializing automatic group health checks")?,
+                tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                    check_stopped(&stopped)?;
+                    // HTTPS probes may load system trust during construction.
+                    let health = crate::group_health::Prepared::new(initializing)
+                        .context("initializing automatic group health checks")?;
+                    check_stopped(&stopped)?;
+                    Ok(health)
+                })
+                .await
+                .map_err(|_| io::Error::other("runtime generation preparation worker failed"))??,
             )
         };
         let persistence = snapshot
             .dns_runtime()?
             .filter(|runtime| runtime.has_persistence())
             .cloned();
+        check_stopped(&stopped)?;
         Ok(Self {
             snapshot,
             providers,
@@ -236,3 +324,7 @@ impl RunningGenerationResources {
 #[cfg(test)]
 #[path = "generation_resources_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "generation_prepare_cancel_tests.rs"]
+mod prepare_cancel_tests;

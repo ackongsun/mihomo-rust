@@ -78,9 +78,19 @@ async fn run() -> Result<ExitCode> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT watcher")?;
     let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM watcher")?;
-    let server = ProxyServer::bind_in_dir(&config, &args.dir)
+    let shutdown = async move {
+        tokio::select! {
+            _ = sigint.recv() => {}
+            _ = sigterm.recv() => {}
+        }
+    };
+    tokio::pin!(shutdown);
+    let server = ProxyServer::bind_in_dir_with_shutdown(&config, &args.dir, &mut shutdown)
         .await
         .context("initializing the TCP proxy")?;
+    let Some(server) = server else {
+        return Ok(ExitCode::SUCCESS);
+    };
     let listener_count = server.local_addrs()?.len();
     let dns_listening = server.dns_addr()?.is_some();
     let _logging = logging::init(
@@ -108,12 +118,6 @@ async fn run() -> Result<ExitCode> {
             "unsupported proxy node isolated from the TCP data path"
         );
     }
-    let shutdown = async move {
-        tokio::select! {
-            _ = sigint.recv() => {}
-            _ = sigterm.recv() => {}
-        }
-    };
     if let Err(error) = server.serve(shutdown).await {
         tracing::error!(kind = ?error.kind(), "proxy runtime stopped after a subsystem failure");
         return Ok(ExitCode::FAILURE);
