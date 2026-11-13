@@ -54,7 +54,7 @@ enum Upgrade {
     },
     Connect {
         downstream: OnUpgrade,
-        flow: FlowMetadata,
+        flow: Box<FlowMetadata>,
         context: ConnectionContext,
     },
 }
@@ -292,18 +292,26 @@ async fn relay_upgrade(upgrade: Upgrade, snapshot: &RuntimeSnapshot) -> io::Resu
             flow,
             context,
         } => {
+            let mut flow = *flow;
             let downstream = tokio::time::timeout(SETUP_TIMEOUT, downstream)
                 .await?
                 .map_err(io::Error::other)?;
+            // Read through Upgraded so Hyper's already buffered tunnel bytes
+            // participate in sniffing and are replayed exactly once.
+            let mut downstream = TokioIo::new(downstream);
+            let captured =
+                crate::tcp_sniff::inspect(&mut downstream, &[], snapshot, &mut flow).await?;
             // As in Go, CONNECT's 200 precedes route establishment.
-            let (upstream, guard) = match snapshot
+            let (mut upstream, guard) = match snapshot
                 .connect_tcp_tracked(&flow, tokio::time::Instant::now() + SETUP_TIMEOUT, context)
                 .await
             {
                 Ok(TrackedTcp::Stream(upstream, guard)) => (upstream, guard),
                 Ok(TrackedTcp::Drop(guard)) => {
+                    drop(captured);
                     // Free parser pre-read allocations for the delayed DROP.
                     let parts = downstream
+                        .into_inner()
                         .downcast::<TokioIo<HttpCompatIo<PrefixedStream>>>()
                         .map_err(|_| io::Error::other("unexpected HTTP upgrade transport"))?;
                     let PrefixedStream { socket, prefix, .. } = parts.io.into_inner().into_inner();
@@ -318,9 +326,18 @@ async fn relay_upgrade(upgrade: Upgrade, snapshot: &RuntimeSnapshot) -> io::Resu
                 }
                 Err(error) => return Err(error),
             };
+            if let Some(bytes) = captured {
+                tokio::select! {
+                    _ = guard.cancelled() => return Ok(()),
+                    result = tokio::time::timeout(SETUP_TIMEOUT, async {
+                        tokio::io::AsyncWriteExt::write_all(&mut upstream, &bytes).await?;
+                        tokio::io::AsyncWriteExt::flush(&mut upstream).await
+                    }) => { result??; }
+                }
+            }
             tokio::select! {
                 _ = guard.cancelled() => {}
-                result = mihomo_transport::relay_bidirectional(TokioIo::new(downstream), upstream) => { result?; }
+                result = mihomo_transport::relay_bidirectional(downstream, upstream) => { result?; }
             }
         }
     }
@@ -574,7 +591,7 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
         if commands
             .send(Command::Upgrade(Upgrade::Connect {
                 downstream,
-                flow,
+                flow: Box::new(flow),
                 context,
             }))
             .await

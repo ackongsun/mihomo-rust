@@ -7,14 +7,16 @@
 //! - TLS: the `server_name` (SNI) extension of a ClientHello.
 //! - HTTP: the `Host` header of a request.
 //!
-//! All inputs are treated as untrusted and possibly truncated; every parser is
-//! bounds-checked and returns [`None`] rather than panicking. QUIC and other
-//! transports are out of scope for this first slice.
+//! [`Inspector`] distinguishes incomplete prefixes from definitive misses.
+//! Parsers are bounded and inspect only; the caller owns TCP reads, deadlines,
+//! cancellation and replay. HTTP/2, QUIC and other transports are out of scope.
 
 mod http;
+mod inspector;
 mod tls;
 
 pub use http::sniff_http_host;
+pub use inspector::{Inspector, Probe};
 pub use tls::sniff_tls_sni;
 
 /// The protocol a host was sniffed from.
@@ -47,20 +49,34 @@ pub struct Sniff {
 /// practice. Returns [`None`] when neither protocol matches or no host can be
 /// recovered. Never panics regardless of input.
 pub fn sniff(bytes: &[u8]) -> Option<Sniff> {
-    if let Some(host) = sniff_tls_sni(bytes) {
-        return Some(Sniff {
-            protocol: SniffProtocol::Tls,
-            host,
-        });
+    match Inspector::new(true, true).inspect(bytes) {
+        Probe::Found(sniff) => Some(sniff),
+        Probe::NeedMore | Probe::Miss => None,
     }
-    if let Some(host) = sniff_http_host(bytes) {
-        return Some(Sniff {
-            protocol: SniffProtocol::Http,
-            host,
-        });
-    }
-    None
 }
+
+fn domain(host: &str) -> Option<String> {
+    if host.is_empty()
+        || host.len() > 253
+        || !host.is_ascii()
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || !label.as_bytes()[0].is_ascii_alphanumeric()
+                || !label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod inspector_tests;
 
 #[cfg(test)]
 mod tests {

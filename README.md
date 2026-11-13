@@ -1,8 +1,12 @@
 # mihomo-rust
 
-本批接通运行时容量调整：完整 HTTP `PUT /configs`、SIGHUP 和库重载入口可修改 TCP 连接、UDP association/flow 及健康探测并发限额。缩容只限制新准入，不撤销已准入连接或探测；健康预算跨新旧运行代共享。旧自动组退休先停止新探测，已入网探测按原 deadline 排空，全局停机仍取消并回收。`runtime` 是 Rust 扩展，原默认值及硬上限保持；实际预算与配置视图按顺序安装，成功回执确认安装完成，不承诺跨组件瞬时原子切换。行为范围见下文及[兼容记录](COMPATIBILITY.md)，本说明不作为设备验收或 Go 原生等价结论。
+本批接通可选 TCP 嗅探：SOCKS4/5、HTTP CONNECT 与透明/TUN TCP 的共用连接路径可从 HTTP/1 authority 或 TLS SNI 选路。TLS 复用 rustls Acceptor，HTTP 复用 httparse；默认关闭，预读有界且完整重放，支持配置重载。HTTP/2、QUIC及真实设备运行不在本批已验证范围；分层验收结果见[兼容记录](COMPATIBILITY.md)。
 
-本批 `./build.sh check` **1968项Rust**、**495项Python设施**、相关八库 **ASan 1317项**通过；实际二进制新增容量4组通过，既有Go/Rust回归 **757项严格检查、30项策略**及Rust文件日志4组通过。Release与ARM64 musl构建通过，静态主程序 **12,848,504B（约12.25MiB）**。**TSan 1315通过、2失败并报告2处errno竞争，未通过**；相同工具链纯std复现缺失文件错误分类污染，原因与证据边界见[兼容记录](COMPATIBILITY.md)。本批未访问设备或切换Nikki。
+本批 `./build.sh check` **2005项Rust**、**513项Python设施**、相关九库 **ASan 1294项**通过；新增嗅探Go/Rust **6组共同场景、12项严格检查**及Rust Fake-IP策略通过，连同既有原生工具合计 **769项严格、31项策略**，另有Rust容量4组与文件日志4组。Release与ARM64 musl构建通过，静态主程序 **12,958,056B（约12.36MiB）**。**TSan虽1294项断言全部通过，但有1份errno竞争报告并非零退出，仍未通过**；未宣称修复此前Darwin问题。本批未访问设备或切换Nikki，范围见[兼容记录](COMPATIBILITY.md)。
+
+前一容量批次接通运行时容量调整：完整 HTTP `PUT /configs`、SIGHUP 和库重载入口可修改 TCP 连接、UDP association/flow 及健康探测并发限额。缩容只限制新准入，不撤销已准入连接或探测；健康预算跨新旧运行代共享。旧自动组退休先停止新探测，已入网探测按原 deadline 排空，全局停机仍取消并回收。`runtime` 是 Rust 扩展，原默认值及硬上限保持；实际预算与配置视图按顺序安装，成功回执确认安装完成，不承诺跨组件瞬时原子切换。行为范围见下文及[兼容记录](COMPATIBILITY.md)，本说明不作为设备验收或 Go 原生等价结论。
+
+该容量批次 `./build.sh check` **1968项Rust**、**495项Python设施**、相关八库 **ASan 1317项**通过；实际二进制新增容量4组通过，既有Go/Rust回归 **757项严格检查、30项策略**及Rust文件日志4组通过。Release与ARM64 musl构建通过，静态主程序 **12,848,504B（约12.25MiB）**。**TSan 1315通过、2失败并报告2处errno竞争，未通过**；相同工具链纯std复现缺失文件错误分类污染，原因与证据边界见[兼容记录](COMPATIBILITY.md)。该容量批次未访问设备或切换Nikki。
 
 前一 PATCH 批次接通 `PATCH /configs` 的 `mode` 与 `log-level` 联合更新：复用现有日志过滤器和重载准入，失败保留两项旧值，GET及后续PUT/文件重载保持一致；不新建运行代或重读provider/DNS。**1936项Rust**、**475项Python**、相关五库 **ASan/TSan各1089项**通过；新增Go/Rust PATCH **8组共同场景、16项严格检查**通过，连同既有工具合计 **757项严格、30项策略**，另有Rust文件日志4项。ARM64静态主程序 **12,827,256B（约12.23MiB）**。本批没有PATCH设备功能验收或生产部署；macOS原生信任库曾间歇报错，失败与诊断保留，尚未精确归因。完整范围见[兼容记录](COMPATIBILITY.md)。
 
@@ -89,7 +93,7 @@ mihomo-rust/
 │   ├── mihomo-protocol/       # SOCKS/HTTP wire 编解码
 │   ├── mihomo-auth/           # 入站认证
 │   ├── mihomo-inbound/        # 增量入站握手状态机
-│   ├── mihomo-sniff/          # TLS SNI / HTTP Host 嗅探（尚未接线）
+│   ├── mihomo-sniff/          # TLS SNI / HTTP/1 authority 增量嗅探
 │   ├── mihomo-rules/          # 规则编译和匹配
 │   ├── mihomo-geodata/        # GeoIP2/sing/Meta 本地 MMDB 读取与标签匹配
 │   ├── mihomo-dns/            # DNS 服务、过滤、共享 IPv4 Fake-IP 与原子快照
@@ -194,6 +198,26 @@ rules:
 ```
 
 可配置 `port`（HTTP 转发与 CONNECT）、`socks-port`、`authentication: ["user:password"]`，以及普通 `http`/`socks5` 代理节点和静态 `select` 组。普通 SOCKS5 节点显式设置 `udp: true` 后支持 UDP 代理出站。默认规则未匹配时 DIRECT；本批通过控制 API 接入手动选择，具体支持范围如下。
+
+可选 TCP 嗅探默认关闭，可按 Go 风格配置启用：
+
+```yaml
+sniffer:
+  enable: true
+  override-destination: true
+  parse-pure-ip: true
+  force-dns-mapping: true
+  sniff:
+    HTTP: {ports: [80, "8080-8880"]}
+    TLS: {ports: [443, 8443]}
+  force-domain: ["+.example.test"]
+  skip-domain: ["+.private.test"]
+  skip-src-address: ["192.0.2.0/24"]
+```
+
+仅纯 IP、redir-host 映射或命中 `force-domain` 的连接参与；显式代理目标域名和已知 Fake-IP 映射默认保留，除非 force 命中。`skip-domain` 过滤识别出的新域名，源/目标地址可用 literal/CIDR 过滤。协议可单独覆盖 `override-destination`：false 仍用识别域名匹配 DOMAIN/域名规则集，但保留原目标拨号；true 才替换实际目标。连接记录独立显示 `sniffHost`。未知 Fake-IP 只有识别到合法域名且允许目标覆盖时才可恢复，否则仍拒绝。
+
+空协议列表不会隐式开启嗅探；HTTP/TLS 的空端口列表分别表示80/443。也支持旧 `sniffing` 和 `port-whitelist`，非空 `sniff` 优先。首字节最多等待1秒，随后所有检测共享1秒，不随分片延期；捕获最多64KiB原始字节，TLS另有rustls内部有界缓冲。失败、读取错误、EOF或超时保留原路由和字节，server-first协议可在期限后继续。TLS等待完整合法ClientHello，较Go早期SNI解析可能更晚识别。普通HTTP forward不额外嗅探正文。HTTP/2、QUIC和嗅探失败缓存未实现；启用并选择未实现协议会明确拒绝，不能仅凭接受字段宣称支持。完整PUT/SIGHUP可更新策略，已有连接保持原代。
 
 自动代理组支持 `url-test`、`fallback` 和 `load-balance`，可嵌套在手动 `select` 中。`url-test` 使用成功 HEAD 探测的延迟选择成员，并按 `tolerance`（毫秒）保留相近的当前成员；`fallback` 按配置顺序选择可用成员；`load-balance.strategy` 支持 `consistent-hashing`、`round-robin`、`sticky-sessions`。一致哈希采用 rendezvous 算法，保持目的地址分配稳定，但不承诺与 Go 选择相同节点。`url` 支持 HTTP/HTTPS，`interval` 为秒（默认 300），`timeout` 为毫秒（默认及最大 5000）；探测仅在服务运行后启动，跨代共享 `runtime.health-check-concurrency` 额度（默认及最大 8），旧代退休按原期限排空在途探测，全局关闭时取消并回收。首次探测前允许使用候选，全部失败则拒绝连接；成员/URL配置保持静态，proxy-provider、lazy 和其他未列选项仍不支持。
 

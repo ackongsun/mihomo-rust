@@ -923,9 +923,11 @@ async fn handle_connection(
             return result;
         }
     };
-    let flow = FlowMetadata::new(Network::Tcp, request.destination, request.port)
+    let mut flow = FlowMetadata::new(Network::Tcp, request.destination, request.port)
         .with_source_addr(source)
         .with_inbound_port(inbound_port);
+    let captured =
+        crate::tcp_sniff::inspect(&mut socket, buffer.readable(), &snapshot, &mut flow).await?;
     let mut context = ConnectionContext::new(
         if protocol == InboundProtocol::Socks4 {
             "Socks4"
@@ -952,6 +954,7 @@ async fn handle_connection(
     let (mut upstream, guard) = match upstream {
         Ok(TrackedTcp::Stream(upstream, guard)) => (upstream, guard),
         Ok(TrackedTcp::Drop(guard)) => {
+            drop(captured);
             drop(buffer);
             // The owner retains its permit throughout virtual DROP, while a
             // control close or listener shutdown can end the wait immediately.
@@ -968,13 +971,16 @@ async fn handle_connection(
     tokio::select! {
         _ = guard.cancelled() => return Ok(()),
         result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            upstream.write_all(buffer.readable()).await?;
+            upstream
+                .write_all(captured.as_deref().unwrap_or_else(|| buffer.readable()))
+                .await?;
             // Protocol codecs can accept an owned frame before the socket is
             // writable. The relay does not know about these preceding writes.
             upstream.flush().await
         }) => { result??; }
     }
     // Release the handshake allocation before entering the long-lived relay.
+    drop(captured);
     drop(buffer);
     tokio::select! {
         _ = guard.cancelled() => {}
@@ -995,6 +1001,10 @@ mod generation_tests;
 #[cfg(test)]
 #[path = "runtime_prepare_cancel_tests.rs"]
 mod prepare_cancel_tests;
+
+#[cfg(test)]
+#[path = "sniff_runtime_tests.rs"]
+mod sniff_tests;
 
 #[cfg(test)]
 mod provider_runtime_tests {

@@ -37,6 +37,9 @@ mod dns_respect_tests;
 mod dns_routing;
 mod generation;
 mod geoip;
+mod sniffer;
+#[cfg(test)]
+mod sniffer_tests;
 pub use generation::{GenerationCommitError, RuntimeGeneration, RuntimeGenerations};
 #[cfg(test)]
 mod health_feedback_tests;
@@ -144,6 +147,7 @@ pub struct RuntimeSnapshot {
     routes: Arc<RouteTable>,
     automatic_groups: Vec<AutomaticGroupPlan>,
     group_probe_notify: Arc<tokio::sync::Notify>,
+    sniffer: mihomo_config::Sniffer,
     health_check_concurrency: usize,
     health_probe_budget: Arc<mihomo_budget::Budget>,
     adapters: Vec<TcpAdapter>,
@@ -322,6 +326,7 @@ impl RuntimeSnapshot {
             routes,
             automatic_groups,
             group_probe_notify: Arc::new(tokio::sync::Notify::new()),
+            sniffer: config.sniffer.clone(),
             health_check_concurrency: config.runtime.health_check_concurrency,
             health_probe_budget,
             adapters,

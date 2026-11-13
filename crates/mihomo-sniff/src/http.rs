@@ -1,136 +1,132 @@
-//! HTTP request `Host` sniffing.
-//!
-//! Parses the leading bytes of a TCP stream as the start of an HTTP/1.x
-//! request and extracts the authority from the `Host` header. The input is
-//! untrusted and possibly truncated: the header block must be complete
-//! (terminated by `\r\n\r\n`) before a host is returned, and every access is
-//! bounds-checked. The parser never panics regardless of input.
+//! Bounded HTTP/1 request authority inspection using httparse.
 
-/// HTTP methods recognized in a request line. Kept to the well-known set
-/// (plus the HTTP/2 connection preface method `PRI`) so arbitrary text is not
-/// mistaken for an HTTP request.
-const KNOWN_METHODS: &[&[u8]] = &[
-    b"GET", b"POST", b"HEAD", b"PUT", b"DELETE", b"CONNECT", b"OPTIONS", b"TRACE", b"PATCH", b"PRI",
+use crate::{domain, Inspector, Probe, Sniff, SniffProtocol};
+
+const MAX_HEADER_BYTES: usize = 8192;
+const MAX_HEADERS: usize = 64;
+const METHODS: &[&[u8]] = &[
+    b"GET", b"POST", b"HEAD", b"PUT", b"DELETE", b"CONNECT", b"OPTIONS", b"TRACE", b"PATCH",
 ];
 
-/// Parse the start of an HTTP request and return the `Host` authority, or
-/// `None`.
-///
-/// Returns `None` if `bytes` is not a well-formed HTTP request start, if the
-/// header block is not yet complete, or if no usable `Host` header is present.
-/// Any port suffix is stripped; a bracketed IPv6 literal yields the bare
-/// address. Never panics regardless of input.
+/// Recover a legal non-IP HTTP/1 authority from a complete header block.
+/// Values are lowercased, optional ports removed and trailing dots stripped,
+/// matching Go's HTTP sniffer. Incomplete, malformed and unsupported input
+/// returns None; use Inspector when an incomplete prefix must be distinguished.
 pub fn sniff_http_host(bytes: &[u8]) -> Option<String> {
-    // Require a complete header block before trusting any host value.
-    let head_end = find_subsequence(bytes, b"\r\n\r\n")?;
-    let head = bytes.get(..head_end)?;
-
-    let first_line_end = find_subsequence(head, b"\r\n")?;
-    let request_line = head.get(..first_line_end)?;
-    if !valid_request_line(request_line) {
-        return None;
+    match Inspector::new(true, false).inspect(bytes) {
+        Probe::Found(sniff) => Some(sniff.host),
+        Probe::NeedMore | Probe::Miss => None,
     }
-
-    let headers = head.get(first_line_end + 2..)?;
-    find_host(headers)
 }
 
-/// Validate an HTTP request line: `METHOD SP REQUEST-TARGET SP HTTP-VERSION`.
-fn valid_request_line(line: &[u8]) -> bool {
-    let mut parts = line.split(|&b| b == b' ');
-    let Some(method) = parts.next() else {
-        return false;
-    };
-    let Some(target) = parts.next() else {
-        return false;
-    };
-    let Some(version) = parts.next() else {
-        return false;
-    };
-    // Reject a request line with more than the two required spaces.
-    if parts.next().is_some() {
-        return false;
-    }
-    if target.is_empty() || !KNOWN_METHODS.contains(&method) {
-        return false;
-    }
-    version.starts_with(b"HTTP/")
+pub(crate) struct HttpInspector {
+    scanned: usize,
 }
+impl HttpInspector {
+    pub(crate) fn new() -> Self {
+        Self { scanned: 0 }
+    }
 
-/// Scan header lines for the first case-insensitive `Host` header and return
-/// its authority with any port stripped.
-fn find_host(headers: &[u8]) -> Option<String> {
-    for raw_line in headers.split(|&b| b == b'\n') {
-        let line = strip_trailing_cr(raw_line);
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            continue;
-        };
-        if !eq_ignore_ascii_case(&line[..colon], b"Host") {
-            continue;
+    pub(crate) fn inspect(&mut self, prefix: &[u8]) -> Probe {
+        let method_end = prefix.iter().take(8).position(|byte| *byte == b' ');
+        match method_end {
+            Some(end)
+                if !METHODS
+                    .iter()
+                    .any(|method| method.eq_ignore_ascii_case(&prefix[..end])) =>
+            {
+                return Probe::Miss
+            }
+            None => {
+                return if METHODS.iter().any(|method| {
+                    prefix.len() <= method.len()
+                        && method[..prefix.len()].eq_ignore_ascii_case(prefix)
+                }) {
+                    Probe::NeedMore
+                } else {
+                    Probe::Miss
+                };
+            }
+            Some(_) => {}
         }
-        let value = trim_ascii(&line[colon + 1..]);
-        return strip_port(value);
+        // Check only newly supplied bytes plus delimiter overlap. A slow peer
+        // cannot cause the complete httparse/header scan once per input byte.
+        let end = prefix.len().min(MAX_HEADER_BYTES);
+        let start = self.scanned.saturating_sub(3);
+        let head_end = prefix[start..end]
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .map(|offset| start + offset + 4);
+        self.scanned = end;
+        let Some(head_end) = head_end else {
+            return if prefix.len() >= MAX_HEADER_BYTES {
+                Probe::Miss
+            } else {
+                Probe::NeedMore
+            };
+        };
+        match parse(&prefix[..head_end]) {
+            Some(host) => Probe::Found(Sniff {
+                protocol: SniffProtocol::Http,
+                host,
+            }),
+            None => Probe::Miss,
+        }
     }
-    None
 }
 
-/// Strip an optional `:port` suffix from an authority. A bracketed IPv6
-/// literal yields the bare address; a non-bracketed value with a single `:`
-/// followed by digits is treated as `host:port`.
-fn strip_port(value: &[u8]) -> Option<String> {
-    if value.is_empty() {
+fn parse(head: &[u8]) -> Option<String> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut request = httparse::Request::new(&mut headers);
+    if !request.parse(head).ok()?.is_complete() || !matches!(request.version, Some(0 | 1)) {
         return None;
     }
-    if value[0] == b'[' {
-        let end = value.iter().position(|&b| b == b']')?;
-        let host = value.get(1..end)?;
-        if host.is_empty() {
+    let method = request.method?;
+    let target = request.path?;
+    let target_authority = if method.eq_ignore_ascii_case("CONNECT") {
+        Some(target)
+    } else if target.starts_with('/') || target == "*" {
+        None
+    } else {
+        let authority = target.split_once("://").map_or(target, |(_, rest)| rest);
+        Some(authority.split(['/', '?', '#']).next().unwrap_or(""))
+    };
+    if let Some(authority) = target_authority {
+        // Go considers absolute-form/CONNECT authority before the Host field.
+        let value = authority
+            .split_once('@')
+            .map_or(authority, |(_, host)| host);
+        if let Some(host) = authority_host(value) {
+            return Some(host);
+        }
+    }
+    let host = request
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("host"))?;
+    authority_host(
+        std::str::from_utf8(host.value)
+            .ok()?
+            .trim_matches([' ', '\t']),
+    )
+}
+
+fn authority_host(value: &str) -> Option<String> {
+    if value.starts_with('[') {
+        return None;
+    }
+    let host = if let Some((host, port)) = value.split_once(':') {
+        if port.is_empty()
+            || !port.bytes().all(|byte| byte.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
             return None;
         }
-        return String::from_utf8(host.to_vec()).ok();
-    }
-    let colon_count = value.iter().filter(|&&b| b == b':').count();
-    if colon_count == 1 {
-        let idx = value.iter().position(|&b| b == b':').unwrap();
-        let (host, port) = value.split_at(idx);
-        let port = &port[1..];
-        if !host.is_empty() && !port.is_empty() && port.iter().all(|b| b.is_ascii_digit()) {
-            return String::from_utf8(host.to_vec()).ok();
-        }
-    }
-    String::from_utf8(value.to_vec()).ok()
-}
-
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn strip_trailing_cr(line: &[u8]) -> &[u8] {
-    if line.last() == Some(&b'\r') {
-        &line[..line.len() - 1]
+        host
     } else {
-        line
-    }
-}
-
-fn trim_ascii(value: &[u8]) -> &[u8] {
-    let start = value.iter().position(|b| !b.is_ascii_whitespace());
-    let Some(start) = start else {
-        return &[];
+        value
     };
-    let end = value
-        .iter()
-        .rposition(|b| !b.is_ascii_whitespace())
-        .unwrap()
-        + 1;
-    &value[start..end]
-}
-
-fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+    domain(host.trim_end_matches('.'))
 }
 
 /// Test helper: build a minimal, complete HTTP request with the given `Host`
@@ -164,15 +160,15 @@ mod tests {
     }
 
     #[test]
-    fn test_ipv6_literal_host_is_unbracketed() {
+    fn test_ipv6_literal_host_is_not_a_sniffed_domain() {
         let req = build_request("GET", "/", Some("[2001:db8::1]:443"));
-        assert_eq!(sniff_http_host(&req), Some("2001:db8::1".to_string()));
+        assert_eq!(sniff_http_host(&req), None);
     }
 
     #[test]
-    fn test_ipv6_literal_without_port() {
+    fn test_ipv6_literal_without_port_is_not_a_sniffed_domain() {
         let req = build_request("GET", "/", Some("[::1]"));
-        assert_eq!(sniff_http_host(&req), Some("::1".to_string()));
+        assert_eq!(sniff_http_host(&req), None);
     }
 
     #[test]
@@ -180,7 +176,7 @@ mod tests {
         let mut req = Vec::new();
         req.extend_from_slice(b"GET / HTTP/1.1\r\n");
         req.extend_from_slice(b"hOsT: Example.COM\r\n\r\n");
-        assert_eq!(sniff_http_host(&req), Some("Example.COM".to_string()));
+        assert_eq!(sniff_http_host(&req), Some("example.com".to_string()));
     }
 
     #[test]

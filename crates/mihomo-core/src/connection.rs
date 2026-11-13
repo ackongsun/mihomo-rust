@@ -119,7 +119,12 @@ impl ConnectionMetadata {
             inbound_name: context.inbound_name,
             inbound_user: context.inbound_user,
             rematch_name: String::new(),
-            host: flow.routing_host().unwrap_or("").to_owned(),
+            host: flow
+                .destination
+                .as_domain()
+                .or(flow.dns_host.as_deref())
+                .unwrap_or("")
+                .to_owned(),
             dns_mode: dns_mode.to_owned(),
             uid: 0,
             process: flow.process_name.clone().unwrap_or_default(),
@@ -128,7 +133,7 @@ impl ConnectionMetadata {
             special_rules: String::new(),
             remote_destination: String::new(),
             dscp: 0,
-            sniff_host: String::new(),
+            sniff_host: flow.sniff_host.clone().unwrap_or_default(),
         }
     }
 
@@ -616,6 +621,7 @@ pub(super) fn validate_input(flow: &FlowMetadata, context: &ConnectionContext) -
         .as_domain()
         .map_or(0, str::len)
         .saturating_add(flow.dns_host.as_ref().map_or(0, String::len))
+        .saturating_add(flow.sniff_host.as_ref().map_or(0, String::len))
         .saturating_add(flow.process_name.as_ref().map_or(0, String::len))
         .saturating_add(context.inbound_name.len())
         .saturating_add(context.inbound_user.len());
@@ -627,7 +633,9 @@ pub(super) fn validate_input(flow: &FlowMetadata, context: &ConnectionContext) -
 }
 
 pub(super) fn dns_mode(original: &FlowMetadata, prepared: &FlowMetadata) -> &'static str {
-    if prepared.destination.as_domain().is_some()
+    if prepared.sniff_host.is_some() {
+        "normal"
+    } else if prepared.destination.as_domain().is_some()
         && crate::builtin_host_ip(&prepared.destination).is_some()
     {
         "hosts"

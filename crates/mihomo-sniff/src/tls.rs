@@ -1,137 +1,78 @@
-//! TLS ClientHello SNI sniffing.
+//! Incremental TLS ClientHello parsing with rustls's bounded Acceptor.
 //!
-//! Parses the leading bytes of a TCP stream as a single TLS Handshake record
-//! carrying a ClientHello and extracts the first `host_name` entry from the
-//! `server_name` extension (type 0x0000).
-//!
-//! The input is untrusted and possibly truncated: every field read is
-//! bounds-checked and any structural truncation yields `None`. Declared
-//! lengths are clamped to the bytes actually available; the parser never reads
-//! past the end of the slice. ClientHellos spanning multiple TLS records are
-//! out of scope (they are treated as truncated and return `None`).
+//! Unlike Go's early-SNI-prefix parser, this waits for a complete, structurally
+//! valid ClientHello, including signature_algorithms. Failure only rejects the
+//! sniffing candidate: the caller retains the original stream for forwarding.
 
-/// TLS record content type for handshake messages.
-const CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
-/// Handshake message type for ClientHello.
-const HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
-/// Extension type for `server_name` (SNI).
-const EXTENSION_SERVER_NAME: u16 = 0x0000;
-/// SNI name type for `host_name`.
-const NAME_TYPE_HOST_NAME: u8 = 0x00;
+use std::io::Cursor;
 
-/// Parse a TLS ClientHello and return the SNI `host_name`, or `None`.
-///
-/// Returns `None` if `bytes` does not start with a Handshake record containing
-/// a (possibly truncated) ClientHello, if the `server_name` extension is
-/// absent, or if any structure needed to reach the SNI name is truncated.
-/// Never panics regardless of input.
+use rustls::server::Acceptor;
+
+use crate::{domain, Inspector, Probe, Sniff, SniffProtocol};
+
+/// Inspect a complete ClientHello without negotiating TLS or sending an alert.
+/// Supports TCP fragments and multiple TLS records through Inspector. IP SNI,
+/// missing SNI, malformed input and incomplete prefixes produce None.
 pub fn sniff_tls_sni(bytes: &[u8]) -> Option<String> {
-    // Record header: type(1) | legacy_version(2) | length(2).
-    if bytes.len() < 5 || bytes[0] != CONTENT_TYPE_HANDSHAKE {
-        return None;
+    match Inspector::new(false, true).inspect(bytes) {
+        Probe::Found(sniff) => Some(sniff.host),
+        Probe::NeedMore | Probe::Miss => None,
     }
-    let record_len = u16::from_be_bytes([bytes[3], bytes[4]]) as usize;
-    // Handshake header: msg_type(1) | length(3, big-endian).
-    if bytes.len() < 9 || bytes[5] != HANDSHAKE_CLIENT_HELLO {
-        return None;
-    }
-    let handshake_len =
-        (usize::from(bytes[6]) << 16) | (usize::from(bytes[7]) << 8) | usize::from(bytes[8]);
-
-    // Parse only within the declared handshake length, clamped both to the
-    // bytes actually present and to the declared record payload (the 4-byte
-    // handshake header is counted inside record_len).
-    let payload_len = handshake_len
-        .min(bytes.len() - 9)
-        .min(record_len.saturating_sub(4));
-    let payload = bytes.get(9..9 + payload_len)?;
-
-    let mut body = Reader::new(payload);
-    body.advance(2)?; // client_version (legacy, not validated)
-    body.advance(32)?; // random
-    let session_id_len = usize::from(body.u8()?);
-    body.advance(session_id_len)?;
-    let cipher_suites_len = usize::from(body.u16()?);
-    body.advance(cipher_suites_len)?;
-    let compression_len = usize::from(body.u8()?);
-    body.advance(compression_len)?;
-    let extensions_len = usize::from(body.u16()?);
-    // Extensions may be truncated in the buffer; parse what is available.
-    let extensions = body.take(extensions_len.min(body.remaining()))?;
-
-    let mut ext = Reader::new(extensions);
-    while ext.remaining() >= 4 {
-        let ext_type = ext.u16()?;
-        let ext_len = usize::from(ext.u16()?);
-        let ext_data = ext.take(ext_len)?;
-        if ext_type == EXTENSION_SERVER_NAME {
-            return parse_server_name(ext_data);
-        }
-    }
-    None
 }
 
-/// Parse the `server_name` extension payload and return the first
-/// `host_name` entry, or `None` if absent, empty, truncated, or not valid
-/// UTF-8 (SNI names are ASCII in practice).
-fn parse_server_name(data: &[u8]) -> Option<String> {
-    let mut reader = Reader::new(data);
-    let list_len = usize::from(reader.u16()?);
-    let list = reader.take(list_len.min(reader.remaining()))?;
+pub(crate) struct TlsInspector {
+    acceptor: Acceptor,
+    fed: usize,
+}
+impl TlsInspector {
+    pub(crate) fn new() -> Self {
+        Self {
+            acceptor: Acceptor::default(),
+            fed: 0,
+        }
+    }
 
-    let mut entry = Reader::new(list);
-    while entry.remaining() >= 3 {
-        let name_type = entry.u8()?;
-        let name_len = usize::from(entry.u16()?);
-        let name = entry.take(name_len)?;
-        if name_type == NAME_TYPE_HOST_NAME {
-            if name.is_empty() {
-                return None;
+    pub(crate) fn inspect(&mut self, prefix: &[u8]) -> Probe {
+        if prefix.first().is_some_and(|byte| *byte != 0x16) {
+            return Probe::Miss;
+        }
+        let mut reader = Cursor::new(&prefix[self.fed..]);
+        while reader.position() < reader.get_ref().len() as u64 {
+            match self.acceptor.read_tls(&mut reader) {
+                Ok(0) | Err(_) => return Probe::Miss,
+                Ok(count) => self.fed += count,
             }
-            return String::from_utf8(name.to_vec()).ok();
+            match self.acceptor.accept() {
+                Ok(Some(accepted)) => {
+                    return match accepted.client_hello().server_name().and_then(domain) {
+                        Some(host) => Probe::Found(Sniff {
+                            protocol: SniffProtocol::Tls,
+                            host,
+                        }),
+                        None => Probe::Miss,
+                    };
+                }
+                Ok(None) => {}
+                // Do not write AcceptedAlert: this is inspection, not a TLS server.
+                Err(_) => return Probe::Miss,
+            }
         }
-    }
-    None
-}
-
-/// A bounds-checked forward-only cursor over a byte slice. Every accessor
-/// returns `None` instead of reading past the end.
-struct Reader<'a> {
-    data: &'a [u8],
-}
-
-impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data }
-    }
-
-    fn remaining(&self) -> usize {
-        self.data.len()
-    }
-
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let (head, tail) = self.data.split_at_checked(n)?;
-        self.data = tail;
-        Some(head)
-    }
-
-    fn advance(&mut self, n: usize) -> Option<()> {
-        self.take(n)?;
-        Some(())
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        self.take(1).map(|b| b[0])
-    }
-
-    fn u16(&mut self) -> Option<u16> {
-        let b = self.take(2)?;
-        Some(u16::from_be_bytes([b[0], b[1]]))
+        Probe::NeedMore
     }
 }
 
-/// Assemble a minimal but structurally valid TLS ClientHello record embedding
-/// `sni` as the only `host_name` in a `server_name` extension. Test-only.
+#[cfg(test)]
+const NAME_TYPE_HOST_NAME: u8 = 0;
+#[cfg(test)]
+const EXTENSION_SERVER_NAME: u16 = 0;
+#[cfg(test)]
+const HANDSHAKE_CLIENT_HELLO: u8 = 1;
+#[cfg(test)]
+const CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
+
+/// Assemble a complete TLS ClientHello with SNI and signature algorithms.
+/// The previous fixture omitted signature_algorithms, which rustls correctly
+/// rejects before exposing ClientHello. Keep the SNI's existing field offsets.
 #[cfg(test)]
 pub(crate) fn build_client_hello(sni: &str) -> Vec<u8> {
     // server_name extension data: list_length(2) | name_type(1) | name_len(2) | name
@@ -148,6 +89,7 @@ pub(crate) fn build_client_hello(sni: &str) -> Vec<u8> {
     extensions.extend_from_slice(&EXTENSION_SERVER_NAME.to_be_bytes());
     extensions.extend_from_slice(&(ext_data.len() as u16).to_be_bytes());
     extensions.extend_from_slice(&ext_data);
+    extensions.extend_from_slice(&[0, 13, 0, 4, 0, 2, 4, 3]);
 
     // ClientHello body.
     let mut body = Vec::new();
@@ -231,24 +173,23 @@ mod tests {
 
     #[test]
     fn test_missing_sni_extension_returns_none() {
-        // Valid ClientHello structure whose only extension is not server_name.
+        // Valid ClientHello whose extensions do not include server_name.
         let mut record = build_client_hello("example.com");
         // Locate the extension type field: record header(5) + hs header(4)
         // + version(2) + random(32) + sid(1) + suites(3) + compression(2)
         // + extensions_len(2) = offset 51.
-        record[51] = 0x00;
-        record[52] = 0x0a; // supported_groups instead of server_name
+        record[51] = 0xaa;
+        record[52] = 0xaa; // Valid unknown extension instead of server_name.
         assert_eq!(sniff_tls_sni(&record), None);
     }
 
     #[test]
     fn test_inflated_record_length_returns_none() {
-        // Declared record/handshake lengths larger than the buffer: parsing is
-        // clamped to the available bytes, so the SNI stays reachable.
+        // Inflated record lengths must not recover SNI from a shorter prefix.
         let mut record = build_client_hello("example.com");
         record[3] = 0xFF;
         record[4] = 0xFF;
-        assert_eq!(sniff_tls_sni(&record), Some("example.com".to_string()));
+        assert_eq!(sniff_tls_sni(&record), None);
     }
 
     #[test]
@@ -279,9 +220,12 @@ mod tests {
     #[test]
     fn test_non_utf8_sni_returns_none() {
         let mut record = build_client_hello("example.com");
-        // Corrupt the last byte of the SNI name into invalid UTF-8.
-        let last = record.len() - 1;
-        record[last] = 0xFF;
+        // Signature algorithms follow SNI in the complete fixture.
+        let offset = record
+            .windows(b"example.com".len())
+            .position(|part| part == b"example.com")
+            .unwrap();
+        record[offset] = 0xFF;
         assert_eq!(sniff_tls_sni(&record), None);
     }
 

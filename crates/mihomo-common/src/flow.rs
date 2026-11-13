@@ -75,6 +75,9 @@ pub struct FlowMetadata {
     /// Host recovered from the local redir-host DNS mapping. The destination
     /// retains the original real IP for IP rules, DIRECT and UDP delivery.
     pub dns_host: Option<String>,
+    /// Host observed from application bytes. Routing may use it without changing
+    /// the original IP or DNS mapping used for dialing.
+    pub sniff_host: Option<String>,
 }
 
 impl FlowMetadata {
@@ -88,6 +91,7 @@ impl FlowMetadata {
             inbound_port: None,
             process_name: None,
             dns_host: None,
+            sniff_host: None,
         }
     }
 
@@ -97,7 +101,10 @@ impl FlowMetadata {
     }
 
     pub fn routing_host(&self) -> Option<&str> {
-        self.destination.as_domain().or(self.dns_host.as_deref())
+        self.sniff_host
+            .as_deref()
+            .or(self.destination.as_domain())
+            .or(self.dns_host.as_deref())
     }
 
     pub fn with_source_addr(mut self, source: SocketAddr) -> Self {
@@ -189,5 +196,24 @@ mod inbound_port_tests {
         assert_eq!(flow.source_port, Some(54321));
         assert_eq!(flow.destination_port, 443);
         assert_eq!(flow.clone(), flow);
+    }
+}
+
+#[cfg(test)]
+mod sniff_tests {
+    use super::*;
+    #[test]
+    fn sniff_routing_identity_does_not_change_dial_identity_or_dns_mapping() {
+        let ip = "192.0.2.7".parse().unwrap();
+        let mut flow = FlowMetadata::new(Network::Tcp, Destination::Ip(ip), 443);
+        assert!(flow.sniff_host.is_none());
+        flow.dns_host = Some("mapped.test".into());
+        flow.sniff_host = Some("sniffed.test".into());
+        assert_eq!(flow.routing_host(), Some("sniffed.test"));
+        assert_eq!(flow.destination.as_ip(), Some(ip));
+        assert_eq!(flow.dns_host.as_deref(), Some("mapped.test"));
+        flow.destination = Destination::Domain("dial.test".into());
+        assert_eq!(flow.routing_host(), Some("sniffed.test"));
+        assert_eq!(flow.destination.as_domain(), Some("dial.test"));
     }
 }

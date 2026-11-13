@@ -50,7 +50,7 @@
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、GEOIP/LAN、no-resolve | 🟡 已接入 TCP/UDP | 41 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、select/url-test/fallback/load-balance、隐式GLOBAL | 🟡 主机及Linux设备定向通过 | 256用户组/16384用户边；自动组定时HEAD健康检查、容差/顺序/哈希/RR/sticky策略，TCP/UDP能力过滤；全部失败拒绝；静态成员，proxy-provider/lazy未支持；未验真实节点自动切换 |
 | core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 三mode每入口一次原子读取、强制节点不绕过Fake-IP保护、选择缓存与并发保存；隔离节点不直连；TCP连接追踪按下节限定范围接入，重载与UDP追踪待接入 |
-| sniff | TLS SNI、HTTP Host | ✅ 定向验证通过 | 32 项测试；尚未接入实际连接的嗅探流程，QUIC 待实现 |
+| sniff | TLS SNI、HTTP/1 authority | 🟡 主机 Go/Rust 对照通过 | rustls Acceptor/httparse；新增6组共同原生场景，透明/TUN共享适配器仅主机库测试；不含HTTP/2、QUIC或设备运行验收 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机全量回归通过 | Hickory 0.26.3；每角色 16 查询/5 秒/64 结果/cache0；显式 main/proxy/direct，跨角色 16 个网络尝试 |
 | geodata | 本地 MMDB GEOIP、LAN、GeoIP2/sing/Meta | 🟡 本地真实 Go 互通通过 | 18 组资源/格式测试；TCP/UDP 接线；64MiB 原始文件、每解码 65536 步/1MiB payload、256 Meta 标签；非全库预校验 |
 | DNS/Fake-IP | 普通 UDP/TCP 服务、IPv4 合成/反查/filter/持久化 | 🟡 本地Go与隔离设备路径通过 | 本批DNS包主机36项/Linux40项及core/app接线；Go DNS190/190、旧设备TCP持久化短测；dd7f932私有TUN矩阵已验双栈TCP/UDP劫持；1000条/512KiB快照/5秒单writer；IPv6 Fake-IP、普通cache、加密DNS及生产DNS接管仍未实现或验收 |
@@ -1004,3 +1004,23 @@ CLI通过同一supervisor支持完整HTTP PUT、SIGHUP和库handle改变有效�
 TSan的两项失败分别是准备资源路径校验错误和provider取消夹具等待origin超时；两份报告都显示新blocking线程在std `fs::metadata`读取errno，与已经结束的独立fixture线程在`ReadDir/remove_dir_all`写同址errno冲突。用同一nightly、重建std与TSan参数再次运行无项目依赖/unsafe的纯std小项目：2048个短命线程，实际输出`wrong_not_found=1`、`first_raw_errno=25`并报2份errno竞争、退出信号6，独立复现缺失文件被误分类。证据支持外部Darwin工具链/TLS生命周期问题方向，不能据此证明本项目两次实际错误也是25，亦不能把TSan标绿；项目的固定脱敏错误未保留原始errno。定向诊断只单列，不覆盖原始全量失败，也没有通过容忍资源校验失败或修改生产逻辑取绿。
 
 本批没有SSH、真实订阅/节点访问、设备运行或生产服务切换；ARM64构建不代表OpenWrt/LAN/Nikki接管验收。为完成验证仅清理本批前的非活动增量缓存，保留源码、当前缓存、二进制、归档与原始日志。汇总与失败原文见`target/capacity-reload-acceptance.json`，独立哈希归档为`target/accepted-capacity-reload-b1f74124634c/`。TSan未解决问题、活动TUN/透明入口完整重绑及其他迁移缺口继续保留。
+
+
+## 2026-11-13：TCP HTTP/1 与 TLS 嗅探运行时接线
+
+`sniffer` 从仅有独立解析器接入了实际TCP选路：SOCKS4/5、HTTP CONNECT、透明/TUN TCP共用有界collector，配合Go风格协议/端口/域名/地址策略。HTTP复用已有httparse，TLS复用已有rustls Acceptor；无新外部依赖版本、运行时、线程或全局任务队列。默认禁用且不额外读流或复制握手前缀；策略随完整PUT/SIGHUP候选更新。override=false仍按识别域名匹配DOMAIN/域名规则集，拨号保留原IP或域名；override=true才改目标。旧连接和在途owner保持原snapshot，识别的sniffHost与dial host分别记录并计入原保留预算。详见README配置示例和ARCHITECTURE合同。
+
+- 最终 `./build.sh check` 的fmt、Clippy `-D warnings`、**2005项Rust（56 suites，0失败/忽略）**通过，相比上一容量批次增加37项（config6、common1、core5、sniff11、app14）。最终 `-Werror` Python设施 **513项**通过，新嗅探工具设施18项；加强oracle前509项的通过记录另存，不替代最终版。
+- 对common/rules/rule-provider/sniff/config/core/API/DNS/app九个library重建nightly std，编译与doc flags匹配：**ASan 1294项通过，0失败/忽略、无诊断**；**TSan 1294项断言通过，0失败/忽略，但报告1处errno竞争，退出101，未通过**。没有suppression、降低并发、跳过失败、延长deadline或重跑取绿；不是全workspace、第三方C/汇编全插桩或设备sanitizer验收。此前容量批次的std-only错误分类复现仍是历史证据，本轮没有重跑该复现，不能据它确定这次报告的根因。
+- 固定二进制执行16个原生工具全部通过：新增Go/Rust每端6组、共12项共同严格检查，覆盖三入口的HTTP/TLS原始载荷、认证、精确一次前缀重放和半关闭，override与端口/force/skip过滤、server-first/不完整头截止回退，以及完整PUT/SIGHUP和失败候选保留最后启用策略。plain SOCKS sinks直接比较实际目标域名/IP，不解析或拨号SNI；旧流继续双向传输，新流实际检查出站，不将204视为激活证据。额外Rust Fake-IP策略含未知映射合法覆盖恢复、禁止覆盖/非法Host拒绝与已知映射默认不嗅探。连同旧工具共 **769项严格、31项策略**，另有Rust容量4项与文件日志4项；功能请求无重试，readiness/只读观察另列。
+- workspace Release与ARM64 musl构建通过。主机二进制 **13,084,160B**，ARM64 ELF **12,958,056B（约12.36MiB）**，无动态解释器或动态段；固定Go基线仍为ac017cdd，SHA256不变。没有本轮SSH、真实订阅/代理节点访问、OpenWrt运行、生产部署或Nikki切换。
+
+TLS只观察MemoryBIO生成的真实ClientHello并原样中继，不构成完整TLS握手、证书或加密节点验收。原生四次write及20ms间隔只证明提交分段，不证明TCP或collector实际读取四次；多TLS-record重组由独立Rust解析器测试覆盖。HTTP读取最多8192B头/64字段，TLS要求完整结构合法的ClientHello；较Go early-SNI/Host可能等待更久。应用wire前缀最多64KiB，另有rustls内部握手缓冲和既有握手分配，不将64KiB当整条连接RSS。HTTP/2 HPACK、QUIC、失败缓存均未实现；启用未实现协议明确拒绝，不能静默改变依赖域名的路由。解析结果限合法非IP ASCII域名并规范小写，不能据共同小写测试声称所有异常域名/元数据大小写等价。Go metadata仅作为观察，Rust字段另作严格断言。
+
+透明/TUN新增测试使用本地TCP流调用共享适配器，证明前缀/路由/跟踪语义，**不证明真实REDIRECT/TPROXY原目标、smoltcp/TUN packet或设备接管**；本批未将这类连接路径声明为Go或设备新验收通过。collector读取RESET/Interrupted亦作为best-effort miss保留前缀，不吞掉已消费字节；原owner继续负责拨号、取消、背压、半关闭和DROP释放。
+
+初次workspace编译通过；首门禁在新增FlowMetadata字段使HTTP CONNECT枚举过大、冗余借用和manual-clamp的Clippy检查失败。CONNECT仅将命令中的FlowMetadata按需Box化，在处理时取回，避免给普通命令引入大尺寸；另外两项按标准建议修正，无allow豁免。下一轮链接因磁盘耗尽退出，停止编译后清理旧增量缓存及未发布working会话，随后完成最终2005项；后续为阶段构建回收已结束的debug增量缓存，源码、原始失败、测试/Release产物及既有归档保留。记录中区分旧缓存与本轮已完成缓存，不称所有缓存都保留。
+
+原生工具执行前的只读审查加强了两处oracle：失败PUT前重新启用嗅探，失败后必须保留最近marker并实际选HIT/SNI，排除错误回退启动禁用配置；Fake-IP负例先确认入站认证/握手成功，避免握手拒绝的假阳性。加强前固定Go-only 6组通过原文与对应工具快照保留，最终双端原生执行使用加强后冻结工具；没有把静态审查发现记成真实二进制缺陷或先失败后修复。
+
+本轮TSan报告的读方为nix::Errno::last_raw/openat，写方为std ReadDir/remove_dir_all；报告仅证明两线程的errno访问涉及同一数值地址，是否地址复用及其原因尚未证实。调用链与证据边界见`target/tcp-sniff-tsan-review.json`。测试断言全过不能抵消竞争报告，也不能自动认作此前Darwin问题同根或无害误报。保留非零结果，不改变生产错误处理规避它。汇总和独立哈希归档见`target/tcp-sniff-acceptance.json`及`target/accepted-tcp-sniff-6faaca01baed/`；整体迁移、完整嗅探语义及设备运行仍未完成。

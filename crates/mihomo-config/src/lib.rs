@@ -19,6 +19,7 @@ pub mod model;
 pub mod parse;
 mod rule_provider;
 mod runtime;
+mod sniffer;
 mod tun;
 mod ui;
 
@@ -35,6 +36,7 @@ pub use rule_provider::{
     RuleProviderBehavior, RuleProviderConfig, RuleProviderFormat, RuleProviderType,
 };
 pub use runtime::RuntimeOptions;
+pub use sniffer::{SniffPlan, Sniffer};
 pub use tun::{Tun, TunDnsHijack};
 pub use ui::UiOptions;
 

@@ -475,7 +475,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-rule-provider` 内容/注册表；core 选路；app 文件/HTTP/调度 | 🟡 file/http/inline rule-provider、MRS、初载/刷新/原子缓存发布及控制 API 已接线；proxy-provider 动态成员待实现 |
 | `controller` | HTTP REST、认证/CORS、公共视图与选择 | `mihomo-api` | 🟡 REST/本地UI与规则资源库存/更新已接线；connections WS及traffic/memory周期流已验限定范围；日志HTTP/WS已验限定范围；HTTP配置重载、常规TCP/独立DNS监听和文件日志重载已接线，范围见各批合同 |
 | `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT/SOCKS5 UDP 决策与节点隔离已接线；客户端TCP/UDP连接REST跟踪已接线，运行代发布/共享连接基础已接入；内部DNS/资源连接及完整原子重载待接入 |
-| `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mihomo-sniff` | 🟡 TLS SNI + HTTP Host 已实现+测试（QUIC 待接入） |
+| `sniff` | TCP TLS ClientHello SNI、HTTP/1 authority 嗅探 | `mihomo-sniff`（`rustls::server::Acceptor` + `httparse`） | 有界增量解析及 TCP 入口接线，合同见文末；HTTP/2、UDP/QUIC 未接入，Go与设备验收分列 |
 | `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geodata` | 🟡 有界只读 GeoIP2/sing/Meta MMDB 已接线；资源启动前加载、坏记录错误传播；GeoIP.dat/GeoSite/地理资源下载更新待实现；MRS 规则资源由 provider 承接 |
 | `storage`（bbolt） | Fake-IP/selected 持久化，Go cache.db 兼容 | Fake-IP 在 `mihomo-dns`；selected 在 `mihomo-core`/app writer | 🟡 Fake-IP 原子快照前批已验；独立 selected-cache 本批重启短测通过，Go bbolt 文件兼容未实现 |
 | `auth` | inbound 认证 | `mihomo-auth` | 🟡 用户名/口令 + HTTP Basic（常数时间比较）已实现+测试 |
@@ -599,3 +599,18 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 - 已准入健康 tasks 留在旧 owner 的 JoinSet 中继续完成原探测并更新旧代结果，不启动下一轮。supervisor 的退休列表和 reaper 保持拥有并收割这些任务，不以收到退休 ACK 代替任务完成。全局停止则同时通知所有当前/退休 owner，取消并 join 尚在途的探测和其他后台；观察者丢回执不取消已接纳重载。旧 resolver 只有在后台全部结束、该代不再 current，且消耗式 `Arc::try_unwrap` 确认无业务 pin 后才关闭，不因容量变化或退休 ACK 提前销毁。
 
 本节只陈述实现合同，主机门禁、sanitizer、Go 差分、ARM64 构建与设备运行证据仍分别记录于 COMPATIBILITY.md；不能据此宣称设备接管、负载长稳或整体迁移完成。
+
+
+## TCP 嗅探策略、增量解析与字节重放（2026-11-13）
+
+本批将可选 `sniffer` 接到 SOCKS4/5 TCP、HTTP CONNECT 隧道以及透明/TUN TCP 的共同选路前阶段。仅支持 HTTP/1 authority 与 TLS ClientHello SNI；普通 HTTP forward 继续由现有 HTTP 解析路径处理，不把外层代理请求当作隧道载荷再次嗅探。UDP/QUIC、HTTP/2 与跨连接嗅探失败缓存不在本批实现范围，不能由字段可解析或当前入口接线推导完整 Go 嗅探等价、真实代理或设备接管通过。
+
+- `mihomo-sniff` 继续作为无 socket、计时器和运行时依赖的独立解析 crate。HTTP 复用既有 `httparse`，TLS 改用已有 `rustls::server::Acceptor` 接受增量 ClientHello；不另造 TLS 状态机，不加载系统 CA、建立 TLS 会话、解密应用流量或发送 AcceptedAlert。`Inspector` 仅返回 Found/NeedMore/Miss，调用方保留单调增长的原始字节；多个 TLS record、TCP 分片及不完整输入由增量状态承接，确定不匹配的候选及时释放。该选型要求完整且结构合法的 ClientHello，包括 signature_algorithms；Go 的早期 SNI 前缀解析可能更早成功，两者的接受边界不视作完全相同。
+- HTTP 检查最多8192B请求头、64个字段，并只扫描新前缀加分隔符重叠，避免每个单字节都重新扫描完整头。authority 优先取合法 absolute-form URI 或 CONNECT 目标，否则使用首个 Host 字段，处理可选端口及规范化域名；这沿用参考嗅探器的取值顺序，不把它当作代理转发层的重复 Host/authority 一致性校验。解析出的域名使用有界 ASCII 标签、小写、非 IP 的限制；不声明 HTTP/2 或任意国际化域名语法的完整覆盖。TLS 的额外握手缓冲由 rustls 管理，不能把应用前缀上限当作此路径全部内存上限。
+- `Config.sniffer` 默认禁用；`override-destination`、`parse-pure-ip`、`force-dns-mapping` 默认 true。支持 `sniff: {HTTP/TLS: {ports, override-destination}}`；协议名按 ASCII 忽略大小写，端口可为 u16 数字、数字字符串或闭区间，包含0的范围合法，但真实目的端口0仍不准入。未指定/空 ports 分别采用 HTTP80、TLS443，不隐式覆盖所有端口。非空新协议 map 优先于 deprecated `sniffing` + `port-whitelist`；两者均空不自动启用协议。启用并选择 QUIC、H2 或未知协议返回固定 Unsupported，类型、重复字段与有界解析错误仍严格拒绝。
+- 配置集合不采用不可信 size_hint 预分配：协议 map最多8项、名称32B；各协议/旧白名单最多64个端口区间；domain/protocol列表及每种地址过滤最多256项，域名文本253B、标签63B，地址文本64B。自定义 Visitor 在复制字符串前检查字节数、在列表保留下一项前检查项数，不因 YAML alias 扩展绕过累计项数；错误不回显未知协议、域名或地址内容，Debug 仅给开关和数量。地址过滤复用现有 `ipnet`，接受 literal/CIDR，并与 flow 的 IPv4-mapped 规范化一致；域名策略复用 `valid_policy_domain` 语法与有限精确/标签通配/递归后缀匹配，不引入正则或第二套 DNS 库。
+- `RuntimeSnapshot::sniff_plan` 先用现有本地映射恢复逻辑判断资格，再返回 Copy `SniffPlan {http: Option<bool>, tls: Option<bool>}`，每个 Some 同时表示本端口启用该协议及其有效 override。仅纯 IP+parse-pure-ip、redir-host 映射+force-dns-mapping 或 force-domain 命中才嗅探；已知 Fake-IP 映射及显式域名默认跳过。source/destination地址过滤先决定是否尝试；skip-domain只过滤新识别的 host，不阻止 force-domain 对旧 host 的嗅探，因此旧名被skip仍可识别并采用另一个合法新名。未知 Fake-IP 不允许 override=false 的协议补救，无法得到合法可替换域名时继续沿原路径拒绝。
+- `mihomo::tcp_sniff::inspect` 使用同一连接 owner 和已有准入许可，不创建额外任务、线程或全局队列；应用保存最多64KiB堆上前缀。没有预读数据时等待首字节最多一秒，收到初始数据后，各协议及追加读取共用另一个一秒截止，不因分片刷新。成功、跳过、缺字节、EOF、读取错误、超时及超出解析边界均保留已消耗的字节；不因嗅探失败重连或重放业务请求。进入拨号前丢弃 Inspector，释放额外解析状态；全局停止仍由原 handler/流 owner 取消并 join，普通路由和连接期限不被改成嗅探任务的生命周期。
+- SOCKS 先完成原协议应答，再将握手已有前缀交给检查；检查返回的前缀替换原前缀，不追加第二份。CONNECT 通过 Hyper Upgraded 读取，包含 Hyper 已预读的隧道字节；透明/TUN共用泛型 AsyncRead/AsyncWrite 路径。成功建连后先完整写入并 flush 捕获字节，再进入原有双向中继；嗅探未发生时继续使用原前缀。半关闭、背压、取消与 REJECT/REJECT-DROP 沿用既有 owner，避免重复发送握手过读内容或在延迟 DROP 中保留解析分配。
+- `FlowMetadata.sniff_host` 独立于 `dns_host`。`routing_host()` 优先使用 sniff_host 供 DOMAIN、domain RULE-SET 及目的组策略；override=false只增加该身份，原 destination/dns_host 不变，IP规则、builtin localhost、DIRECT目标、DNS解析及代理编解码器仍按原拨号身份工作。override=true才把 destination改成识别域名并清除旧dns_host，之后通过正常规则/DNS/出站路径拨号。识别结果仍经过有效域名及skip-domain过滤，不能以 IP 字面量或非法 authority 救活未知Fake-IP。
+- tracked连接的 `metadata.host` 继续描述实际拨号域名或redir-host提示；`sniffHost`单独报告识别值，成功嗅探的`dnsMode`为normal。输入复制预算及最终registry字符串费用均包含新增host，不能因额外字段绕过原保留容量。sniffer策略随候选snapshot一起编译和发布，不添加必需运行资源或监听；完整PUT/SIGHUP可更新策略，失败候选保留旧策略，已固定旧代的连接继续用原策略。具体测试、互通、产物和设备范围由 COMPATIBILITY.md 另行记录，本节不填写验收结论。

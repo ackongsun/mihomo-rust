@@ -23,6 +23,7 @@ mihomo-common.workspace = true
 mihomo-core.workspace = true
 mihomo-auth.workspace = true
 mihomo-inbound.workspace = true
+mihomo-sniff.workspace = true
 mihomo-protocol.workspace = true
 mihomo-transport.workspace = true
 tokio.workspace = true

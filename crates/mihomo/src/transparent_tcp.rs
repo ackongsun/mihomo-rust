@@ -1,4 +1,4 @@
-//! Transparent TCP consumes application bytes only after routing and dialing.
+//! Transparent TCP preserves optional sniff read-ahead before routing and dialing.
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use mihomo_common::{Destination, FlowMetadata, Network};
 use mihomo_core::{ConnectionContext, RuntimeSnapshot, TrackedTcp};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -93,7 +93,7 @@ where
 }
 
 async fn serve_stream_with_context<S>(
-    socket: S,
+    mut socket: S,
     source: SocketAddr,
     target: SocketAddr,
     inbound_port: Option<u16>,
@@ -103,8 +103,9 @@ async fn serve_stream_with_context<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let flow = transparent_flow(source, target, inbound_port)?;
-    let (upstream, guard) = match snapshot
+    let mut flow = transparent_flow(source, target, inbound_port)?;
+    let captured = crate::tcp_sniff::inspect(&mut socket, &[], &snapshot, &mut flow).await?;
+    let (mut upstream, guard) = match snapshot
         .connect_tcp_tracked(
             &flow,
             tokio::time::Instant::now() + CONNECT_TIMEOUT,
@@ -114,6 +115,7 @@ where
     {
         Ok(TrackedTcp::Stream(upstream, guard)) => (upstream, guard),
         Ok(TrackedTcp::Drop(guard)) => {
+            drop(captured);
             tokio::select! {
                 _ = guard.cancelled() => {}
                 _ = tokio::time::sleep(REJECT_DROP_DELAY) => {}
@@ -123,6 +125,15 @@ where
         // There is no proxy-protocol acknowledgement on a transparent stream.
         Err(_) => return Ok(()),
     };
+    if let Some(bytes) = captured {
+        tokio::select! {
+            _ = guard.cancelled() => return Ok(()),
+            result = tokio::time::timeout(CONNECT_TIMEOUT, async {
+                upstream.write_all(&bytes).await?;
+                upstream.flush().await
+            }) => { result??; }
+        }
+    }
     tokio::select! {
         _ = guard.cancelled() => {}
         result = mihomo_transport::relay_bidirectional(socket, upstream) => { result?; }

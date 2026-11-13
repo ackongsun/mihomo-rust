@@ -9,8 +9,8 @@ pub use crate::dns::Dns;
 use crate::dns::Profile;
 use crate::error::ConfigError;
 use crate::{
-    Controller, ControllerCors, LogConfig, RuleProviderConfig, RuntimeOptions, Secret, Tun,
-    UiOptions,
+    Controller, ControllerCors, LogConfig, RuleProviderConfig, RuntimeOptions, Secret, Sniffer,
+    Tun, UiOptions,
 };
 
 /// Modeled mihomo configuration. General options use the upstream top-level
@@ -21,6 +21,7 @@ pub struct Config {
     pub general: General,
     pub log: LogConfig,
     pub runtime: RuntimeOptions,
+    pub sniffer: Sniffer,
     pub dns: Dns,
     pub tun: Tun,
     pub profile: Profile,
@@ -42,6 +43,8 @@ impl<'de> Deserialize<'de> for Config {
             log: LogConfig,
             #[serde(default, deserialize_with = "crate::runtime::deserialize_runtime")]
             runtime: RuntimeOptions,
+            #[serde(default)]
+            sniffer: Sniffer,
             // Legacy top-level fields are normalized into the same log config.
             #[serde(
                 default,
@@ -166,6 +169,7 @@ impl<'de> Deserialize<'de> for Config {
                 log_max_backups: input.log.log_max_backups.or(input.log_max_backups),
             },
             runtime: input.runtime,
+            sniffer: input.sniffer,
             dns: input.dns,
             tun: input.tun,
             profile: input.profile,
@@ -185,6 +189,7 @@ impl fmt::Debug for Config {
             .field("general", &self.general)
             .field("log", &self.log)
             .field("runtime", &self.runtime)
+            .field("sniffer", &self.sniffer)
             .field("dns", &self.dns)
             .field("tun", &self.tun)
             .field("profile", &self.profile)
@@ -457,6 +462,7 @@ impl Config {
         self.controller.ui.validate()?;
         self.log.validate()?;
         self.runtime.validate()?;
+        self.sniffer.validate()?;
         crate::rule_provider::validate_rule_providers(&self.rule_providers)?;
         match self.general.mode.as_str() {
             "rule" | "direct" | "global" => {}

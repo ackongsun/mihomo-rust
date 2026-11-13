@@ -35,6 +35,7 @@ mod rule_providers;
 mod runtime;
 mod selected_persistence;
 mod tcp_listeners;
+mod tcp_sniff;
 mod transparent_tcp;
 mod transparent_udp;
 mod tun_device;
