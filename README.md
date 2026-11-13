@@ -1,5 +1,7 @@
 # mihomo-rust
 
+已接入受监督的固定监听资源重载：Unix `SIGHUP` 重读启动运行目录的 `config.yaml`，规则、认证、节点、组和兼容 DNS 策略准备成功后发布，新请求使用新代，旧连接保留原代。失败保留现役服务，停机等待已准入提交并先排空连接再关闭 resolver。**1790项Rust**、**415项Python设施**、本批 app library **ASan/TSan各311项**通过；新SIGHUP Go/Rust对照 **8项共同严格检查、1项Rust策略**通过，另有既有功能 **703项严格检查、19项策略**回归通过。`PUT /configs`仍返回501；端口、controller、TUN、容量及日志切换尚未实现，本批未做OpenWrt设备验收或切换Nikki。完整证据及历史失败见[兼容记录](COMPATIBILITY.md)。
+
 DNS、透明UDP、TUN与controller已绑定入口改为按请求/新流取得当前运行代，旧流保持原代，活动统计流不再阻止旧snapshot释放。**1756项Rust**、相关三包**ASan511项**、既有Go/Rust**703项严格检查及19项策略**通过；TSan为510通过/1失败并报告1项既有特征的Darwin errno告警，完整记录见[兼容记录](COMPATIBILITY.md)。主机Release及ARM64静态构建通过，musl主程序**12,486,984B（约11.91MiB）**。受监督重载协调器及重绑/日志切换仍待接线，`PUT /configs`继续501，本批未做OpenWrt设备验收或切换Nikki。
 
 运行代缓存事务与活跃选择继承已接到内部 owner：provider 缓存与最终手动选择一起激活，失败回滚，恢复失败阻断后续写入；准备期间的选择变更会在提交时再次同步。**1735 项 Rust**、相关三包 **ASan/TSan 各540 项**和本地 Go/Rust **444 项严格检查、19 项策略检查**通过；主机 Release 与 ARM64 musl 构建通过，静态路由器主程序 **12,494,816B（约11.92MiB）**。公开重载协调器仍待接线，`PUT /configs`继续501；本批未做 OpenWrt 设备验收或切换生产 Nikki，验收边界见[兼容记录](COMPATIBILITY.md)。
@@ -50,7 +52,7 @@ Linux TUN 的已验提交 `dd7f932` 已通过私有 namespace 的完整矩阵与
 
 - **运行时**：`tokio`（多线程异步调度器）
 - **HTTP 数据面**：`hyper` + `hyper-util` + `http-body-util`（HTTP/1）
-- **控制面**：`axum` + `tower-http` + 既有 `hyper`（HTTP REST）；`tokio-tungstenite`（周期流与日志事件）；日志桥接已验限定范围，配置重载仍未实现
+- **控制面**：`axum` + `tower-http` + 既有 `hyper`（HTTP REST）；`tokio-tungstenite`（周期流与日志事件）；日志桥接及固定监听资源的SIGHUP重载已验限定范围，HTTP配置重载仍未实现
 - **日志**：`tracing` + `tracing-subscriber` + `tracing-appender`，复用 `file-rotate` 按大小轮转
 - **TLS**：`rustls` + `tokio-rustls`（常规代理传输）；`mihomo-tls` 保留精确 TLS 记录供 VLESS Vision 交接原始流，Reality 独立定制 ClientHello 与认证，均保留 rustls 验证引擎
 - **DNS**：`hickory-resolver`/Hickory wire 类型（共享有界地址解析、普通 UDP/TCP DNS 服务）；`hyper`/`h2`/`rustls`（DoH）；`lru`（Fake-IP 双向映射）
@@ -150,6 +152,8 @@ python3 -W error -m unittest discover -s tools -p 'test_*.py'
 # 正常模式：启动所有启用的代理入口和 DNS；SIGINT/SIGTERM 取消并回收连接
 ./target/debug/mihomo -d <run-dir>
 ```
+
+Unix 下向已启动进程发送 `kill -HUP <pid>` 可重读同一 `<run-dir>/config.yaml`。当前支持不改变已绑定资源的规则、认证、节点/组、provider、模式及兼容 DNS 策略更新；端口、controller、活动 TUN、并发容量和有效日志设置变化返回固定的需要重启错误，继续保留旧配置。重复信号在重载进行时被拒绝，不排队覆盖；结果写入配置的滚动日志。`PUT /configs` 尚未接入此入口。
 
 最小 `config.yaml`（端口位于顶层，旧 `general:` 嵌套配置会明确拒绝）：
 

@@ -43,6 +43,10 @@ enum ListenerKind {
 /// Tokio's bounded relay buffers. HTTP framing and streaming use Hyper.
 /// SOCKS5 UDP shares a configurable global budget, defaulting to 64 associations.
 pub struct ProxyServer {
+    config: Config,
+    directory: std::path::PathBuf,
+    reload: crate::ReloadHandle,
+    reload_requests: crate::reload::ReloadRequests,
     listeners: Vec<(TcpListener, ListenerKind)>,
     snapshot: Arc<RuntimeSnapshot>,
     generations: RuntimeGenerations,
@@ -348,7 +352,17 @@ impl ProxyServer {
         .await
         .map_err(|_| io::Error::other("selected-group initialization worker failed"))??;
         check_stopped(stopped)?;
+        let directory = if directory.is_absolute() {
+            directory.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(directory)
+        };
+        let (reload, reload_requests) = crate::reload::channel();
         Ok(Self {
+            config: config.clone(),
+            directory,
+            reload,
+            reload_requests,
             listeners,
             snapshot,
             generations,
@@ -412,17 +426,33 @@ impl ProxyServer {
         self.snapshot.unsupported_proxies()
     }
 
+    /// Reload rules, authentication and prepared runtime resources while
+    /// retaining the bound sockets, TUN stack, logger and process capacities.
+    /// Changes requiring their replacement return RequiresRestart.
+    pub fn reload_handle(&self) -> crate::ReloadHandle {
+        self.reload.clone()
+    }
+
     /// Serve until shutdown or a listener failure. Connection-local failures
     /// terminate that connection without traffic-triggered log amplification.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let mut listeners = JoinSet::new();
-        let mut resources = self.resources.start(None).await?;
+        let resources = self.resources.start(None).await?;
         // Long-lived listeners obtain a current pin per request/flow. This
         // startup-only owner must not keep the initial generation alive.
         drop(self.snapshot);
         let budget = self.tcp_budget.clone();
         let udp_budget = self.udp_budget.clone();
         let (stop, stopped) = watch::channel(false);
+        let supervisor = crate::reload::Supervisor::new(
+            resources,
+            self.generations.clone(),
+            self.config,
+            self.directory,
+        )
+        .run(self.reload_requests, stop.clone());
+        let reload_control = self.reload;
+        tokio::pin!(supervisor);
         if let Some(tun) = self.tun {
             let mut stopped = stopped.clone();
             listeners.spawn(tun.serve(async move {
@@ -482,6 +512,7 @@ impl ProxyServer {
             ));
         }
         tokio::pin!(shutdown);
+        let mut supervisor_exit = None;
         let mut result = tokio::select! {
             _ = &mut shutdown => Ok(()),
             result = listeners.join_next(), if !listeners.is_empty() => match result {
@@ -489,10 +520,19 @@ impl ProxyServer {
                 Some(Err(_)) => Err(io::Error::other("TCP listener task failed")),
                 None => Ok(()),
             },
-            result = resources.join_next(), if !resources.is_empty() => result.unwrap_or(Ok(())),
+            finished = &mut supervisor => {
+                supervisor_exit = Some(finished);
+                Ok(())
+            },
         };
-        let _ = stop.send(true);
-        resources.request_stop();
+        reload_control.close();
+        stop.send_replace(true);
+        // This future owns every admitted prepare/commit job. Never drop it
+        // when a signal or listener failure wins the serving select.
+        let supervisor_exit = match supervisor_exit {
+            Some(finished) => finished,
+            None => supervisor.await,
+        };
         while let Some(stopped) = listeners.join_next().await {
             if result.is_ok() {
                 result = match stopped {
@@ -501,7 +541,7 @@ impl ProxyServer {
                 };
             }
         }
-        let finished = resources.finish().await;
+        let finished = supervisor_exit.finish().await;
         if result.is_ok() {
             result = finished;
         }

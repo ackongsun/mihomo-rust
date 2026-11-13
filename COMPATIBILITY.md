@@ -868,3 +868,21 @@ TSan唯一断言失败是既有`cancelled_candidate_discards_staging_and_does_no
 本批未进行OpenWrt设备功能验收、生产Nikki切换、UCI/防火墙修改或真实订阅/节点访问。仅完成入口的代读取和Lease，尚未实现完整请求监督、提交取消、旧后台退休及resolver最终排空；端口/地址/TUN栈/预算/日志切换也未接线。公开PUT仍501。Go合同核查另确认payload优先于path、force仅严格字符串true、传统监听force=false时保留、HTTP PUT不重建controller；这些是后续协调器的参考合同，不能写成Rust已支持。
 
 验收汇总`target/reload-readers-acceptance.json`及独立产物/原始日志归档`target/accepted-reload-readers-fe232498e5f1/`保留首轮编译失败、最终门禁、九份互通、ASan/失败TSan、输入清单与两个产物。构建产物、真实配置和凭据不纳入提交。
+
+## 2026-11-13：受监督的固定监听资源重载与原生 SIGHUP
+
+`ProxyServer::reload_handle` 提供非阻塞单飞准入，返回 receipt；丢弃 receipt 不取消已接受工作。服务拥有完整准备、提交和退休任务，文件入口仅重读绑定时的绝对运行目录 `config.yaml`。Unix main 在绑定前注册 SIGHUP，运行中提交重读请求，结果以固定、脱敏的错误原因写入滚动日志；重复信号返回 Busy，不覆盖正在执行的请求。
+
+本批允许规则、认证、节点、组、provider、模式、profile 和兼容 DNS 上游/策略变化。controller（含 secret/UI/CORS）、传统监听有效配置、活动 TUN 及其派生地址/DNS hijack、并发容量和有效日志设置变化返回 RequiresRestart。传统端口 None/0 视为禁用，DNS 比较实际启用的监听地址；非活动 TUN 差异不影响固定资源。**公开 `PUT /configs` 仍为501，未实现 Go 全量重载、force 语义或监听/TUN/日志/预算重绑。** 这些明确拒绝不等于最终迁移目标已完成。
+
+准备失败及可恢复提交失败保留旧代和旧后台。共享 CAS gate 将停机与提交准入串行化；已经获准的提交会被等待并接管，进程已停止时不启动新后台。新 owner 先接管再停止旧后台；退休 owner 最多4份，以100ms定时检查和请求前检查回收，使用 `Arc::try_unwrap` 避免 Weak 升级竞态，旧业务 pin 存在时保留 resolver。显式停机关闭准入、取消准备并等待阻塞工作/已准入提交，随后排空监听和连接，最后关闭各代 resolver。未知激活 worker panic 作为致命 Unavailable；若发布已完成但未返回 owner，退出仍在流排空后关闭实际当前快照。恢复失败保留 journal/backup，不当作普通可重试错误。任意 abort/drop serve future 仍不承诺异步排空，慢文件系统不承诺硬退出期限。
+
+- 集中 `./build.sh check` 完成 fmt、Clippy `-D warnings` 和 **1790项 Rust**，54个 suite、0失败/忽略，较前批新增34项。其中退休/回收8项、固定资源政策10项、监督器13项、真实进程3项。覆盖 dropped receipt、慢 HTTP 取消无迟到写入、共享 gate 无需等待 supervisor poll、停机期间已准入提交、Weak 升级竞态、容量恢复、异常激活/孤立发布清理及固定运行目录。最终 exec 观察句柄在取回退出码前已过期；最终日志到最后一个 doctest 全部通过，且系统已无对应 Cargo/build 进程，未为获取退出码重跑。汇总保留该观察限制，不伪造进程退出码。
+- 首轮门禁编译失败包括 loader 参数借用及使用私有 Tokio TryAcquireError 方法；修正后另一轮 library 308项通过，新增进程测试两项因 Darwin accepted socket 继承 nonblocking 而失败。仅将夹具 accept 返回流显式设回 blocking，保留原超时和断言，定向2项通过后再增加故障清理用例，最终完整门禁通过。原始日志分别保留，不以最终绿色抹除失败。
+- 全部 Python 设施 **415项通过**（`-Werror`），含新 SIGHUP 工具11项。验证 API marker 不能独立充当重载完成确认、新凭据健康 nonce 的单独 readiness、重试预算、协议与资源边界；产品功能请求没有自动重试。
+- 主机 workspace Release 和 ARM64 musl 主程序构建均退出0。主机 **12,583,264B**，SHA256 `b244af7874459a3ae443e7dca92e615fc04667ce2d687c1609e2f07024d0e6e1`；musl **12,607,456B（约12.02MiB）**，SHA256 `b1b3d13a2bb25feacde04ee25d5becf5889ccc42fd17cb34b0b48538810daef9`，ELF64/AArch64，无 INTERP/NEEDED。506份 Rust/manifest/build 输入在完整门禁后至最终验证逐文件不变，另外冻结57份 Python 工具输入。
+- 本批仅 app `mihomo` library 的 **ASan/TSan各311项通过**，两轮真实退出0、无诊断，TSan使用 `--no-fail-fast`。nightly重建 std，RUSTFLAGS/RUSTDOCFLAGS匹配，未新增 suppression、降低并发或盲目重试。范围不是全workspace、第三方C/汇编全插桩或设备 sanitizer；较小范围本轮通过不证明此前 Darwin errno/TLS 问题已修复，原失败及纯 std 复现继续保留。
+- 新原生 SIGHUP Go/Rust 对照单次退出0：**4组共同合同，两端合计8项严格检查通过，1项Rust策略通过**。覆盖初始认证 DIRECT 隧道、新认证/REJECT 及旧流继续传输、再次 HUP 后 DIRECT/第三组认证/旧流半关闭尾数据/PID不变、坏 YAML 拒绝后最后有效配置继续生效；Rust 单列端口变更 RequiresRestart 且旧监听保留。使用固定 Go1.27.3、revision `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`、modified=false。Go先重建hub路由再Apply，因此工具在新API marker之后，还要求新凭据经专用 DIRECT health origin 的精确 nonce；9项 readiness 明确不计严格通过，真正功能请求各一次。这不是 HTTP PUT 或重绑互通证明。
+- 新 Release 的九个既有功能工具首轮全部退出0，**703项严格检查、19项策略检查通过**：TCP176、HTTP30、TCP connection20、controller176、streaming16、log18、DNS190、UDP61、UDP connection16。产物前后完整SHA不变。15项观察与1项日志限制单列；UDP 24000B两端均因本机 EMSGSIZE 未执行，8192B基线通过，不能据此声称超大报文通过；Go日志仍无订阅确认。
+
+汇总为 `target/reload-supervisor-acceptance.json`，独立主机/musl产物、输入及完整原始记录保存在 `target/accepted-reload-supervisor-b1b3d13a2bb2/`。本批未连接设备、切换生产Nikki、修改UCI/宿主防火墙、读取真实订阅或连接真实节点；没有新的OpenWrt功能验收。部署断网修复单独保留现有提交，不与本批Rust改动混合。

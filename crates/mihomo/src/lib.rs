@@ -12,6 +12,8 @@ mod provider_http;
 mod provider_store;
 #[cfg(test)]
 mod provider_store_tests;
+mod reload;
+mod reload_policy;
 mod rule_providers;
 mod runtime;
 mod selected_persistence;
@@ -25,4 +27,5 @@ mod udp_connection_api_tests;
 mod udp_flow;
 mod udp_relay;
 
+pub use reload::{ReloadError, ReloadHandle, ReloadReceipt};
 pub use runtime::ProxyServer;

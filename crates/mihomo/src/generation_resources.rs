@@ -15,6 +15,23 @@ use tokio::task::JoinSet;
 
 use crate::preparation::check_stopped;
 
+#[derive(Debug)]
+struct ActivationWorkerFailed;
+
+impl std::fmt::Display for ActivationWorkerFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("runtime activation worker failed")
+    }
+}
+
+impl std::error::Error for ActivationWorkerFailed {}
+
+pub(crate) fn activation_worker_failed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ActivationWorkerFailed>())
+}
+
 pub(crate) struct GenerationResources {
     snapshot: Arc<RuntimeSnapshot>,
     directory: PathBuf,
@@ -22,6 +39,7 @@ pub(crate) struct GenerationResources {
     health: Option<crate::group_health::Prepared>,
     persistence: Option<Arc<mihomo_dns::DnsRuntime>>,
     selected: bool,
+    background_stop: Option<watch::Receiver<bool>>,
 }
 
 /// Internal publication request. The serving coordinator must retain and
@@ -217,6 +235,7 @@ impl GenerationResources {
             health,
             persistence,
             selected,
+            background_stop: None,
         })
     }
 
@@ -227,6 +246,23 @@ impl GenerationResources {
                 .initialize_selected(directory)
                 .context("initializing selected-group persistence")?;
         }
+        Ok(())
+    }
+
+    /// Dispose a fully prepared candidate whose submission was cancelled.
+    /// The supervisor must keep awaiting this cleanup; dropping its future is
+    /// not a resolver-drain barrier. A published owner belongs to finish instead.
+    pub(crate) async fn discard(self) -> io::Result<()> {
+        if !self.snapshot.resource_epoch().is_unpublished() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "only an unpublished runtime candidate can be discarded",
+            ));
+        }
+        self.snapshot.shutdown_resolver().await;
+        // Prepared provider owners retain private staging until all admitted
+        // preparation work finishes; dropping them now removes those sources.
+        drop(self);
         Ok(())
     }
 
@@ -244,12 +280,27 @@ impl GenerationResources {
         }
     }
 
+    pub(crate) fn with_background_stop(mut self, stopped: watch::Receiver<bool>) -> Self {
+        self.background_stop = Some(stopped);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_with_hook(
+        self,
+        commit: Option<GenerationCommit>,
+        hook: Option<Box<dyn FnOnce() + Send>>,
+    ) -> io::Result<RunningGenerationResources> {
+        self.start_impl(commit, hook).await
+    }
+
     async fn start_impl(
         self,
         commit: Option<GenerationCommit>,
         #[cfg(test)] hook: Option<Box<dyn FnOnce() + Send>>,
     ) -> io::Result<RunningGenerationResources> {
         let snapshot = self.snapshot.clone();
+        let reloading = commit.is_some();
         // The blocking owner covers the complete cache transaction, runtime
         // publication, bookkeeping and cleanup. Never cancel this admitted job.
         let job = tokio::task::spawn_blocking(move || {
@@ -264,8 +315,13 @@ impl GenerationResources {
         let (resources, result) = match job.await {
             Ok(result) => result,
             Err(_) => {
-                snapshot.shutdown_resolver().await;
-                return Err(io::Error::other("runtime activation worker failed"));
+                // Startup has no serving observers. A reload may already have
+                // published before an unknown worker failure; that resolver
+                // must survive until the supervisor joins all serving flows.
+                if !reloading || snapshot.resource_epoch().is_unpublished() {
+                    snapshot.shutdown_resolver().await;
+                }
+                return Err(io::Error::other(ActivationWorkerFailed));
             }
         };
         if let Err(error) = result {
@@ -276,7 +332,11 @@ impl GenerationResources {
             }
             return Err(error);
         }
-        Ok(resources.start_tasks())
+        let stopped = resources
+            .background_stop
+            .as_ref()
+            .is_some_and(|stopped| *stopped.borrow() || stopped.has_changed().is_err());
+        Ok(resources.start_tasks(stopped))
     }
 
     fn activate(&mut self, commit: Option<GenerationCommit>) -> io::Result<()> {
@@ -354,9 +414,18 @@ impl GenerationResources {
         Ok(())
     }
 
-    fn start_tasks(self) -> RunningGenerationResources {
+    fn start_tasks(self, stopping: bool) -> RunningGenerationResources {
         let (stop, stopped) = watch::channel(false);
         let mut tasks = JoinSet::new();
+        if stopping {
+            stop.send_replace(true);
+            return RunningGenerationResources {
+                snapshot: self.snapshot,
+                selected: self.selected,
+                stop,
+                tasks,
+            };
+        }
         if let Some(providers) = self.providers {
             tasks.spawn(providers.serve(stopped.clone()));
         }
@@ -394,7 +463,9 @@ impl RunningGenerationResources {
 
     /// Signal cancellation without waiting for listener or flow shutdown.
     pub(crate) fn request_stop(&self) {
-        let _ = self.stop.send(true);
+        // Retain the stop bit even when this owner had no background tasks
+        // and therefore no watch receivers. Retirement still requires stop.
+        self.stop.send_replace(true);
     }
 
     /// Retire periodic/network work and await started blocking commits. The
@@ -420,6 +491,39 @@ impl RunningGenerationResources {
                 }
             }
             other => other,
+        }
+    }
+
+    /// Reclaim a stopped old owner only when its last business pin is gone.
+    /// The atomic unwrap also prevents a concurrent Weak upgrade from racing
+    /// resolver shutdown. Failure returns the same owner for a later attempt.
+    pub(crate) async fn try_finish_retired(self) -> Result<io::Result<()>, Self> {
+        let stopped = *self.stop.borrow();
+        if !stopped
+            || !self.tasks.is_empty()
+            || !matches!(self.snapshot.resource_epoch().is_current(), Ok(false))
+        {
+            return Err(self);
+        }
+        let Self {
+            snapshot,
+            selected,
+            stop,
+            tasks,
+        } = self;
+        match Arc::try_unwrap(snapshot) {
+            Ok(snapshot) => {
+                // This is an already retired epoch: no final persistent write
+                // is allowed. The owned snapshot can still drain its resolver.
+                snapshot.shutdown_resolver().await;
+                Ok(Ok(()))
+            }
+            Err(snapshot) => Err(Self {
+                snapshot,
+                selected,
+                stop,
+                tasks,
+            }),
         }
     }
 
@@ -464,3 +568,7 @@ mod prepare_cancel_tests;
 #[cfg(all(test, unix))]
 #[path = "generation_commit_tests.rs"]
 mod commit_tests;
+
+#[cfg(test)]
+#[path = "generation_retirement_tests.rs"]
+mod retirement_tests;

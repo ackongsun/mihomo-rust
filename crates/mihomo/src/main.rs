@@ -78,6 +78,7 @@ async fn run() -> Result<ExitCode> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT watcher")?;
     let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM watcher")?;
+    let mut sighup = signal(SignalKind::hangup()).context("installing SIGHUP watcher")?;
     let shutdown = async move {
         tokio::select! {
             _ = sigint.recv() => {}
@@ -118,8 +119,43 @@ async fn run() -> Result<ExitCode> {
             "unsupported proxy node isolated from the TCP data path"
         );
     }
-    if let Err(error) = server.serve(shutdown).await {
-        tracing::error!(kind = ?error.kind(), "proxy runtime stopped after a subsystem failure");
+    let reload = server.reload_handle();
+    let serving = server.serve(shutdown);
+    tokio::pin!(serving);
+    let mut pending: Option<mihomo::ReloadReceipt> = None;
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut serving => break result,
+            result = async { pending.as_mut().expect("guarded reload receipt").await }, if pending.is_some() => {
+                pending = None;
+                match result {
+                    Ok(()) => tracing::info!("runtime configuration reloaded"),
+                    Err(error) => tracing::warn!(reason = %error, "runtime configuration reload rejected"),
+                }
+            }
+            Some(()) = sighup.recv() => {
+                let request = if pending.is_some() {
+                    Err(mihomo::ReloadError::Busy)
+                } else {
+                    reload.reload_from_file()
+                };
+                match request {
+                    Ok(receipt) => pending = Some(receipt),
+                    Err(error) => tracing::warn!(reason = %error, "runtime configuration reload rejected"),
+                }
+            }
+        }
+    };
+    if let Err(error) = result {
+        if let Some(reason) = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<mihomo::ReloadError>())
+        {
+            tracing::error!(kind = ?error.kind(), reason = %reason, "proxy runtime stopped after a subsystem failure");
+        } else {
+            tracing::error!(kind = ?error.kind(), "proxy runtime stopped after a subsystem failure");
+        }
         return Ok(ExitCode::FAILURE);
     }
     tracing::info!("mihomo shutting down");

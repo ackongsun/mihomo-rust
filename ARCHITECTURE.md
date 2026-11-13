@@ -240,6 +240,8 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## 配置重载的运行代基础（2026-11-13）
 
+本节及随后缓存隔离、后台所有权、启动取消三节记录各基础批次完成时的状态；其中“尚未接线”属于当时边界。当前生产重载入口与关闭合同见下述“受监督的固定监听资源重载”。
+
 - core的`RuntimeGenerations`把`RuntimeSnapshot`、编译后的入站认证器及General/runtime/log小型只读视图放在一个`Arc<RuntimeGeneration>`中。复用标准库Arc/Mutex/Weak和既有mihomo-auth，不增加第三方依赖、运行时、后台任务或每读者队列；锁只覆盖Arc复制、比较与发布，不跨await或资源初始化。候选编译不读文件、绑端口或保留整份原始Config，必需资源仍由app初始化。
 - `RuntimeSnapshot::from_config_with_connections`允许后续运行代复用进程级ConnectionRegistry；原`from_config`仍创建独立注册表。连接UUID、应用字节累计、采样源和关闭通知不随运行代替换而重置，规则、组选择和mode仍属于各自快照。
 - 发布检查expected对象身份，旧expected拒绝；每代的ever_published标记只在成功发布时设置，已发布的旧对象不能再次作为候选，避免A→B→A使旧expected重新生效。容量拒绝和stale不消费候选，也不取消旧连接。最多保留四个仍存活的退休代，独立克隆的Snapshot或Authenticator也通过各自Weak计入，不能释放外层generation后绕过容量；释放旧引用后下一次发布回收弱记录。该限制不等于RSS上界，也不负责初始化、关闭或回滚后台资源。
@@ -275,6 +277,21 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - provider初始HTTP fetch用合作取消终止socket，初始取消不被HTTP cache/payload降级吞掉；publish/preflight等待完整工作。true或sender关闭表示取消，false通知不取消；原运行期更新调度保留既有语义。失败的候选不写现役下载cache，已建立的现役pool和写权限不变。
 - 本批没有把任意drop future变成异步排空：库调用方仍需保持并等待准备future；完整reload supervisor仍待接线。PreparedUi内部已有timeout可能丢弃Tokio FS future，不纳入本批“全部UI阻塞工作已回收”的保证；TUN/日志/监听提交、文件激活事务、活跃选择继承及完整Go公开重载仍未完成。PUT /configs继续501。
 - 本批1706项Rust、404项Python、ASan1186项及现有Go/Rust最终513项严格检查/19项Rust策略通过，设备分阶段108项库测试/11项CLI通过。TSan保留1185通过/1失败与2份errno报告；独立纯std程序复现缺失文件errno污染，不能把项目失败说成实测同一raw code或TSan全绿。工具同窗假设修正、首轮设备端口冲突及设施失败均保留，见COMPATIBILITY.md。
+
+## 受监督的固定监听资源重载（2026-11-13）
+
+- app的`reload::Supervisor`现已接入真实`ProxyServer::serve`，持有当前`RunningGenerationResources`、最多四个退休资源owner、当前已接受的解析配置及固定运行目录。`RuntimeGenerations`仍只负责core快照与写权限发布；候选资源准备、阻塞作业、后台停止和resolver关闭由app监督。不新增crate、运行时或每连接线程，复用既有Tokio channel/watch/JoinHandle与标准库Arc/Mutex/原子位。
+- `ProxyServer::reload_handle`提供`reload(Config)`及`reload_from_file()`；容量1的channel和贯穿排队、准备、提交、退休的单个semaphore permit共同保证单飞，忙时立即返回`Busy`。确认前先释放permit，避免紧随成功回执的下一次请求误报忙；丢弃`ReloadReceipt`只放弃观察结果，不取消已接纳作业。该限制约束请求数量，不把调用方构造的任意Config大小或全部代资源称为RSS上界。
+- main在初始化前注册SIGHUP，运行时只通过同一handle重读固定`-d`运行目录的`config.yaml`，资源相对路径也保持该根，不接受重载请求自带的文件路径。main继续poll原`serve` future并观察最多一个pending receipt；重复HUP返回`Busy`。成功与拒绝分别记录固定message `runtime configuration reloaded`、`runtime configuration reload rejected`，拒绝reason来自不含配置、路径和凭据的`ReloadError`固定枚举。SIGINT/SIGTERM仍沿用初始化前建立的同一shutdown future；等待重载回执不会丢弃服务future。
+- `reload_policy`仅允许复用已绑定资源：代理监听地址/端口及其他固定General选项、controller整份配置、实际DNS监听地址、日志解析路径/级别/大小/备份数必须保持一致；端口0与未设置按同一关闭语义比较。runtime参数除健康检查interval外仍固定，TCP/UDP连接容量、测速并发等预算变化返回`RequiresRestart`。启用TUN时还要求TUN配置、实际地址和DNS劫持目标一致；双方均未启用TUN时不创建栈。mode、认证、规则、节点/组、provider和兼容的DNS策略可进入新代准备，现役Fake-IP池的CIDR/模式兼容限制继续独立生效。监听增删/重绑、TUN栈重建、日志重配置及预算动态调整均未实现，不能将拒绝改动写成已应用。
+- `IDLE/PREPARING/COMMITTING/CANCELLED`原子gate给停机与提交提供明确分界。关闭准入同时关闭semaphore并置gate为CANCELLED，无需等待supervisor下次被poll；准备完成后必须经停止检查及PREPARING→COMMITTING的CAS才能进入提交。停止先赢时等待准备结束并`discard`未发布候选，关闭候选resolver、释放私有staging；提交先赢时不abort其阻塞作业，必须等待完整结果。已接纳提交在关闭中成功，supervisor仍采用其新owner；`with_background_stop`使提交完成时已观察到全局停止的owner不创建新周期任务。
+- `GenerationResources::prepare_until`按前驱继承活跃选择与兼容Fake-IP池，准备GeoIP、DNS/TLS/resolver、provider及健康检查。下载仍写0700私有staging，选路catalog只属于候选。最终`start(Some(GenerationCommit))`的一个受等待blocking owner通过core `try_commit_with`在同一ResourceEpoch栅栏内取得最新selected镜像、预检全部待激活源并准备同父目录临时文件，再统一激活provider缓存与selected-cache，随后发布新快照和写权限。普通active provider的read/compile/preflight/cache/catalog也整体受此栅栏保护，不能读出失败激活的中间文件后晚到发布。
+- 文件事务使用已有nix与流式8KiB缓冲，不整批复制raw source入内存；provider最多64份、每份4MiB，另有最多512KiB借用的selected镜像。旧文件同父目录rename为备份，后续激活失败在返回前逆序恢复原内容、inode、mode、mtime及存在/不存在状态；rename可能改变ctime。不支持跨进程互斥或崩溃原子性。回滚失败明确返回`RecoveryRequired`，保留私有journal/备份并阻断该epoch链后续写入和发布；提交后的备份清理失败只记录待清理，不撤销已发布代或伪报普通提交失败。
+- 长期监听现在持generation source，接纳业务时再pin：DNS UDP逐个合法查询、DNS TCP逐条完整查询取得lease，包含snapshot与DNS runtime并保留到应答/超时/取消，空闲TCP会话不常驻旧resolver；TUN与透明UDP的新flow获取当前snapshot，既有flow继续持其旧代。API按请求取得一致代，探测状态以弱身份缓存；普通TCP仍在协议开始捕获认证、SOCKS握手后捕获选路代，已有HTTP会话与SOCKS UDP association保留原业务lease。共享ConnectionRegistry、连接标识和累计计量不随发布重置，启动专用snapshot引用在serve中显式释放。
+- 提交成功后先采用新owner，再通知并排空旧后台，避免失败候选让仍现役的旧代失去更新任务。旧资源owner继续保留snapshot/resolver，供已有流使用；退休代不再最终写缓存。core的Snapshot/Authenticator Weak容量检查与app退休列表均限制为四个旧代，满时返回`RetainedLimit`，不关闭旧流腾位。新请求到来和100ms间隔（跳过错过tick）尝试回收：只有stop已请求、任务JoinSet为空且epoch非current，才能消耗式`Arc::try_unwrap`快照；失败重组原owner，成功取得独占snapshot后才关闭resolver。该原子步骤避免先读strong_count再关闭时被Weak升级抢入，也不会把owner自身持有的Arc误当作永不结束的业务pin。
+- 无效配置、资源准备失败、stale、容量拒绝或已成功回滚的激活失败保留旧代；失败候选不启动后台。`RecoveryRequired`、内部不可用、activation worker panic以及真正的当前后台失败触发服务停止，不继续接纳重载。成功发布后旧后台退休失败返回`CommittedButStopped`，仍保留新current与旧owner供清理，不把已发生的发布当作可回退失败。worker异常用固定typed错误分类；未发布候选可立即清理，可能已经发布的resolver延后到全局流排空，不能在未知post-publication panic时先关现役resolver。
+- 全局关闭先关重载准入、通知listener/flow和后台停止，并持有supervisor等待所有已接纳prepare/commit；它返回的`SupervisorExit`保留current及全部尚未回收的退休owner。`ProxyServer`继续join所有入口、连接、TUN/UDP及DNS请求，再调用Exit的`finish`完成当前最终保存、所有resolver关闭，并保留首个失败。最后还pin实际core current作兜底关闭，覆盖未知worker异常导致“已发布但没有返回后台owner”的情况；不能只清理supervisor先前认知的current。普通旧流存在时仅stop后台，不提前finish其resolver。
+- **公共HTTP `PUT /configs`仍返回501。** 当前公开运行入口是SIGHUP与Rust嵌入式handle，范围为上述固定绑定重载，不承诺Go force变更端口、完整HTTP PUT语义或设备透明接管。所有权保证依赖服务继续持有并等待prepare/start/serve/finish及已接纳blocking句柄；任意drop这些future不等于异步排空，慢或挂起文件系统仍可能延长停止时间。真实进程测试覆盖连续HUP、认证/规则切换、旧隧道半关闭、坏配置/重绑拒绝和准备中TERM；本地Go/Rust SIGHUP工具以独立health端口、新认证和nonce区分readiness与功能请求，不把API组marker误作Go executor完成ACK。具体主机、sanitizer、互通与设备证据分别见COMPATIBILITY.md。
 
 ## HTTP 生态选型与兼容边界（2026-11-07）
 
