@@ -334,6 +334,9 @@ fn startup_signals_cancel_a_pending_provider_before_logging_or_listener_start() 
             }
             std::thread::sleep(Duration::from_millis(10));
         };
+        // Accepted sockets inherit O_NONBLOCK on Darwin. The fixture waits
+        // for complete headers using the existing blocking read deadline.
+        peer.set_nonblocking(false).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {

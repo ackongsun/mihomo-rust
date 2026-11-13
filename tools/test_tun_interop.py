@@ -6,7 +6,9 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import select
 import shlex
+import signal
 import socket
 import sys
 import subprocess
@@ -410,19 +412,34 @@ os.replace(source, destination)
         self.assertTrue({124, 137, 143} <= subject.TARGET_TIMEOUT_CODES)
         self.assertNotIn(1, subject.TARGET_TIMEOUT_CODES)
 
-    def timeout_stub(self, root):
+    def timeout_stub(self, root, *, fixture_hook="def fixture_hook(phase, child=None): pass"):
         timer = root / "timer"
         timer.write_text(f"#!{sys.executable}\n" + f'''import os, pathlib, signal, subprocess, sys
-child = subprocess.Popen(sys.argv[4:])
+{fixture_hook}
+child = None
+stop_requested = False
 def stop(signum, frame):
+    global stop_requested
+    stop_requested = True
+    if child is None:
+        return
     child.terminate()
     try:
         child.wait(timeout=2)
     except subprocess.TimeoutExpired:
         child.kill()
-        child.wait()
+        child.wait(timeout=2)
     raise SystemExit(128 + signum)
 signal.signal(signal.SIGTERM, stop)
+def create_child():
+    created = subprocess.Popen(sys.argv[4:])
+    fixture_hook("created-child", created)
+    return created
+fixture_hook("before-child")
+child = create_child()
+if stop_requested:
+    stop(signal.SIGTERM, None)
+fixture_hook("owned-child", child)
 pidfile = pathlib.Path({str(root / "helper.pid")!r})
 pending = pathlib.Path(str(pidfile) + ".tmp")
 pending.write_text(str(child.pid))
@@ -431,16 +448,98 @@ try:
     raise SystemExit(child.wait(timeout=float(sys.argv[3])))
 except subprocess.TimeoutExpired:
     child.kill()
-    child.wait()
+    child.wait(timeout=2)
     raise SystemExit(124)
 ''')
         timer.chmod(0o700)
         return timer
 
+    def timer_term_at_fixture_phase(self, phase):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ready_read, ready_write = os.pipe()
+            release_read, release_write = os.pipe()
+            process = None
+            helper_pid = None
+            helper_identity = None
+            try:
+                hook = f'''def fixture_hook(phase, child=None):
+    if phase == "created-child":
+        pathlib.Path({str(root / "fixture-created.pid")!r}).write_text(str(child.pid))
+    if phase != {phase!r}:
+        return
+    import json, select
+    os.write({ready_write}, (json.dumps({{"phase": phase, "helper_pid": child.pid if child else None}}) + "\\n").encode())
+    if not select.select([{release_read}], [], [], 3)[0]:
+        raise SystemExit("fixture phase was not released")
+    if os.read({release_read}, 1) != b"x":
+        raise SystemExit("fixture phase release closed")
+    os.kill(os.getpid(), signal.SIGTERM)
+'''
+                timer = self.timeout_stub(root, fixture_hook=hook)
+                helper = [sys.executable, "-c", "import time; time.sleep(30)", str(root / "private-helper")]
+                process = subprocess.Popen([str(timer), "-k", "2", "20", *helper],
+                                           pass_fds=(ready_write, release_read),
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                os.close(ready_write)
+                ready_write = None
+                os.close(release_read)
+                release_read = None
+                self.assertTrue(select.select([ready_read], [], [], 3)[0], "timer did not reach fixture phase")
+                record = json.loads(os.read(ready_read, 4096))
+                self.assertEqual(record["phase"], phase)
+                helper_pid = record["helper_pid"]
+                if helper_pid is not None:
+                    helper_identity = self.fixture_process_identity(helper_pid)
+                    self.assertIn(str(root / "private-helper"), helper_identity)
+                self.assertFalse((root / "helper.pid").exists())
+                os.write(release_write, b"x")
+                self.assertEqual(process.wait(timeout=3), 143)
+                if helper_pid is not None:
+                    self.assert_pid_gone(helper_pid)
+                published = root / "helper.pid"
+                if published.exists():
+                    self.assert_pid_gone(int(published.read_text()))
+                created = root / "fixture-created.pid"
+                if created.exists():
+                    self.assert_pid_gone(int(created.read_text()))
+            finally:
+                for descriptor in (ready_read, ready_write, release_read, release_write):
+                    if descriptor is not None:
+                        os.close(descriptor)
+                if process is not None:
+                    self.finish_supervisor(process)
+                    process.stderr.close()
+                if helper_pid is None and (root / "fixture-created.pid").exists():
+                    helper_pid = int((root / "fixture-created.pid").read_text())
+                    observed = self.fixture_process_identity(helper_pid)
+                    if str(root / "private-helper") in observed:
+                        helper_identity = observed
+                # Only the PID whose private argv and start identity were
+                # observed at the barrier can be reclaimed after a red test.
+                if helper_pid is not None and helper_identity:
+                    if self.fixture_process_identity(helper_pid) == helper_identity:
+                        os.kill(helper_pid, signal.SIGKILL)
+
+    def fixture_process_identity(self, pid):
+        result = subprocess.run(["ps", "-p", str(pid), "-o", "lstart=", "-o", "command="],
+                                capture_output=True, text=True, timeout=1, check=False)
+        return result.stdout.strip()
+
+    def test_fixture_timer_term_before_child_creation_reaps_any_child(self):
+        self.timer_term_at_fixture_phase("before-child")
+
+    def test_fixture_timer_term_during_child_creation_reaps_unpublished_child(self):
+        self.timer_term_at_fixture_phase("created-child")
+
+    def test_fixture_timer_term_after_child_assignment_reaps_unpublished_child(self):
+        self.timer_term_at_fixture_phase("owned-child")
+
     def start_supervisor(self, root, timeout, *, environment=None):
         pidfile = root / "helper.pid"
         helper = [sys.executable, "-c", "import time; time.sleep(30)", str(pidfile)]
         script = subject.target_command_script(str(root / "stdout"), str(root / "stderr"), str(root / "status"))
+        started = time.monotonic()
         process = subprocess.Popen(["/bin/sh", "-c", script, "synthetic-owner", str(self.timeout_stub(root)), "-k", "2", str(timeout), *helper], env=environment)
         try:
             deadline = time.monotonic() + 3
@@ -448,9 +547,100 @@ except subprocess.TimeoutExpired:
                 time.sleep(0.01)
             self.assertTrue(pidfile.exists())
             return process, int(pidfile.read_text())
-        except BaseException:
-            self.finish_supervisor(process)
+        except BaseException as error:
+            before = self.fixture_startup_diagnostics(root, process, started)
+            try:
+                self.finish_supervisor(process)
+            finally:
+                after = self.fixture_startup_diagnostics(root, process, started, before["owned_pids"])
+                details = json.dumps({"before_cleanup": before, "after_cleanup": after}, sort_keys=True)
+                if isinstance(error, AssertionError):
+                    error.args = (str(error) + "\nTUN fixture startup diagnostics: " + details,)
+                else:
+                    error.add_note("TUN fixture startup diagnostics: " + details)
             raise
+
+    def fixture_bounded_command(self, arguments, *, limit=32768):
+        process = subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        output = bytearray()
+        deadline = time.monotonic() + 1
+        try:
+            while len(output) < limit:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                    break
+                chunk = os.read(process.stdout.fileno(), min(4096, limit - len(output)))
+                if not chunk:
+                    break
+                output.extend(chunk)
+        finally:
+            process.stdout.close()
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=1)
+        return output.decode(errors="replace")
+
+    def fixture_startup_diagnostics(self, root, process, started, owned_pids=None):
+        result = {"elapsed_seconds": time.monotonic() - started, "poll": process.poll(),
+                  "owned_pids": list(owned_pids or [process.pid]), "files": {}}
+        for name in ("stdout", "stderr", "status", "status.tmp", "helper.pid", "helper.pid.tmp"):
+            try:
+                with (root / name).open("rb") as stream:
+                    content = stream.read(4097)
+                result["files"][name] = {"text": content[:4096].decode(errors="replace"),
+                                         "truncated": len(content) > 4096}
+            except OSError as error:
+                result["files"][name] = {"error": type(error).__name__}
+        try:
+            # Discover only PID/PPID edges globally; include command text only
+            # for this supervisor and its descendants, capped at 64 PIDs.
+            edges = []
+            for line in self.fixture_bounded_command(["ps", "-axo", "pid=,ppid="]).splitlines():
+                fields = line.split()
+                if len(fields) == 2 and all(field.isdecimal() for field in fields):
+                    edges.append(tuple(map(int, fields)))
+            owned = set(result["owned_pids"])
+            for _ in range(64):
+                children = {pid for pid, parent in edges if parent in owned}
+                additions = sorted(children - owned)[:64 - len(owned)]
+                if not additions:
+                    break
+                owned.update(additions)
+            result["owned_pids"] = sorted(owned)
+            result["owned_processes"] = self.fixture_bounded_command(
+                ["ps", "-p", ",".join(map(str, sorted(owned))), "-o", "pid=,ppid=,stat=,etime=,lstart=,command="],
+                limit=8192)
+        except (OSError, subprocess.SubprocessError) as error:
+            result["process_snapshot_error"] = type(error).__name__
+        return result
+
+    def test_fixture_startup_failure_preserves_bounded_evidence_before_directory_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timer = root / "failed-timer"
+            timer.write_text(f"#!{sys.executable}\n" + f'''import pathlib, sys
+print("synthetic-startup-output" + "x" * 5000, flush=True)
+print("synthetic-startup-error", file=sys.stderr, flush=True)
+pathlib.Path({str(root / "helper.pid.tmp")!r}).write_text("incomplete-private-pid")
+raise SystemExit(7)
+''')
+            timer.chmod(0o700)
+            with patch.object(self, "timeout_stub", return_value=timer):
+                with self.assertRaises(AssertionError) as raised:
+                    self.start_supervisor(root, 20)
+            diagnostic = json.loads(str(raised.exception).split("TUN fixture startup diagnostics: ", 1)[1])
+            before, after = diagnostic["before_cleanup"], diagnostic["after_cleanup"]
+            self.assertTrue(before["files"]["stdout"]["text"].startswith("synthetic-startup-output"))
+            self.assertEqual(len(before["files"]["stdout"]["text"]), 4096)
+            self.assertTrue(before["files"]["stdout"]["truncated"])
+            self.assertEqual(before["files"]["stderr"]["text"], "synthetic-startup-error\n")
+            self.assertEqual(before["files"]["helper.pid.tmp"]["text"], "incomplete-private-pid")
+            self.assertEqual(before["files"]["status"]["text"], "7\n")
+            self.assertIsNone(before["poll"])
+            self.assertEqual(after["poll"], 143)
+            self.assertGreaterEqual(before["elapsed_seconds"], 3)
+            self.assertIn("owned_processes", before)
+        self.assertIn("synthetic-startup-error", str(raised.exception))
 
     def assert_pid_gone(self, pid):
         with self.assertRaises(ProcessLookupError):
