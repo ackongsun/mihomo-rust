@@ -1,0 +1,203 @@
+"""HTTP reload fixture contracts; these tests never launch a core."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import reload_http_interop as subject
+
+
+class RequestTests(unittest.TestCase):
+    def test_force_values_are_passed_exactly_and_payload_wins_without_file_write(self):
+        candidate = SimpleNamespace(api=12001, assert_alive=Mock())
+        response = SimpleNamespace(status=204, body=b"")
+        with patch.object(subject, "request", return_value=response) as send:
+            for force in [None, "False", "1", "true"]:
+                subject.put(candidate, payload={"mode": "direct"}, path="../invalid", force=force)
+            self.assertEqual([call.args[2] for call in send.call_args_list], [
+                "/configs", "/configs?force=False", "/configs?force=1", "/configs?force=true"])
+            body = send.call_args.kwargs["body"]
+            self.assertEqual(body["path"], "../invalid")
+            self.assertEqual(json.loads(body["payload"]), {"mode": "direct"})
+
+    def test_empty_reload_body_does_not_reuse_the_last_alternate_path(self):
+        candidate = SimpleNamespace(api=12001, assert_alive=Mock())
+        with patch.object(subject, "request", return_value=SimpleNamespace(status=204, body=b"")) as send:
+            subject.put(candidate, path="/private/alternate.yaml")
+            subject.put(candidate)
+        self.assertEqual(send.call_args_list[0].kwargs["body"], {"path": "/private/alternate.yaml"})
+        self.assertEqual(send.call_args_list[1].kwargs["body"], {})
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_common_same_port_direction_is_socks_to_mixed_with_fresh_identity(self):
+        moved = subject.configuration(12001, 12002, 12003, 12004, "moved")
+        moved.update({"port": 12005, "socks-port": 12006})
+        identity = subject.configuration(12001, 12002, 12003, 12004, "swapped")
+        converted = subject.same_port_configuration(moved, identity)
+        self.assertEqual(converted["mixed-port"], 12006)
+        self.assertEqual(converted["port"], 0)
+        self.assertEqual(converted["socks-port"], 0)
+        self.assertEqual(converted["authentication"], identity["authentication"])
+        self.assertEqual(converted["proxy-groups"], identity["proxy-groups"])
+        self.assertEqual(converted["rules"], moved["rules"])
+        self.assertEqual(moved["mixed-port"], 12001)
+        self.assertEqual(moved["socks-port"], 12006)
+        converted["authentication"].clear()
+        self.assertTrue(identity["authentication"])
+
+    def test_config_keeps_health_rule_and_unique_reload_identity(self):
+        configs = [subject.configuration(12001, 12002, 12003, 12004, stage)
+                   for stage in ["initial", "payload", "absent", "False", "1", "moved", "swapped"]]
+        self.assertEqual(len({config["proxy-groups"][0]["name"] for config in configs}), len(configs))
+        self.assertEqual(len({config["authentication"][0] for config in configs}), len(configs))
+        for config in configs:
+            self.assertEqual(config["rules"][0], "DST-PORT,12003,DIRECT")
+            self.assertFalse(config["dns"]["enable"])
+            self.assertFalse(config["geo-auto-update"])
+            self.assertLess(len(json.dumps(config).encode()), subject.MAX_CONFIG_BYTES)
+
+    def test_effective_view_checks_all_listener_fields_and_mode(self):
+        config = subject.configuration(12001, 12002, 12003, 12004, "payload")
+        view = {key: config[key] for key in subject.VIEW_KEYS}
+        subject.assert_view(view, config)
+        for key in subject.VIEW_KEYS:
+            bad = dict(view)
+            bad[key] = object()
+            with self.subTest(key=key), self.assertRaises(AssertionError):
+                subject.assert_view(bad, config)
+
+
+class ReadinessTests(unittest.TestCase):
+    def test_marker_visibility_requires_new_auth_health_nonce(self):
+        config = subject.configuration(12001, 12002, 12003, 12004, "payload")
+        candidate = SimpleNamespace(api=12002, assert_alive=Mock())
+        marker = config["proxy-groups"][0]["name"]
+        with patch.object(subject, "request", return_value=SimpleNamespace(
+                status=200, json=lambda: {"proxies": {marker: {}}})), \
+             patch.object(subject, "probe_readiness", side_effect=[False, True]) as probe, \
+             patch.object(subject.time, "sleep"), patch.object(subject, "emit") as emit:
+            subject.ready(candidate, config)
+        self.assertEqual(probe.call_count, 2)
+        self.assertFalse(emit.call_args.kwargs["counted_as_strict_pass"])
+
+    def test_health_probe_never_uses_the_functional_origin(self):
+        config = subject.configuration(12001, 12002, 12003, 12004, "payload")
+        candidate = SimpleNamespace(tunnel_port=12005, health_port=12003)
+        stream = Mock(__enter__=Mock(), __exit__=Mock(return_value=False))
+        stream.__enter__.return_value = stream
+        nonce = b"readiness:http-payload:4"
+        with patch.object(subject, "connect_socks", return_value=(stream, {"accepted": True})) as connect, \
+             patch.object(subject, "remaining", return_value=b"echo:" + nonce):
+            self.assertTrue(subject.probe_readiness(candidate, config, 4))
+        self.assertEqual(connect.call_args.args, (12005, subject.credentials(config), 12003, nonce))
+
+    def test_probe_attempts_are_bounded(self):
+        config = subject.configuration(12001, 12002, 12003, 12004, "payload")
+        candidate = SimpleNamespace(api=12002, assert_alive=Mock())
+        marker = config["proxy-groups"][0]["name"]
+        with patch.object(subject, "request", return_value=SimpleNamespace(
+                status=200, json=lambda: {"proxies": {marker: {}}})), \
+             patch.object(subject, "probe_readiness", return_value=False) as probe, \
+             patch.object(subject, "MAX_READY_ATTEMPTS", 2), patch.object(subject.time, "sleep"), \
+             self.assertRaisesRegex(AssertionError, "readiness"):
+            subject.ready(candidate, config)
+        self.assertEqual(probe.call_count, 2)
+
+
+class BoundaryTests(unittest.TestCase):
+    def test_resource_changes_reach_binding_policy_with_valid_dns_and_tun_shapes(self):
+        changes = subject.fixed_resource_changes(12001)
+        dns, = [change["dns"] for change, _ in changes if "dns" in change]
+        self.assertEqual(dns["nameserver"], ["127.0.0.1:9"])
+        self.assertEqual(dns["listen"], "127.0.0.1:12001")
+        self.assertFalse(dns["use-hosts"])
+        self.assertFalse(dns["use-system-hosts"])
+        tun, = [change["tun"] for change, _ in changes if "tun" in change]
+        self.assertTrue(tun["enable"])
+        self.assertLessEqual(len(tun["device"]), 15)
+        self.assertRegex(tun["device"], r"^[A-Za-z0-9_.-]+$")
+        self.assertFalse(tun["auto-route"])
+
+    def test_enabled_tun_rejection_is_exactly_platform_specific(self):
+        for platform in ["linux", "darwin", "win32"]:
+            with self.subTest(platform=platform), patch.object(subject.sys, "platform", platform):
+                changes = subject.fixed_resource_changes(12001)
+            tun = [(change, status) for change, status in changes if "tun" in change]
+            self.assertEqual(len(tun), 1)
+            self.assertEqual(tun[0][1], 409 if platform == "linux" else 400)
+            self.assertTrue(all(status == 409 for change, status in changes if "tun" not in change))
+
+    def test_http_connect_sends_once_and_owns_both_sockets(self):
+        stream, upstream = Mock(), Mock()
+        origin = SimpleNamespace(port=12003, listener=Mock())
+        origin.listener.accept.return_value = (upstream, ("127.0.0.1", 12006))
+        candidate = SimpleNamespace(tunnel_port=12002, health_port=12004)
+        config = subject.configuration(12002, 12001, 12004, 12005, "initial")
+        with patch.object(subject.socket, "create_connection", return_value=stream) as connect, \
+             patch.object(subject, "http_head", return_value=(200, b"")):
+            with subject.direct(origin, candidate, config, protocol="http"):
+                pass
+        connect.assert_called_once()
+        stream.sendall.assert_called_once()
+        sent = stream.sendall.call_args.args[0]
+        self.assertTrue(sent.startswith(b"CONNECT 127.0.0.1:12003 HTTP/1.1\r\n"))
+        self.assertIn(b"Proxy-Authorization: Basic ", sent)
+        stream.close.assert_called_once()
+        upstream.close.assert_called_once()
+
+    def test_failed_http_connect_closes_without_retry_or_origin_admission(self):
+        stream = Mock()
+        origin = SimpleNamespace(port=12003, listener=Mock())
+        candidate = SimpleNamespace(tunnel_port=12002, health_port=12004)
+        config = subject.configuration(12002, 12001, 12004, 12005, "initial")
+        with patch.object(subject.socket, "create_connection", return_value=stream) as connect, \
+             patch.object(subject, "http_head", return_value=(407, b"")), self.assertRaises(AssertionError):
+            subject.direct(origin, candidate, config, protocol="http")
+        connect.assert_called_once()
+        stream.close.assert_called_once()
+        origin.listener.accept.assert_not_called()
+
+    def test_functional_failure_is_not_retried(self):
+        origin = SimpleNamespace(port=12003, listener=Mock())
+        candidate = SimpleNamespace(tunnel_port=12002, health_port=12004)
+        config = subject.configuration(12002, 12001, 12004, 12005, "initial")
+        with patch.object(subject, "connect_socks", side_effect=ConnectionResetError("once")) as connect, \
+             self.assertRaises(ConnectionResetError):
+            subject.direct(origin, candidate, config)
+        connect.assert_called_once()
+
+    def test_alternate_file_fixture_is_bounded_and_leaves_default_intact(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.yaml").write_bytes(b"default")
+            subject.write_alternate(root / "alternate.yaml", {"mode": "direct"})
+            self.assertEqual((root / "config.yaml").read_bytes(), b"default")
+            self.assertEqual(json.loads((root / "alternate.yaml").read_bytes()), {"mode": "direct"})
+            with self.assertRaises(AssertionError):
+                subject.write_alternate(root / "oversized.yaml", {"data": "x" * subject.MAX_CONFIG_BYTES})
+            self.assertFalse((root / "oversized.yaml").exists())
+
+    def test_busy_failure_requires_503_and_unchanged_effective_view(self):
+        config = subject.configuration(12001, 12002, 12003, 12004, "initial")
+        view = {key: config[key] for key in subject.VIEW_KEYS}
+        subject.assert_transaction_failure(SimpleNamespace(status=503), view, config)
+        with self.assertRaises(AssertionError):
+            subject.assert_transaction_failure(SimpleNamespace(status=204), view, config)
+        bad = dict(view, mode="global")
+        with self.assertRaises(AssertionError):
+            subject.assert_transaction_failure(SimpleNamespace(status=503), bad, config)
+
+    def test_diagnostics_redact_all_synthetic_credentials(self):
+        configs = [subject.configuration(12001, 12002, 12003, 12004, stage)
+                   for stage in subject.STAGE_NAMES]
+        secrets = [subject.TOKEN, subject.REPLACEMENT_SECRET]
+        secrets += [value for config in configs for value in subject.credentials(config)]
+        redacted = subject.redact(" ".join(secrets))
+        self.assertTrue(all(secret not in redacted for secret in secrets))
+
+
+if __name__ == "__main__":
+    unittest.main()

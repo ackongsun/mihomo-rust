@@ -82,6 +82,12 @@ impl Fixture {
         Self::with_hook(None).await
     }
     async fn with_hook(hook: Option<Box<dyn FnOnce() + Send>>) -> Self {
+        Self::with_hook_and_listeners(hook, None).await
+    }
+    async fn with_hook_and_listeners(
+        hook: Option<Box<dyn FnOnce() + Send>>,
+        listeners: Option<crate::tcp_listeners::Control>,
+    ) -> Self {
         let directory = Directory::new();
         let initial = config("rule");
         let generations = RuntimeGenerations::from_config(&initial).unwrap();
@@ -103,6 +109,10 @@ impl Fixture {
             Supervisor::new(current, generations.clone(), initial, directory.0.clone());
         let supervisor = match hook {
             Some(hook) => supervisor.with_commit_hook(hook),
+            None => supervisor,
+        };
+        let supervisor = match listeners {
+            Some(control) => supervisor.with_listeners(control),
             None => supervisor,
         };
         let mut jobs = JoinSet::new();
@@ -529,6 +539,74 @@ async fn shutdown_joins_an_admitted_commit_and_adopts_its_published_owner() {
                 io::ErrorKind::NotConnected
             );
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_during_forced_commit_does_not_install_listeners_or_fail_normal_exit() {
+    timeout(WAIT, async {
+        let (control, manager) = crate::tcp_listeners::Manager::new(Vec::new()).unwrap();
+        let (manager_stop, mut stopped) = watch::channel(false);
+        let manager = tokio::spawn(manager.serve(
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            async move {
+                let _ = stopped.changed().await;
+            },
+            |_, _| async {},
+        ));
+        let (entered, inside) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let mut fixture = Fixture::with_hook_and_listeners(
+            Some(Box::new(move || {
+                entered.send(()).unwrap();
+                released.recv_timeout(WAIT).unwrap();
+            })),
+            Some(control.clone()),
+        )
+        .await;
+        let old = fixture.generations.pin().unwrap();
+        let temporary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = temporary.local_addr().unwrap();
+        drop(temporary);
+        let receipt = fixture
+            .handle
+            .http_request(mihomo_api::ConfigReloadRequest {
+                payload: format!(
+                    "{}\nmixed-port: {}\n",
+                    yaml("direct", INLINE),
+                    address.port()
+                ),
+                path: String::new(),
+                force: true,
+            })
+            .unwrap();
+        inside.await.unwrap();
+        fixture.handle.close();
+        fixture.stop.send_replace(true);
+        manager_stop.send_replace(true);
+        manager.await.unwrap().unwrap();
+        assert_eq!(
+            control.local_addrs().unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert!(Arc::ptr_eq(&fixture.generations.pin().unwrap(), &old));
+        release.send(()).unwrap();
+        let exit = fixture.jobs.join_next().await.unwrap().unwrap();
+        receipt.await.unwrap();
+        let current = fixture.generations.pin().unwrap();
+        assert_eq!(current.snapshot().mode(), RoutingMode::Direct);
+        dns_alive(old.snapshot()).await;
+        dns_alive(current.snapshot()).await;
+        assert_eq!(
+            control.local_addrs().unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert!(TcpStream::connect(address).await.is_err());
+        drop(old);
+        drop(current);
+        exit.finish().await.unwrap();
     })
     .await
     .unwrap();

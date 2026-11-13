@@ -26,6 +26,7 @@ pub mod websocket;
 pub use address_resolver::AddressResolver;
 pub use stream_relay::{relay_bidirectional, RelayStats};
 pub use tcp_dial::connect_destination;
+pub use tcp_liveness::configure as configure_tcp_liveness;
 pub use tcp_server::{serve, serve_with_shutdown};
 pub use tls::{valid_tls_server_name, ProxyStream, TlsClient};
 pub use websocket::{WebSocketConfig, WebSocketStream};

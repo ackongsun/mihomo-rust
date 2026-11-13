@@ -47,6 +47,8 @@ pub struct ProxyServer {
     directory: std::path::PathBuf,
     reload: crate::ReloadHandle,
     reload_requests: crate::reload::ReloadRequests,
+    tcp_listeners: crate::tcp_listeners::Manager,
+    tcp_control: crate::tcp_listeners::Control,
     listeners: Vec<(TcpListener, ListenerKind)>,
     snapshot: Arc<RuntimeSnapshot>,
     generations: RuntimeGenerations,
@@ -297,6 +299,7 @@ impl ProxyServer {
             .await
             .context("initializing required controller UI resources")?;
         check_stopped(stopped)?;
+        let (reload, reload_requests) = crate::reload::channel();
         let controller = match config.controller.address {
             Some(address) => Some(
                 mihomo_api::ApiServer::bind_with_generations(
@@ -305,7 +308,8 @@ impl ProxyServer {
                     config,
                     ui,
                 )
-                .context("binding the required controller listener")?,
+                .context("binding the required controller listener")?
+                .with_config_reloader(Arc::new(reload.clone())),
             ),
             None => None,
         };
@@ -357,13 +361,29 @@ impl ProxyServer {
         } else {
             std::env::current_dir()?.join(directory)
         };
-        let (reload, reload_requests) = crate::reload::channel();
+        let mut ordinary = Vec::new();
+        let mut transparent = Vec::new();
+        for (listener, kind) in listeners {
+            let ordinary_kind = match kind {
+                ListenerKind::Mixed => Some(crate::tcp_listeners::Kind::Mixed),
+                ListenerKind::Http => Some(crate::tcp_listeners::Kind::Http),
+                ListenerKind::Socks => Some(crate::tcp_listeners::Kind::Socks),
+                ListenerKind::Tproxy(_) | ListenerKind::Redir(_) => None,
+            };
+            match ordinary_kind {
+                Some(kind) => ordinary.push((listener, kind)),
+                None => transparent.push((listener, kind)),
+            }
+        }
+        let (tcp_control, tcp_listeners) = crate::tcp_listeners::Manager::new(ordinary)?;
         Ok(Self {
             config: config.clone(),
             directory,
             reload,
             reload_requests,
-            listeners,
+            tcp_listeners,
+            tcp_control,
+            listeners: transparent,
             snapshot,
             generations,
             dns,
@@ -381,10 +401,11 @@ impl ProxyServer {
 
     /// Bound TCP addresses in mixed/HTTP/SOCKS/TPROXY/REDIR order. Disabled ports are omitted.
     pub fn local_addrs(&self) -> io::Result<Vec<SocketAddr>> {
-        self.listeners
-            .iter()
-            .map(|(listener, _)| listener.local_addr())
-            .collect()
+        let mut addresses = self.tcp_control.local_addrs()?;
+        for (listener, _) in &self.listeners {
+            addresses.push(listener.local_addr()?);
+        }
+        Ok(addresses)
     }
 
     pub fn tproxy_udp_addrs(&self) -> io::Result<Vec<SocketAddr>> {
@@ -450,9 +471,43 @@ impl ProxyServer {
             self.config,
             self.directory,
         )
+        .with_listeners(self.tcp_control)
         .run(self.reload_requests, stop.clone());
         let reload_control = self.reload;
         tokio::pin!(supervisor);
+        let generations = self.generations.clone();
+        let manager_udp_budget = udp_budget.clone();
+        let local_ips = self.transparent_local_ips.clone();
+        let self_targets = self.transparent_targets.clone();
+        let mut tcp_stopped = stopped.clone();
+        listeners.spawn(self.tcp_listeners.serve(
+            budget.clone(),
+            async move {
+                let _ = tcp_stopped.changed().await;
+            },
+            move |socket, kind| {
+                let generations = generations.clone();
+                let udp_budget = manager_udp_budget.clone();
+                let local_ips = local_ips.clone();
+                let self_targets = self_targets.clone();
+                let kind = match kind {
+                    crate::tcp_listeners::Kind::Mixed => ListenerKind::Mixed,
+                    crate::tcp_listeners::Kind::Http => ListenerKind::Http,
+                    crate::tcp_listeners::Kind::Socks => ListenerKind::Socks,
+                };
+                async move {
+                    let _ = handle_connection(
+                        socket,
+                        kind,
+                        generations,
+                        udp_budget,
+                        local_ips,
+                        self_targets,
+                    )
+                    .await;
+                }
+            },
+        ));
         if let Some(tun) = self.tun {
             let mut stopped = stopped.clone();
             listeners.spawn(tun.serve(async move {

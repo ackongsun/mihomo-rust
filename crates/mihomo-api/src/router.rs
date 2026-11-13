@@ -112,11 +112,11 @@ pub(crate) fn router_with_source(source: ApiSource) -> Router {
         .route("/rules/", get(rules))
         .route(
             "/configs",
-            get(configs).patch(patch_configs).put(unsupported),
+            get(configs).patch(patch_configs).put(crate::config_reload::reload),
         )
         .route(
             "/configs/",
-            get(configs).patch(patch_configs).put(unsupported),
+            get(configs).patch(patch_configs).put(crate::config_reload::reload),
         )
         .route(
             "/providers/proxies",
@@ -352,7 +352,13 @@ async fn boundary(RequestState(state): RequestState, mut request: Request, next:
                     "/providers/rules/{name}" | "/providers/rules/{name}/"
                 )
             });
-    if health || provider_update {
+    let config_reload = request.method() == Method::PUT
+        && request
+            .extensions()
+            .get::<MatchedPath>()
+            .is_some_and(|path| matches!(path.as_str(), "/configs" | "/configs/"));
+    let long_operation = health || provider_update || config_reload;
+    if long_operation {
         if let Some(connection) = request.extensions().get::<HealthConnection>() {
             connection.0.store(true, Ordering::Release);
         }
@@ -377,7 +383,7 @@ async fn boundary(RequestState(state): RequestState, mut request: Request, next:
             .await
     };
     let response = match tokio::time::timeout(
-        Duration::from_secs(if health || provider_update { 31 } else { 5 }),
+        Duration::from_secs(if long_operation { 31 } else { 5 }),
         operation,
     )
     .await

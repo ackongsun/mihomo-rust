@@ -7,6 +7,9 @@ mod generation_source;
 mod group_health;
 mod http_compat_io;
 mod http_forward;
+mod http_reload;
+#[cfg(all(test, unix))]
+mod http_reload_tests;
 mod preparation;
 mod provider_http;
 mod provider_store;
@@ -17,6 +20,7 @@ mod reload_policy;
 mod rule_providers;
 mod runtime;
 mod selected_persistence;
+mod tcp_listeners;
 mod transparent_tcp;
 mod transparent_udp;
 mod tun_device;

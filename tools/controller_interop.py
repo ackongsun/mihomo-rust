@@ -602,12 +602,18 @@ def run_persistence(checks, name, binary, base, root):
 def run_policies(policies, candidate):
     if candidate.name != "rust":
         return
-    for method, path, body in [("PUT", "/configs", {"payload": "mixed-port: 0"}),
-                               ("POST", "/upgrade/ui", None)]:
+    for method, path, body in [("POST", "/upgrade/ui", None)]:
         def unsupported(method=method, path=path, body=body):
             response = expect_status(request(candidate.api, method, path, body=body), 501)
             require(isinstance(response.json().get("message"), str), "unsupported operation lacks a fixed reason")
         policies.case("rust/known-unsupported" + path, unsupported)
+    def rejected_reload():
+        before = get(candidate.api, "/configs")
+        response = expect_status(request(candidate.api, "PUT", "/configs",
+                                         body={"payload": "rules: ["}), 400)
+        require(isinstance(response.json().get("message"), str), "reload rejection lacks a fixed reason")
+        require(get(candidate.api, "/configs") == before, "invalid reload changed the running config")
+    policies.case("rust/invalid-reload-retains-config", rejected_reload)
     def connections_snapshot():
         response = expect_status(request(candidate.api, "GET", "/connections"), 200)
         snapshot = response.json()

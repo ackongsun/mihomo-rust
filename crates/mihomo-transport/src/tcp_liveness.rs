@@ -6,7 +6,8 @@ use std::time::Duration;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 
-pub(crate) fn configure(stream: &TcpStream) -> io::Result<()> {
+/// Apply kernel keepalive and bounded unacknowledged-write detection.
+pub fn configure(stream: &TcpStream) -> io::Result<()> {
     let socket = SockRef::from(stream);
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(60))

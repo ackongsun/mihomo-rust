@@ -240,7 +240,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 ## 配置重载的运行代基础（2026-11-13）
 
-本节及随后缓存隔离、后台所有权、启动取消三节记录各基础批次完成时的状态；其中“尚未接线”属于当时边界。当前生产重载入口与关闭合同见下述“受监督的固定监听资源重载”。
+本节及随后缓存隔离、后台所有权、启动取消三节记录各基础批次完成时的状态；其中“尚未接线”属于当时边界。当前生产重载入口与关闭合同见下述“受监督的固定监听资源重载”及“HTTP 配置重载与常规 TCP 监听切换”。
 
 - core的`RuntimeGenerations`把`RuntimeSnapshot`、编译后的入站认证器及General/runtime/log小型只读视图放在一个`Arc<RuntimeGeneration>`中。复用标准库Arc/Mutex/Weak和既有mihomo-auth，不增加第三方依赖、运行时、后台任务或每读者队列；锁只覆盖Arc复制、比较与发布，不跨await或资源初始化。候选编译不读文件、绑端口或保留整份原始Config，必需资源仍由app初始化。
 - `RuntimeSnapshot::from_config_with_connections`允许后续运行代复用进程级ConnectionRegistry；原`from_config`仍创建独立注册表。连接UUID、应用字节累计、采样源和关闭通知不随运行代替换而重置，规则、组选择和mode仍属于各自快照。
@@ -292,6 +292,21 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - 无效配置、资源准备失败、stale、容量拒绝或已成功回滚的激活失败保留旧代；失败候选不启动后台。`RecoveryRequired`、内部不可用、activation worker panic以及真正的当前后台失败触发服务停止，不继续接纳重载。成功发布后旧后台退休失败返回`CommittedButStopped`，仍保留新current与旧owner供清理，不把已发生的发布当作可回退失败。worker异常用固定typed错误分类；未发布候选可立即清理，可能已经发布的resolver延后到全局流排空，不能在未知post-publication panic时先关现役resolver。
 - 全局关闭先关重载准入、通知listener/flow和后台停止，并持有supervisor等待所有已接纳prepare/commit；它返回的`SupervisorExit`保留current及全部尚未回收的退休owner。`ProxyServer`继续join所有入口、连接、TUN/UDP及DNS请求，再调用Exit的`finish`完成当前最终保存、所有resolver关闭，并保留首个失败。最后还pin实际core current作兜底关闭，覆盖未知worker异常导致“已发布但没有返回后台owner”的情况；不能只清理supervisor先前认知的current。普通旧流存在时仅stop后台，不提前finish其resolver。
 - **公共HTTP `PUT /configs`仍返回501。** 当前公开运行入口是SIGHUP与Rust嵌入式handle，范围为上述固定绑定重载，不承诺Go force变更端口、完整HTTP PUT语义或设备透明接管。所有权保证依赖服务继续持有并等待prepare/start/serve/finish及已接纳blocking句柄；任意drop这些future不等于异步排空，慢或挂起文件系统仍可能延长停止时间。真实进程测试覆盖连续HUP、认证/规则切换、旧隧道半关闭、坏配置/重绑拒绝和准备中TERM；本地Go/Rust SIGHUP工具以独立health端口、新认证和nonce区分readiness与功能请求，不把API组marker误作Go executor完成ACK。具体主机、sanitizer、互通与设备证据分别见COMPATIBILITY.md。
+
+## HTTP 配置重载与常规 TCP 监听切换（2026-11-13）
+
+本节更新生产HTTP入口的当前合同。前述SIGHUP批次及文末运行代基础批次中的“PUT仍501”“监听仍固定”等描述保留各自完成时点，不表示本批接线后的状态；SIGHUP与Rust嵌入式`reload(Config)`仍采用原固定绑定策略。
+
+- `mihomo-api`定义中性的`ConfigReloader`、请求、固定错误枚举及只观察结果的receipt；app为`ReloadHandle`实现该trait，经`ApiServer::with_config_reloader`注入运行时controller。依赖方向保持app→API，API不反向依赖app。已接线的`PUT /configs`及`/configs/`通过原认证、64KiB body与5秒body读取期限后进入同一单飞supervisor；重载操作期限31秒，实际HTTP连接可延至35秒，未安装回调的静态API仍返回501。HTTP断开、超时或丢弃receipt不取消已接纳的事务。
+- body接受JSON object或null，`path`/`payload`字段名按ASCII忽略大小写，未知字段跳过，重复字符串字段以后值覆盖，null不覆盖已有字符串。查询参数仅第一个`force`值严格等于`true`时启用强制模式；JSON尾随内容拒绝，较Go单次Decode更严格。成功204，坏配置/路径400，要求重启、忙或stale返回409，准备/激活/容量/停止/恢复等失败503；回复使用固定消息，不返回提交的YAML、路径或凭据。
+- 非空payload优先，不验证或读取path；否则读取指定path，path为空时读取固定运行目录的`config.yaml`。请求不改变运行目录、默认配置文件，也不写回提交YAML。HTTP始终保留现役整份controller配置，包括实际绑定地址、secret、CORS与UI，对齐Go的HTTP ApplyConfig不重新应用ExternalController；视图不会宣称已应用未生效的新secret。`force=false`另保留现役所有传统端口（HTTP、SOCKS、Mixed、redir、tproxy）、allow-lan及bind-address，其余配置仍执行准备与兼容检查。
+- path读取复用`provider_store::read`的目录fd、openat、`O_NOFOLLOW`/`O_NONBLOCK`、普通文件检查及读前后fd元数据校验，不新增路径抽象或依赖。显式路径必须为固定运行目录内的绝对路径，最多4096B，无控制字符或`..`，拒绝symlink、FIFO、目录及路径逃逸；文件最多4MiB，独立于HTTP body的64KiB限制，随后验证UTF-8与YAML。不支持Go的外部SAFE_PATHS扩展。
+- HTTP `force=true`允许变更常规HTTP、SOCKS、Mixed三种TCP监听。资源准备前，`tcp_listeners::Control::prepare`先复制现役socket计划及revision，再异步预绑定新增地址；按有效`SocketAddr`复用`Arc<TcpListener>`，同一socket也可交换协议类型。预绑定时内核可完成TCP连接并将其留在有界backlog中，但应用在安装前不accept或处理候选端口流量；失败或丢弃Prepared只释放候选socket，保留现役计划。Prepared绑定manager身份与revision，拒绝跨manager或过期安装。
+- 单个manager任务持最多三个监听槽和唯一有界handler JoinSet，通过容量1更新通道接收安装。外层优先处理停止、更新与handler回收，accept内层使用Tokio非biased三路选择，避免持续Mixed流量固定饿死HTTP/SOCKS。安装同步替换manager与共享控制视图后才ACK，不等待或取消已有handler。关闭全部端口仍保留manager以便再启用；最后一个Control丢弃只关闭更新入口，不停止现役accept。
+- 所有新accept在spawn前取得原进程级TCP semaphore permit，预算满即关闭新socket；复用既有keepalive/TCP_USER_TIMEOUT配置，无每监听accept worker、每连接OS线程或额外常驻队列。handler完成或panic由同一JoinSet及时回收，端口关闭、迁移或协议交换只影响后续accept，已有流继续持自己的运行代。全局停止优先拒绝排队安装，释放监听并abort/join全部handler，回收预算。
+- supervisor在Core与缓存事务成功发布后先接管新资源owner，再安装已准备的socket计划并等待manager ACK，随后排空旧后台并回复。Core发布与监听安装不是同一个原子操作；发布后安装真正失败返回`CommittedButStopped`并停止服务，不能声称旧配置已回滚。全局停止已先到时不提交新accept计划；停止与ACK交错导致manager正常关闭时按正常停机收敛，保留已提交owner供最终排空，manager自身故障仍由serve任务传播。
+- 实际DNS监听、TUN配置/派生地址/MTU/DNS hijack、TCP/UDP/测速容量及有效日志路径/级别/大小/备份数仍固定，变化返回`RequiresRestart`。redir/tproxy未支持动态切换；透明入口的自环guard仍基于初始socket计划，启用时也拒绝改变常规端点。相同端口从wildcard改为重叠显式IP等无法与旧socket同时预绑定的迁移会准备失败并保留旧监听，不通过先停旧口再冒险重绑来放开。
+- 本批限上述HTTP合同与常规TCP监听切换，不宣称完整Go reload、崩溃/断电原子性、任意future abort安全或OpenWrt/Nikki实机验收。文件IO仍可能延长准备和停止时间；主机、真实Go互通、sanitizer与设备证据分别记录于COMPATIBILITY.md，不由实现合同推导通过结论。
 
 ## HTTP 生态选型与兼容边界（2026-11-07）
 

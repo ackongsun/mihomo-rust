@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""One-shot native Go/Rust PUT /configs interoperability on synthetic loopback.
+
+Eight shared groups cover payload/path precedence, exact force semantics,
+traditional TCP listener migration, same-port SOCKS to mixed reassignment, default-file identity,
+controller retention and malformed YAML. Rust-only path/body/transaction/resource
+policies are counted separately. This is not full Go reload equivalence: logger,
+DNS binding and capacity changes still require restart in Rust; enabling TUN
+requires restart on Linux and is invalid on other platforms. No device,
+real subscription or external endpoint is used. Functional requests never retry;
+only labelled marker plus authenticated health-nonce readiness probes repeat.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+from contextlib import ExitStack
+import http.client
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlencode
+
+from controller_interop import ControllerCandidate, TOKEN, request
+from go_loopback import GoLoopbackBridge
+from reload_signal_interop import (IO_TIMEOUT, MAX_CONFIG_BYTES, MAX_READY_ATTEMPTS,
+                                   READY_IO_TIMEOUT, READY_TIMEOUT, Origin,
+                                   SignalCandidate, Suite, Tunnel, WorkflowFailure,
+                                   configuration as base_configuration,
+                                   connect_socks)
+from tcp_interop import EchoEndpoint, binary_path, emit, free_port, http_head, remaining, require
+
+COMMON_GROUPS = 8
+REPLACEMENT_SECRET = "synthetic-http-reload-replacement-secret"
+OLD_ORIGIN = "https://old.synthetic.test"
+NEW_ORIGIN = "https://new.synthetic.test"
+STAGE_NAMES = ("initial", "payload", "absent", "False", "1", "moved", "swapped",
+               "alternate", "controller", "busy", "policy")
+VIEW_KEYS = ("mixed-port", "port", "socks-port", "allow-lan", "bind-address", "mode")
+
+
+def configuration(mixed, api, health, disabled, stage):
+    require(stage in STAGE_NAMES, "unknown HTTP reload fixture stage")
+    config = base_configuration(mixed, api, health, disabled, "initial")
+    config.update({"port": 0, "socks-port": 0,
+                   "authentication": [f"http-user-{stage}:http-{stage}-synthetic-password"],
+                   "external-controller-cors": {"allow-origins": [OLD_ORIGIN], "allow-private-network": True},
+                   "proxy-groups": [{"name": f"http-{stage}", "type": "select", "proxies": ["DIRECT", "REJECT"]}]})
+    return config
+
+
+def credentials(config):
+    return tuple(config["authentication"][0].split(":", 1))
+
+
+def redact(text):
+    secrets = [TOKEN, REPLACEMENT_SECRET] + [value for stage in STAGE_NAMES
+            for value in (f"http-user-{stage}", f"http-{stage}-synthetic-password")]
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, "[synthetic-credential]")
+    return text
+
+
+def put(candidate, *, payload=None, path=None, force=None, expected=204):
+    candidate.assert_alive()
+    body = {}
+    if payload is not None:
+        body["payload"] = json.dumps(payload) if isinstance(payload, dict) else payload
+    if path is not None:
+        body["path"] = path
+    route = "/configs" + ("?" + urlencode({"force": force}) if force is not None else "")
+    response = request(candidate.api, "PUT", route, body=body)
+    require(response.status == expected, f"PUT status {response.status}, expected {expected}")
+    if expected == 204:
+        require(response.body == b"", "successful PUT returned a body")
+    return response
+
+
+def view(candidate):
+    response = request(candidate.api, "GET", "/configs")
+    require(response.status == 200, "effective config unavailable")
+    return response.json()
+
+
+def assert_view(actual, expected):
+    for key in VIEW_KEYS:
+        require(actual.get(key) == expected[key], f"effective {key} differs")
+
+
+def assert_transaction_failure(response, actual, current):
+    require(response.status == 503, "occupied-port transaction did not fail with 503")
+    assert_view(actual, current)
+
+
+def write_alternate(path, config):
+    data = json.dumps(config).encode()
+    require(len(data) <= MAX_CONFIG_BYTES, "alternate fixture exceeds its bound")
+    with path.open("xb") as output:
+        output.write(data)
+
+
+def probe_readiness(candidate, config, attempt):
+    marker = config["proxy-groups"][0]["name"]
+    nonce = f"readiness:{marker}:{attempt}".encode("ascii")
+    try:
+        stream, reply = connect_socks(candidate.tunnel_port, credentials(config), candidate.health_port,
+                                      nonce, timeout=READY_IO_TIMEOUT)
+        with stream:
+            stream.shutdown(socket.SHUT_WR)
+            return reply["accepted"] and remaining(stream) == b"echo:" + nonce
+    except (AssertionError, OSError):
+        return False
+
+
+def ready(candidate, config):
+    marker = config["proxy-groups"][0]["name"]
+    deadline, probes = time.monotonic() + READY_TIMEOUT, 0
+    for attempt in range(MAX_READY_ATTEMPTS):
+        candidate.assert_alive()
+        if time.monotonic() >= deadline:
+            break
+        try:
+            response = request(candidate.api, "GET", "/proxies")
+            if response.status == 200 and marker in response.json().get("proxies", {}):
+                probes += 1
+                if probe_readiness(candidate, config, attempt):
+                    emit("READINESS", stage=marker, health_probes=probes, counted_as_strict_pass=False,
+                         functional_origin_used=False)
+                    return
+        except (AssertionError, OSError, http.client.HTTPException):
+            pass
+        time.sleep(.02)
+    raise AssertionError("new-auth HTTP reload health nonce readiness exceeded its bound")
+
+
+class HttpCandidate(SignalCandidate):
+    def assert_alive(self):
+        require(self.process.poll() is None and self.process.pid == self.pid,
+                "HTTP reload candidate exited or changed PID")
+
+    def __exit__(self, *error):
+        try:
+            ControllerCandidate.__exit__(self, *error)
+        finally:
+            logs = self.logs()
+            require(redact(logs) == logs, "candidate logs disclosed synthetic credentials")
+
+
+def direct(origin, candidate, config, *, protocol="socks", tunnel_port=None):
+    require(origin.port != candidate.health_port, "functional origin aliases readiness")
+    port = candidate.tunnel_port if tunnel_port is None else tunnel_port
+    if protocol == "socks":
+        stream, reply = connect_socks(port, credentials(config), origin.port)
+    else:
+        require(protocol == "http", "unknown functional protocol")
+        stream = socket.create_connection(("127.0.0.1", port), timeout=IO_TIMEOUT)
+        try:
+            auth = base64.b64encode(":".join(credentials(config)).encode()).decode()
+            stream.sendall((f"CONNECT 127.0.0.1:{origin.port} HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{origin.port}\r\nProxy-Authorization: Basic {auth}\r\n\r\n").encode())
+            status, _ = http_head(stream)
+            reply = {"accepted": status == 200}
+        except BaseException:
+            stream.close()
+            raise
+    upstream = None
+    try:
+        require(reply["accepted"], "fresh DIRECT listener request was rejected")
+        upstream, peer = origin.listener.accept()
+        require(peer[0] == "127.0.0.1", "functional peer is not loopback")
+        upstream.settimeout(IO_TIMEOUT)
+        return Tunnel(stream, upstream)
+    except BaseException:
+        stream.close()
+        if upstream is not None:
+            upstream.close()
+        raise
+
+
+def functional(origin, candidate, config, label, **kwargs):
+    with direct(origin, candidate, config, **kwargs) as tunnel:
+        tunnel.transfer(f"functional:{label}".encode())
+        tunnel.half_close()
+
+
+def rejected(origin, candidate, config, label):
+    stream, _ = connect_socks(candidate.tunnel_port, credentials(config), origin.port,
+                              f"functional:{label}".encode())
+    with stream:
+        require(remaining(stream, allow_reset=True) == b"", "REJECT returned application bytes")
+    readable, _, _ = select.select([origin.listener], [], [], .1)
+    if readable:
+        leaked, _ = origin.listener.accept()
+        leaked.close()
+        raise AssertionError("REJECT admitted a functional origin connection")
+
+
+def inactive(port):
+    try:
+        stream = socket.create_connection(("127.0.0.1", port), timeout=READY_IO_TIMEOUT)
+    except ConnectionRefusedError:
+        return
+    with stream:
+        raise AssertionError("disabled listener still accepts TCP")
+
+
+def same_port_configuration(moved, identity):
+    # Go recreates SOCKS before mixed. This direction first closes the source
+    # listener; mixed -> SOCKS instead hits Go's existing bind-order defect.
+    config = copy.deepcopy(moved)
+    config.update({"mixed-port": moved["socks-port"], "port": 0, "socks-port": 0,
+                   "authentication": copy.deepcopy(identity["authentication"]),
+                   "proxy-groups": copy.deepcopy(identity["proxy-groups"])})
+    return config
+
+
+def fixed_resource_changes(dns_port):
+    # The config parser rejects enabled TUN on non-Linux before reload policy.
+    tun_status = 409 if sys.platform == "linux" else 400
+    return [({"log": {"log-level": "debug"}}, 409),
+            ({"log": {"log-file": "alternate.log"}}, 409),
+            ({"dns": {"enable": True, "listen": f"127.0.0.1:{dns_port}",
+                      "nameserver": ["127.0.0.1:9"], "use-hosts": False, "use-system-hosts": False}}, 409),
+            ({"tun": {"enable": True, "device": "syn-reload-tun", "auto-route": False}}, tun_status),
+            ({"runtime": {"tcp-max-connections": 128}}, 409),
+            ({"runtime": {"udp-max-connections": 32}}, 409),
+            ({"runtime": {"health-check-concurrency": 4}}, 409)]
+
+
+def rust_policies(suite, candidate, current, origin, stack, config_for):
+    def safe_paths():
+        outside = candidate.directory.parent / "outside.yaml"
+        write_alternate(outside, current)
+        linked = candidate.directory / "linked.yaml"
+        linked.symlink_to(outside)
+        fifo = candidate.directory / "input.fifo"
+        os.mkfifo(fifo, 0o600)
+        oversized = candidate.directory / "large.yaml"
+        with oversized.open("xb") as output:
+            output.write(b"#" + b"x" * (4 * 1024 * 1024))
+        for path in ["relative.yaml", str(outside), str(linked), str(fifo), str(oversized),
+                     str(candidate.directory / ".." / "outside.yaml")]:
+            put(candidate, path=path, expected=400)
+        assert_view(view(candidate), current)
+        functional(origin, candidate, current, "invalid-paths-retain-current")
+    suite.policy.case("rust/secure-bounded-regular-file-paths", safe_paths)
+
+    def body_limit():
+        response = request(candidate.api, "PUT", "/configs", body=b" " * (MAX_CONFIG_BYTES + 1),
+                           headers={"Content-Type": "application/json"})
+        require(response.status == 413, "oversized HTTP reload body was not rejected with 413")
+        assert_view(view(candidate), current)
+        functional(origin, candidate, current, "body-limit-retains-current")
+    suite.policy.case("rust/64-kib-http-body-cap", body_limit)
+
+    def occupied():
+        reservation = stack.enter_context(socket.socket())
+        reservation.bind(("127.0.0.1", 0))
+        reservation.listen(1)
+        attempted = config_for("busy")
+        attempted.update({"mixed-port": reservation.getsockname()[1], "socks-port": 0, "port": 0})
+        response = put(candidate, payload=attempted, force="true", expected=503)
+        assert_transaction_failure(response, view(candidate), current)
+        functional(origin, candidate, current, "occupied-port-retains-old-listener")
+    suite.policy.case("rust/occupied-listener-transaction-rollback", occupied)
+
+    def fixed_resources():
+        for change, expected in fixed_resource_changes(free_port()):
+            attempted = copy.deepcopy(current)
+            attempted.update(change)
+            put(candidate, payload=attempted, force="true", expected=expected)
+        assert_view(view(candidate), current)
+        functional(origin, candidate, current, "fixed-resources-retain-current")
+    suite.policy.case("rust/fixed-resources-require-restart-or-platform-tun-rejection", fixed_resources)
+
+
+def run_engine(suite, engine, binary, directory):
+    candidate = None
+    try:
+        with ExitStack() as stack:
+            health = stack.enter_context(EchoEndpoint())
+            origin = stack.enter_context(Origin())
+            disabled = stack.enter_context(socket.socket())
+            disabled.bind(("127.0.0.1", 0))
+            mixed, api = free_port(), free_port()
+            disabled_port = disabled.getsockname()[1]
+
+            def config_for(stage):
+                return configuration(mixed, api, health.port, disabled_port, stage)
+
+            initial = config_for("initial")
+            candidate = stack.enter_context(HttpCandidate(engine, binary, initial, directory, health.port, disabled_port))
+            candidate.tunnel_port = stack.enter_context(GoLoopbackBridge(mixed)).port
+            default_bytes = (directory / "config.yaml").read_bytes()
+            ready(candidate, initial)
+
+            def payload_precedence():
+                config = config_for("payload")
+                config["rules"][-1] = "MATCH,REJECT"
+                put(candidate, payload=config, path="../invalid-relative.yaml")
+                ready(candidate, config)
+                require((directory / "config.yaml").read_bytes() == default_bytes, "payload rewrote default configuration")
+                assert_view(view(candidate), config)
+                rejected(origin, candidate, config, "payload-precedence-reject")
+            suite.common(engine, "payload-precedence-without-writing-default", payload_precedence)
+
+            def force_variants():
+                for force, stage in [(None, "absent"), ("False", "False"), ("1", "1")]:
+                    config = config_for(stage)
+                    config.update({"mixed-port": free_port(), "port": free_port(), "socks-port": free_port(),
+                                   "allow-lan": True, "bind-address": "127.0.0.2"})
+                    config["mode"] = "direct" if force == "1" else "rule"
+                    config["rules"][-1] = "MATCH,REJECT"
+                    put(candidate, payload=config, force=force)
+                    ready(candidate, config)
+                    effective = dict(config)
+                    effective.update({key: initial[key] for key in VIEW_KEYS if key != "mode"})
+                    assert_view(view(candidate), effective)
+                    if config["mode"] == "direct":
+                        functional(origin, candidate, config, "nontrue-force-direct-mode")
+                    else:
+                        rejected(origin, candidate, config, f"nontrue-force-{stage}-reject")
+            suite.common(engine, "nontrue-force-preserves-bindings-applies-auth-rules-mode", force_variants)
+
+            moved = config_for("moved")
+            moved.update({"mixed-port": free_port(), "port": free_port(), "socks-port": free_port()})
+
+            def migration():
+                prior = config_for("1")
+                old = stack.enter_context(direct(origin, candidate, prior))
+                old.transfer(b"functional:before-force-listener-move")
+                put(candidate, payload=moved, force="true")
+                candidate.tunnel_port = stack.enter_context(GoLoopbackBridge(moved["mixed-port"])).port
+                ready(candidate, moved)
+                assert_view(view(candidate), moved)
+                inactive(mixed)
+                for key, protocol in [("mixed-port", "socks"), ("socks-port", "socks"), ("port", "http")]:
+                    bridge = stack.enter_context(GoLoopbackBridge(moved[key]))
+                    functional(origin, candidate, moved, "force-move-" + key, protocol=protocol, tunnel_port=bridge.port)
+                old.transfer(b"functional:old-tunnel-after-force-move")
+                old.half_close()
+            suite.common(engine, "force-true-migrates-three-listeners-preserves-tunnel-half-close", migration)
+
+            swapped = same_port_configuration(moved, config_for("swapped"))
+
+            def same_port():
+                old_bridge = stack.enter_context(GoLoopbackBridge(moved["socks-port"]))
+                old = stack.enter_context(direct(origin, candidate, moved, tunnel_port=old_bridge.port))
+                old.transfer(b"functional:before-same-port-conversion")
+                put(candidate, payload=swapped, force="true")
+                candidate.tunnel_port = stack.enter_context(GoLoopbackBridge(swapped["mixed-port"])).port
+                ready(candidate, swapped)
+                assert_view(view(candidate), swapped)
+                functional(origin, candidate, swapped, "fresh-socks-after-socks-to-mixed")
+                functional(origin, candidate, swapped, "fresh-http-after-socks-to-mixed", protocol="http")
+                inactive(moved["port"])
+                inactive(moved["mixed-port"])
+                try:
+                    old.transfer(b"functional:old-tunnel-after-same-port-conversion")
+                    old.half_close()
+                except (AssertionError, OSError) as error:
+                    emit("OBSERVATION", engine=engine, case="same-port-existing-tunnel",
+                         result="closed-or-reset", error=redact(str(error)), counted_as_strict_pass=False)
+                    require(engine == "go", "Rust same-port conversion interrupted an existing tunnel")
+                else:
+                    emit("OBSERVATION", engine=engine, case="same-port-existing-tunnel",
+                         result="preserved-with-half-close", counted_as_strict_pass=False)
+            suite.common(engine, "same-port-socks-to-mixed-fresh-http-socks-and-old-flow-observation", same_port)
+
+            alternate = copy.deepcopy(swapped)
+            alternate.update({"authentication": config_for("alternate")["authentication"],
+                              "proxy-groups": config_for("alternate")["proxy-groups"]})
+            alternate["rules"][-1] = "MATCH,REJECT"
+
+            def alternate_path():
+                path = directory / "alternate.yaml"
+                write_alternate(path, alternate)
+                put(candidate, path=str(path))
+                ready(candidate, alternate)
+                assert_view(view(candidate), alternate)
+                rejected(origin, candidate, alternate, "absolute-alternate-path")
+                require((directory / "config.yaml").read_bytes() == default_bytes, "path reload rewrote default file")
+            suite.common(engine, "absolute-alternate-file-is-one-shot", alternate_path)
+
+            current = copy.deepcopy(initial)
+            current.update({key: swapped[key] for key in VIEW_KEYS if key != "mode"})
+
+            def default_path():
+                put(candidate)
+                ready(candidate, current)
+                assert_view(view(candidate), current)
+                functional(origin, candidate, current, "empty-object-reads-original-default")
+            suite.common(engine, "empty-object-rereads-original-default-with-current-listeners", default_path)
+
+            controller = copy.deepcopy(current)
+            controller.update({"authentication": config_for("controller")["authentication"],
+                               "proxy-groups": config_for("controller")["proxy-groups"]})
+
+            def old_hub():
+                before = request(api, "GET", "/configs", headers={"Origin": OLD_ORIGIN})
+                require(before.headers.get("access-control-allow-origin") == OLD_ORIGIN, "initial CORS policy unavailable")
+                proposed_api = free_port()
+                submitted = copy.deepcopy(controller)
+                submitted.update({"external-controller": f"127.0.0.1:{proposed_api}", "secret": REPLACEMENT_SECRET,
+                                  "external-controller-cors": {"allow-origins": [NEW_ORIGIN], "allow-private-network": False}})
+                put(candidate, payload=submitted, force="true")
+                ready(candidate, controller)
+                after = request(api, "GET", "/configs", headers={"Origin": OLD_ORIGIN})
+                require(after.status == 200 and after.headers.get("access-control-allow-origin") == OLD_ORIGIN,
+                        "reload changed the original hub or CORS")
+                denied = request(api, "GET", "/configs", headers={"Authorization": "Bearer " + REPLACEMENT_SECRET})
+                require(denied.status == 401, "reload changed controller authentication")
+                inactive(proposed_api)
+                functional(origin, candidate, controller, "original-controller-survives-submitted-hub-policy")
+            suite.common(engine, "submitted-controller-secret-cors-keep-old-hub", old_hub)
+
+            def malformed():
+                put(candidate, payload="rules: [\n", expected=400)
+                ready(candidate, controller)
+                assert_view(view(candidate), controller)
+                functional(origin, candidate, controller, "bad-yaml-keeps-last-valid-config")
+                require((directory / "config.yaml").read_bytes() == default_bytes, "reload mutated the default file")
+            suite.common(engine, "malformed-yaml-400-keeps-last-valid-configuration", malformed)
+
+            if engine == "rust":
+                rust_policies(suite, candidate, controller, origin, stack, config_for)
+    except WorkflowFailure:
+        if candidate is not None:
+            emit("DIAGNOSTIC", engine=engine, log_tail=redact(candidate.logs())[-4096:])
+    except (AssertionError, OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError, RuntimeError) as error:
+        suite.strict.failed += 1
+        emit("FAIL", case=engine + "/fixture-or-candidate-lifecycle", error=redact(str(error)))
+        if candidate is not None:
+            emit("DIAGNOSTIC", engine=engine, log_tail=redact(candidate.logs())[-4096:])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rust-binary", "--rust-bin", required=True, type=binary_path)
+    parser.add_argument("--go-binary", "--go-bin", required=True, type=binary_path)
+    parser.add_argument("--json-output", type=Path)
+    args = parser.parse_args()
+    suite = Suite()
+    emit("SCOPE", endpoints="synthetic loopback only", functional_request_retries=0,
+         readiness_probes="repeatable API marker plus authenticated dedicated health nonce",
+         readiness_counted_as_strict=False, full_go_reload_equivalence=False,
+         rust_policies="secure paths; 64KiB body; occupied-port 503 transaction; logger/DNS/budgets 409",
+         rust_enabled_tun_status=409 if sys.platform == "linux" else 400,
+         unsupported_reload_resources=["logger", "DNS binding", "TUN", "capacity budgets"],
+         go_204_alone_is_listener_activation=False, same_port_direction="SOCKS to mixed",
+         mixed_to_socks_go_equivalence=False, same_port_old_go_flow_reset="separate observation")
+    with tempfile.TemporaryDirectory(prefix="mihomo-http-reload-interop-") as temporary:
+        for engine, binary in [("go", args.go_binary), ("rust", args.rust_binary)]:
+            run_engine(suite, engine, binary, Path(temporary) / engine)
+    common = set(suite.results.get("go", {})) & set(suite.results.get("rust", {}))
+    paired = sum(all(suite.results[engine][name] for engine in ("go", "rust")) for name in common)
+    if paired != COMMON_GROUPS:
+        suite.strict.failed += 1
+        emit("FAIL", case="http-common-group-completeness", expected=COMMON_GROUPS, passed=paired)
+    summary = {"planned_common_groups": COMMON_GROUPS, "common_strict_groups": paired,
+               "strict_passed": suite.strict.passed, "strict_failed": suite.strict.failed,
+               "policy_passed": suite.policy.passed, "policy_failed": suite.policy.failed,
+               "results": suite.results, "functional_request_retries": 0,
+               "full_go_reload_equivalence": False}
+    emit("SUMMARY", **summary)
+    if args.json_output:
+        args.json_output.parent.mkdir(parents=True, exist_ok=True)
+        args.json_output.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return int(bool(suite.strict.failed or suite.policy.failed))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

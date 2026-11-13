@@ -19,7 +19,7 @@ use tower::ServiceExt;
 use crate::router::{router, router_with_source, HealthConnection};
 use crate::streaming::StreamConnection;
 use crate::write_timeout::WriteTimeoutIo;
-use crate::{ApiSource, ApiState, PreparedUi};
+use crate::{ApiSource, ApiState, ConfigReloader, PreparedUi};
 
 const MAX_CONNECTIONS: usize = 32;
 const HEADER_BYTES: usize = 8192;
@@ -73,6 +73,13 @@ impl ApiServer {
         })
     }
 
+    /// Connect the service-owned reload admission boundary before serving.
+    /// Standalone controllers without this callback keep PUT /configs at 501.
+    pub fn with_config_reloader(mut self, reloader: Arc<dyn ConfigReloader>) -> Self {
+        self.state = self.state.with_config_reloader(reloader);
+        self
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }
@@ -82,7 +89,8 @@ impl ApiServer {
     }
 
     /// Ordinary connections have a 30-second absolute lifetime; authenticated
-    /// health and provider-update requests may extend that to 35 seconds.
+    /// health, provider-update and config-reload requests may extend that to
+    /// 35 seconds. Handler timeout only drops the app's observation receipt.
     /// Authenticated streams keep their owner until close or shutdown. All
     /// active connections are aborted and joined on shutdown or accept failure.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {

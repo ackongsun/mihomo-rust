@@ -33,6 +33,7 @@ pub enum ReloadError {
     Stopped,
     RequiresRestart,
     InvalidConfig,
+    InvalidPath,
     PreparationFailed,
     CommitFailed,
     Stale,
@@ -49,6 +50,7 @@ impl fmt::Display for ReloadError {
             Self::Stopped => "runtime reload service stopped",
             Self::RequiresRestart => "runtime changes require restart",
             Self::InvalidConfig => "invalid runtime reload configuration",
+            Self::InvalidPath => "invalid runtime reload configuration path",
             Self::PreparationFailed => "runtime reload resource preparation failed",
             Self::CommitFailed => "runtime reload activation failed; previous generation retained",
             Self::Stale => "runtime changed while preparing reload",
@@ -83,6 +85,7 @@ impl Future for ReloadReceipt {
 enum Input {
     Config(Box<Config>),
     File,
+    Http(mihomo_api::ConfigReloadRequest),
 }
 struct Request {
     input: Input,
@@ -115,6 +118,12 @@ pub(crate) fn channel() -> (ReloadHandle, ReloadRequests) {
 }
 
 impl ReloadHandle {
+    pub(crate) fn http_request(
+        &self,
+        request: mihomo_api::ConfigReloadRequest,
+    ) -> Result<ReloadReceipt, ReloadError> {
+        self.submit(Input::Http(request))
+    }
     pub(crate) fn close(&self) {
         self.admission.close();
         // Shutdown and commit share one CAS gate. Closing must not depend on
@@ -178,7 +187,11 @@ impl ReloadRequests {
     }
 }
 
-type WorkResult = Result<(RunningGenerationResources, Config), ReloadError>;
+type ListenerUpdate = (
+    crate::tcp_listeners::Control,
+    crate::tcp_listeners::Prepared,
+);
+type WorkResult = Result<(RunningGenerationResources, Config, Option<ListenerUpdate>), ReloadError>;
 struct Work {
     job: JoinHandle<WorkResult>,
     cancel: watch::Sender<bool>,
@@ -241,6 +254,7 @@ pub(crate) struct Supervisor {
     generations: RuntimeGenerations,
     config: Config,
     directory: PathBuf,
+    listeners: Option<crate::tcp_listeners::Control>,
     #[cfg(test)]
     commit_hook: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -265,9 +279,15 @@ impl Supervisor {
             generations,
             config,
             directory,
+            listeners: None,
             #[cfg(test)]
             commit_hook: None,
         }
+    }
+
+    pub(crate) fn with_listeners(mut self, listeners: crate::tcp_listeners::Control) -> Self {
+        self.listeners = Some(listeners);
+        self
     }
 
     #[cfg(test)]
@@ -340,7 +360,7 @@ impl Supervisor {
                     let admitted = Arc::new(AtomicBool::new(false));
                     let signals = Cancellation { local: cancellation, process: stop.subscribe(), gate: gate.clone(), admitted: admitted.clone() };
                     let job = tokio::spawn(prepare_reload(
-                        request.input, self.config.clone(), self.generations.clone(), self.directory.clone(), signals,
+                        request.input, self.config.clone(), self.generations.clone(), self.directory.clone(), self.listeners.clone(), signals,
                         #[cfg(test)] self.commit_hook.take(),
                     ));
                     work = Some(Work { job, cancel, gate, admitted, response: Some(request.response), permit: Some(request.permit), deferred: None });
@@ -389,9 +409,20 @@ impl Supervisor {
         stop: &watch::Sender<bool>,
     ) -> io::Result<()> {
         match completed {
-            Ok(Ok((current, config))) => {
+            Ok(Ok((current, config, listeners))) => {
                 let mut previous = std::mem::replace(&mut self.current, current);
                 self.config = config;
+                // Sockets were prepared before publication. Installing only
+                // replaces the manager's accept plan; old handlers stay owned.
+                // Retain both resource owners even if shutdown wins this ACK.
+                let installed = match listeners {
+                    Some((control, prepared)) if !*stop.borrow() => match control.install(prepared)
+                    {
+                        Ok(receipt) => receipt.await,
+                        Err(error) => Err(error),
+                    },
+                    _ => Ok(()),
+                };
                 let mut retired = {
                     let mut stopped = stop.subscribe();
                     let stopping = async {
@@ -418,6 +449,16 @@ impl Supervisor {
                     }
                 }
                 self.retired.push(previous);
+                // A normal global stop may close the manager between the
+                // check and its ACK. No new accepts are needed after stop;
+                // the admitted generation still belongs to final cleanup.
+                // Actual manager failures also propagate via its serving task.
+                if let Err(error) = installed {
+                    if !*stop.borrow() {
+                        work.reply(Err(ReloadError::CommittedButStopped));
+                        return Err(error);
+                    }
+                }
                 if let Err(error) = retired {
                     work.reply(Err(ReloadError::CommittedButStopped));
                     return Err(error);
@@ -502,6 +543,7 @@ async fn prepare_reload(
     current: Config,
     generations: RuntimeGenerations,
     directory: PathBuf,
+    listeners: Option<crate::tcp_listeners::Control>,
     signals: Cancellation,
     #[cfg(test)] hook: Option<Box<dyn FnOnce() + Send>>,
 ) -> WorkResult {
@@ -515,20 +557,25 @@ async fn prepare_reload(
     let compile_stop = stopped.clone();
     let compiling = generations.clone();
     let path = directory.clone();
-    let (config, candidate) = tokio::task::spawn_blocking(move || {
+    let can_rebind = listeners.is_some();
+    let (config, candidate, rebind) = tokio::task::spawn_blocking(move || {
         crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
-        let config = match input {
-            Input::Config(config) => *config,
-            Input::File => load_config_file(&path.join("config.yaml"))
-                .map_err(|_| ReloadError::InvalidConfig)?,
+        let (config, rebind) = match input {
+            Input::Config(config) => (*config, false),
+            Input::File => (
+                load_config_file(&path.join("config.yaml"))
+                    .map_err(|_| ReloadError::InvalidConfig)?,
+                false,
+            ),
+            Input::Http(request) => crate::http_reload::prepare_config(&current, &path, request)?,
         };
         crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
         let candidate = compiling
             .compile_candidate(&config)
             .map_err(|_| ReloadError::InvalidConfig)?;
-        crate::reload_policy::validate(&current, &config, &path)?;
+        crate::http_reload::validate(&current, &config, &path, rebind && can_rebind)?;
         crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
-        Ok::<_, ReloadError>((config, candidate))
+        Ok::<_, ReloadError>((config, candidate, rebind))
     })
     .await
     .map_err(|_| ReloadError::Unavailable)??;
@@ -541,6 +588,16 @@ async fn prepare_reload(
     if gate.load(Ordering::Acquire) == CANCELLED {
         return Err(ReloadError::Stopped);
     }
+    let listeners = match listeners.filter(|_| rebind) {
+        Some(control) => {
+            let prepared = control
+                .prepare(&config.general)
+                .await
+                .map_err(|_| ReloadError::PreparationFailed)?;
+            Some((control, prepared))
+        }
+        None => None,
+    };
     let resources = GenerationResources::prepare_until(
         &config,
         &directory,
@@ -578,25 +635,27 @@ async fn prepare_reload(
     let started = resources.start_with_hook(commit, hook).await;
     #[cfg(not(test))]
     let started = resources.start(commit).await;
-    started.map(|running| (running, config)).map_err(|error| {
-        if crate::generation_resources::activation_worker_failed(&error) {
-            return ReloadError::Unavailable;
-        }
-        if crate::provider_store::is_recovery_required(&error) {
-            return ReloadError::RecoveryRequired;
-        }
-        match error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<GenerationCommitError>())
-        {
-            Some(GenerationCommitError::Stale) => ReloadError::Stale,
-            Some(GenerationCommitError::RetainedLimit) => ReloadError::RetainedLimit,
-            Some(GenerationCommitError::Unavailable | GenerationCommitError::RecoveryRequired) => {
-                ReloadError::Unavailable
+    started
+        .map(|running| (running, config, listeners))
+        .map_err(|error| {
+            if crate::generation_resources::activation_worker_failed(&error) {
+                return ReloadError::Unavailable;
             }
-            _ => ReloadError::CommitFailed,
-        }
-    })
+            if crate::provider_store::is_recovery_required(&error) {
+                return ReloadError::RecoveryRequired;
+            }
+            match error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<GenerationCommitError>())
+            {
+                Some(GenerationCommitError::Stale) => ReloadError::Stale,
+                Some(GenerationCommitError::RetainedLimit) => ReloadError::RetainedLimit,
+                Some(
+                    GenerationCommitError::Unavailable | GenerationCommitError::RecoveryRequired,
+                ) => ReloadError::Unavailable,
+                _ => ReloadError::CommitFailed,
+            }
+        })
 }
 
 #[cfg(test)]

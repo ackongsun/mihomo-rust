@@ -886,3 +886,21 @@ TSan唯一断言失败是既有`cancelled_candidate_discards_staging_and_does_no
 - 新 Release 的九个既有功能工具首轮全部退出0，**703项严格检查、19项策略检查通过**：TCP176、HTTP30、TCP connection20、controller176、streaming16、log18、DNS190、UDP61、UDP connection16。产物前后完整SHA不变。15项观察与1项日志限制单列；UDP 24000B两端均因本机 EMSGSIZE 未执行，8192B基线通过，不能据此声称超大报文通过；Go日志仍无订阅确认。
 
 汇总为 `target/reload-supervisor-acceptance.json`，独立主机/musl产物、输入及完整原始记录保存在 `target/accepted-reload-supervisor-b1b3d13a2bb2/`。本批未连接设备、切换生产Nikki、修改UCI/宿主防火墙、读取真实订阅或连接真实节点；没有新的OpenWrt功能验收。部署断网修复单独保留现有提交，不与本批Rust改动混合。
+
+## 2026-11-13：HTTP 配置重载与常规 TCP 监听迁移
+
+运行时 `PUT /configs` 及尾斜线入口现已通过中立 API trait 接入同一有界 supervisor。成功204等待资源提交、监听安装 ACK 和旧后台停止；请求断开或操作期限到达仅放弃观察，已接受任务继续执行。JSON接受object/null、未知字段、忽略大小写的字段名和最后一个非null字符串；非空payload优先，否则加载运行目录内的绝对path或固定默认config.yaml。请求不写回YAML、不改变默认文件或资源根。body保留64KiB上限及5秒读取期限，操作31秒、连接35秒；严格拒绝尾随JSON，与Go单次Decode不同。
+
+HTTP始终保留现有controller地址、secret/CORS/UI；不复刻Go更新UI下载器的副作用。`force`仅第一同名query值严格为`true`时生效。其余值保留实际HTTP/SOCKS/mixed/redir/tproxy端口、allow-lan和bind-address，再编译候选，因此GET /configs不会展示未应用的监听。`force=true`允许普通HTTP/SOCKS/mixed迁移、关闭、再启用及同端口协议交换。新地址先预绑定，按有效地址复用现有socket；准备失败不发布Core或覆盖缓存。单manager持三个槽、公平选择accept及进程共享semaphore，更新不取消旧连接，停机abort/join全部handler。预绑定端口可在内核backlog接收TCP连接，但应用安装前不accept；Core发布与监听安装不是一个原子操作，204才确认两者均完成。
+
+HTTP文件读取复用已有nix/openat的O_NOFOLLOW、O_NONBLOCK及普通文件/stamp检查，最多4MiB；显式路径须在固定运行目录内，拒绝越界、`..`、symlink和FIFO。没有外部SAFE_PATHS。当前DNS实际监听、TUN、并发容量、有效日志设置及透明入口完整重绑仍未实现；合法但需要这些变化的配置返回409，非Linux开启TUN在解析阶段返回400。透明入口活动时普通端口变化也拒绝，防止绕过静态自环guard。相同端口的重叠wildcard/具体地址迁移若无法预绑定，会保留现役服务并返回503，尚无关闭后重新绑定的回滚事务。**这不是全量Go重载或设备接管验收，SIGHUP仍使用上一批的固定绑定政策。**
+
+- 集中 `./build.sh check` 最终真实退出0：fmt、Clippy `-D warnings`、**1824项Rust**通过，54个suite、0失败/忽略。新增34项：API11、真实app HTTP12、TCP manager10、已准入提交与manager先停止交错1。覆盖payload/path/default身份、实际监听视图、认证与选路切换、三个端口迁移/禁用/启用、同口Mixed→SOCKS、旧流半关闭、占用端口保留provider/cache、断开后单飞继续下载、路径/FIFO/4MiB边界、actor身份/过期安装/容量及错误脱敏。默认未安装回调的独立ApiServer仍501；真实运行时空body PUT按坏JSON返回400，旧HUP进程用例相应更新。
+- 首轮门禁只在测试echo夹具的while-let风格被Clippy拦下；修正后第二轮331项app通过、3项新夹具失败。两个用例在Darwin误把Linux配置解析拒绝当作重载策略，改为按平台检查400/409并直接构造配置验证纯策略；慢provider候选的MATCH REJECT原本就禁止bootstrap下载，显式设置合成provider的proxy DIRECT后继续严格检查单飞、缓存和路由，未延长超时或重试功能。修正后HTTP12项定向通过，再完整门禁通过。并行审查另修复固定accept优先顺序导致的饥饿，以及正常停止期间已获准commit误把关闭manager的ACK当致命错误；后者有真实manager先停、activation hook后释放的严格用例。
+- 最终 **431项Python设施**在`-Werror`下真实退出0，新增HTTP工具16项。首轮428项中既有TUN整数sleep监督器夹具1项报sleeping文件缺失；未修改该夹具、期限或产品，单次定向诊断通过，工具修正前全量428项及最终431项均通过。原失败没有现场stderr/调度证据，**仍未精确归因**；保留原始非零退出，不以新绿色证明根因已解决。
+- workspace Release及ARM64 musl主程序真实退出0。主机 **12,699,968B**，SHA256 `51e149cedde91cd58adac6c20b5c4e2fa5a22f1f6efd68f6c907aef9ca749a91`；musl **12,718,112B（约12.13MiB）**，SHA256 `a164dc8efe0c0efc91f3d0416ea96a2bce9f78a8fce77e05fd5a76f4650febc3`，ELF64/AArch64，无INTERP/NEEDED。512份Rust/manifest/build输入在最终门禁后逐文件不变；199份vendor输入与前批冻结哈希一致，另冻结59份Python工具。
+- 相关app/API两个library的 **ASan/TSan各471项通过**（334+137），两轮真实退出0、无sanitizer诊断。nightly重建std，RUSTFLAGS/RUSTDOCFLAGS匹配；TSan使用`--no-fail-fast`，未新增suppression、降低测试并发或失败重试。范围不是全workspace、C/汇编全插桩或设备sanitizer；此前Darwin errno/TLS失败及独立std复现仍单列，不据较小范围本轮通过宣称已修复。
+- 新原生HTTP PUT Go/Rust工具首次真实退出0：**8组共同合同，两端合计16项严格检查通过；4项Rust策略通过**，功能无重试。共同覆盖payload优先/不写文件、absent/False/1保留监听但更新认证规则模式、force=true迁移三种TCP端口/旧隧道半关闭、同口SOCKS→Mixed并验证新SOCKS及HTTP CONNECT、一次性alternate path、{}回原默认文件、保持旧hub secret/CORS、坏YAML保留最后有效配置。两端同口旧隧道均保留，观察另列。Rust策略覆盖安全路径/文件上限、HTTP body上限、占用端口503事务保旧、合法DNS/log/runtime变化409及平台TUN拒绝。Go先重建Socks再Mixed，源码显示反向Mixed→Socks可能先遇到旧Mixed占用，因此共同组在运行前修正为可比方向；没有把Rust反向转换单测算作Go共同通过，也没有为取绿降低readiness。Go204本身不证明监听成功，工具仍用独立marker+新认证health nonce确认准备，真正功能请求各一次。
+- 新Release的九个既有工具首轮 **703项严格、19项策略通过**；上一批原生SIGHUP回归 **8项严格、1项策略通过**。与新HTTP工具合计 **727项严格检查、24项策略**，所有11个工具真实退出0、无功能重试，产物及工具前后完整SHA不变。既有15项观察和日志1项限制不计严格；UDP 24000B仍受宿主EMSGSIZE限制，不能称超大报文路径通过。Go参考仍为Go1.27.3、revision `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`、modified=false。
+
+汇总 `target/reload-http-acceptance.json` 及独立产物/原始证据归档 `target/accepted-reload-http-a164dc8efe0c/` 保留全部门禁失败、夹具诊断、最终回归、sanitizer、ELF与冻结输入。本批未SSH、切换生产Nikki、修改UCI/防火墙、读取真实订阅或连接真实节点；尚无新的OpenWrt设备功能验收。构建产物、真实配置和凭据不纳入提交。

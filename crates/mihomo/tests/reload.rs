@@ -375,7 +375,7 @@ fn hup_reloads_the_fixed_run_directory_without_restarting_or_breaking_old_tunnel
         let mut process = Process::start(level);
         let origin = origin();
         let (mut old_tunnel, mut old_origin) = direct(&process, OLD, &origin);
-        assert_eq!(process.api("PUT", "/configs").unwrap().0, 501);
+        assert_eq!(process.api("PUT", "/configs").unwrap().0, 400);
 
         process.write_config(&configuration(
             process.mixed,
@@ -423,7 +423,7 @@ fn hup_reloads_the_fixed_run_directory_without_restarting_or_breaking_old_tunnel
         old_tunnel.read_to_end(&mut tail).unwrap();
         assert_eq!(tail, b"tail-after-half-close");
         drop((old_tunnel, old_origin));
-        assert_eq!(process.api("PUT", "/configs").unwrap().0, 501);
+        assert_eq!(process.api("PUT", "/configs").unwrap().0, 400);
         if level == "silent" {
             assert!(process.log().is_empty());
         }
@@ -476,7 +476,7 @@ fn hup_rejects_bad_yaml_and_listener_changes_then_accepts_the_next_valid_file() 
     process.wait_records(SUCCESS, 1);
     process.wait_marker("accepted-after-rejection");
     rejected(&process, NEW, &origin);
-    assert_eq!(process.api("PUT", "/configs").unwrap().0, 501);
+    assert_eq!(process.api("PUT", "/configs").unwrap().0, 400);
     process.terminate();
 }
 

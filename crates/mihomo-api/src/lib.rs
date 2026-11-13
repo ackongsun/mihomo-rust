@@ -10,6 +10,7 @@ use mihomo_core::{RuntimeGeneration, RuntimeGenerations, RuntimeSnapshot};
 use tokio::sync::Semaphore;
 
 mod auth;
+pub mod config_reload;
 mod connections;
 mod health;
 mod log_clock;
@@ -22,6 +23,9 @@ mod ui;
 mod views;
 mod write_timeout;
 
+pub use config_reload::{
+    ConfigReloadError, ConfigReloadReceipt, ConfigReloadRequest, ConfigReloader,
+};
 pub use health::{HealthProbe, HealthProbeUrl};
 pub use server::ApiServer;
 pub use ui::PreparedUi;
@@ -44,6 +48,7 @@ pub(crate) struct ApiState {
     cors: ControllerCors,
     output_budget: Arc<Semaphore>,
     pub(crate) ui: PreparedUi,
+    config_reloader: Option<Arc<dyn ConfigReloader>>,
 }
 
 #[derive(serde::Serialize)]
@@ -85,6 +90,7 @@ impl ApiState {
             cors: config.controller.cors.clone(),
             output_budget: Arc::new(Semaphore::new(OUTPUT_BUDGET)),
             ui,
+            config_reloader: None,
         })
     }
 }
@@ -117,6 +123,7 @@ pub(crate) struct GenerationApi {
     ui: PreparedUi,
     tls: mihomo_transport::TlsClient,
     health: Mutex<Vec<health::CachedHealth>>,
+    config_reloader: Option<Arc<dyn ConfigReloader>>,
 }
 
 #[derive(Clone)]
@@ -144,7 +151,22 @@ impl ApiSource {
             cors: state.cors,
             output_budget: state.output_budget,
             ui: state.ui,
+            config_reloader: state.config_reloader,
         })))
+    }
+
+    fn with_config_reloader(mut self, reloader: Arc<dyn ConfigReloader>) -> Self {
+        match &mut self {
+            Self::Static(state) => state.config_reloader = Some(reloader),
+            Self::Generations(shared) => {
+                // The consuming ApiServer builder runs before serve can clone
+                // its source into request handlers; no other Arc exists yet.
+                Arc::get_mut(shared)
+                    .expect("config reloader is installed before serving")
+                    .config_reloader = Some(reloader);
+            }
+        }
+        self
     }
 
     fn request_state(&self) -> io::Result<ApiState> {
@@ -191,6 +213,7 @@ impl ApiSource {
                     cors: shared.cors.clone(),
                     output_budget: shared.output_budget.clone(),
                     ui: shared.ui.clone(),
+                    config_reloader: shared.config_reloader.clone(),
                 })
             }
         }
@@ -231,3 +254,6 @@ mod tests;
 
 #[cfg(test)]
 mod connection_tests;
+
+#[cfg(test)]
+mod config_reload_tests;
