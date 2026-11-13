@@ -445,7 +445,8 @@ fn logging_open_failure_is_a_redacted_startup_error() {
     assert_eq!(child.wait().code(), Some(1));
     let (stdout, stderr) = child.output();
     assert!(stdout.is_empty());
-    assert!(stderr.contains("initializing logging"));
+    assert!(stderr.contains("validating log and runtime resource paths"));
+    assert!(stderr.contains("logging resource validation failed"));
     assert!(!stderr.contains("private-log-path"));
 }
 

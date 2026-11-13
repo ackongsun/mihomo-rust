@@ -442,9 +442,9 @@ impl ProxyServer {
         self.snapshot.unsupported_proxies()
     }
 
-    /// Attach the process's file logger so admitted reloads can change its
-    /// level. Keep the logging worker guard alive until serving has stopped.
-    /// File destination and rotation changes still require a restart.
+    /// Attach the process's logger so admitted reloads can change its level
+    /// and rotating file settings. Keep its worker guard alive until serving
+    /// has stopped; the bound sink is reserved against runtime resource writes.
     pub fn with_logging(mut self, logging: crate::logging::Control) -> Self {
         self.logging = Some(logging);
         self
@@ -459,6 +459,27 @@ impl ProxyServer {
     /// Serve until shutdown or a listener failure. Connection-local failures
     /// terminate that connection without traffic-triggered log amplification.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+        if let Some(logging) = self
+            .logging
+            .clone()
+            .filter(crate::logging::Control::has_sink)
+        {
+            let snapshot = self.snapshot.clone();
+            let directory = self.directory.clone();
+            let checked = tokio::task::spawn_blocking(move || {
+                let path = logging
+                    .bound_path()?
+                    .ok_or_else(|| io::Error::other("logging sink is unavailable"))?;
+                crate::log_resources::validate(&directory, &[path], &[snapshot.as_ref()])
+            })
+            .await
+            .map_err(|_| io::Error::other("log resource validation worker failed"))
+            .and_then(|result| result);
+            if let Err(error) = checked {
+                self.snapshot.shutdown_resolver().await;
+                return Err(error);
+            }
+        }
         let mut listeners = JoinSet::new();
         let resources = self.resources.start(None).await?;
         // Long-lived listeners obtain a current pin per request/flow. This

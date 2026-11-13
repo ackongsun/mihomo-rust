@@ -1,11 +1,13 @@
 //! Library-owned size rotation and asynchronous tracing output.
 
-use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use mihomo_config::Config;
+
+use crate::logging_sink::{Prepared as PreparedSink, Settings, Writer};
+
 use anyhow::{Context, Result};
-use file_rotate::{compression::Compression, suffix::AppendCount, ContentLimit, FileRotate};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{layer::SubscriberExt, reload, EnvFilter, Layer, Registry};
 
@@ -14,9 +16,87 @@ use tracing_subscriber::{layer::SubscriberExt, reload, EnvFilter, Layer, Registr
 #[derive(Clone)]
 pub struct Control {
     handle: reload::Handle<EnvFilter, Registry>,
+    sink: Option<Writer>,
+}
+
+pub(crate) struct Prepared {
+    control: Control,
+    sink: Option<PreparedSink>,
+    level: Option<String>,
+}
+
+impl Prepared {
+    /// Caller holds the runtime epoch fence. The sink lock precedes filter
+    /// reload; after filter success the destination swap cannot fail.
+    pub(crate) fn commit(self) -> io::Result<()> {
+        match self.sink {
+            Some(sink) => self
+                .control
+                .sink
+                .as_ref()
+                .ok_or_else(|| io::Error::other("logging sink is unavailable"))?
+                .commit(sink, || self.control.set_level(self.level.as_deref())),
+            None => self.control.set_level(self.level.as_deref()),
+        }
+    }
 }
 
 impl Control {
+    pub(crate) fn has_sink(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    pub(crate) fn bound_path(&self) -> io::Result<Option<PathBuf>> {
+        self.sink.as_ref().map(Writer::path).transpose()
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        current: &Config,
+        candidate: &Config,
+        directory: &Path,
+    ) -> io::Result<Option<Prepared>> {
+        let file_changed = current.resolved_log_file(directory)
+            != candidate.resolved_log_file(directory)
+            || current.log.log_max_size() != candidate.log.log_max_size()
+            || current.log.log_max_backups() != candidate.log.log_max_backups();
+        let level_changed = current.log.log_level.as_deref().unwrap_or("info")
+            != candidate.log.log_level.as_deref().unwrap_or("info");
+        if !file_changed && !level_changed {
+            return Ok(None);
+        }
+        let sink = if file_changed {
+            Some(
+                self.sink
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("logging sink is unavailable"))?
+                    .prepare(Settings {
+                        path: candidate.resolved_log_file(directory),
+                        max_size: candidate.log.log_max_size(),
+                        backups: candidate.log.log_max_backups(),
+                    })?,
+            )
+        } else {
+            None
+        };
+        Ok(Some(Prepared {
+            control: self.clone(),
+            sink,
+            level: candidate.log.log_level.clone(),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_write(&self, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let mut writer = self
+            .sink
+            .clone()
+            .ok_or_else(|| io::Error::other("logging sink is unavailable"))?;
+        writer.write_all(bytes)?;
+        writer.flush()
+    }
+
     pub(crate) fn set_level(&self, level: Option<&str>) -> io::Result<()> {
         self.handle.reload(log_filter(level)).map_err(|_| {
             io::Error::new(io::ErrorKind::NotConnected, "logging filter is unavailable")
@@ -33,7 +113,7 @@ impl Control {
 
 fn reloadable_filter(level: Option<&str>) -> (reload::Layer<EnvFilter, Registry>, Control) {
     let (filter, handle) = reload::Layer::new(log_filter(level));
-    (filter, Control { handle })
+    (filter, Control { handle, sink: None })
 }
 
 fn log_filter(level: Option<&str>) -> EnvFilter {
@@ -79,8 +159,9 @@ pub fn init(
     let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .buffered_lines_limit(1024)
         .lossy(true)
-        .finish(file);
-    let (filter, control) = reloadable_filter(level);
+        .finish(file.clone());
+    let (filter, mut control) = reloadable_filter(level);
+    control.sink = Some(file);
     let subscriber = tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
@@ -94,53 +175,39 @@ pub fn init(
     Ok((guard, control))
 }
 
-fn open_writer(path: PathBuf, max_size: u64, backups: usize) -> Result<FileRotate<AppendCount>> {
-    let path = if path
-        .parent()
-        .is_some_and(|parent| parent.as_os_str().is_empty())
-    {
-        Path::new(".").join(path)
-    } else {
-        path
-    };
-    // FileRotate does not return constructor I/O errors. Check the required
-    // resources first so ordinary startup failures propagate without panicking.
-    let preflight = || -> io::Result<()> {
-        let parent = path.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
-        let prefix = format!(
-            "{}.",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        );
-        for entry in fs::read_dir(parent)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if let Some(suffix) = name.strip_prefix(&prefix) {
-                let suffix = suffix.strip_suffix(".gz").unwrap_or(suffix);
-                if suffix.parse::<usize>().is_ok() && !entry.file_type()?.is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid log backup type",
-                    ));
-                }
-            }
-        }
-        OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(&path)?;
-        Ok(())
-    };
-    preflight().map_err(|error| io::Error::new(error.kind(), "opening log file failed"))?;
-    Ok(FileRotate::new(
+fn open_writer(path: PathBuf, max_size: u64, backups: usize) -> Result<Writer> {
+    Ok(Writer::open(Settings {
         path,
-        AppendCount::new(backups),
-        ContentLimit::Bytes(max_size as usize),
-        Compression::None,
-        None,
-    ))
+        max_size,
+        backups,
+    })?)
+}
+
+#[cfg(test)]
+pub(crate) fn test_file_control(
+    path: PathBuf,
+    max_size: u64,
+    backups: usize,
+    level: Option<&str>,
+) -> io::Result<(Control, tracing::Dispatch, WorkerGuard)> {
+    let sink = Writer::open(Settings {
+        path,
+        max_size,
+        backups,
+    })?;
+    let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(1024)
+        .lossy(true)
+        .finish(sink.clone());
+    let (filter, mut control) = reloadable_filter(level);
+    control.sink = Some(sink);
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(writer)
+            .with_ansi(false)
+            .with_filter(filter),
+    );
+    Ok((control, tracing::Dispatch::new(subscriber), guard))
 }
 
 #[cfg(test)]

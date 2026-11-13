@@ -936,3 +936,23 @@ CLI通过同一supervisor支持完整HTTP PUT、SIGHUP和库handle改变有效�
 - 独立CLI SIGHUP另有 **两端12条级别切换记录 + 2条Rust策略记录**，不与上述工具计数混用：每阶段独立marker+health nonce准备、GET级别、一次性功能流和PID不变；Rust在退出后核对实际文件事件，另验证path+level拒绝保留现役行为。readiness不计功能通过，未重试功能请求，Go没有文件filter声称。
 
 验收汇总 `target/reload-log-level-acceptance.json`，独立产物及全部现有失败、最终回归、sanitizer、native记录和冻结输入归档 `target/accepted-reload-log-level-58736d10f5e5/`。本批未SSH、切换生产Nikki、改UCI/防火墙路由、读取真实订阅或连接真实节点；交叉构建不等于新版本OpenWrt运行验收。完整日志路径/轮转、TUN、透明入口guard和容量动态调整及生产LAN长稳仍待推进，不标记整个迁移完成。
+
+
+## 2026-11-13：文件日志目标与轮转参数事务重载
+
+完整HTTP `PUT /configs`、SIGHUP及附加完整文件日志control的库handle现可更新`log.log-file`、`log.log-max-size`、`log.log-max-backups`与级别，不依赖HTTP force。无control仍拒绝日志变化，只有filter的control仍只支持级别。`PATCH /configs`日志级别、controller、活动TUN、容量及透明入口完整重绑不在本批支持范围。
+
+日志继续复用tracing、tracing-appender有界1024队列及唯一worker，数字轮转复用file-rotate 0.8.0；最小vendor补丁增加fallible初始化/扫描，传播打开、重命名、重开错误并检查文件类型、硬链接与数字溢出。macOS额外复用caseless 0.2.2处理Unicode规范等价和大小写别名，Linux普通文件保留字节敏感语义，OpenWrt不引入caseless运行时依赖。旧/新日志族、provider文件及隐式HTTP缓存、config.yaml、选择/Fake-IP缓存、GeoIP别名和已接受的显式HTTP配置源均在准备前保护；既有inode与双向目录祖先冲突也拒绝。保护实际绑定的日志目标，不仅依赖配置声明。显式HTTP源只保留最后一次成功发布的一个路径，payload优先时不采用未使用path。
+
+候选先完成日志准备再启动provider IO；同一epoch事务内先激活provider/选择缓存，日志作为最后一个可失败步骤提交，随后无失败地发布Core。日志提交失败回滚候选文件；安全准备可能留下新建的空文件/目录，不盲目删除路径。worker串行切换唯一rotator，同路径参数变更也不会生成两个写入者。级别在事件产生时过滤，队列中的格式化记录使用worker写入时的目标；ACK不保证排空或重新过滤队列。缩小容量/备份数由下一次非空写入或轮转应用，不即时截断历史超限文件或立即清掉所有旧备份。不承诺跨进程、外部logrotate/并发文件系统修改或崩溃原子性；tracing-appender上游有界shutdown及故障路径stdout/stderr行为仍未改写。
+
+- 最终`./build.sh check`真实exit0：fmt、Clippy `-D warnings`与**1909项Rust、54个suite**通过，0失败/忽略，较上批净增51项。覆盖事务保旧、provider/显式源碰撞、实际附加sink、父目录别名、硬链接、特殊文件、全部数字备份族、GeoIP大小写别名及双向目录命名空间。新增namespace八项先1绿/7红，再同断言全绿，原始失败保留。
+- **464项Python设施**在`-Werror`下通过。vendor独立**24项单测**（19项上游、5项新增）及**6项doc test**通过，4项上游既有ignored单列。app/API/DNS三个library **ASan/TSan各669项**（415+137+117）通过，真实exit0、无观察到的诊断；不是全workspace、第三方C/汇编全插桩或设备sanitizer验证，历史Darwin errno/TLS事件继续保留。
+- workspace Release、ARM64 musl主程序及app library harness交叉构建exit0。主机**12,950,160B**，SHA256 `ee252e3efffcf5543808992611722d9538f4b8b8a62766cfc4493fca95c398d8`；musl **12,821,920B（约12.23MiB）**，SHA256 `29d177877f65cbf9c772365b1b6bebafcaab2e3fd2d9372df4a8dbe28fd87768`，ELF64/AArch64、无INTERP/NEEDED。521份Rust/manifest/build输入及63份工具输入在最终验证后逐文件哈希未变。
+- 12个既有原生Go/Rust工具**741项严格检查、29项Rust策略**通过，所有进程exit0、功能无重试。合法日志路径变化从旧409拒绝矩阵移除，非法目标用503并验证旧filter保留；HTTP共同九组不变。新Rust-only实际文件工具**4项严格检查**通过：完整PUT迁移目标、同址1MiB→64KiB/一个备份、独立进程64KiB/零备份、准备/配置源/provider碰撞保旧。轮转两条各执行512组成对模式/选择操作以产生记录，并非失败重试；退出成功、worker排空后检查文件。不将Rust自定义文件能力计为Go相同实现。
+- 额外SIGHUP验证**12条两端级别记录及3项Rust策略**，含Rust实际路径/大小/备份/级别迁移与拒绝保留；readiness及Go文件过滤限制仍单列，未重写成完整Go文件日志等价。Go参考为Go1.27.3、revision `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`、modified=false，完整SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`。
+- miwifi私有namespace四个library lane **58项通过**：资源29、sink7、新集成11及既有logging11，新增唯一47项，真实exit0、30.209秒、一次执行。harness SHA `0548bc619d925a57e3bacba02aac9a3fed6a112cb853775ff74b7446c8015e03`。**没有设备main CLI记录**，不宣称设备CLI日志重载、生产接管、LAN或设备Go互通。清理完成，生产PID/exe/start-time/link前后一致，父网络指纹均为`48b97f80e3402c6e4010037d58ca29d89f25909ffd4ee1277b927c61a4407b67`；未切换Nikki、修改UCI/防火墙/路由、读取真实订阅或访问真实节点。
+
+保留验证过程中的非零结果：vendor首次独立测试的workspace归属错误，添加独立workspace后通过；首轮备份目录断言发现提前创建base，调整为先检查备份后原断言通过；第二轮启动负例精确phase文本因提前资源校验而更新，退出码/stdout/脱敏断言保留。后续全量门禁一个DNS夹具在UDP bind报AddrInUse，增加仅在发流量前针对AddrInUse的UDP/TCP端口成对预留（最多32次）后定向及最终全量通过，未修改协议期限、查询、fallback或断言。中间绿色门禁、Unicode同inode诊断及仅清理旧增量编译缓存的记录也保留，不能只保留最后一次绿色。
+
+汇总`target/reload-log-sink-acceptance.json`与独立归档`target/accepted-reload-log-sink-29d177877f65/`包含冻结输入、文档、原始失败与最终验证、设备证据及产物哈希。构建产物、真实配置及凭据不纳入提交。完整迁移目标继续，不能将本批有限范围验收标为全部功能或OpenWrt生产验收完成。

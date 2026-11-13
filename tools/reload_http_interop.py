@@ -5,7 +5,8 @@ Nine shared groups cover payload/path precedence, exact force semantics,
 traditional TCP listener migration, same-port SOCKS to mixed reassignment, default-file identity,
 controller retention, malformed YAML and log-level updates. Rust-only
 path/body/transaction/resource and drained-file filtering policies are counted
-separately. Log path/rotation and capacity changes still require restart in Rust; enabling TUN
+separately. Invalid/conflicting log destinations fail transactionally; capacity changes
+still require restart in Rust; enabling TUN
 requires restart on Linux and is invalid on other platforms. No device,
 real subscription or external endpoint is used. Functional requests never retry;
 only labelled marker plus authenticated health-nonce readiness probes repeat.
@@ -294,13 +295,26 @@ def same_port_configuration(moved, identity):
 def fixed_resource_changes():
     # The config parser rejects enabled TUN on non-Linux before reload policy.
     tun_status = 409 if sys.platform == "linux" else 400
-    return [({"log": {"log-file": "alternate.log"}}, 409),
-            ({"log": {"log-max-size": 65536}}, 409),
-            ({"log": {"log-max-backups": 0}}, 409),
-            ({"tun": {"enable": True, "device": "syn-reload-tun", "auto-route": False}}, tun_status),
+    return [({"tun": {"enable": True, "device": "syn-reload-tun", "auto-route": False}}, tun_status),
             ({"runtime": {"tcp-max-connections": 128}}, 409),
             ({"runtime": {"udp-max-connections": 32}}, 409),
             ({"runtime": {"health-check-concurrency": 4}}, 409)]
+
+
+def invalid_log_candidates(current):
+    candidates = []
+    for label, path in [("config", "config.yaml"), ("selection", "selected-cache"),
+                        ("provider-family", "provider-family.log"),
+                        ("fifo", "invalid-log-fifo"), ("directory", "invalid-log-directory")]:
+        config = copy.deepcopy(current)
+        config["log"] = {"log-file": path, "log-level": "debug"}
+        config["log-level"] = "debug"
+        if label == "provider-family":
+            config["rule-providers"] = {"invalid-log-provider": {
+                "type": "file", "format": "text", "behavior": "domain",
+                "path": "provider-family.log.9999.gz"}}
+        candidates.append((label, config))
+    return candidates
 
 
 def rust_policies(suite, candidate, current, origin, stack, config_for):
@@ -345,19 +359,29 @@ def rust_policies(suite, candidate, current, origin, stack, config_for):
         for change, expected in fixed_resource_changes():
             attempted = copy.deepcopy(current)
             attempted.update(change)
-            if "log" in change:
-                # A rejected path/rotation transaction must not apply its
-                # otherwise-valid requested logging-level change early.
-                attempted["log"]["log-level"] = "debug"
-                attempted["log-level"] = "debug"
             put(candidate, payload=attempted, force="true", expected=expected)
             require(view(candidate).get("log-level") == old_level,
                     "rejected fixed-resource reload changed the logging level")
-            if "log" in change:
-                record_file_triggers(candidate, current)
         assert_view(view(candidate), current)
         functional(origin, candidate, current, "fixed-resources-retain-current")
     suite.policy.case("rust/fixed-resources-require-restart-or-platform-tun-rejection", fixed_resources)
+
+    def invalid_logs():
+        os.mkfifo(candidate.directory / "invalid-log-fifo", 0o600)
+        (candidate.directory / "invalid-log-directory").mkdir()
+        provider = candidate.directory / "provider-family.log.9999.gz"
+        provider.write_bytes(b"synthetic-source.test\n")
+        original = (candidate.directory / "config.yaml").read_bytes()
+        old_level = view(candidate).get("log-level")
+        for label, attempted in invalid_log_candidates(current):
+            put(candidate, payload=attempted, force="true", expected=503)
+            require(view(candidate).get("log-level") == old_level,
+                    "invalid log destination applied its requested debug level")
+            record_file_triggers(candidate, current)
+            functional(origin, candidate, current, "invalid-log-" + label + "-retains-current")
+        require((candidate.directory / "config.yaml").read_bytes() == original, "invalid log path modified configuration")
+        require(provider.read_bytes() == b"synthetic-source.test\n", "log family modified provider source")
+    suite.policy.case("rust/invalid-log-config-selection-provider-family-fifo-directory-503-retains-filter", invalid_logs)
 
 
 def run_engine(suite, engine, binary, directory):
@@ -536,9 +560,9 @@ def main():
     emit("SCOPE", endpoints="synthetic loopback only", functional_request_retries=0,
          readiness_probes="repeatable API marker plus authenticated dedicated health nonce",
          readiness_counted_as_strict=False, full_go_reload_equivalence=False,
-         rust_policies="secure paths; 64KiB body; occupied-port 503; log path/rotation and budgets 409; drained file DEBUG/INFO filtering",
+         rust_policies="secure paths; 64KiB body; occupied-port/invalid-log-path 503; budgets 409; drained file DEBUG/INFO filtering",
          rust_enabled_tun_status=409 if sys.platform == "linux" else 400,
-         unsupported_reload_resources=["log path and rotation", "TUN", "capacity budgets"],
+         unsupported_reload_resources=["TUN", "capacity budgets"],
          log_level_cycle=list(LOG_LEVEL_CYCLE), go_file_filter_claim=False,
          go_204_alone_is_listener_activation=False, same_port_direction="SOCKS to mixed",
          mixed_to_socks_go_equivalence=False, same_port_old_go_flow_reset="separate observation")

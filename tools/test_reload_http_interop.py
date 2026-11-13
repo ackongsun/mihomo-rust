@@ -120,9 +120,21 @@ class ReadinessTests(unittest.TestCase):
 
 
 class BoundaryTests(unittest.TestCase):
-    def test_file_rotation_settings_still_require_restart_but_level_is_not_fixed(self):
+    def test_file_settings_are_not_part_of_the_remaining_fixed_resource_matrix(self):
         logs = [change["log"] for change, status in subject.fixed_resource_changes() if "log" in change]
-        self.assertEqual(logs, [{"log-file": "alternate.log"}, {"log-max-size": 65536}, {"log-max-backups": 0}])
+        self.assertEqual(logs, [])
+
+    def test_invalid_log_candidates_retain_exact_resource_and_provider_collision_intent(self):
+        current = subject.configuration(12001, 12002, 12003, 12004, "controller")
+        candidates = dict(subject.invalid_log_candidates(current))
+        self.assertEqual(set(candidates), {"config", "selection", "provider-family", "fifo", "directory"})
+        self.assertEqual(candidates["config"]["log"]["log-file"], "config.yaml")
+        self.assertEqual(candidates["selection"]["log"]["log-file"], "selected-cache")
+        provider = candidates["provider-family"]["rule-providers"]["invalid-log-provider"]
+        self.assertEqual(provider["path"], "provider-family.log.9999.gz")
+        self.assertEqual(provider["type"], "file")
+        self.assertTrue(all(config["log"]["log-level"] == "debug" for config in candidates.values()))
+        self.assertNotIn("log", current)
 
     def test_remaining_fixed_resource_changes_have_valid_tun_shape(self):
         changes = subject.fixed_resource_changes()

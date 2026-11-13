@@ -420,9 +420,9 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 
 - 异步运行时：`tokio`（多线程调度器）替代 tRPC Fiber Reactor。
 - 控制面：`axum`/`tower-http`/`tower` 复用既有 Hyper 1，HTTP REST与主动HEAD已有分批验收；控制面周期流复用tokio-tungstenite，RSS复用memory-stats，接线及当前验收边界见周期流节。
-- 日志：保留 `tracing` + `tracing-subscriber` + `tracing-appender`，后者提供 1024 条 lossy 有界队列和单一后台 writer。直接接入 `file-rotate =0.8.0` 的 `FileRotate<AppendCount>`，使用 `ContentLimit::Bytes` 和 `Compression::None`，不自行实现队列、格式器、轮转或健康状态机。默认 `<运行目录>/mihomo.log`、1 MiB、两个数字备份（`.log.1`、`.log.2`）。`log` 段统一承载日志级别、路径、切分大小和备份数量，编译到 `Config.log`；兼容旧顶层同名选项，嵌套非 null 字段逐项优先。`log.log-file` 相对路径按运行目录解析，合并后路径为空/null 使用默认，路径最多 4096 字节并拒绝控制字符；`log.log-max-size` 为 64 KiB..1 MiB，`log.log-max-backups` 为 0..32，零备份由库直接处理。正常 I/O 下按字节切分，记录/UTF-8 可跨文件；同名旧数字备份在轮转时按当前数量清理，不迁移旧日文件，不协调多进程或外部 logrotate。
-- 滚动库选型：`file-rotate` 为 MIT 许可、纯 Rust，依赖 `chrono`、`flate2`；禁用实际压缩，无额外运行时或后台线程。它原生支持字节切分及零备份，避免维护自定义轮转适配。`tracing-appender` 内置轮转仅按时间；`rolling-file` 零备份语义不符且自动轮转失败会继续追加；`flexi_logger` 也采用大小阈值及失败回退；`log4rs 1.4.0` 固定窗口失败分支会向 stdout 输出路径，均未采用。`file-rotate` 构造器会吞文件打开错误并对部分目录操作 panic，因此接入前以标准文件 API 验证目录可读、活动文件可打开以及数字备份路径未被非文件占用，错误固定脱敏；预检不防本地并发篡改文件系统。`-t` 不读写日志文件，普通日志初始化失败阻止启动。
-- 日志故障边界：运行期 I/O 错误沿用上游行为，可能丢日志，部分写后计数不保证准确；本批不承诺故障恢复、自动停机或异常 I/O 后的严格大小上限。队列按条数有界，不宣称格式化内存或全进程内存有严格字节上限；正常退出由 guard 请求上游有限时排空，卡死存储不承诺完整排空。本批验证范围见兼容记录。
+- 日志：保留 `tracing` + `tracing-subscriber` + `tracing-appender`，后者提供 1024 条 lossy 有界队列和单一后台 writer。复用 `file-rotate =0.8.0` 的 `FileRotate<AppendCount>`，以文末所述最小 fallible fork 接入，使用 `ContentLimit::Bytes` 和 `Compression::None`，不自行实现队列、格式器、轮转或健康状态机。默认 `<运行目录>/mihomo.log`、1 MiB、两个数字备份（`.log.1`、`.log.2`）。`log` 段统一承载日志级别、路径、切分大小和备份数量，编译到 `Config.log`；兼容旧顶层同名选项，嵌套非 null 字段逐项优先。`log.log-file` 相对路径按运行目录解析，合并后路径为空/null 使用默认，路径最多 4096 字节并拒绝控制字符；`log.log-max-size` 为 64 KiB..1 MiB，`log.log-max-backups` 为 0..32，零备份由库直接处理。正常 I/O 下按字节切分，记录/UTF-8 可跨文件；同名旧数字备份在轮转时按当前数量清理，不迁移旧日文件，不协调多进程或外部 logrotate。
+- 滚动库选型：`file-rotate` 为 MIT 许可、纯 Rust，依赖 `chrono`、`flate2`；禁用实际压缩，无额外运行时或后台线程。它原生支持字节切分及零备份，避免维护自定义轮转适配。`tracing-appender` 内置轮转仅按时间；`rolling-file` 零备份语义不符且自动轮转失败会继续追加；`flexi_logger` 也采用大小阈值及失败回退；`log4rs 1.4.0` 固定窗口失败分支会向 stdout 输出路径，均未采用。原版 `file-rotate` 构造器会吞文件打开错误并对部分目录操作 panic；初始接入仅做标准文件 API 预检，当前改为 vendor 内的 `try_new` 与 fallible 扫描、打开及重建目录路径，并由共享 sink 完成普通文件和备份家族预检，错误固定脱敏，详见文末完整日志重载合同。`-t` 不读写日志文件，普通日志初始化失败阻止启动。
+- 日志故障边界：rotator 将运行期 I/O 错误返回既有异步 worker，worker 仍按上游能力消费失败，可能丢日志，部分写后计数不保证准确；本批不承诺故障恢复、自动停机或异常 I/O 后的严格大小上限。队列按条数有界，不宣称格式化内存或全进程内存有严格字节上限；正常退出由 guard 请求上游有限时排空，卡死存储不承诺完整排空。本批验证范围见兼容记录。
 - Linux 透明入口：`socket2` + `nix` safe socket/recvmsg，与 Tokio UdpSocket/async_io 配合；`nix` 仅 Linux，`socket2` 同时用于跨平台 TCP 内核保活。理由和验收边界见 TPROXY 节。
 - TLS：常规 TLS 用纯 Rust 的 `rustls`（利于 musl 交叉编译与内存安全）；VLESS Reality/uTLS 指纹在 `crates/` 下单独建包定制（对齐 cpp 的 OpenSSL `reality_hook.patch` 思路），本阶段实现的边界见上文。
 - 序列化：`serde` + `serde_yaml`（注意 `serde_yaml` 上游已标记 deprecated，仍广泛使用；若维护状态恶化，切换到 `serde_yml` 等后继 crate，属受测的兼容迁移）。
@@ -471,7 +471,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `routing` | 选路、组解析、能力过滤 | `mihomo-routing` | 🟡 有界组图、手动 select、静态 url-test/fallback/load-balance 与能力过滤已接线并定向受测；proxy-provider动态成员未接入 |
 | `dns` | resolver、cache、fake-ip、DoH/DoT/DoQ | `mihomo-dns` + transport 上游交换 | 🟡 普通 UDP/TCP、显式角色、IPv4 Fake-IP/filter/快照及 redir-host 已接线；DoH/字面根 bootstrap/有序 policy 与 RULE-SET 选择已接线；普通缓存采用有界存储、owned 刷新及代际隔离，DoT/DoQ、GeoSite 未实现，分平台证据见兼容记录 |
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-rule-provider` 内容/注册表；core 选路；app 文件/HTTP/调度 | 🟡 file/http/inline rule-provider、MRS、初载/刷新/原子缓存发布及控制 API 已接线；proxy-provider 动态成员待实现 |
-| `controller` | HTTP REST、认证/CORS、公共视图与选择 | `mihomo-api` | 🟡 REST/本地UI与规则资源库存/更新已接线；connections WS及traffic/memory周期流已验限定范围；日志HTTP/WS已验限定范围，重载待实现 |
+| `controller` | HTTP REST、认证/CORS、公共视图与选择 | `mihomo-api` | 🟡 REST/本地UI与规则资源库存/更新已接线；connections WS及traffic/memory周期流已验限定范围；日志HTTP/WS已验限定范围；HTTP配置重载、常规TCP/独立DNS监听和文件日志重载已接线，范围见各批合同 |
 | `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT/SOCKS5 UDP 决策与节点隔离已接线；客户端TCP/UDP连接REST跟踪已接线，运行代发布/共享连接基础已接入；内部DNS/资源连接及完整原子重载待接入 |
 | `sniff` | TLS/HTTP/QUIC 域名嗅探 | `mihomo-sniff` | 🟡 TLS SNI + HTTP Host 已实现+测试（QUIC 待接入） |
 | `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geodata` | 🟡 有界只读 GeoIP2/sing/Meta MMDB 已接线；资源启动前加载、坏记录错误传播；GeoIP.dat/GeoSite/地理资源下载更新待实现；MRS 规则资源由 provider 承接 |
@@ -487,7 +487,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 2. OpenWrt 必需入口：mixed、redir、TPROXY、TUN，补齐 TCP/UDP 和认证。
 3. 常用出站：SOCKS5、HTTP、Shadowsocks、VMess、VLESS、Trojan，并建立协议互操作测试。
 4. 根据 miwifi 已下载订阅，在当前 REST/手动选择持久化/主动探测已验子集上继续补 UI/重载与Nikki集成、实际DNS/IPv6接管、DoH/策略的后续兼容范围与 DoT/DoQ、proxy-provider 动态成员、自动组/规则资源的后续兼容范围与其他进程规则。TPROXY/REDIR与基本TUN已验各自私有loopback-uid路径，LAN/Nikki仍需单独验收；gRPC/H2 代理传输因实际订阅未使用而后排。
-5. 以运行代发布与共享连接基础继续接线有界重载协调器、内部连接展示与Nikki服务集成；完整PUT仍拒绝，已有日志、周期统计、客户端连接跟踪和本地UI按分批边界保留。
+5. 在已接线的受监督 HTTP PUT/SIGHUP、常规 TCP/独立 DNS 监听及文件日志重载基础上，继续补内部连接展示、其他资源的动态切换与 Nikki 服务集成；已实现范围与设备验收分别按批次记录。
 6. 长尾协议、server listener；在目标路由器执行 RSS、吞吐、延迟和长稳测试。
 
 ## 规则资源与 RULE-SET 运行时（2026-11-13）
@@ -547,8 +547,24 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 
 ## 文件日志级别接入受监督重载（2026-11-13）
 
+本节保留仅开放文件日志级别时的历史合同；路径、大小及备份数的当前能力由下一节更新。
+
 - 日志初始化从二进制私有模块移至 app library 的 `logging`，仍复用既有 `file-rotate`、`tracing-appender` 和唯一容量1024的有损异步worker。不引入依赖或新日志队列。main保留worker guard至服务退出，并通过 `ProxyServer::with_logging` 附上弱引用式filter control。
 - 使用既有 `tracing-subscriber::reload::Layer<EnvFilter, Registry>` 作为fmt文件层的独立filter；每次替换完整保留vendor OFF指令。文件silent不影响有独立filter的LogBus或 `/logs` DEBUG订阅，也不重新过滤已入worker队列的记录。文件输出可能在修改后仍排空此前准入的旧级别记录，不宣称日志事件与Core快照同时切换。
 - HTTP完整 `PUT /configs`、SIGHUP及库handle共用同一supervisor。仅有附加control时允许改变有效 `log.log-level`；`None`与`info`等价，无变化不调用control。库嵌入未附加control时仍返回 `RequiresRestart`，避免GET展示从未应用的级别。现有PATCH范围不变。
 - 级别更新进入 `GenerationResources::activate` 的同一ResourceEpoch提交回调：先apply provider/selected文件批次并mark_activated，再调用filter reload作为最后一个可失败步骤，最后由Core不可失败地发布新代。subscriber失活时先逆序回滚文件批次，再返回固定无敏感值错误；回滚失败继续沿既有RecoveryRequired路径保留journal并停止服务。纯级别、无文件批次同样执行filter更新。准备失败、资源拒绝或提交前取消均不更新filter。
 - 本批保持日志解析路径、最大文件字节数及备份数的restart守卫，不并行构造第二个rotator、不借级别接线放开未验收的sink替换。日志路径族冲突保护、可失败的rotator构造及动态路径/轮转配置仍需后续独立事务设计；既有worker关闭和文件IO的上游能力限制没有因此消失。本节覆盖上述历史批次中“有效日志级别固定”的现状说明，验证范围另见COMPATIBILITY.md。
+
+## 文件日志路径与轮转配置的受监督重载（2026-11-13）
+
+本节更新前述批次中“日志路径/大小/备份数固定”的历史边界。附加生产 `logging::Control` 后，HTTP `PUT /configs`、SIGHUP 与库重载入口均可更新有效 `log.log-file`、`log.log-max-size`、`log.log-max-backups` 及级别，无需 HTTP force。未附加 control 的嵌入方式继续拒绝日志变更；仅有 filter control 而没有文件 sink 时，只开放级别。现有 PATCH 范围不变，其他监听、TUN 与连接预算的守卫继续独立生效。
+
+- 继续复用 `tracing`、`tracing-subscriber` 的 per-layer reload filter、`tracing-appender` 与 `file-rotate 0.8.0`。唯一异步文件 worker 和容量1024的 lossy 队列不重建，不增加 worker、队列、记录封装或运行时。`logging_sink::Writer` 的 clone 共享 `Arc<Mutex<State>>`，State 持一个现役 `FileRotate<AppendCount>` 及路径/轮转设置；worker 写入与 sink 替换由同一互斥锁串行化。独立 LogBus 的 filter 和 DEBUG 订阅不受文件 silent 影响。
+- 在 `crates/mihomo-log/vendor/file-rotate` 保留上游源码、原测试与 LICENSE，通过 Cargo patch 维护最小 fallible fork，不重写轮转算法。保留兼容 `new`，生产改用 `try_new`；目录/后缀扫描、打开、重新打开及运行期目录重建返回 I/O 错误，打开后确认普通文件，数字后缀递增使用 checked addition。默认 open options 添加 `O_NOFOLLOW | O_NONBLOCK`，调用者传入的 custom flags 原样保留；应用 sink 自己明确提供安全打开标志。仍使用 `ContentLimit::Bytes`、`Compression::None`，依赖原有 chrono/flate2 与 Unix libc，无额外后台任务。
+- `prepare` 在 sink 锁内只预检设置并保存规范化路径，不构造第二个 rotator，不轮转或截断数据。允许 OpenWrt `/var/log` 等父目录别名，解析真实父目录及已存在 base 的实际名称；base 与全部数字备份拒绝 symlink、FIFO、目录、其他非普通文件和多硬链接。数字家族同时包含 `.N` 与 `.N.gz`，最多256项，拒绝0、usize最大值、溢出、前导零/加号以及同一数字的压缩/非压缩重复。先完整检查已有备份，再 no-follow 打开或创建 base 并复核 fd/路径 inode；后续阶段失败可能留下已预检创建的空文件或目录，但不删除、轮转或截断已有日志。
+- 路径比较复用标准文件 API、目录规范化与 Unix dev/inode。仅 macOS 增加 `caseless =0.2.2`，用生态实现的规范分解、完整 case folding、再规范分解识别大小写和 Unicode 等价名称；Linux/OpenWrt 保持原始字节比较，避免把大小写不同的普通文件混为一体。macOS 对属于同一家族、但前缀字节或压缩扩展名并非库扫描器实际识别拼写的现有备份直接拒绝，防止预检成功后库漏扫别名、下一轮转才发生目标碰撞。正常由库生成的备份继续使用实际 base 前缀和小写 `.gz`。
+- `log_resources` 在资源初始化前只读保护日志 base、所有未来数字备份及其文件/父目录冲突：同时检查现役实际 sink 和候选日志路径，对照旧/新 provider 文件及缓存路径、固定 config.yaml、cache.db、selected-cache、fake-ip-cache 与 GeoIP 文件。GeoIP 加载器在 Linux 也按 ASCII 忽略大小写识别其三个别名，因此该保护单独保留这些未来文件名，并流式检查运行目录中加载器实际识别的现有名称；不把 Linux 普通路径全面改为大小写无关。保护不受当前备份数量限制，不扫描日志备份目录或创建资源。库附加的实际 sink 与 Config 不一致时，`serve` 的启动检查及后续 reload 仍使用实际 bound path。
+- 显式 HTTP 文件配置源也属于受保护文件：准备时同时检查旧 current 与候选的有效 source，成功发布后再更新 current 的 source；非空 payload 优先时不保留未使用的请求 path。固定运行目录 config.yaml 始终受保护。不能用日志 base、备份或父目录占用这些配置源；拒绝在预检中追加或覆盖提交文件。
+- 事务继续由单一 supervisor 和 owned blocking 提交任务承接。先完成日志资源冲突检查与 sink prepare，再准备候选 DNS、provider、selected 等资源；提交持 ResourceEpoch 栅栏，先 apply provider/selected 批次并 mark_activated，随后获取 sink 锁、重新预检并构造替换 rotator。filter reload 是最后一个可失败激活步骤，成功后才不可失败地交换 sink 并由 Core 发布新代；相同规范化设置只更新 filter。日志准备、重建或 filter 失败保留旧 sink/filter，并逆序回滚已激活文件；回滚失败沿既有 RecoveryRequired 停止路径保留恢复材料。锁序为 epoch → sink → filter，锁内不递归记录 tracing 日志。
+- 已入队记录按 worker 实际写入时的 sink 归属，切换前排队的记录可能写入新文件；不承诺以事件生成时刻或入队时刻划分文件，也不重新过滤已入队记录。成功回执表示新设置已安装，不等待整个日志队列排空，不表示磁盘同步完成。调小 size 不立即截断现有文件；已有内容超过新上限时，在下一次非空写入触发轮转。调小 backups 在后续实际轮转时清理，不在提交时立即删除旧备份。正常写入仍按字节切分，单条记录或 UTF-8 可跨文件。
+- 保证范围是进程内受监督的准备、回滚与发布。可失败构造消除了该路径的吞错/panic，不把 worker I/O 失败升级为自动服务停机或承诺异常存储下严格大小、完整日志及有限时排空。队列按条数有界，不代表全进程格式化内存的字节上限。不协调其他进程、外部 logrotate 或可任意并发移动/替换目录的本地管理员；不提供跨文件系统原子提交、崩溃/断电恢复或 fsync 后的持久性承诺。具体主机、Go互通、sanitizer、musl 与 OpenWrt 验收仍分别记录于 COMPATIBILITY.md。

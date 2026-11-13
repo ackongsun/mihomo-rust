@@ -14,7 +14,7 @@ pub(crate) fn validate(
     candidate: &Config,
     directory: &Path,
 ) -> Result<(), ReloadError> {
-    validate_bindings(current, candidate, directory, false, false, false)
+    validate_bindings(current, candidate, directory, false, false, None)
 }
 
 pub(crate) fn dns_address(config: &Config) -> Result<Option<std::net::SocketAddr>, ReloadError> {
@@ -37,7 +37,7 @@ pub(crate) fn validate_bindings(
     directory: &Path,
     tcp_rebind: bool,
     dns_rebind: bool,
-    log_reload: bool,
+    logging: Option<&crate::logging::Control>,
 ) -> Result<(), ReloadError> {
     if current.controller != candidate.controller {
         return Err(ReloadError::RequiresRestart);
@@ -86,12 +86,13 @@ pub(crate) fn validate_bindings(
     if old_general != new_general
         || old_runtime != new_runtime
         || (dns_changed && (!dns_rebind || guarded))
-        || current.resolved_log_file(directory) != candidate.resolved_log_file(directory)
-        || (!log_reload
+        || (!logging.is_some_and(crate::logging::Control::has_sink)
+            && (current.resolved_log_file(directory) != candidate.resolved_log_file(directory)
+                || current.log.log_max_size() != candidate.log.log_max_size()
+                || current.log.log_max_backups() != candidate.log.log_max_backups()))
+        || (logging.is_none()
             && current.log.log_level.as_deref().unwrap_or("info")
                 != candidate.log.log_level.as_deref().unwrap_or("info"))
-        || current.log.log_max_size() != candidate.log.log_max_size()
-        || current.log.log_max_backups() != candidate.log.log_max_backups()
     {
         return Err(ReloadError::RequiresRestart);
     }
@@ -148,6 +149,7 @@ mod tests {
     #[test]
     fn only_a_live_logger_capability_permits_level_changes_not_file_replacement() {
         let current = config("log: {log-level: info}");
+        let (control, _subscriber) = crate::logging::test_control(Some("info"));
         for level in ["debug", "warning", "error", "silent"] {
             let mut candidate = current.clone();
             candidate.log.log_level = Some(level.into());
@@ -158,7 +160,7 @@ mod tests {
                 Path::new(DIRECTORY),
                 false,
                 false,
-                true
+                Some(&control)
             )
             .is_ok());
             for field in 0..3 {
@@ -169,7 +171,14 @@ mod tests {
                     _ => candidate.log.log_max_backups = Some(0),
                 }
                 assert_eq!(
-                    validate_bindings(&current, &candidate, Path::new(DIRECTORY), true, true, true),
+                    validate_bindings(
+                        &current,
+                        &candidate,
+                        Path::new(DIRECTORY),
+                        true,
+                        true,
+                        Some(&control)
+                    ),
                     Err(ReloadError::RequiresRestart)
                 );
             }
@@ -182,7 +191,7 @@ mod tests {
         let mut changed = current.clone();
         changed.dns.listen = "127.0.0.1:1053".into();
         let check = |candidate: &Config, tcp, dns| {
-            validate_bindings(&current, candidate, Path::new(DIRECTORY), tcp, dns, false)
+            validate_bindings(&current, candidate, Path::new(DIRECTORY), tcp, dns, None)
         };
         assert_eq!(
             check(&changed, true, false),
@@ -205,14 +214,7 @@ mod tests {
             let mut candidate = guarded.clone();
             candidate.dns.listen = "127.0.0.1:1053".into();
             assert_eq!(
-                validate_bindings(
-                    &guarded,
-                    &candidate,
-                    Path::new(DIRECTORY),
-                    true,
-                    true,
-                    false
-                ),
+                validate_bindings(&guarded, &candidate, Path::new(DIRECTORY), true, true, None),
                 Err(ReloadError::RequiresRestart)
             );
             candidate.dns.listen.clone_from(&guarded.dns.listen);
@@ -222,7 +224,7 @@ mod tests {
                 Path::new(DIRECTORY),
                 true,
                 true,
-                false
+                None
             )
             .is_ok());
         }
@@ -240,19 +242,12 @@ mod tests {
             Path::new(DIRECTORY),
             false,
             true,
-            false
+            None
         )
         .is_ok());
         candidate.dns.fake_ip_range = Some("198.19.0.1/24".into());
         assert_eq!(
-            validate_bindings(
-                &current,
-                &candidate,
-                Path::new(DIRECTORY),
-                true,
-                true,
-                false
-            ),
+            validate_bindings(&current, &candidate, Path::new(DIRECTORY), true, true, None),
             Err(ReloadError::RequiresRestart)
         );
         for mutation in 0..4 {
@@ -268,14 +263,7 @@ mod tests {
                 _ => candidate.tun.enable = false,
             }
             assert_eq!(
-                validate_bindings(
-                    &current,
-                    &candidate,
-                    Path::new(DIRECTORY),
-                    true,
-                    true,
-                    false
-                ),
+                validate_bindings(&current, &candidate, Path::new(DIRECTORY), true, true, None),
                 Err(ReloadError::RequiresRestart)
             );
         }

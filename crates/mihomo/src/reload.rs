@@ -221,7 +221,14 @@ impl ListenerUpdates {
         Ok(())
     }
 }
-type WorkResult = Result<(RunningGenerationResources, Config, ListenerUpdates), ReloadError>;
+#[derive(Clone)]
+struct CurrentConfig {
+    config: Config,
+    // An explicit HTTP source remains reserved while this configuration is
+    // current. The fixed default config.yaml is always a protected resource.
+    source: Option<PathBuf>,
+}
+type WorkResult = Result<(RunningGenerationResources, CurrentConfig, ListenerUpdates), ReloadError>;
 struct Work {
     job: JoinHandle<WorkResult>,
     cancel: watch::Sender<bool>,
@@ -282,7 +289,7 @@ pub(crate) struct Supervisor {
     current: RunningGenerationResources,
     retired: Vec<RunningGenerationResources>,
     generations: RuntimeGenerations,
-    config: Config,
+    config: CurrentConfig,
     directory: PathBuf,
     controls: ResourceControls,
     #[cfg(test)]
@@ -307,7 +314,10 @@ impl Supervisor {
             current,
             retired: Vec::with_capacity(RETIRED_LIMIT),
             generations,
-            config,
+            config: CurrentConfig {
+                config,
+                source: None,
+            },
             directory,
             controls: ResourceControls::default(),
             #[cfg(test)]
@@ -331,7 +341,7 @@ impl Supervisor {
     }
 
     #[cfg(test)]
-    fn with_commit_hook(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+    pub(crate) fn with_commit_hook(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
         self.commit_hook = Some(Box::new(hook));
         self
     }
@@ -573,7 +583,7 @@ impl SupervisorExit {
 
 async fn prepare_reload(
     input: Input,
-    current: Config,
+    current: CurrentConfig,
     generations: RuntimeGenerations,
     directory: PathBuf,
     controls: ResourceControls,
@@ -592,19 +602,32 @@ async fn prepare_reload(
     let path = directory.clone();
     let can_rebind = controls.tcp.is_some();
     let can_rebind_dns = controls.dns.is_some();
-    let can_reload_log = controls.logging.is_some();
-    let (config, candidate, rebind, dns_changed, log_changed) =
+    let logging_control = controls.logging.clone();
+    let old_snapshot = previous.snapshot().clone();
+    let (config, candidate, rebind, dns_changed, logging, source) =
         tokio::task::spawn_blocking(move || {
             crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
-            let (config, rebind) = match input {
-                Input::Config(config) => (*config, false),
+            let CurrentConfig {
+                config: current,
+                source: old_source,
+            } = current;
+            let (config, rebind, source) = match input {
+                Input::Config(config) => (*config, false, None),
                 Input::File => (
                     load_config_file(&path.join("config.yaml"))
                         .map_err(|_| ReloadError::InvalidConfig)?,
                     false,
+                    None,
                 ),
                 Input::Http(request) => {
-                    crate::http_reload::prepare_config(&current, &path, request)?
+                    let source = (request.payload.is_empty() && !request.path.is_empty())
+                        .then(|| PathBuf::from(&request.path));
+                    let (config, rebind) =
+                        crate::http_reload::prepare_config(&current, &path, request)?;
+                    let source = source
+                        .map(|source| source.canonicalize().map_err(|_| ReloadError::InvalidPath))
+                        .transpose()?;
+                    (config, rebind, source)
                 }
             };
             crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
@@ -617,14 +640,41 @@ async fn prepare_reload(
                 &path,
                 rebind && can_rebind,
                 can_rebind_dns,
-                can_reload_log,
+                logging_control.as_ref(),
             )?;
+            // A library logger may have been attached at another path, and a
+            // parent alias may since have moved. Protect the actual live sink.
+            let live_log = logging_control
+                .as_ref()
+                .map(crate::logging::Control::bound_path)
+                .transpose()
+                .map_err(|_| ReloadError::PreparationFailed)?
+                .flatten()
+                .unwrap_or_else(|| current.resolved_log_file(&path));
+            let log_paths = [live_log, config.resolved_log_file(&path)];
+            crate::log_resources::validate(
+                &path,
+                &log_paths,
+                &[old_snapshot.as_ref(), candidate.snapshot().as_ref()],
+            )
+            .map_err(|_| ReloadError::PreparationFailed)?;
+            let sources = old_source
+                .iter()
+                .chain(source.iter())
+                .cloned()
+                .collect::<Vec<_>>();
+            crate::log_resources::validate_sources(&log_paths, &sources)
+                .map_err(|_| ReloadError::PreparationFailed)?;
+            let logging = match logging_control {
+                Some(control) => control
+                    .prepare(&current, &config, &path)
+                    .map_err(|_| ReloadError::PreparationFailed)?,
+                None => None,
+            };
             let dns_changed = crate::reload_policy::dns_address(&current)?
                 != crate::reload_policy::dns_address(&config)?;
-            let log_changed = current.log.log_level.as_deref().unwrap_or("info")
-                != config.log.log_level.as_deref().unwrap_or("info");
             crate::preparation::check_stopped(&compile_stop).map_err(|_| ReloadError::Stopped)?;
-            Ok::<_, ReloadError>((config, candidate, rebind, dns_changed, log_changed))
+            Ok::<_, ReloadError>((config, candidate, rebind, dns_changed, logging, source))
         })
         .await
         .map_err(|_| ReloadError::Unavailable)??;
@@ -673,10 +723,7 @@ async fn prepare_reload(
             ReloadError::PreparationFailed
         }
     })?;
-    let resources = match controls.logging.filter(|_| log_changed) {
-        Some(logging) => resources.with_log_level(logging, config.log.log_level.clone()),
-        None => resources,
-    };
+    let resources = resources.with_logging(logging);
     if crate::preparation::check_stopped(&stopped).is_err()
         || gate
             .compare_exchange(PREPARING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
@@ -700,7 +747,7 @@ async fn prepare_reload(
     #[cfg(not(test))]
     let started = resources.start(commit).await;
     started
-        .map(|running| (running, config, listeners))
+        .map(|running| (running, CurrentConfig { config, source }, listeners))
         .map_err(|error| {
             if crate::generation_resources::activation_worker_failed(&error) {
                 return ReloadError::Unavailable;

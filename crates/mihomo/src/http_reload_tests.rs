@@ -621,7 +621,7 @@ fn force_true_listener_changes_require_restart_with_an_active_transparent_self_l
         let mut changed = current.clone();
         changed.general.mixed_port = Some(17894);
         assert_eq!(
-            crate::http_reload::validate(&current, &changed, directory, true, false, false),
+            crate::http_reload::validate(&current, &changed, directory, true, false, None),
             Err(crate::ReloadError::RequiresRestart)
         );
         let mut routing_only = current.clone();
@@ -632,7 +632,7 @@ fn force_true_listener_changes_require_restart_with_an_active_transparent_self_l
             directory,
             true,
             false,
-            false
+            None
         )
         .is_ok());
     }
@@ -643,7 +643,7 @@ fn force_true_listener_changes_require_restart_with_an_active_transparent_self_l
     let mut changed = current.clone();
     changed.tun.mtu = current.tun.mtu + 1;
     assert_eq!(
-        crate::http_reload::validate(&current, &changed, directory, true, false, false),
+        crate::http_reload::validate(&current, &changed, directory, true, false, None),
         Err(crate::ReloadError::RequiresRestart)
     );
 }

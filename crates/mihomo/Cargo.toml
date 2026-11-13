@@ -39,6 +39,9 @@ lru.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 tun-rs.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+caseless.workspace = true
+
 [dev-dependencies]
 serde_json.workspace = true
 serde_yaml.workspace = true

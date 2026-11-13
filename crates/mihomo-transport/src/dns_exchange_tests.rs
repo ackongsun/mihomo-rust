@@ -70,6 +70,21 @@ fn client(address: SocketAddr, protocol: DnsProtocol) -> Arc<DnsClient> {
     )
 }
 
+// An ephemeral TCP port may already belong to a UDP socket. Reserve both
+// before functional traffic; only allocation collisions are retried.
+async fn reserve_udp_tcp() -> (SocketAddr, TcpListener, UdpSocket) {
+    for _ in 0..32 {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        match UdpSocket::bind(address).await {
+            Ok(udp) => return (address, tcp, udp),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+            Err(error) => panic!("synthetic DNS allocation failed: {error}"),
+        }
+    }
+    panic!("synthetic DNS allocation exhausted")
+}
+
 #[test]
 fn plain_endpoint_parsing_and_client_resource_limits_remain_strict() {
     for (text, address, protocol) in [
@@ -228,9 +243,7 @@ async fn tcp_partial_frames_and_wrong_response_pipeline_preserve_the_final_messa
 #[tokio::test]
 async fn udp_tc_retries_over_tcp_on_same_port_even_when_the_udp_answer_record_is_partial() {
     bounded_test(async {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = tcp.local_addr().unwrap();
-        let udp = UdpSocket::bind(address).await.unwrap();
+        let (address, tcp, udp) = reserve_udp_tcp().await;
         let peer = tokio::spawn(async move {
             let mut bytes = vec![0; 4096];
             let (size, client) = udp.recv_from(&mut bytes).await.unwrap();
@@ -568,9 +581,7 @@ async fn tcp_partial_frame_eof_is_an_error_and_does_not_retain_a_socket() {
 #[tokio::test]
 async fn tc_fallback_does_not_restart_the_absolute_five_second_deadline() {
     bounded_test(async {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = tcp.local_addr().unwrap();
-        let udp = UdpSocket::bind(address).await.unwrap();
+        let (address, tcp, udp) = reserve_udp_tcp().await;
         let owner = client(address, DnsProtocol::Udp);
         let task_owner = owner.clone();
         let caller = tokio::spawn(async move { task_owner.exchange(query()).await });

@@ -40,7 +40,7 @@ pub(crate) struct GenerationResources {
     persistence: Option<Arc<mihomo_dns::DnsRuntime>>,
     selected: bool,
     background_stop: Option<watch::Receiver<bool>>,
-    log_level: Option<(crate::logging::Control, Option<String>)>,
+    logging: Option<crate::logging::Prepared>,
 }
 
 /// Internal publication request. The serving coordinator must retain and
@@ -152,12 +152,15 @@ impl GenerationResources {
         let initializing = snapshot.clone();
         let previous = previous.cloned();
         let path = directory.to_path_buf();
+        let log_path = config.resolved_log_file(directory);
         let initializing_stop = stopped.clone();
         // Never select cancellation against this handle: even after the
         // caller requests stop, the worker retains its resources until its
         // current IO completes and the next checkpoint can observe stop.
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             check_stopped(&initializing_stop)?;
+            crate::log_resources::validate(&path, &[log_path], &[initializing.as_ref()])
+                .context("validating log and runtime resource paths")?;
             initializing
                 .initialize_geoip(&path)
                 .context("initializing GEOIP resources")?;
@@ -237,7 +240,7 @@ impl GenerationResources {
             persistence,
             selected,
             background_stop: None,
-            log_level: None,
+            logging: None,
         })
     }
 
@@ -287,12 +290,8 @@ impl GenerationResources {
         self
     }
 
-    pub(crate) fn with_log_level(
-        mut self,
-        logging: crate::logging::Control,
-        level: Option<String>,
-    ) -> Self {
-        self.log_level = Some((logging, level));
+    pub(crate) fn with_logging(mut self, logging: Option<crate::logging::Prepared>) -> Self {
+        self.logging = logging;
         self
     }
 
@@ -366,6 +365,7 @@ impl GenerationResources {
         };
         let epoch = self.snapshot.resource_epoch().clone();
         let mut activation = None;
+        let mut logging = self.logging.take();
         let mut activate = |selected: Option<&mihomo_core::SelectedPersistence>| {
             let mut batch = if plan.is_empty() && selected.is_none() {
                 None
@@ -384,12 +384,12 @@ impl GenerationResources {
                     return Err(error);
                 }
             }
-            // The filter update is the final fallible activation step, under
+            // The logger update is the final fallible activation step, under
             // the same epoch fence as the provider/selected cache batch. Core
             // publication after callback success is infallible; a dead logger
             // must instead restore those files and retain the old generation.
-            if let Some((logging, level)) = &self.log_level {
-                if let Err(error) = logging.set_level(level.as_deref()) {
+            if let Some(logging) = logging.take() {
+                if let Err(error) = logging.commit() {
                     if let Some(batch) = &mut batch {
                         batch.rollback()?;
                     }
