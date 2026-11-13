@@ -289,6 +289,7 @@ fn parse_authority(authority: &str) -> Option<(Destination, u16)> {
 }
 
 fn destination_from_host(host: &str) -> Destination {
+    let host = host.trim_end_matches('.');
     match host.parse::<Ipv4Addr>() {
         Ok(address) => Destination::Ip(IpAddr::V4(address)),
         Err(_) => Destination::Domain(host.to_string()),
@@ -298,7 +299,7 @@ fn destination_from_host(host: &str) -> Destination {
 /// cpp `ValidHostText`: non-empty and free of control bytes, space, DEL, and
 /// the `/?@#` delimiters.
 fn valid_host_text(host: &str) -> bool {
-    !host.is_empty()
+    !host.trim_end_matches('.').is_empty()
         && !host.bytes().any(|value| {
             value <= 32
                 || value == 127
@@ -323,6 +324,19 @@ fn parse_port(text: &str) -> Option<u16> {
 mod tests {
     use super::*;
     use std::net::Ipv6Addr;
+
+    #[test]
+    fn fqdn_authorities_normalize_the_destination_before_routing() {
+        assert_eq!(
+            parse_authority("Example.test...:443"),
+            Some((Destination::Domain("Example.test".into()), 443))
+        );
+        assert_eq!(
+            parse_authority("127.0.0.1...:443"),
+            Some((Destination::Ip("127.0.0.1".parse().unwrap()), 443))
+        );
+        assert!(parse_authority("...:443").is_none());
+    }
 
     fn open() -> Authenticator {
         Authenticator::new()

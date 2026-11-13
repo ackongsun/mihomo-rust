@@ -606,3 +606,13 @@ fn classical_rejects_unsupported_invalid_targets_and_budget_overflow() {
         Err(Error::Limit(_))
     ));
 }
+#[test]
+fn classical_geosite_requires_resource_aware_updates_before_it_can_be_accepted() {
+    let error = crate::compile_inline(
+        crate::Behavior::Classical,
+        &["GEOSITE,test".to_string()],
+        &crate::Limits::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, crate::Error::Unsupported(_)));
+}

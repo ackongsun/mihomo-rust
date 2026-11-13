@@ -7,6 +7,7 @@ use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use mihomo_config::{valid_policy_domain, NameserverPolicy};
+use mihomo_geodata::geosite::{validate_selector, GeoSiteCatalog};
 use mihomo_transport::dns_exchange::{DnsEndpoint, DnsPolicy, DnsPolicySelection};
 
 const MAX_ENTRIES: usize = 256;
@@ -44,6 +45,10 @@ struct Pattern {
 
 enum Block {
     Domains(Box<[Pattern]>),
+    GeoSites {
+        selectors: Box<[String]>,
+        endpoints: Arc<[DnsEndpoint]>,
+    },
     RuleSets {
         names: Box<[String]>,
         endpoints: Arc<[DnsEndpoint]>,
@@ -58,6 +63,7 @@ struct Compiled {
 pub struct CompiledPolicy {
     compiled: Arc<Compiled>,
     backend: Option<Arc<dyn PolicyRuleSets>>,
+    geosite: Option<Arc<GeoSiteCatalog>>,
     initial: bool,
 }
 
@@ -65,6 +71,13 @@ fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         "invalid DNS policy or resource bound exceeded",
+    )
+}
+
+fn missing_geosite() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "DNS policy GeoSite database is required",
     )
 }
 
@@ -96,6 +109,23 @@ impl CompiledPolicy {
         policy: &NameserverPolicy,
         backend: Option<Arc<dyn PolicyRuleSets>>,
     ) -> io::Result<Self> {
+        Self::compile(policy, backend, None, false)
+    }
+
+    pub fn new_with_geosite(
+        policy: &NameserverPolicy,
+        backend: Option<Arc<dyn PolicyRuleSets>>,
+        geosite: Option<Arc<GeoSiteCatalog>>,
+    ) -> io::Result<Self> {
+        Self::compile(policy, backend, geosite, true)
+    }
+
+    fn compile(
+        policy: &NameserverPolicy,
+        backend: Option<Arc<dyn PolicyRuleSets>>,
+        geosite: Option<Arc<GeoSiteCatalog>>,
+        require_geosite: bool,
+    ) -> io::Result<Self> {
         if policy.0.len() > MAX_ENTRIES {
             return Err(invalid());
         }
@@ -124,12 +154,6 @@ impl CompiledPolicy {
         let mut has_rule_sets = false;
         for (key, servers) in &policy.0 {
             let prefix = key.to_ascii_lowercase();
-            if prefix.starts_with("geosite:") {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "DNS policy GeoSite selectors are unsupported",
-                ));
-            }
             let endpoints: Arc<[DnsEndpoint]> = servers
                 .iter()
                 .map(|server| {
@@ -161,6 +185,33 @@ impl CompiledPolicy {
                     DnsEndpoint::Plain { .. } => 0,
                 };
                 charge(&mut compiled_bytes, owned, MAX_COMPILED_BYTES)?;
+            }
+            if prefix.starts_with("geosite:") {
+                flush_domains(&mut blocks, &mut patterns);
+                let selectors: Box<[String]> = key[8..].split(',').map(str::to_owned).collect();
+                for selector in &selectors {
+                    validate_selector(selector)?;
+                    if require_geosite {
+                        geosite
+                            .as_ref()
+                            .ok_or_else(missing_geosite)?
+                            .matches(selector, "")?;
+                    }
+                }
+                charge(
+                    &mut compiled_bytes,
+                    size_of::<Block>()
+                        + selectors
+                            .iter()
+                            .map(|selector| size_of::<String>() + selector.capacity())
+                            .sum::<usize>(),
+                    MAX_COMPILED_BYTES,
+                )?;
+                blocks.push(Block::GeoSites {
+                    selectors,
+                    endpoints,
+                });
+                continue;
             }
             if prefix.starts_with("rule-set:") {
                 flush_domains(&mut blocks, &mut patterns);
@@ -236,6 +287,7 @@ impl CompiledPolicy {
                 has_rule_sets,
             }),
             backend,
+            geosite,
             initial: false,
         })
     }
@@ -252,6 +304,7 @@ impl CompiledPolicy {
         Self {
             compiled: Arc::clone(&self.compiled),
             backend: self.backend.clone(),
+            geosite: self.geosite.clone(),
             initial: true,
         }
     }
@@ -323,6 +376,20 @@ impl DnsPolicy for CompiledPolicy {
                         }
                     }
                     best.map(|pattern| &pattern.endpoints)
+                }
+                Block::GeoSites {
+                    selectors,
+                    endpoints,
+                } => {
+                    let catalog = self.geosite.as_ref().ok_or_else(missing_geosite)?;
+                    let mut matched = false;
+                    for selector in selectors {
+                        if catalog.matches(selector, domain)? {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    matched.then_some(endpoints)
                 }
                 Block::RuleSets { names, endpoints } => {
                     if pinned.is_none() {

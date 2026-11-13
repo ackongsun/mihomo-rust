@@ -431,10 +431,14 @@ fn authority(text: &str, require_port: bool) -> Option<(Destination, u16, String
         None if require_port => return None,
         None => 80,
     };
-    let destination = host
+    let destination_host = host.trim_end_matches('.');
+    if destination_host.is_empty() {
+        return None;
+    }
+    let destination = destination_host
         .parse::<IpAddr>()
         .map(Destination::Ip)
-        .unwrap_or_else(|_| Destination::Domain(host.to_string()));
+        .unwrap_or_else(|_| Destination::Domain(destination_host.to_string()));
     let wire_host = if host.contains(':') {
         format!("[{host}]")
     } else {

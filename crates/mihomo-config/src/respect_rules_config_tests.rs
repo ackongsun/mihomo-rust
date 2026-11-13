@@ -55,13 +55,10 @@ fn rules_routed_dns_keeps_literal_endpoint_and_role_capacity_limits() {
 fn unsupported_options_identify_only_fixed_recognized_keys() {
     let config =
         |extra: &str| format!("dns: {{enable: true, nameserver: ['127.0.0.1:1053'], {extra}}}");
-    let error = parse_config_str(&config(
+    assert!(parse_config_str(&config(
         "nameserver-policy: {'geosite:private-sentinel': '127.0.0.1'}",
     ))
-    .unwrap_err();
-    assert!(matches!(&error, ConfigError::Unsupported(message)
-        if message.contains("dns.nameserver-policy")));
-    assert!(!error.to_string().contains("private-sentinel"));
+    .is_ok());
     let error =
         parse_config_str(&config("ipv6-timeout: private-sentinel, prefer-h3: true")).unwrap_err();
     assert!(error.to_string().contains("dns.ipv6-timeout"));

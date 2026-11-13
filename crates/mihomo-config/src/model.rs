@@ -30,6 +30,7 @@ pub struct Config {
     pub authentication: Vec<String>,
     pub proxy_groups: Vec<ProxyGroup>,
     pub rule_providers: BTreeMap<String, RuleProviderConfig>,
+    pub geosite_matcher: String,
 }
 
 impl<'de> Deserialize<'de> for Config {
@@ -76,6 +77,8 @@ impl<'de> Deserialize<'de> for Config {
             general: Option<serde_yaml::Value>,
             #[serde(default)]
             geodata_mode: bool,
+            #[serde(default, deserialize_with = "deserialize_geosite_matcher")]
+            geosite_matcher: String,
             #[serde(default)]
             tun: Tun,
             #[serde(default)]
@@ -178,7 +181,20 @@ impl<'de> Deserialize<'de> for Config {
             authentication: input.authentication,
             proxy_groups: input.proxy_groups,
             rule_providers: input.rule_providers,
+            geosite_matcher: input.geosite_matcher,
         })
+    }
+}
+
+fn deserialize_geosite_matcher<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    match serde_yaml::Value::deserialize(deserializer)? {
+        serde_yaml::Value::Null => Ok(String::new()),
+        serde_yaml::Value::String(value) if value.len() <= 64 => Ok(value),
+        _ => Err(serde::de::Error::custom(
+            "invalid geosite-matcher option type or byte bound",
+        )),
     }
 }
 
@@ -458,6 +474,11 @@ impl Config {
 
     /// Validate the modeled subset before runtime compilation.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if !matches!(self.geosite_matcher.as_str(), "" | "succinct") {
+            return Err(ConfigError::Unsupported(
+                "geosite-matcher supports only the default succinct matcher".into(),
+            ));
+        }
         self.controller.cors.validate()?;
         self.controller.ui.validate()?;
         self.log.validate()?;

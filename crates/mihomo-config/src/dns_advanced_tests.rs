@@ -136,12 +136,15 @@ fn policy_domain_keys_follow_go_patterns_and_comma_expansion_without_trimming() 
         );
     }
     for role in ["nameserver-policy", "proxy-server-nameserver-policy"] {
-        let error = enabled(&format!(
+        let config = enabled(&format!(
             "proxy-server-nameserver: [127.0.0.2], {role}: {{'GEOSITE:private-sentinel': 127.0.0.1}}"
         ))
-        .unwrap_err();
-        assert!(matches!(error, ConfigError::Unsupported(_)));
-        assert!(!error.to_string().contains("private-sentinel"));
+        .unwrap();
+        assert_eq!(
+            config.dns.geosite_selectors().unwrap(),
+            ["private-sentinel"]
+        );
+        assert!(!format!("{config:?}").contains("private-sentinel"));
     }
 }
 

@@ -20,3 +20,6 @@ mod port_network_tests;
 
 #[cfg(test)]
 mod provider_rule_tests;
+
+#[cfg(test)]
+mod geosite_tests;

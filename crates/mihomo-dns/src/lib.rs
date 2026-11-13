@@ -20,3 +20,6 @@ pub use server::{DnsRuntimeSource, DnsServer};
 
 #[cfg(test)]
 mod runtime_source_tests;
+
+#[cfg(test)]
+mod geosite_tests;

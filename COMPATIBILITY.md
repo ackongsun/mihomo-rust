@@ -6,7 +6,9 @@
 
 ## 当前状态（2026-11-13）
 
-最新SS2022批次接通三method的TCP/UDP出站及AES最多7个EIH；Rust门禁2097项、Python583项、相关四包ASan/TSan各945项、Release与ARM64 musl静态构建通过。SS2022互通117项严格、6项Rust策略通过，另19项观察；原生Go CLI和独立Go库fixture分列，设备及Rust入站未验收。以下历史批次的数字和设备范围保留各自时点，最新结果见文末。
+最新本地GeoSite批次：顶层GEOSITE、两种DNS policy/direct-follow与活动fallback已接线，默认succinct四类型及显式受限Go正则子集；仅编译引用selector。最终Rust门禁 **2143项（58 suites，0失败/忽略）**、Release通过；原生Go/Rust **146组共同对照、2项Rust资源策略**通过，另14工具范围见文末（单位不混加）。Python **603项中602通过、1失败**，既有TUN supervisor未发布helper.pid的原因未知，诊断单项通过不关闭原失败。相关八库ASan/TSan各1324项无诊断通过，ARM64 musl静态构建通过（13,716,456B）；没有GeoSite设备操作或运行验收，整体验证仍非全绿。classical provider/fake-IP GeoSite与mph仍拒绝，下载/更新未实现，整体迁移未完成。
+
+前一SS2022批次接通三method的TCP/UDP出站及AES最多7个EIH；Rust门禁2097项、Python583项、相关四包ASan/TSan各945项、Release与ARM64 musl静态构建通过。SS2022互通117项严格、6项Rust策略通过，另19项观察；原生Go CLI和独立Go库fixture分列，设备及Rust入站未验收。以下历史批次的数字和设备范围保留各自时点，最新结果见文末。
 
 动态容量与探测退休的本批行为见文末同名章节；下列历史批次的固定容量、旧后台排空及验收数字保持各自时点，不表示该 Rust 扩展已取得 Go 原生等价或设备运行验收。
 
@@ -26,7 +28,7 @@
 
 | 领域 | 能力 | 状态 | 说明 |
 |---|---|---|---|
-| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 当前2097项Rust、583项Python；相关四包ASan/TSan各945项、workspace Release及ARM64 musl静态构建通过；历史TSan问题与各批互通及设备范围另列 |
+| 运行时/工具链 | Cargo workspace、Tokio、fmt/clippy/test 门禁 | 🟡 主机全量回归通过 | 本批2143项Rust、Release、八库ASan/TSan各1324项及ARM64 musl构建通过；Python603项中1失败，原因未知，整体验证非全绿；历史TSan问题及设备范围另列 |
 | common | FlowMetadata、Network、Destination、BoundedBuffer | ✅ 定向验证通过 | 12 项测试；容量检查、紧凑、复用，source_port/with_source_addr |
 | config | Go 顶层 port/socks-port/mixed-port/tproxy-port/redir-port、tun、controller、mode、认证、节点和 select 组 | 🟡 主机全量回归通过 | 本批128项config库测试；TUN仅Linux基本子集，三mode大小写规范化、secret/CORS与profile；4MiB文档上限及集合容量，旧general嵌套拒绝；rule-provider已接线；非空proxy-provider等明确拒绝，其他未建模顶层仍有容忍范围 |
 | config | DNS/profile 子集 | 🟡 主机全量回归通过 | normal/fake-ip/redir-host、普通 IP 上游/角色、IPv6 真实解析选项、filter、store-fake-ip；Vec<String> 严格拒绝数值/bool，未支持选项明确拒绝 |
@@ -49,7 +51,7 @@
 | outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
 | transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 本批98项主机库测试、119项Linux库及独立probe12项，非Linux透明bind拒绝；Linux透明socket/cmsg与TUN基本路径另有私有设备证据；含DNS完整消息/资源/角色解析、WS、普通Vision TLS13、部分写入/背压/半关闭与停机清理；REDIR本批私有内核范围另列 |
 | protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
-| rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、GEOIP/LAN、no-resolve | 🟡 已接入 TCP/UDP | 41 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
+| rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、GEOIP/LAN、GEOSITE、no-resolve | 🟡 已接入 TCP/UDP | 41 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、select/url-test/fallback/load-balance、隐式GLOBAL | 🟡 主机及Linux设备定向通过 | 256用户组/16384用户边；自动组定时HEAD健康检查、容差/顺序/哈希/RR/sticky策略，TCP/UDP能力过滤；全部失败拒绝；静态成员，proxy-provider/lazy未支持；未验真实节点自动切换 |
 | core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 三mode每入口一次原子读取、强制节点不绕过Fake-IP保护、选择缓存与并发保存；隔离节点不直连；TCP连接追踪按下节限定范围接入，重载与UDP追踪待接入 |
 | sniff | TLS SNI、HTTP/1与HTTP/2 authority | 🟡 主机 Go/Rust 对照通过 | rustls/httparse/hpack；H2仅明文prior-knowledge，透明/TUN共享适配器仅主机库测试；不含QUIC、H2代理传输或设备运行验收 |
@@ -60,7 +62,8 @@
 | storage | 手动选择持久化 | 🟡 本地Go与设备重启短测通过 | 默认store-selected=true，当前仅controller启用时初始化；独立512KiB/257记录缓存，5秒合并与正常停机保存；失败不回滚live选择，非Go bbolt兼容 |
 | 控制面 | 认证/CORS、查询、手动切换、mode、指定节点/组HEAD | 🟡 本地Go与设备基础短测通过 | 本批33项主机/37项Linux API库测试；真实强制节点路径与verified HTTPS，历史/取消/并发有界；设备为HTTP合成路径，UI/WS/遥测/重载/通用storage仍501 |
 | 控制面 | TCP连接REST快照、累计字节与实际关闭 | 🟡 本地Go与设备私有验收通过 | SOCKS4/5、HTTP/CONNECT/101、透明TCP/TUN共用路径；同次真实链、按成功应用IO计数、有界注册表；UDP/内部DNS连接、WS与traffic/memory流、GeoIP/ASN/进程路径等采集仍未接线，限定范围见末节 |
-| proxy-provider/geo | 动态代理成员、GeoSite/GeoIP.dat | ⬜ 尚未接线 | 非空proxy-provider配置严格拒绝；rule-provider独立接线不表示动态代理成员或GeoSite已实现 |
+| geodata/rules/DNS | 本地GeoSite.dat、顶层GEOSITE、policy与fallback | 🟡 主机真实Go共同对照通过 | 146组共同对照、2项Rust资源策略；只编译引用selector，默认succinct四类型/受限Go正则，32MiB保留预算；设备未验收，完整边界见文末 |
+| proxy-provider/geo | 动态代理成员、GeoIP.dat、地理资源下载 | ⬜ 尚未接线 | 非空proxy-provider、geodata-mode:true明确拒绝；classical provider及fake-IP GeoSite仍拒绝，不能由本地顶层GEOSITE推导动态资源已支持 |
 | rule-provider | inline/file/http、YAML/text/MRS、RULE-SET、初载/刷新/API | 🟡 本地Go对照及设备隔离验收通过 | TCP 34组/UDP 12组共同严格；按流pin、classical懒DNS、src/no-resolve、缓存事务与资源预算；设备库79项＋CLI11项。明确Go策略差异、元数据轮询与串行IO边界，非生产/负载长稳 |
 | rules | PROCESS-NAME | 🟡 主机及Linux设备定向通过 | Linux本机TCP/UDP来源查询，未知及转发来源继续后续规则；miwifi真实本机socket识别2项通过；ASCII忽略大小写，非Linux平台查询、完整Unicode及缓存未实现 |
 | outbound | Trojan TCP/UDP、TLS/WSS、early-data | 🟡 本地真实Go互通通过 | SHA224复用sha2，TLS默认验证、ALPN有界、多目标UDP显式开启；8192B帧与大报文独立拆包，Rust拒绝udp:false回退；52严格/2策略/2Go观察，设备及Trojan入站未验收或未实现 |
@@ -1099,3 +1102,21 @@ UDP每帧<=8192B，大报文按Go拆成独立数据报，不重组；发送总�
 - 同一Release完成12工具原生矩阵：**794项严格、33项Rust策略**，另有fallback **64组共同对照**（统计单位不同，不相加）；全部退出0且有效，源码/二进制哈希核对通过，子进程重试0。SS2022的117/6包含在合计内，工具与逐项结果见`target/ss2022-stage-native-summary.json`。主机Release为13,369,248B，较13,217,744B基线增加151,504B（约148KiB）；不据此推断musl体积或设备RSS。
 - ARM64 musl构建退出0，ELF machine183（AArch64），无PT_INTERP/PT_DYNAMIC；主程序 **13,220,888B（约12.61MiB）**，较上一Trojan13,077,472B增加143,416B，SHA256 `f6fb963bc6e52e0a23846fa3c28d0ca2cddb5fe0370eded01365973b70e4c29a`。主机Release SHA256 `06d00049cd97bb4eb79aa5ead994d4dfab83cdf8a98a8751e66734e6b0e9a56f`；产物见`target/ss2022-stage-musl.json`及`target/ss2022-stage-binaries.json`。runtime tree按精确crate名核对无aws-lc/async-std/smol额外runtime，唯一Tokio1.54.1；`sha1_smol`仅SHA1实现，证据见`target/ss2022-stage-runtime-tree.json`。
 - 本批未访问或部署路由器；Rust SS入站、原生CLI EIH、设备加密节点/内存/长稳均未验收。旧经典SS的历史限制保留其批次时点，不替代本批独立库完整UDP边界结果。门禁、Release、Python及ASan/TSan记录为`target/ss2022-stage-*-exit.json`，协议结果另见上述JSON。
+
+
+## 本地 GeoSite 与 DNS selector 阶段验证（2026-11-13）
+
+本批支持运行目录内 `GeoSite.dat` 的顶层 `GEOSITE,selector,target`、DNS `nameserver-policy`、`proxy-server-nameserver-policy`及direct-follow、活动 `fallback-filter.geosite`。启动/完整重载准备引用类别，缺资源/类别、坏库、不支持正则或预算越界使准备失败，失败候选保留现役代。`-t`只做配置和selector语法校验，无引用不读目录/库，disabled DNS和空fallback不激活各自selector；日志和provider可写缓存路径保护覆盖GeoSite文件及大小写别名。完整资源和依赖合同见ARCHITECTURE.md。
+
+- 最终 `./build.sh check` 的fmt、Clippy `-D warnings`与 **2143项Rust（58 suites、0失败/忽略）**通过；比SS2022阶段2097新增46项：geodata21、config5、DNS7、core5、rules3、API1、provider1、app2、inbound1。最终gate与Release均退出0，见 `target/geosite-stage-check-final.log`、`target/geosite-stage-check-final-exit.json`、`target/geosite-stage-release-exit.json`。不把只写完测试、定向通过或Go-only预检当作全量/真实互通结论。
+- 最终 `python3 -Werror -m unittest discover -s tools -p 'test_*.py'` **603项中602通过、1失败，退出1**。失败为未修改的 `test_supervisor_hold_supports_integer_only_sleep_and_reaps_it_on_term`，在其启动辅助程序后原3秒等待内未发现helper.pid，尚未进入验证TERM回收阶段；原始log没有证明具体进程/调度/文件阶段根因。只运行一次带诊断的该单项，1项通过、`original_failure_root_cause_proven:false`；这不解释、关闭或替换整轮失败。本批未为取绿改变等待、并发、断言或重跑整套，不能称Python全绿。证据为 `target/geosite-stage-python-final.log`、`target/geosite-stage-python-final-exit.json`、`target/geosite-stage-tun-diagnostic/result.json`及同目录诊断记录。
+- 新 `tools/geosite_interop.py` 用相同合成protobuf与固定Go默认succinct执行真实Rust/Go二进制，**146组共同成对场景通过、0失败**，另 **2项Rust策略通过**（缺失/损坏资源拒绝启动）。TCP45、HTTP CONNECT45、SOCKS UDP45、DNS11，结果见 `target/geosite-stage-native-geosite-result.json`；该146为pairs，不能再按两端各146重复统计。覆盖Full/Domain/Plain/Regex、大小写、标签界、前导/尾点的入口范围、IDNA/Unicode文字、正则类/ASCII Perl classes/word boundary/inline flags、首匹配规则、属性AND与false/整数0、类别反选和字面bang属性，以及DNS policy前后块/逗号OR/proxy/direct-follow/活动fallback。只用本地marker/echo/DNS与合成配置，不读取真实订阅或数据库，不连接真实节点。
+- TCP SOCKS/HTTP场景账本要求零目标DNS，UDP使用可由DNS表达的目标并要求一次实际A查询、正确IP回复source，REJECT的UDP要求零DNS；**UDP前导点不在该原生范围**。HTTP沿真实authority路径验证，SOCKS TCP/UDP与HTTP的规范化边界分列，不从低层matcher直接推导全部入口行为相等。core另用本地DNS请求计数0验证GeoSite路由不解析目标；DIRECT实际拨号可能创建resolver对象，创建对象不等于发起查询，不以OnceLock为空替代网络证据。
+- 同一Release完成14工具全部有效、退出0，输入与二进制哈希复核、子进程重试0：旧工具 **824项逐端严格断言、33项Rust策略**，独立GeoSite **146组共同对照/2策略**，fallback **64组共同对照**。三种单位保持分列，GeoSite/fallback pairs不加入824。详见 `target/geosite-stage-native-summary.json`；Go仍固定ac017cdd和SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`。主机Release **13,850,640B**，较SS2022的13,369,248B增加481,392B，SHA `3449f2137fd089833a2c2ae270118f6c85cc2c4fc3e1135dd7f36808549251a7`；不据此推断musl体积或设备RSS。
+- Go-only首轮93个计划场景中47通过/46失败，原错误属性反选预期、Plain/Regex原串大小写、leading-dot及UDP来源/DNS判据与实际Go合同不符，原始结果保留于 `target/geosite-stage-go-preview-summary.json`及first-failures目录。审查固定Go源码后修正oracle：`@!key`是字面key、`!category@key`才反选筛选后集合，明确原串/入口规范化，并核对真实UDP来源及查询计数。v2 **101通过/0失败**、扩展HTTP后的v3 **146通过/0失败**仅为Go预检，不与最终146对照重复累加，也不以错误预期改生产语义。
+- 库回归先证实 **36通过/3失败**：Unicode类别EqualFold首条选择、leading-dot与wildcard末端所需输入；修复为Go EqualFold/首匹配及精确DomainSet分支后，geodata **39通过/0失败**。另有HTTP/UDP FQDN两个新增回归先 **0通过/2失败**，修复入口尾点规范化后，最终workspace含新增inbound/app三项均通过。HTTP wire Host保持原值，路由身份规范化；没有修改原串matcher或TLS证书身份合同。red原文见 `target/geosite-stage-library-red.log`、`target/geosite-stage-fqdn-red.log`，定向后结果见 `target/geosite-stage-targeted.log`及最终gate。
+- 中途定向八库有一项core测试误以 `state.resolver.get().is_none()`代表无DNS，DIRECT创建resolver后该断言失败；改为本地DNS计数0的更直接证明，最终通过。首轮完整gate另有旧config测试仍期待GeoSite Unsupported，在新功能正确接受时失败；改为两角色accept、selector精确收集与Debug脱敏，其他无效域名/身份/容量断言保留，缺显式proxy nameserver另明确验证为Validation。未跳过或放宽目标能力边界，原失败保存在 `target/geosite-stage-targeted.log`及 `target/geosite-stage-first-failures/`。
+- regex仅支持已审计Go公共语法子集，不支持Unicode properties等越界语法；不能由146组合成库推导完整Go正则/全量真实GeoSite.dat兼容。Plain/Regex默认原串case敏感，Full/Domain用Go单标量lower；类别/key按EqualFold，多个属性key为AND，false/整数0算存在，`@!key`不表示属性反选，空host不被 `!` 命中。源64MiB、保留32MiB、64selector及PikeVM预算见架构；保留预算不是RSS/编译峰值。
+- 相关geodata/rules/rule-provider/config/DNS/core/API/app八个library的 **ASan/TSan各1324项（8 suites、0失败/忽略、0诊断）**通过，两次Cargo最终退出0；见 `target/geosite-stage-asan-exit.json`、`target/geosite-stage-tsan-exit.json`和对应log。环境快照中ASAN_OPTIONS/LSAN_OPTIONS/TSAN_OPTIONS均为空、RUST_TEST_THREADS未设置；没有使用suppression、降低并发或重试取绿，见对应 `*-environment.json`。范围为这八库，不等于全workspace目标、所有C/汇编插桩或设备sanitizer。本轮无诊断不解释或关闭前批errno报告，Python未归因失败仍保留，不能称本批所有验证全绿。
+- ARM64 musl构建退出0，静态ELF **13,716,456B（约13.08MiB）**、machine183、无PT_INTERP/PT_DYNAMIC；较SS2022的13,220,888B增加495,568B，SHA `ea750ef40879dd1f450690c6030cc435113c8833e96ff9ce5807bdebe0132e6a`，见 `target/geosite-stage-musl.json`。运行时依赖树仅Tokio1.54.1，无额外runtime；新增锁定prost0.14.3/derive0.14.6、regex-automata0.4.18、regex-syntax0.8.11，证据为 `target/geosite-stage-runtime-tree.json`。体积不代表设备RSS、内存/CPU或真实库性能验收。
+- 本批无SSH、设备部署/切换、GeoSite设备功能/内存/CPU/长稳、生产Nikki/LAN或真实库验收。classical provider GEOSITE、fake-IP GeoSite filter、自动下载/更新、loader选项、mph、GeoIP.dat与其他迁移缺口保持未开放；历史TSan事件及本次Python失败均未因其他通过结果关闭。汇总目标为 `target/geosite-stage-acceptance.json`，独立归档目标为 `target/accepted-geosite-ea750ef40879/`；具体归档完成状态由最终汇总记录，文档不以目标路径代替产物存在证据。

@@ -292,9 +292,7 @@ impl RuntimeSnapshot {
                 |ip, country| self.geoip_matches(ip, country),
             );
         }
-        rule.matches_with_geoip(flow, resolved, |ip, country| {
-            self.geoip_matches(ip, country)
-        })
+        self.inline_rule_matches(rule, flow, resolved)
     }
 
     /// Classical children retain their evaluation order. Their aggregate
@@ -385,9 +383,7 @@ impl RuntimeSnapshot {
             .as_ref()
             .and_then(|result| result.as_ref().ok())
             .copied();
-        rule.matches_with_geoip(flow, resolved, |ip, country| {
-            self.geoip_matches(ip, country)
-        })
+        self.inline_rule_matches(rule, flow, resolved)
     }
 
     async fn resolve_rule_ip(

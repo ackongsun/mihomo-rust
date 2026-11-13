@@ -397,8 +397,11 @@ fn invalid_selectors_and_endpoints_fail_without_echoing_input() {
             "{key:?}"
         );
     }
-    let geo = CompiledPolicy::new(&policy(&[("GeOsItE:private", &[])]), None);
-    assert_eq!(geo.err().unwrap().kind(), io::ErrorKind::Unsupported);
+    let geo = CompiledPolicy::new(&policy(&[("GeOsItE:private", &[])]), None).unwrap();
+    assert_eq!(
+        geo.select("private.test").unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
     let secret = "https://private-user:secret@dns.test/dns-query";
     let error = CompiledPolicy::new(&policy(&[("test", &[secret])]), None)
         .err()

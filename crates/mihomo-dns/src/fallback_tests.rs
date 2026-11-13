@@ -2,8 +2,8 @@ use super::*;
 use crate::fallback::FallbackFilter;
 use hickory_resolver::proto::op::{Edns, Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::{
-    DNSClass, Name, RData, Record, RecordType,
     rdata::{A, SOA, TXT},
+    DNSClass, Name, RData, Record, RecordType,
 };
 use mihomo_config::DnsFallbackFilter as Options;
 use mihomo_geodata::CountryMatcher;
@@ -282,11 +282,9 @@ fn fallback_cidrs_match_canonical_v4_v6_without_a_geoip_database() {
     )
     .unwrap();
     assert!(!mapped_prefix.rejects_main_ip(ip("192.0.2.4")).unwrap());
-    assert!(
-        !mapped_prefix
-            .rejects_main_ip(ip("::ffff:192.0.2.4"))
-            .unwrap()
-    );
+    assert!(!mapped_prefix
+        .rejects_main_ip(ip("::ffff:192.0.2.4"))
+        .unwrap());
 }
 
 #[test]
@@ -364,7 +362,7 @@ fn fallback_compilation_preserves_active_aggregate_budget_and_fixed_invalid_erro
         let error = FallbackFilter::new(&config, None).err().unwrap();
         assert!(matches!(
             error.kind(),
-            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported | io::ErrorKind::NotFound
         ));
         assert!(!error.to_string().contains("part*"));
         assert!(!error.to_string().contains("not-a-prefix"));
@@ -850,14 +848,12 @@ async fn fallback_hosts_fake_ip_and_ipv6_suppression_precede_upstream_work() {
             Ipv4Addr::new(198, 18, 0, 4)
         );
         for kind in [RecordType::AAAA, RecordType::HTTPS, RecordType::SVCB] {
-            assert!(
-                runtime
-                    .answer(request("fake.test.", kind))
-                    .await
-                    .unwrap()
-                    .answers
-                    .is_empty()
-            );
+            assert!(runtime
+                .answer(request("fake.test.", kind))
+                .await
+                .unwrap()
+                .answers
+                .is_empty());
         }
         assert_eq!((main.hits(), backup.hits()), (0, 0));
         assert_eq!(
@@ -880,14 +876,12 @@ async fn fallback_hosts_fake_ip_and_ipv6_suppression_precede_upstream_work() {
         let runtime =
             DnsRuntime::from_config_with_geoip(&config, &Profile::default(), Path::new("."), None)
                 .unwrap();
-        assert!(
-            runtime
-                .answer(request("suppressed.test.", RecordType::AAAA))
-                .await
-                .unwrap()
-                .answers
-                .is_empty()
-        );
+        assert!(runtime
+            .answer(request("suppressed.test.", RecordType::AAAA))
+            .await
+            .unwrap()
+            .answers
+            .is_empty());
         assert_eq!((main.hits(), backup.hits()), (0, 1));
         runtime.shutdown().await;
     })

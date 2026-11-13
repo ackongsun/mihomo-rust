@@ -63,6 +63,11 @@ pub enum Rule {
         target: String,
         no_resolve: bool,
     },
+    /// Local GeoSite data is initialized by the runtime, never by this parser.
+    GeoSite {
+        category: String,
+        target: String,
+    },
 }
 
 impl Rule {
@@ -79,7 +84,8 @@ impl Rule {
             | Rule::Port { target, .. }
             | Rule::IpCidr { target, .. }
             | Rule::SrcIpCidr { target, .. }
-            | Rule::GeoIp { target, .. } => target,
+            | Rule::GeoIp { target, .. }
+            | Rule::GeoSite { target, .. } => target,
         }
     }
 }
@@ -155,7 +161,7 @@ fn parse_provider_rule(raw: &str, tokens: &[&str]) -> Result<Rule, RuleError> {
 ///
 /// Supported types: `MATCH`, `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`,
 /// `PROCESS-NAME`, `IP-CIDR` (IPv4), `IP-CIDR6` (IPv6),
-/// `SRC-IP-CIDR` (IPv4/IPv6), `GEOIP`, `NETWORK`, `SRC-PORT`, `DST-PORT`,
+/// `SRC-IP-CIDR` (IPv4/IPv6), `GEOIP`, `GEOSITE`, `NETWORK`, `SRC-PORT`, `DST-PORT`,
 /// `IN-PORT`, and `RULE-SET`. Port unions use `/`, with at most 28 values or
 /// ranges. RULE-SET permits `src` and `no-resolve` in either order; `src`
 /// also disables resolution. Its provider data is resolved by the runtime.
@@ -193,6 +199,17 @@ pub fn parse_rule(raw: &str) -> Result<Rule, RuleError> {
     }
 
     match type_token.as_str() {
+        "GEOSITE" => {
+            if tokens.len() != 3 {
+                return Err(invalid(raw, "GEOSITE expects TYPE,CATEGORY,TARGET"));
+            }
+            mihomo_geodata::geosite::validate_selector(tokens[1])
+                .map_err(|_| invalid(raw, "invalid GeoSite selector or resource limit exceeded"))?;
+            Ok(Rule::GeoSite {
+                category: tokens[1].to_string(),
+                target: target_or_err(raw, tokens[2])?,
+            })
+        }
         "MATCH" => {
             if tokens.len() != 2 {
                 return Err(invalid(raw, "MATCH expects exactly TYPE,TARGET"));

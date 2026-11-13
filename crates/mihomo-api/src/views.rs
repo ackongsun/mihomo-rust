@@ -180,6 +180,10 @@ impl Serialize for RuleEntry<'_> {
                 map.serialize_entry("type", "GeoIP")?;
                 map.serialize_entry("payload", &DisplayPayload(&UpperAscii(country)))?;
             }
+            Rule::GeoSite { category, .. } => {
+                map.serialize_entry("type", "GeoSite")?;
+                map.serialize_entry("payload", category)?;
+            }
         }
         map.serialize_entry("proxy", self.rule.target())?;
         map.serialize_entry("size", &-1)?;
@@ -205,6 +209,15 @@ impl fmt::Display for UpperAscii<'_> {
 #[cfg(test)]
 mod tests {
     use super::Rules;
+
+    #[test]
+    fn geosite_inventory_keeps_selector_identity_without_opening_resources() {
+        let rules = [mihomo_rules::parse_rule("GEOSITE,!Test@mobile,Choice").unwrap()];
+        assert_eq!(
+            serde_json::to_value(Rules(&rules)).unwrap(),
+            serde_json::json!({"rules":[{"index":0,"type":"GeoSite","payload":"!Test@mobile","proxy":"Choice","size":-1}]})
+        );
+    }
 
     #[test]
     fn rule_set_views_keep_go_fields_without_modifier_specific_extra() {

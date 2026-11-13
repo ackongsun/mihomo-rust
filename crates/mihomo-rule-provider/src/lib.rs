@@ -337,6 +337,9 @@ pub(crate) fn classical_memory(rules: &[Rule]) -> Result<usize> {
             Rule::GeoIp {
                 country, target, ..
             } => country.capacity().checked_add(target.capacity()),
+            Rule::GeoSite { category, target } => {
+                category.capacity().checked_add(target.capacity())
+            }
             Rule::Network {
                 target,
                 network: Network::Tcp | Network::Udp,

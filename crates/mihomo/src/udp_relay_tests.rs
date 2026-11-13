@@ -16,6 +16,34 @@ use tokio::task::JoinHandle;
 
 const WAIT: Duration = Duration::from_secs(3);
 
+#[tokio::test]
+async fn fqdn_udp_destinations_match_normalized_domain_rules() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let budget = Arc::new(Budget::new(1));
+        let association = Association::ready(
+            "rules: ['DOMAIN,localhost,DIRECT', 'MATCH,REJECT']",
+            budget.clone(),
+        )
+        .await;
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for host in ["localhost.", "localhost..."] {
+            exchange(
+                &association,
+                &client,
+                &origin,
+                Destination::Domain(host.into()),
+                b"fqdn",
+            )
+            .await;
+        }
+        association.finish().await;
+        assert_eq!(budget.available_permits(), 1);
+    })
+    .await
+    .expect("FQDN association remains bounded and finishes normally");
+}
+
 struct Association {
     control: Option<TcpStream>,
     endpoint: SocketAddr,

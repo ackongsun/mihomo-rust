@@ -103,6 +103,7 @@ impl RuntimeSnapshot {
         let Some((config, profile)) = &self.dns_config else {
             return Ok(());
         };
+        self.initialize_geosite(directory)?;
         self.dns
             .get_or_init(|| {
                 let geoip = if config.fallback_needs_geoip() {
@@ -133,6 +134,7 @@ impl RuntimeSnapshot {
                     directory,
                     mihomo_dns::DnsRuntimeResources {
                         geoip,
+                        geosite: self.geosite.get().cloned(),
                         dialer,
                         rule_sets: Some(rule_sets),
                         tls: None,

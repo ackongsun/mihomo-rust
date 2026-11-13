@@ -4,6 +4,9 @@
 //! remain errors at lookup; no network download, memory mapping or background
 //! work is performed. Go's GeoIP2, sing-geoip and Meta-geoip0 schemas are supported.
 
+/// Bounded local Go GeoSite.dat catalogs.
+pub mod geosite;
+
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};

@@ -1,6 +1,18 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[test]
+fn fqdn_authorities_normalize_routing_destinations_and_preserve_wire_host() {
+    for require_port in [false, true] {
+        let (destination, port, wire) = authority("Example.test...:8080", require_port).unwrap();
+        assert_eq!(destination, Destination::Domain("Example.test".into()));
+        assert_eq!(port, 8080);
+        assert_eq!(wire, "Example.test...:8080");
+        let (destination, _, _) = authority("127.0.0.1...:8080", require_port).unwrap();
+        assert_eq!(destination, Destination::Ip("127.0.0.1".parse().unwrap()));
+    }
+}
+
 async fn start(auth: Authenticator) -> (SocketAddr, tokio::task::JoinHandle<io::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

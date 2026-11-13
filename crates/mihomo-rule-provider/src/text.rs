@@ -254,6 +254,11 @@ pub(crate) fn compile_classical(payload: &[String], limits: &Limits) -> Result<V
         }
         let (kind, remainder) = raw.split_once(',').unwrap_or((raw, ""));
         let kind = kind.trim();
+        if kind.eq_ignore_ascii_case("GEOSITE") {
+            return Err(Error::Unsupported(
+                "classical GeoSite rules require resource-aware updates",
+            ));
+        }
         if ["MATCH", "RULE-SET", "SUB-RULE"]
             .iter()
             .any(|forbidden| kind.eq_ignore_ascii_case(forbidden))

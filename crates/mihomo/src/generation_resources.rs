@@ -168,6 +168,9 @@ impl GenerationResources {
             initializing
                 .initialize_geoip(&path)
                 .context("initializing GEOIP resources")?;
+            initializing
+                .initialize_geosite(&path)
+                .context("initializing GeoSite resources")?;
             check_stopped(&initializing_stop)?;
             match previous.as_ref() {
                 Some(previous) => initializing.initialize_dns_with_router_from(previous, &path),

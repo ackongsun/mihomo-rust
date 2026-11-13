@@ -37,6 +37,9 @@ mod dns_respect_tests;
 mod dns_routing;
 mod generation;
 mod geoip;
+mod geosite;
+#[cfg(test)]
+mod geosite_tests;
 mod sniffer;
 #[cfg(test)]
 mod sniffer_tests;
@@ -164,6 +167,8 @@ pub struct RuntimeSnapshot {
     tls: OnceLock<io::Result<TlsClient>>,
     ss: OnceLock<SsContext>,
     geoip: OnceLock<io::Result<std::sync::Arc<CountryMatcher>>>,
+    geosite_selectors: Vec<String>,
+    geosite: OnceLock<Arc<mihomo_geodata::geosite::GeoSiteCatalog>>,
     dns_config: Option<(mihomo_config::Dns, mihomo_config::Profile)>,
     dns: OnceLock<io::Result<std::sync::Arc<mihomo_dns::DnsRuntime>>>,
 }
@@ -213,6 +218,7 @@ impl RuntimeSnapshot {
             })?;
         }
         let rules = RuleSet::from_strings(&config.rules)?;
+        let geosite_selectors = geosite::selectors(&rules, &config.dns)?;
         let providers = providers::RuleProviders::compile(config, &rules)?;
         if config.dns.enable {
             let backend = Arc::new(dns_policy::DnsRuleSetBackend::new(
@@ -360,6 +366,8 @@ impl RuntimeSnapshot {
             tls: OnceLock::new(),
             ss: OnceLock::new(),
             geoip: OnceLock::new(),
+            geosite_selectors,
+            geosite: OnceLock::new(),
             dns_config: config
                 .dns
                 .enable

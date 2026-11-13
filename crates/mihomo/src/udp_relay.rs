@@ -424,9 +424,15 @@ impl Relay {
         if packet.address.port == 0 {
             return false;
         }
-        let Some(destination) = socks_address_to_destination(&packet.address) else {
+        let Some(mut destination) = socks_address_to_destination(&packet.address) else {
             return false;
         };
+        if let mihomo_common::Destination::Domain(host) = &mut destination {
+            host.truncate(host.trim_end_matches('.').len());
+            if host.is_empty() {
+                return false;
+            }
+        }
         self.client = Some(source);
         let flow = FlowMetadata::new(Network::Udp, destination, packet.address.port)
             .with_source_addr(source)

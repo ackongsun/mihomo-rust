@@ -14,6 +14,7 @@ const FIXED_RESOURCES: &[&str] = &[
     "Country.mmdb",
     "geoip.db",
     "geoip.metadb",
+    "GeoSite.dat",
 ];
 
 fn failed(kind: io::ErrorKind) -> io::Error {
@@ -216,7 +217,7 @@ fn protect(logs: &[Location], paths: impl IntoIterator<Item = PathBuf>) -> io::R
 
 fn geo_alias(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|name| {
-        ["Country.mmdb", "geoip.db", "geoip.metadb"]
+        ["Country.mmdb", "geoip.db", "geoip.metadb", "GeoSite.dat"]
             .iter()
             .any(|alias| name.eq_ignore_ascii_case(alias))
     })

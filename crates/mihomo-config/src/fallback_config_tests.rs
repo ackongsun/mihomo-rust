@@ -196,7 +196,7 @@ fn fallback_config_active_filters_follow_go_domain_syntax_without_fake_ip_caps()
 }
 
 #[test]
-fn fallback_config_malformed_values_and_unsupported_geosite_stay_distinct_and_redacted() {
+fn fallback_config_malformed_values_and_geosite_syntax_stay_distinct_and_redacted() {
     for endpoint in [
         "127.0.0.1:0",
         "127.0.0.1:65536",
@@ -215,9 +215,10 @@ fn fallback_config_malformed_values_and_unsupported_geosite_stay_distinct_and_re
         assert!(matches!(error, ConfigError::Validation { .. }));
         assert!(!error.to_string().contains("private"));
     }
-    let error =
-        enabled(", fallback: [127.0.0.2], fallback-filter: {geosite: [private-site]}").unwrap_err();
-    assert!(matches!(error, ConfigError::Unsupported(_)));
+    enabled(", fallback: [127.0.0.2], fallback-filter: {geosite: [private-site]}").unwrap();
+    let error = enabled(", fallback: [127.0.0.2], fallback-filter: {geosite: ['@private-site']}")
+        .unwrap_err();
+    assert!(matches!(error, ConfigError::Validation { .. }));
     assert!(!error.to_string().contains("private"));
 }
 
@@ -289,8 +290,10 @@ fn fallback_config_programmatic_active_validation_matches_yaml_semantics() {
     ));
     dns.fallback_filter.domain.pop();
     dns.fallback_filter.geosite.push("private-site".into());
+    dns.validate_fallback().unwrap();
+    dns.fallback_filter.geosite.push("@private-site".into());
     let error = dns.validate_fallback().unwrap_err();
-    assert!(matches!(error, ConfigError::Unsupported(_)));
+    assert!(matches!(error, ConfigError::Validation { .. }));
     assert!(!error.to_string().contains("private"));
     dns.fallback.clear();
     dns.validate_fallback().unwrap();

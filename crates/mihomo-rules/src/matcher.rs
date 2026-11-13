@@ -152,7 +152,7 @@ impl Rule {
         let host = flow.routing_host();
         match self {
             Self::Match { .. } => true,
-            Self::RuleSet { .. } => false,
+            Self::RuleSet { .. } | Self::GeoSite { .. } => false,
             Self::Network { network, .. } => flow.network == *network,
             Self::Port { kind, ranges, .. } => ranges.contains(match kind {
                 PortKind::Source => flow.source_port.unwrap_or(0),

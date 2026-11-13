@@ -193,8 +193,6 @@ fn fake_ip_filters_accept_go_patterns_and_reject_unimplemented_matchers() {
 fn unsupported_effective_dns_options_are_fixed_errors_and_defaults_are_harmless() {
     for options in [
         ", default-nameserver: ['https://127.0.0.1/dns-query']",
-        ", nameserver-policy: {'geosite:private': [127.0.0.1]}",
-        ", proxy-server-nameserver-policy: {'geosite:private': [127.0.0.1]}",
         ", respect-rules: true",
         ", fake-ip-range6: 'fd00::/64'",
         ", ipv6-timeout: 100",
@@ -207,6 +205,13 @@ fn unsupported_effective_dns_options_are_fixed_errors_and_defaults_are_harmless(
             "{message}"
         );
     }
+    let error =
+        enabled(", proxy-server-nameserver-policy: {'geosite:private': [127.0.0.1]}").unwrap_err();
+    assert!(
+        matches!(error, crate::ConfigError::Validation { ref path, .. }
+        if path == "dns.proxy-server-nameserver")
+    );
+    assert!(!error.to_string().contains("private"));
     assert!(enabled(", default-nameserver: [], fallback: [], nameserver-policy: {}, proxy-server-nameserver-policy: {}, respect-rules: false, direct-nameserver-follow-policy: false, fake-ip-range6: '', use-hosts: false, use-system-hosts: false, prefer-h3: false, listen-routing-mark: 0, fallback-filter: {geoip: true, geoip-code: CN, ipcidr: [], domain: [], geosite: []}").is_ok());
 }
 

@@ -57,3 +57,6 @@ mod ui_tests;
 
 #[cfg(test)]
 mod rule_provider_tests;
+
+#[cfg(test)]
+mod geosite_config_tests;

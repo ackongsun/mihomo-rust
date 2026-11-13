@@ -8,3 +8,6 @@ license.workspace = true
 [dependencies]
 maxminddb.workspace = true
 serde.workspace = true
+prost.workspace = true
+regex-automata.workspace = true
+regex-syntax.workspace = true

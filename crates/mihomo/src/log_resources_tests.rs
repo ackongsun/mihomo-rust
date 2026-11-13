@@ -73,6 +73,7 @@ fn directory_namespace_collisions_log_parents_cannot_occupy_fixed_file_names() {
         "Country.mmdb",
         "geoip.db",
         "geoip.metadb",
+        "GeoSite.dat",
     ] {
         namespace_rejected(&directory, &[directory.0.join(name).join("new.log")], &[]);
     }
@@ -127,7 +128,7 @@ fn directory_namespace_collisions_provider_files_cannot_be_log_parent_directorie
 #[test]
 fn directory_namespace_collisions_future_geo_aliases_reserve_bases_and_parents_in_all_cases() {
     let directory = Directory::new();
-    for alias in ["COUNTRY.MMDB", "GeoIP.DB", "GEOIP.METADB"] {
+    for alias in ["COUNTRY.MMDB", "GeoIP.DB", "GEOIP.METADB", "GEOSITE.DAT"] {
         namespace_rejected(&directory, &[directory.0.join(alias)], &[]);
         namespace_rejected(&directory, &[directory.0.join(alias).join("new.log")], &[]);
     }

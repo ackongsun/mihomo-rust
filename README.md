@@ -1,8 +1,12 @@
 # mihomo-rust
 
-本批接入 SS2022 TCP/UDP 出站：支持三种 `2022-blake3-*` method，AES 支持最多 7 个 EIH，复用固定生态版本的公共 v2 crypto，并以薄 framing 限制连接缓冲和关联状态。
+本批接入本地 `GeoSite.dat`：顶层 `GEOSITE` 规则、两种 DNS nameserver-policy（含 direct-follow）与活动 fallback GeoSite 过滤共享运行代内的只读 catalog，仅编译实际引用的 selector。支持 Go 默认 succinct 的四种域名类型及属性存在筛选；正则采用明确受限的 Go 公共语法子集。未引用时不读文件，`-t` 只做纯配置校验；下载/更新未实现；classical provider GEOSITE、fake-IP GeoSite filter 和 `mph` 仍明确拒绝。
 
-Rust 门禁 **2097项**、Python **583项**、相关四包 **ASan/TSan各945项**及 Release 通过；SS2022 互通 **117项严格检查、6项Rust策略**通过，另有19项观察。原生 Go CLI 与独立 Go 库 fixture 分开验收，后者覆盖 EIH 和 Rust 完整 UDP 边界；12工具原生回归共794项严格、33项策略，另有fallback64组共同对照。ARM64 musl静态主程序 **13,220,888B（约12.61MiB）**，较上一Trojan批次增加143,416B。当前TSan无诊断，但不关闭前批errno报告的未归因问题；本批没有Rust SS入站或设备运行验收，范围见[兼容记录](COMPATIBILITY.md)。
+最终 `./build.sh check` **2143项 Rust（58 suites、0失败/忽略）**及 Release 通过。新增 GeoSite 原生 Go/Rust **146组共同对照、2项 Rust 策略**通过，覆盖 TCP45/HTTP45/UDP45/DNS11；单位为成对场景，不与旧工具逐端断言混加。Python **603项中602通过、1失败**：既有 TUN supervisor 用例在等待 helper.pid 阶段失败，原因未证实；单项诊断通过不能关闭原失败。相关八库 **ASan/TSan各1324项（无诊断）**及ARM64 musl静态构建通过，主程序 **13,716,456B（约13.08MiB）**；本批未做设备操作或运行验收。Python失败仍使本批验证并非全绿；当前证据和原始失败见[兼容记录](COMPATIBILITY.md)。
+
+前一批接入 SS2022 TCP/UDP 出站：支持三种 `2022-blake3-*` method，AES 支持最多 7 个 EIH，复用固定生态版本的公共 v2 crypto，并以薄 framing 限制连接缓冲和关联状态。
+
+Rust 门禁 **2097项**、Python **583项**、相关四包 **ASan/TSan各945项**及 Release 通过；SS2022 互通 **117项严格检查、6项Rust策略**通过，另有19项观察。原生 Go CLI 与独立 Go 库 fixture 分开验收，后者覆盖 EIH 和 Rust 完整 UDP 边界；12工具原生回归共794项严格、33项策略，另有fallback64组共同对照。ARM64 musl静态主程序 **13,220,888B（约12.61MiB）**，较上一Trojan批次增加143,416B。该SS2022轮TSan无诊断，但不关闭前批errno报告的未归因问题；该批没有Rust SS入站或设备运行验收，范围见[兼容记录](COMPATIBILITY.md)。
 
 前一Trojan批次接入TCP/UDP出站及TLS/WSS，复用现有rustls、WebSocket和SOCKS地址编解码，使用RustCrypto SHA224。支持原域名SNI、证书验证、自定义ALPN、多目标UDP和early-data；`udp:false`保持失败关闭，不复制Go跳过规则后DIRECT回退的行为。
 
@@ -91,7 +95,7 @@ Linux TUN 的已验提交 `dd7f932` 已通过私有 namespace 的完整矩阵与
 - **TLS**：`rustls` + `tokio-rustls`（常规代理传输）；`mihomo-tls` 保留精确 TLS 记录供 VLESS Vision 交接原始流，Reality 独立定制 ClientHello 与认证，均保留 rustls 验证引擎
 - **DNS**：`hickory-resolver`/Hickory wire 类型（共享有界地址解析、普通 UDP/TCP DNS 服务）；`hyper`/`h2`/`rustls`（DoH）；`lru`（Fake-IP 双向映射）
 - **Linux 透明 socket**：`socket2` + `nix`（有界原始目标接收与 Tokio 接线）
-- **GeoIP**：`maxminddb`（本地只读数据库，独立 vendor 解码预算补丁；GeoSite/MRS 尚未接入）
+- **地理数据**：`maxminddb` 承接本地 MMDB；`prost` + `regex-automata`/`regex-syntax` 承接有界本地 GeoSite，MRS 由规则资源 crate 承接
 - **序列化/配置**：`serde` + `serde_yaml`
 
 基础工具优先复用稳定、已验证的 Rust 生态；确实需要定制时再在 `crates/` 下单独建包。详见 [ARCHITECTURE.md](ARCHITECTURE.md) 的依赖映射表。
@@ -111,7 +115,7 @@ mihomo-rust/
 │   ├── mihomo-inbound/        # 增量入站握手状态机
 │   ├── mihomo-sniff/          # TLS SNI / HTTP/1、HTTP/2 authority 增量嗅探
 │   ├── mihomo-rules/          # 规则编译和匹配
-│   ├── mihomo-geodata/        # GeoIP2/sing/Meta 本地 MMDB 读取与标签匹配
+│   ├── mihomo-geodata/        # 本地 MMDB 与有界 GeoSite selector 编译/匹配
 │   ├── mihomo-dns/            # DNS 服务、过滤、共享 IPv4 Fake-IP 与原子快照
 │   ├── mihomo-routing/        # 代理组图、手动成员选择
 │   ├── mihomo-outbound/       # 注册表、SOCKS5/HTTP 客户端握手
@@ -265,7 +269,7 @@ file 使用相对运行目录的 `path`，始终只读；后台约每秒检查�
 
 `RULE-SET,资源名,目标[,src][,no-resolve]` 保留外层规则身份，classical 内部条目按原顺序匹配并按需解析。`src` 交换来源/目标IP和端口、保留域名，且禁止新增DNS解析；`no-resolve` 仍可匹配已知IP。一次选路固定一代资源，更新不会迁移已建立的隧道；UDP下一包重评规则。坏资源整份拒绝，失败保留已发布规则、HTTP缓存和更新时间。资源最多64份，单份源数据最多4MiB，注册表对当前代和保留代另有预算。
 
-路径不得逃逸运行目录或穿过子目录/文件软链接；HTTP缓存不得覆盖配置、日志、选择/Fake-IP/GeoIP存储或其他可写缓存。文件更新建议采用同目录原子替换；同inode、长度和全部时间戳都未变化的覆写不能由元数据轮询可靠检测，可用手动PUT强制重读。GeoSite、proxy-provider动态成员与嵌套RULE-SET仍不支持，详细边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+路径不得逃逸运行目录或穿过子目录/文件软链接；HTTP缓存不得覆盖配置、日志、选择/Fake-IP/GeoIP存储或其他可写缓存。文件更新建议采用同目录原子替换；同inode、长度和全部时间戳都未变化的覆写不能由元数据轮询可靠检测，可用手动PUT强制重读。classical provider 内 GEOSITE、proxy-provider动态成员与嵌套RULE-SET仍不支持；本地顶层 GeoSite 规则另见下文，详细边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ### Controller 支持范围与限制
 
@@ -302,13 +306,13 @@ Linux TUN 当前只接受 `stack: mixed` 配置名，内部为 smoltcp 驱动的
 
 GEOIP 规则使用 `GEOIP,CN,DIRECT`，可追加 `,no-resolve` 禁止该规则触发域名解析；已有目标 IP 仍参与匹配。`LAN` 本地识别私有、未指定、回环、组播和链路本地地址，不需要数据库；`PRIVATE` 是普通数据库标签。国家/标签规则转小写；支持 GeoIP2 的 `country.iso_code`、sing-geoip 字符串与 Meta-geoip0 单值/多值标签，Meta/sing 保留库内大小写。
 
-非 LAN GEOIP 规则需在 `-d` 运行目录放置最多 64 MiB 的本地 `Country.mmdb`、`geoip.db` 或 `geoip.metadb`：文件名大小写不敏感，多个文件按实际名称词典序选择。正常启动在绑定监听前加载一次，缺失或无效元数据使启动失败；`-t` 仍只校验配置，不读取数据库。加载不代表逐条记录校验，遇到坏记录时匹配报错、连接/数据报失败，不转成未命中或直连；不自动下载。`geodata-mode: true`、GeoIP.dat 和 GeoSite 仍未接入；规则资源及 MRS 支持见上文。
+非 LAN GEOIP 规则需在 `-d` 运行目录放置最多 64 MiB 的本地 `Country.mmdb`、`geoip.db` 或 `geoip.metadb`：文件名大小写不敏感，多个文件按实际名称词典序选择。正常启动在绑定监听前加载一次，缺失或无效元数据使启动失败；`-t` 仍只校验配置，不读取数据库。加载不代表逐条记录校验，遇到坏记录时匹配报错、连接/数据报失败，不转成未命中或直连；不自动下载。`geodata-mode: true` 与 GeoIP.dat 仍未接入；本地 GeoSite、规则资源及 MRS 分别见下文和上文。
 
 DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal`、`fake-ip` 和 `redir-host`。上游支持 UDP/TCP 的 IP 字面量、HTTPS DoH及TLS DoT，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`、`https://dns.example.org/dns-query`、`tls://dns.example.org:853`。DoH 使用 GET，支持验证证书的 HTTP/1 与 HTTP/2；DoT默认端口853，使用TLS1.2/1.3和DNS TCP消息边界，强制证书校验。两者每次查询独占连接，不提供公共 DNS 回退。
 
-HTTPS/TLS 域名必须配置独立的 `default-nameserver`（仅字面 IP UDP/TCP），不沿用主策略、hosts 或 Fake-IP；同一次端点尝试共享引导成功/失败结果，新查询仍可重试。DoT适用于各解析角色、fallback和nameserver-policy，main/fallback沿用`respect-rules`；IP地址不触发引导，域名SNI与证书身份不因代理转发而改变。`tls://`仅允许空路径或`/`，不支持证书跳过、名称覆盖、代理fragment或其他URL选项。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通应答默认启用有界 LRU 缓存，支持正答、带普通 RR 的负答和 stale 刷新；容量与行为见下文。DoQ、HTTP/3、URL 原 query/userinfo 和 GeoSite 策略仍拒绝。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
+HTTPS/TLS 域名必须配置独立的 `default-nameserver`（仅字面 IP UDP/TCP），不沿用主策略、hosts 或 Fake-IP；同一次端点尝试共享引导成功/失败结果，新查询仍可重试。DoT适用于各解析角色、fallback和nameserver-policy，main/fallback沿用`respect-rules`；IP地址不触发引导，域名SNI与证书身份不因代理转发而改变。`tls://`仅允许空路径或`/`，不支持证书跳过、名称覆盖、代理fragment或其他URL选项。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通应答默认启用有界 LRU 缓存，支持正答、带普通 RR 的负答和 stale 刷新；容量与行为见下文。DoQ、HTTP/3 和 URL 原 query/userinfo 仍拒绝；本地 GeoSite policy 见下文。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
 
-`nameserver-policy` 支持按 YAML 顺序的域名和 `rule-set:` 选择，接受标量或列表上游；精确域名、整标签 `*`、前导 `.` 和 `+.` 按块内分支优先级匹配。选中的非空组替换主上游及 fallback，失败不会转回主组。规则资源仅支持 domain/classical，查询期间固定同一代。`proxy-server-nameserver-policy` 只作用于显式代理域名解析角色；显式 `direct-nameserver` 默认不跟随主策略，`direct-nameserver-follow-policy: true` 才启用。省略 proxy/direct 列表时继承主解析器。详细顺序、空组和预算见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+`nameserver-policy` 支持按 YAML 顺序的域名、`rule-set:` 和 `geosite:` 选择，接受标量或列表上游；精确域名、整标签 `*`、前导 `.` 和 `+.` 按块内分支优先级匹配。选中的非空组替换主上游及 fallback，失败不会转回主组。规则资源仅支持 domain/classical，查询期间固定同一代。`proxy-server-nameserver-policy` 只作用于显式代理域名解析角色；显式 `direct-nameserver` 默认不跟随主策略，`direct-nameserver-follow-policy: true` 才启用。省略 proxy/direct 列表时继承主解析器。详细顺序、空组和预算见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 `dns.cache-max-size` 是每个解析角色的条目上限，默认及 `0` 均为4096，可设1..65536；`0` 不关闭缓存。所有角色共用8 MiB保留存储预算，达到预算时按LRU淘汰或仅返回本次结果；这不包含在途请求、解码、TLS和调用方持有的应答，也不是进程RSS上限。`cache-algorithm` 默认 `lru`；`arc` 当前安全回退到同一LRU实现，不宣称实现ARC淘汰。缓存不写盘，显式main/proxy/direct/default角色分别保存，省略角色沿已有继承语义。
 
@@ -320,7 +324,11 @@ key包含原query wire（仅清零ID）及实际规则资源代号，隔离RD/CD
 
 `dns.respect-rules: true` 让主上游和 fallback 的连接按当前模式及代理规则选路，匹配对象是 DNS 上游的 IP、端口和 TCP/UDP 类型；HTTPS 域名上游还保留其原主机名供域名规则匹配，而非使用本次查询的域名。必须显式设置非空 `proxy-server-nameserver`；它直连解析代理节点域名，避免引导循环。显式 `direct-nameserver` 同样直连，即使地址与主上游相同也保持独立；省略时沿用规则驱动的主上游。内部 DNS 连接不带客户端来源或进程身份，未知/拒绝/不支持的 UDP 代理路径不会转为直连。UDP 截断后重新按 TCP 规则选路；规则驱动的网络尝试最多 8 项，与引导和其他 DNS 角色共享原有 16 项总额度。
 
-`fallback` 支持同样的 UDP/TCP/HTTPS 上游和 `fallback-lazy-query`，`fallback-filter` 已接 GeoIP、IP CIDR 与 domain。默认活动 GeoIP 为 CN，需要运行目录内有效数据库；`geoip: false` 或 `geoip-code: LAN` 免库。主答含至少一个 IP 且所有 IP 均合格时保留完整主答；强制域名、无 IP、任一 IP 拒绝或主查询失败时取完整备答，备答失败不恢复被拒主答。显式 proxy/direct 列表即使与主列表相同也不继承 fallback，省略才继承。两组各最多8上游，共享16次网络尝试和5秒总期限。空 fallback 不编译过滤语义或读取其资源，解码后存储预算仍生效；GeoSite 与未列出的其他高级 DNS 策略未开放。服务仍限 IN 类请求。
+`fallback` 支持同样的 UDP/TCP/HTTPS/TLS 上游和 `fallback-lazy-query`，`fallback-filter` 已接 GeoIP、IP CIDR、domain 与本地 GeoSite；GeoSite/domain 命中直接选择备上游，不作为应答 IP 排除条件。默认活动 GeoIP 为 CN，需要运行目录内有效数据库；`geoip: false` 或 `geoip-code: LAN` 免库。主答含至少一个 IP 且所有 IP 均合格时保留完整主答；强制域名、无 IP、任一 IP 拒绝或主查询失败时取完整备答，备答失败不恢复被拒主答。显式 proxy/direct 列表即使与主列表相同也不继承 fallback，省略才继承。两组各最多8上游，共享16次网络尝试和5秒总期限。空 fallback 不编译过滤语义或读取其资源，解码后存储预算仍生效；未列出的其他高级 DNS 策略未开放。服务仍限 IN 类请求。
+
+本地 GeoSite 使用 `-d` 目录的 `GeoSite.dat`（文件名 ASCII 忽略大小写；存在多个别名时按实际名称词典序选择）。顶层规则写作 `GEOSITE,category,target`，DNS policy key 写作 `geosite:category,other@key`，逗号为 OR；`fallback-filter.geosite` 为 selector 列表。`!category@key` 反选满足属性筛选后的集合；多个 `@key` 为 AND，只检查 key 存在，值为 false 或整数0仍算存在，`@!key` 是字面属性名。类别/属性名沿 Go Unicode EqualFold；Plain/Regex 对原始 host 默认大小写敏感，Full/Domain 使用 Go 单标量小写。DNS、HTTP、SOCKS 各入口的域名规范化仍先于匹配，不能由原串 matcher 推导所有入口都保留原始大小写和尾点。
+
+顶层规则和启用 DNS 合计最多64个不同 raw selector；源文件最多64MiB、catalog 保留预算32MiB，详细正则和记录边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。正常启动/完整重载先准备所需 catalog，缺文件、缺类别、坏库或不支持正则使启动/候选失败；失败候选保留现役运行代。DNS禁用及空 fallback 不激活各自 selector；没有引用时不扫描目录或读取库。`geosite-matcher` 仅接受缺省、空或 `succinct`，`mph` 与其他 matcher 明确拒绝；不自动下载或定时更新 GeoSite，也不开放 classical provider 或 fake-IP GeoSite 过滤。
 
 Fake-IP 本批仅合成 IPv4 A，默认范围 `198.18.0.1/16`，从 `.4` 顺序分配；命中合成策略的 AAAA/HTTPS/SVCB 返回空应答，其余类型及被过滤域名走真实上游。`fake-ip-filter` 支持精确域名、单标签 `*`、前导 `.` 和 `+.`，模式为 blacklist/whitelist；rule/geosite/rule-set 过滤尚未实现。池最多 1000 条且不超过网段可用地址数，正反查刷新同一 LRU，DNS TTL 不使映射过期。DNS 响应与 TCP/UDP 路由共享同一池，路由先恢复域名再匹配规则/发送；整个配置 CIDR 内的未知地址均拒绝，不能回退 DIRECT。
 

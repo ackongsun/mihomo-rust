@@ -7,5 +7,6 @@ license.workspace = true
 
 [dependencies]
 mihomo-common.workspace = true
+mihomo-geodata.workspace = true
 thiserror.workspace = true
 ipnet.workspace = true

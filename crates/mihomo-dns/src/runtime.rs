@@ -27,6 +27,7 @@ use crate::FakeIpPool;
 #[derive(Default)]
 pub struct DnsRuntimeResources {
     pub geoip: Option<Arc<mihomo_geodata::CountryMatcher>>,
+    pub geosite: Option<Arc<mihomo_geodata::geosite::GeoSiteCatalog>>,
     pub dialer: Option<Arc<dyn DnsDialer>>,
     pub rule_sets: Option<Arc<dyn PolicyRuleSets>>,
     pub tls: Option<Arc<mihomo_transport::TlsClient>>,
@@ -183,18 +184,30 @@ impl DnsRuntime {
             .take()
             .unwrap_or_else(ResourceEpoch::active);
         let defer_persistence = resources.defer_persistence;
-        let policy = Arc::new(CompiledPolicy::new(
-            &config.nameserver_policy,
+        let empty_policy = mihomo_config::NameserverPolicy::default();
+        let policy = Arc::new(CompiledPolicy::new_with_geosite(
+            if config.enable {
+                &config.nameserver_policy
+            } else {
+                &empty_policy
+            },
             resources.rule_sets.clone(),
+            resources.geosite.clone(),
         )?);
-        let proxy_policy = Arc::new(CompiledPolicy::new(
-            &config.proxy_server_nameserver_policy,
+        let proxy_policy = Arc::new(CompiledPolicy::new_with_geosite(
+            if config.enable {
+                &config.proxy_server_nameserver_policy
+            } else {
+                &empty_policy
+            },
             resources.rule_sets,
+            resources.geosite.clone(),
         )?);
         let fallback_filter = if config.enable && !config.fallback.is_empty() {
-            Some(Arc::new(FallbackFilter::new(
+            Some(Arc::new(FallbackFilter::new_with_geosite(
                 &config.fallback_filter,
                 resources.geoip,
+                resources.geosite,
             )?))
         } else {
             None

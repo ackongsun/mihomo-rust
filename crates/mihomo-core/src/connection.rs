@@ -877,6 +877,7 @@ pub(super) fn rule_identity(rule: &mihomo_rules::Rule) -> (String, String) {
         Rule::IpCidr { net, .. } => ("IPCIDR", net.to_string()),
         Rule::SrcIpCidr { net, .. } => ("SrcIPCIDR", net.to_string()),
         Rule::GeoIp { country, .. } => ("GeoIP", country.to_ascii_uppercase()),
+        Rule::GeoSite { category, .. } => ("GeoSite", category.clone()),
     };
     (kind.to_owned(), payload)
 }

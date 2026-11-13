@@ -3,6 +3,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use ipnet::{IpNet, Ipv4Net};
+use mihomo_geodata::geosite::validate_selector;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_yaml::Value;
@@ -454,10 +455,10 @@ impl DnsFallbackFilter {
                 "at most 1024 aggregate filter entries are allowed",
             ));
         }
-        if !self.geosite.is_empty() {
-            return Err(ConfigError::Unsupported(
-                "DNS fallback GeoSite filters are not supported".into(),
-            ));
+        for selector in &self.geosite {
+            validate_selector(selector).map_err(|_| {
+                ConfigError::validation("dns.fallback-filter.geosite", "invalid GeoSite selector")
+            })?;
         }
         if self
             .ipcidr
@@ -908,6 +909,46 @@ impl Dns {
         Ok(())
     }
 
+    /// Collect active GeoSite requirements without reading a database.
+    pub fn geosite_selectors(&self) -> Result<Vec<String>, ConfigError> {
+        if !self.enable {
+            return Ok(Vec::new());
+        }
+        let mut selectors = Vec::new();
+        let mut add = |selector: &str| -> Result<(), ConfigError> {
+            validate_selector(selector)
+                .map_err(|_| ConfigError::validation("dns", "invalid GeoSite selector"))?;
+            if !selectors.iter().any(|seen| seen == selector) {
+                if selectors.len() == 64 {
+                    return Err(ConfigError::validation(
+                        "dns",
+                        "at most 64 GeoSite selectors are allowed",
+                    ));
+                }
+                selectors.push(selector.to_owned());
+            }
+            Ok(())
+        };
+        for policy in [
+            &self.nameserver_policy,
+            &self.proxy_server_nameserver_policy,
+        ] {
+            for (key, _) in &policy.0 {
+                if key.to_ascii_lowercase().starts_with("geosite:") {
+                    for selector in key[8..].split(',') {
+                        add(selector)?;
+                    }
+                }
+            }
+        }
+        if !self.fallback.is_empty() {
+            for selector in &self.fallback_filter.geosite {
+                add(selector)?;
+            }
+        }
+        Ok(selectors)
+    }
+
     /// Pure resource requirement; disabled DNS retains the existing Rust policy.
     pub fn fallback_needs_geoip(&self) -> bool {
         self.enable
@@ -1032,6 +1073,7 @@ impl Dns {
             ));
         }
         self.validate_fallback()?;
+        self.geosite_selectors()?;
         self.listen_address()?;
         if self.nameserver.is_empty() {
             return Err(ConfigError::validation(
@@ -1070,12 +1112,11 @@ impl Dns {
         ] {
             for (key, servers) in &policy.0 {
                 let lower = key.to_ascii_lowercase();
-                if lower.starts_with("geosite:") {
-                    return Err(ConfigError::Unsupported(format!(
-                        "DNS options are unsupported in this batch: {path} GeoSite selectors"
-                    )));
-                }
-                let valid = if lower.starts_with("rule-set:") {
+                let valid = if lower.starts_with("geosite:") {
+                    key[8..]
+                        .split(',')
+                        .all(|selector| validate_selector(selector).is_ok())
+                } else if lower.starts_with("rule-set:") {
                     key[9..].split(',').all(|name| !name.is_empty())
                 } else {
                     key.split(',').all(valid_policy_domain)
