@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 httparse.workspace = true
+hpack.workspace = true
 rustls.workspace = true

@@ -127,7 +127,7 @@ fn log_filter(level: Option<&str>) -> EnvFilter {
     // Vendor diagnostics can include malformed DNS packets or cipher salts.
     // Keep these directives on every replacement, independently of file level.
     EnvFilter::new(format!(
-        "{level},hickory_proto=off,hickory_net=off,hickory_resolver=off,shadowsocks=off,shadowsocks_crypto=off,tungstenite=off,maxminddb=off,smoltcp=off,tun_rs=off,etherparse=off"
+        "{level},hickory_proto=off,hickory_net=off,hickory_resolver=off,shadowsocks=off,shadowsocks_crypto=off,tungstenite=off,maxminddb=off,smoltcp=off,tun_rs=off,etherparse=off,hpack=off"
     ))
 }
 
@@ -268,6 +268,8 @@ mod tests {
         tracing::error!(target: "smoltcp::iface", "tun-wire-packet");
         tracing::error!(target: "tun_rs", "tun-wire-packet");
         tracing::error!(target: "etherparse", "tun-wire-packet");
+        tracing::debug!(target: "hpack::decoder", "hpack-header-diagnostics");
+        tracing::info!(target: "hpack", "hpack-header-diagnostics");
     }
 
     #[test]
@@ -333,6 +335,7 @@ mod tests {
                     "ws-wire-packet",
                     "geoip-record",
                     "tun-wire-packet",
+                    "hpack-header-diagnostics",
                 ] {
                     assert!(!text.contains(marker));
                 }

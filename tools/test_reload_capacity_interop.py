@@ -104,6 +104,90 @@ class AdmissionTests(unittest.TestCase):
 
 
 class HealthTests(unittest.TestCase):
+    def test_fast_probe_waits_for_five_ms_origin_dwell_before_its_only_send(self):
+        stream, future, events = Mock(), Mock(), []
+        future.result.return_value = subject.Response(200, {}, b'{"delay": 5}')
+        future.result.side_effect = lambda **kwargs: (events.append("result") or
+                                                       subject.Response(200, {}, b'{"delay": 5}'))
+        with patch.object(subject.time, "monotonic", side_effect=[10.001, 10.005]), \
+             patch.object(subject.time, "sleep", side_effect=lambda delay: events.append("sleep")) as sleep, \
+             patch.object(subject, "release_head", side_effect=lambda peer: events.append("send")) as send, \
+             patch.object(subject, "emit") as emit:
+            subject.release_probe("/new-d", stream, 10, future)
+        sleep.assert_called_once()
+        self.assertAlmostEqual(sleep.call_args.args[0], .004)
+        self.assertEqual(events, ["sleep", "send", "result"])
+        send.assert_called_once_with(stream)
+        future.result.assert_called_once_with(timeout=6)
+        self.assertGreaterEqual(emit.call_args.kwargs["origin_dwell_seconds"], .005)
+
+    def test_already_held_probe_does_not_sleep_and_group_response_is_consumed_once(self):
+        stream, future = Mock(), Mock()
+        future.result.return_value = subject.Response(200, {}, b'{"DIRECT": 20}')
+        with patch.object(subject.time, "monotonic", return_value=10.02), \
+             patch.object(subject.time, "sleep") as sleep, \
+             patch.object(subject, "release_head") as send, \
+             patch.object(subject, "emit"):
+            subject.release_probe("/queued-c", stream, 10, future, group=True)
+        sleep.assert_not_called()
+        send.assert_called_once_with(stream)
+        future.result.assert_called_once_with(timeout=6)
+
+    def test_admitted_503_stays_failed_with_bounded_redacted_escaped_response_diagnostic(self):
+        stream, future = Mock(), Mock()
+        body = (subject.AUTH_USER + " " + subject.AUTH_PASS + " " + subject.TOKEN
+                + "\n\x1b" + "x" * 400).encode()
+        future.result.return_value = subject.Response(503, {}, body)
+        with patch.object(subject.time, "monotonic", return_value=10.02), \
+             patch.object(subject, "release_head") as send, \
+             patch.object(subject, "emit") as emit, self.assertRaises(AssertionError) as raised:
+            subject.release_probe("/new-d", stream, 10, future)
+        message = str(raised.exception)
+        self.assertIn("'/new-d'", message)
+        self.assertIn("status=503", message)
+        self.assertIn("origin_dwell_seconds=", message)
+        self.assertIn("\\n\\x1b", message)
+        self.assertNotIn("\n", message)
+        self.assertNotIn("\x1b", message)
+        self.assertIsInstance(raised.exception.__cause__, AssertionError)
+        diagnostic = emit.call_args.kwargs
+        self.assertEqual(diagnostic["label"], "/new-d")
+        self.assertEqual(diagnostic["status"], 503)
+        self.assertLessEqual(len(diagnostic["body"]), 256)
+        self.assertFalse(diagnostic["success"])
+        for secret in [subject.AUTH_USER, subject.AUTH_PASS, subject.TOKEN]:
+            self.assertNotIn(secret, message)
+            self.assertNotIn(secret, str(diagnostic))
+        send.assert_called_once_with(stream)
+        future.result.assert_called_once_with(timeout=6)
+
+    def test_result_exception_retains_cause_and_label_without_reconsuming_future(self):
+        stream, future = Mock(), Mock()
+        failure = OSError("synthetic " + subject.AUTH_PASS)
+        future.result.side_effect = failure
+        with patch.object(subject.time, "monotonic", return_value=10.02), \
+             patch.object(subject, "release_head") as send, \
+             patch.object(subject, "emit") as emit, self.assertRaises(AssertionError) as raised:
+            subject.release_probe("/old-a", stream, 10, future)
+        self.assertIs(raised.exception.__cause__, failure)
+        self.assertIn("'/old-a'", str(raised.exception))
+        self.assertNotIn(subject.AUTH_PASS, str(raised.exception))
+        self.assertIsNone(emit.call_args.kwargs["status"])
+        self.assertEqual(emit.call_args.kwargs["body"], "")
+        send.assert_called_once_with(stream)
+        future.result.assert_called_once_with(timeout=6)
+
+    def test_failed_response_send_is_not_retried_or_reported_as_an_api_result(self):
+        stream, future = Mock(), Mock()
+        failure = BrokenPipeError("synthetic close")
+        with patch.object(subject.time, "monotonic", return_value=10.02), \
+             patch.object(subject, "release_head", side_effect=failure) as send, \
+             patch.object(subject, "emit"), self.assertRaises(AssertionError) as raised:
+            subject.release_probe("/old-b", stream, 10, future)
+        self.assertIs(raised.exception.__cause__, failure)
+        send.assert_called_once_with(stream)
+        future.result.assert_not_called()
+
     def test_health_request_is_one_bounded_head_probe_and_signals_after_send(self):
         events = []
         connection = Mock()

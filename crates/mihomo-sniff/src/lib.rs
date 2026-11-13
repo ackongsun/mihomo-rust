@@ -5,13 +5,14 @@
 //! mihomo sniffer. Two protocols are supported:
 //!
 //! - TLS: the `server_name` (SNI) extension of a ClientHello.
-//! - HTTP: the `Host` header of a request.
+//! - HTTP: HTTP/1 authority and HTTP/2 prior-knowledge pseudo-headers.
 //!
 //! [`Inspector`] distinguishes incomplete prefixes from definitive misses.
 //! Parsers are bounded and inspect only; the caller owns TCP reads, deadlines,
-//! cancellation and replay. HTTP/2, QUIC and other transports are out of scope.
+//! cancellation and replay. QUIC and other UDP transports are out of scope.
 
 mod http;
+mod http2;
 mod inspector;
 mod tls;
 
@@ -77,6 +78,9 @@ fn domain(host: &str) -> Option<String> {
 
 #[cfg(test)]
 mod inspector_tests;
+
+#[cfg(test)]
+mod http2_tests;
 
 #[cfg(test)]
 mod tests {

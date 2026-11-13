@@ -50,7 +50,7 @@
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、GEOIP/LAN、no-resolve | 🟡 已接入 TCP/UDP | 41 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、select/url-test/fallback/load-balance、隐式GLOBAL | 🟡 主机及Linux设备定向通过 | 256用户组/16384用户边；自动组定时HEAD健康检查、容差/顺序/哈希/RR/sticky策略，TCP/UDP能力过滤；全部失败拒绝；静态成员，proxy-provider/lazy未支持；未验真实节点自动切换 |
 | core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 三mode每入口一次原子读取、强制节点不绕过Fake-IP保护、选择缓存与并发保存；隔离节点不直连；TCP连接追踪按下节限定范围接入，重载与UDP追踪待接入 |
-| sniff | TLS SNI、HTTP/1 authority | 🟡 主机 Go/Rust 对照通过 | rustls Acceptor/httparse；新增6组共同原生场景，透明/TUN共享适配器仅主机库测试；不含HTTP/2、QUIC或设备运行验收 |
+| sniff | TLS SNI、HTTP/1与HTTP/2 authority | 🟡 主机 Go/Rust 对照通过 | rustls/httparse/hpack；H2仅明文prior-knowledge，透明/TUN共享适配器仅主机库测试；不含QUIC、H2代理传输或设备运行验收 |
 | DNS 客户端 | 有界共享地址解析、UDP/TCP、取消关闭 | 🟡 主机全量回归通过 | Hickory 0.26.3；每角色 16 查询/5 秒/64 结果/cache0；显式 main/proxy/direct，跨角色 16 个网络尝试 |
 | geodata | 本地 MMDB GEOIP、LAN、GeoIP2/sing/Meta | 🟡 本地真实 Go 互通通过 | 18 组资源/格式测试；TCP/UDP 接线；64MiB 原始文件、每解码 65536 步/1MiB payload、256 Meta 标签；非全库预校验 |
 | DNS/Fake-IP | 普通 UDP/TCP 服务、IPv4 合成/反查/filter/持久化 | 🟡 本地Go与隔离设备路径通过 | 本批DNS包主机36项/Linux40项及core/app接线；Go DNS190/190、旧设备TCP持久化短测；dd7f932私有TUN矩阵已验双栈TCP/UDP劫持；1000条/512KiB快照/5秒单writer；IPv6 Fake-IP、普通cache、加密DNS及生产DNS接管仍未实现或验收 |
@@ -1024,3 +1024,26 @@ TLS只观察MemoryBIO生成的真实ClientHello并原样中继，不构成完整
 原生工具执行前的只读审查加强了两处oracle：失败PUT前重新启用嗅探，失败后必须保留最近marker并实际选HIT/SNI，排除错误回退启动禁用配置；Fake-IP负例先确认入站认证/握手成功，避免握手拒绝的假阳性。加强前固定Go-only 6组通过原文与对应工具快照保留，最终双端原生执行使用加强后冻结工具；没有把静态审查发现记成真实二进制缺陷或先失败后修复。
 
 本轮TSan报告的读方为nix::Errno::last_raw/openat，写方为std ReadDir/remove_dir_all；报告仅证明两线程的errno访问涉及同一数值地址，是否地址复用及其原因尚未证实。调用链与证据边界见`target/tcp-sniff-tsan-review.json`。测试断言全过不能抵消竞争报告，也不能自动认作此前Darwin问题同根或无害误报。保留非零结果，不改变生产错误处理规避它。汇总和独立哈希归档见`target/tcp-sniff-acceptance.json`及`target/accepted-tcp-sniff-6faaca01baed/`；整体迁移、完整嗅探语义及设备运行仍未完成。
+
+
+## 2026-11-13：明文 HTTP/2 prior-knowledge 嗅探
+
+`sniffer.sniff.HTTP`沿用原端口、override、force/skip策略及TCP collector，新增HTTP/2前言、SETTINGS、HEADERS/CONTINUATION与HPACK authority/Host识别。不增加名为H2的sniffer键，不开启H2/gRPC代理传输、h2c Upgrade、HTTP/2代理入站服务或TLS解密。复用`hpack 0.3.0`（新增`log 0.3.9`兼容桥），通过完整representation边界扫描、checked size setter及资源预算封装旧库，不新写Huffman或动态表实现。具体边界/选型见ARCHITECTURE及`target/h2-sniff-dependency-review.md`。
+
+- `./build.sh check` 的fmt、Clippy `-D warnings`、**2023项Rust（56 suites，0失败/忽略）**通过；新增库11、collector5、实际入口/流适配器2，共18项。最终 `-Werror` Python设施 **538项**通过（H2设施20项，容量设施另补5项），533项加强前通过记录保留。相关sniff/app两个library的 **ASan 517项通过、0失败/忽略、无诊断**。
+- **TSan 516通过、1失败、1处errno报告，退出101，未通过**。失败是既有`candidate_source_limit_and_unsafe_cache_path_fail_without_live_writes`在`provider_epoch_tests.rs:376`外层5秒等待得到Elapsed，不是实际坏缓存断言或已记录errno值。读栈经候选`Prepared::initialize/provider_store/openat/nix::Errno`；另一已结束线程的reload fixture清理经`ReadDir/remove_dir_all/set_errno`写相同数值地址。当前没有等待阶段与原始errno采样，不能认定根因、同根或无害误报；旧纯std errno=25不移用于此事件。本轮未重跑该复现或TSan取绿，没有suppression、降低并发或延长测试期限。只验两个library，非全workspace/C汇编全插桩/设备sanitizer。
+- 新H2最终Go/Rust每端6组、共12项严格检查通过：认证SOCKS4/5与CONNECT、分批提交/合并、continuation/padding/priority、literal/static/RFC7541 Huffman与动态名称索引、authority/host优先级、当前片段重复字段末值和空值清除、精确小写名称、失败回退/原字节重放/半关闭、override=false和disabled、完整PUT/SIGHUP及失败启用配置保留最近marker/新实际出站/旧隧道。所有请求只发一次，不以204代替功能验收。测试sink只解析目标与echo，不DNS解析或拨号合成域名。
+- 初次17工具矩阵的Go/Rust部分 **781项严格、31项策略全过**，文件日志4项通过；既有Rust容量3/4（health组失败），因此整轮退出1，原始summary保留。修正容量设施后，仅对目标工具单次重新验收4/4，形成最终17工具范围（共18次子进程执行，包含原失败）的有效结果：**781严格、31策略，另容量4/文件4**。没有把先前3项再加到最终数量，未重跑已过H2/旧Go对照以取绿。
+- workspace Release与ARM64 musl构建通过，主机 **13,134,640B**、ARM64静态ELF **12,985,552B（约12.38MiB）**，无动态解释器/动态段。Go基线仍ac017cdd及原固定SHA。没有本批路由器部署、服务切换或设备运行验收，透明/TUN只沿用主机共享流适配器检查，不冒充kernel或packet通过。
+
+当前片段内最后的精确小写authority/host获胜，authority优先；frame尾、padding、END_HEADERS或坏HPACK尾不应阻止已完成候选早成功。Host已可用而后authority尚未完成时不等下一读；重复字段与读取分段可影响结果，这是Go式best-effort选路提示，不是HTTP/2重复头一致性/请求合法性校验。初稿误用了首非空字段及大小写不敏感，源码审查后在首轮功能验证前修正并补原生反例；首次Go-only6组通过属于加强前工具，原输入/工具快照保留，最终双端使用加强后源码。
+
+wire始终<=64KiB、frame<=16KiB、dynamic table<=4096B；encoded name/value各<=8192B、decoded每串<=16KiB/总<=32KiB、64字段。Huffman最短5bit给出8192 encoded最多13107 decoded的数学界；单条pending表示约16400B，不等于追加chunk后的buffer峰值（约24KiB，Vec capacity通常32KiB），还需计表与临时decoded。原生动态表只证明同block名称索引62；完整逐出/编码长串/字段预算等由合成库测试覆盖，不作为Go资源面等价。四次write/间隔只证明提交分段；不宣称每次对应一次实际TCP read、完整H2会话、加密ALPN-H2或设备吞吐，Huffman每串构表的路由器成本尚未实测。hpack库诊断固定OFF，API LogBus依旧只收应用目标，无原始HPACK字段日志。
+
+容量原失败只给“admitted health capacity probe failed”，没有label/status/body，不能精确断定当次哪个probe或HTTP状态。源码存在明确设施缺口：API把耗时截断为毫秒且0ms成功仍返回503，`new-d`接收后可能不足1ms即释放。现在记录monotonic accept时刻，唯一成功响应发送前补足至少5ms（不改变deadline/业务次数/严格200断言），已held足够不sleep；同时记录脱敏/转义/截断body、label、status、dwell并保留异常cause，response仅消费一次。目标验收实际old-a/b/queued-c/new-d均200，delay为319/482/8/7ms；这证明修正后的前提成立，不补造原失败状态。此项为测试设施修复，没有修改生产预算或0ms API语义。
+
+测试/ASan/TSan后只更新两份Rust文件共四行过期Rustdoc，运行语句、测试、限额及行数逐项相同，保存验证时源码和before/after manifest。没有为文档重跑测试或用新TSan绿色覆盖失败；最终Release按最终源码重建后与原生矩阵二进制**逐字节同SHA**，故复用已通过记录，新增容量目标仍用同一产物；ARM64随后用最终源码构建。所有代码/工具source guard、Rustdoc差异、初始/最终矩阵和原始错误独立保存。为避免重复磁盘耗尽，本批在Cargo停止时执行一次`cargo clean -p mihomo --profile dev`，回收119284个dev派生产物（57.5GiB）；含旧debug测试二进制，未删源码、Release归档或路由器旧核心。
+
+一次旧worker误把历史部署请求恢复为本地脚本审查并误派只读子代理，已中止并改用无历史上下文的新worker。该worker报告仅本地pwd/git/rg/cat/sed，未SSH、网络、服务或文件修改；授权子代理亦明确禁止设备访问，未将这段审查作为本批功能证据。新HPACK依赖审查的公开包源获取与合成loopback验收单独归类，不等于生产设备访问。
+
+最终汇总`target/h2-sniff-acceptance.json`，独立哈希归档`target/accepted-h2-sniff-a7a444e3620e/`包含源码/工具/依赖评估、原生输入和两平台产物。TSan问题、QUIC嗅探及其他迁移缺口继续保留，整体迁移目标不标完成。

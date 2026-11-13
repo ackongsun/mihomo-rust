@@ -1,8 +1,12 @@
 # mihomo-rust
 
-本批接通可选 TCP 嗅探：SOCKS4/5、HTTP CONNECT 与透明/TUN TCP 的共用连接路径可从 HTTP/1 authority 或 TLS SNI 选路。TLS 复用 rustls Acceptor，HTTP 复用 httparse；默认关闭，预读有界且完整重放，支持配置重载。HTTP/2、QUIC及真实设备运行不在本批已验证范围；分层验收结果见[兼容记录](COMPATIBILITY.md)。
+本批为 `sniffer.sniff.HTTP` 接入明文 HTTP/2 prior-knowledge 的 `:authority`/`host` 嗅探，复用有界 HPACK 解码、原有入口/策略、1+1秒截止和精确字节重放。支持 CONTINUATION、padding/priority、Huffman及动态表；这不表示提供HTTP/2代理传输、gRPC、h2c Upgrade或TLS解密。
 
-本批 `./build.sh check` **2005项Rust**、**513项Python设施**、相关九库 **ASan 1294项**通过；新增嗅探Go/Rust **6组共同场景、12项严格检查**及Rust Fake-IP策略通过，连同既有原生工具合计 **769项严格、31项策略**，另有Rust容量4组与文件日志4组。Release与ARM64 musl构建通过，静态主程序 **12,958,056B（约12.36MiB）**。**TSan虽1294项断言全部通过，但有1份errno竞争报告并非零退出，仍未通过**；未宣称修复此前Darwin问题。本批未访问设备或切换Nikki，范围见[兼容记录](COMPATIBILITY.md)。
+本批 **2023项Rust**、**538项Python设施**、相关两库 **ASan 517项**通过。新增H2 Go/Rust **6组共同场景、12项严格检查**；最终原生矩阵共 **781项严格、31项策略**，另有Rust容量4项和文件日志4项。Release/ARM64 musl构建通过，静态主程序 **12,985,552B（约12.38MiB）**。**TSan 516通过/1失败并报1处errno竞争，仍未通过**；未做本批设备运行或生产部署，范围见[兼容记录](COMPATIBILITY.md)。
+
+前一 TCP 嗅探批次接通可选 TCP 嗅探：SOCKS4/5、HTTP CONNECT 与透明/TUN TCP 的共用连接路径可从 HTTP/1 authority 或 TLS SNI 选路。TLS 复用 rustls Acceptor，HTTP 复用 httparse；默认关闭，预读有界且完整重放，支持配置重载。HTTP/2、QUIC及真实设备运行不在本批已验证范围；分层验收结果见[兼容记录](COMPATIBILITY.md)。
+
+该TCP嗅探批次 `./build.sh check` **2005项Rust**、**513项Python设施**、相关九库 **ASan 1294项**通过；新增嗅探Go/Rust **6组共同场景、12项严格检查**及Rust Fake-IP策略通过，连同既有原生工具合计 **769项严格、31项策略**，另有Rust容量4组与文件日志4组。Release与ARM64 musl构建通过，静态主程序 **12,958,056B（约12.36MiB）**。**TSan虽1294项断言全部通过，但有1份errno竞争报告并非零退出，仍未通过**；未宣称修复此前Darwin问题。本批未访问设备或切换Nikki，范围见[兼容记录](COMPATIBILITY.md)。
 
 前一容量批次接通运行时容量调整：完整 HTTP `PUT /configs`、SIGHUP 和库重载入口可修改 TCP 连接、UDP association/flow 及健康探测并发限额。缩容只限制新准入，不撤销已准入连接或探测；健康预算跨新旧运行代共享。旧自动组退休先停止新探测，已入网探测按原 deadline 排空，全局停机仍取消并回收。`runtime` 是 Rust 扩展，原默认值及硬上限保持；实际预算与配置视图按顺序安装，成功回执确认安装完成，不承诺跨组件瞬时原子切换。行为范围见下文及[兼容记录](COMPATIBILITY.md)，本说明不作为设备验收或 Go 原生等价结论。
 
@@ -93,7 +97,7 @@ mihomo-rust/
 │   ├── mihomo-protocol/       # SOCKS/HTTP wire 编解码
 │   ├── mihomo-auth/           # 入站认证
 │   ├── mihomo-inbound/        # 增量入站握手状态机
-│   ├── mihomo-sniff/          # TLS SNI / HTTP/1 authority 增量嗅探
+│   ├── mihomo-sniff/          # TLS SNI / HTTP/1、HTTP/2 authority 增量嗅探
 │   ├── mihomo-rules/          # 规则编译和匹配
 │   ├── mihomo-geodata/        # GeoIP2/sing/Meta 本地 MMDB 读取与标签匹配
 │   ├── mihomo-dns/            # DNS 服务、过滤、共享 IPv4 Fake-IP 与原子快照
@@ -217,7 +221,9 @@ sniffer:
 
 仅纯 IP、redir-host 映射或命中 `force-domain` 的连接参与；显式代理目标域名和已知 Fake-IP 映射默认保留，除非 force 命中。`skip-domain` 过滤识别出的新域名，源/目标地址可用 literal/CIDR 过滤。协议可单独覆盖 `override-destination`：false 仍用识别域名匹配 DOMAIN/域名规则集，但保留原目标拨号；true 才替换实际目标。连接记录独立显示 `sniffHost`。未知 Fake-IP 只有识别到合法域名且允许目标覆盖时才可恢复，否则仍拒绝。
 
-空协议列表不会隐式开启嗅探；HTTP/TLS 的空端口列表分别表示80/443。也支持旧 `sniffing` 和 `port-whitelist`，非空 `sniff` 优先。首字节最多等待1秒，随后所有检测共享1秒，不随分片延期；捕获最多64KiB原始字节，TLS另有rustls内部有界缓冲。失败、读取错误、EOF或超时保留原路由和字节，server-first协议可在期限后继续。TLS等待完整合法ClientHello，较Go早期SNI解析可能更晚识别。普通HTTP forward不额外嗅探正文。HTTP/2、QUIC和嗅探失败缓存未实现；启用并选择未实现协议会明确拒绝，不能仅凭接受字段宣称支持。完整PUT/SIGHUP可更新策略，已有连接保持原代。
+空协议列表不会隐式开启嗅探；HTTP/TLS 的空端口列表分别表示80/443。也支持旧 `sniffing` 和 `port-whitelist`，非空 `sniff` 优先。首字节最多等待1秒，随后所有检测共享1秒，不随分片延期；捕获最多64KiB原始字节，TLS另有rustls内部有界缓冲。失败、读取错误、EOF或超时保留原路由和字节，server-first协议可在期限后继续。TLS等待完整合法ClientHello，较Go早期SNI解析可能更晚识别。普通HTTP forward不额外嗅探正文。`HTTP`协议现在也识别明文HTTP/2前言及HPACK authority；配置仍使用`HTTP`，不增加名为`H2`的协议键。QUIC和嗅探失败缓存仍未实现，启用并选择未实现协议会明确拒绝。完整PUT/SIGHUP可更新策略，已有连接保持原代。
+
+HTTP/2嗅探要求前言后首帧为非ACK SETTINGS，单帧最多16KiB，HEADERS/CONTINUATION须连续且同stream。HPACK动态表最多4096B、64字段，encoded name/value各最多8192B，decoded累计32KiB。完整域名字段可在帧尾、padding或END_HEADERS到达前识别；同一当前可用片段内最后的精确小写`:authority`优先于`host`，缺少后续字节时不额外等下一读。这是选路提示，不承担HTTP/2会话或重复头一致性验证；原始wire继续完整中继。
 
 自动代理组支持 `url-test`、`fallback` 和 `load-balance`，可嵌套在手动 `select` 中。`url-test` 使用成功 HEAD 探测的延迟选择成员，并按 `tolerance`（毫秒）保留相近的当前成员；`fallback` 按配置顺序选择可用成员；`load-balance.strategy` 支持 `consistent-hashing`、`round-robin`、`sticky-sessions`。一致哈希采用 rendezvous 算法，保持目的地址分配稳定，但不承诺与 Go 选择相同节点。`url` 支持 HTTP/HTTPS，`interval` 为秒（默认 300），`timeout` 为毫秒（默认及最大 5000）；探测仅在服务运行后启动，跨代共享 `runtime.health-check-concurrency` 额度（默认及最大 8），旧代退休按原期限排空在途探测，全局关闭时取消并回收。首次探测前允许使用候选，全部失败则拒绝连接；成员/URL配置保持静态，proxy-provider、lazy 和其他未列选项仍不支持。
 

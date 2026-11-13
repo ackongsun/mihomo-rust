@@ -37,6 +37,7 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 caseless = "=0.2.2"
 h2 = "=0.4.16"
+hpack = "=0.3.0"
 blake3 = "=1.8.7"
 md-5 = "=0.10.6"
 zstd = { version = "=0.13.3", default-features = false }

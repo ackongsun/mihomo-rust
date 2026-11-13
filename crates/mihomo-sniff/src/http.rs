@@ -1,4 +1,4 @@
-//! Bounded HTTP/1 request authority inspection using httparse.
+//! Bounded HTTP/1 and prior-knowledge HTTP/2 authority inspection.
 
 use crate::{domain, Inspector, Probe, Sniff, SniffProtocol};
 
@@ -8,7 +8,7 @@ const METHODS: &[&[u8]] = &[
     b"GET", b"POST", b"HEAD", b"PUT", b"DELETE", b"CONNECT", b"OPTIONS", b"TRACE", b"PATCH",
 ];
 
-/// Recover a legal non-IP HTTP/1 authority from a complete header block.
+/// Recover a legal non-IP authority from HTTP/1 or prior-knowledge HTTP/2.
 /// Values are lowercased, optional ports removed and trailing dots stripped,
 /// matching Go's HTTP sniffer. Incomplete, malformed and unsupported input
 /// returns None; use Inspector when an incomplete prefix must be distinguished.
@@ -20,14 +20,43 @@ pub fn sniff_http_host(bytes: &[u8]) -> Option<String> {
 }
 
 pub(crate) struct HttpInspector {
-    scanned: usize,
+    selected: Option<Protocol>,
 }
+
+enum Protocol {
+    Http1(Http1Inspector),
+    Http2(Box<crate::http2::Http2Inspector>),
+}
+
 impl HttpInspector {
     pub(crate) fn new() -> Self {
-        Self { scanned: 0 }
+        Self { selected: None }
     }
 
     pub(crate) fn inspect(&mut self, prefix: &[u8]) -> Probe {
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        if self.selected.is_none() {
+            if prefix.len() < PREFACE.len() && PREFACE.starts_with(prefix) {
+                return Probe::NeedMore;
+            }
+            self.selected = Some(if prefix.starts_with(PREFACE) {
+                Protocol::Http2(Box::new(crate::http2::Http2Inspector::new()))
+            } else {
+                Protocol::Http1(Http1Inspector { scanned: 0 })
+            });
+        }
+        match self.selected.as_mut().unwrap() {
+            Protocol::Http1(inspector) => inspector.inspect(prefix),
+            Protocol::Http2(inspector) => inspector.inspect(prefix),
+        }
+    }
+}
+
+struct Http1Inspector {
+    scanned: usize,
+}
+impl Http1Inspector {
+    fn inspect(&mut self, prefix: &[u8]) -> Probe {
         let method_end = prefix.iter().take(8).position(|byte| *byte == b' ');
         match method_end {
             Some(end)
@@ -111,7 +140,7 @@ fn parse(head: &[u8]) -> Option<String> {
     )
 }
 
-fn authority_host(value: &str) -> Option<String> {
+pub(crate) fn authority_host(value: &str) -> Option<String> {
     if value.starts_with('[') {
         return None;
     }

@@ -1209,6 +1209,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpack"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c68f61350ad23817dd207b035b5258d91ac5eaef69e96f906628aaed8854dda"
+dependencies = [
+ "log 0.3.9",
+]
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1313,7 +1322,7 @@ dependencies = [
  "core-foundation-sys",
  "iana-time-zone-haiku",
  "js-sys",
- "log",
+ "log 0.4.35",
  "wasm-bindgen",
  "windows-core",
 ]
@@ -1494,7 +1503,7 @@ dependencies = [
  "combine",
  "jni-macros",
  "jni-sys",
- "log",
+ "log 0.4.35",
  "simd_cesu8",
  "thiserror 2.0.21",
  "walkdir",
@@ -1602,6 +1611,15 @@ dependencies = [
 
 [[package]]
 name = "log"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e19e8d5c34a3e0e2223db8e060f9e8264aeeb5c5fc64a4ee9965c062211c024b"
+dependencies = [
+ "log 0.4.35",
+]
+
+[[package]]
+name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
@@ -1638,7 +1656,7 @@ name = "maxminddb"
 version = "0.29.0"
 dependencies = [
  "ipnetwork",
- "log",
+ "log 0.4.35",
  "memchr",
  "serde",
  "thiserror 2.0.21",
@@ -1957,6 +1975,7 @@ dependencies = [
 name = "mihomo-sniff"
 version = "0.1.0"
 dependencies = [
+ "hpack",
  "httparse",
  "rustls",
 ]
@@ -2130,7 +2149,7 @@ checksum = "59d48ffc8b73a506e1ff0878528c72668f2bfbc3d875b6be890a96be5d0d5576"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
- "log",
+ "log 0.4.35",
  "netlink-packet-core",
  "zerocopy",
 ]
@@ -2143,7 +2162,7 @@ checksum = "c99d38e00b420df49e940fe0826e667c3dad82ac68eb4c2bbf754c1c14a83a10"
 dependencies = [
  "bytes",
  "libc",
- "log",
+ "log 0.4.35",
 ]
 
 [[package]]
@@ -2861,7 +2880,7 @@ dependencies = [
  "dynosaur",
  "futures",
  "libc",
- "log",
+ "log 0.4.35",
  "percent-encoding",
  "pin-project",
  "sealed",
@@ -3256,7 +3275,7 @@ dependencies = [
  "cfg-if",
  "futures",
  "libc",
- "log",
+ "log 0.4.35",
  "once_cell",
  "pin-project",
  "socket2",
@@ -3271,7 +3290,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
 dependencies = [
  "futures-util",
- "log",
+ "log 0.4.35",
  "tokio",
  "tungstenite",
 ]
@@ -3393,7 +3412,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
 dependencies = [
- "log",
+ "log 0.4.35",
  "once_cell",
  "tracing-core",
 ]
@@ -3445,7 +3464,7 @@ dependencies = [
  "ipnet",
  "libc",
  "libloading",
- "log",
+ "log 0.4.35",
  "nix 0.31.3",
  "route_manager",
  "scopeguard",
@@ -3465,7 +3484,7 @@ dependencies = [
  "data-encoding",
  "http",
  "httparse",
- "log",
+ "log 0.4.35",
  "rand 0.10.3",
  "sha1 0.11.0",
  "thiserror 2.0.21",

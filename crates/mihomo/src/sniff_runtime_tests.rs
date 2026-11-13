@@ -1,5 +1,8 @@
 //! Real inbound bytes, read-ahead replay, tracking and half-close ownership.
 use super::*;
+
+#[path = "sniff_http2_runtime_tests.rs"]
+mod http2_tests;
 use mihomo_config::parse_config_str;
 use tokio::sync::oneshot;
 

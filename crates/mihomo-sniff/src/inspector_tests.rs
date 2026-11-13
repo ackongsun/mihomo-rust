@@ -179,7 +179,7 @@ fn http_methods_and_versions_are_bounded_and_fully_parsed() {
     );
     assert_eq!(
         Inspector::new(true, true).inspect(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
-        Probe::Miss
+        Probe::NeedMore
     );
 }
 

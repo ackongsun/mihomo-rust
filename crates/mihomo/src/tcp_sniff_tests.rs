@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "tcp_sniff_http2_tests.rs"]
+mod http2_tests;
 use mihomo_common::Network;
 use mihomo_config::parse_config_str;
 use std::sync::atomic::{AtomicUsize, Ordering};

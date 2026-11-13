@@ -475,7 +475,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `provider` | proxy/rule provider、健康检查、缓存 | `mihomo-rule-provider` 内容/注册表；core 选路；app 文件/HTTP/调度 | 🟡 file/http/inline rule-provider、MRS、初载/刷新/原子缓存发布及控制 API 已接线；proxy-provider 动态成员待实现 |
 | `controller` | HTTP REST、认证/CORS、公共视图与选择 | `mihomo-api` | 🟡 REST/本地UI与规则资源库存/更新已接线；connections WS及traffic/memory周期流已验限定范围；日志HTTP/WS已验限定范围；HTTP配置重载、常规TCP/独立DNS监听和文件日志重载已接线，范围见各批合同 |
 | `core` | RuntimeSnapshot、连接跟踪、重载生命周期 | `mihomo-core` | 🟡 统一规则/注册表/组图快照，DIRECT/REJECT/SOCKS5/HTTP TCP 连接、DIRECT/REJECT/SOCKS5 UDP 决策与节点隔离已接线；客户端TCP/UDP连接REST跟踪已接线，运行代发布/共享连接基础已接入；内部DNS/资源连接及完整原子重载待接入 |
-| `sniff` | TCP TLS ClientHello SNI、HTTP/1 authority 嗅探 | `mihomo-sniff`（`rustls::server::Acceptor` + `httparse`） | 有界增量解析及 TCP 入口接线，合同见文末；HTTP/2、UDP/QUIC 未接入，Go与设备验收分列 |
+| `sniff` | TCP TLS SNI、HTTP/1与HTTP/2 authority 嗅探 | `mihomo-sniff`（`rustls::server::Acceptor` + `httparse` + `hpack`） | 有界增量解析及TCP接线；H2仅明文prior-knowledge，UDP/QUIC未接入，Go与设备验收分列 |
 | `geo` | GeoIP/GeoSite 加载与匹配 | `mihomo-geodata` | 🟡 有界只读 GeoIP2/sing/Meta MMDB 已接线；资源启动前加载、坏记录错误传播；GeoIP.dat/GeoSite/地理资源下载更新待实现；MRS 规则资源由 provider 承接 |
 | `storage`（bbolt） | Fake-IP/selected 持久化，Go cache.db 兼容 | Fake-IP 在 `mihomo-dns`；selected 在 `mihomo-core`/app writer | 🟡 Fake-IP 原子快照前批已验；独立 selected-cache 本批重启短测通过，Go bbolt 文件兼容未实现 |
 | `auth` | inbound 认证 | `mihomo-auth` | 🟡 用户名/口令 + HTTP Basic（常数时间比较）已实现+测试 |
@@ -614,3 +614,17 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 - SOCKS 先完成原协议应答，再将握手已有前缀交给检查；检查返回的前缀替换原前缀，不追加第二份。CONNECT 通过 Hyper Upgraded 读取，包含 Hyper 已预读的隧道字节；透明/TUN共用泛型 AsyncRead/AsyncWrite 路径。成功建连后先完整写入并 flush 捕获字节，再进入原有双向中继；嗅探未发生时继续使用原前缀。半关闭、背压、取消与 REJECT/REJECT-DROP 沿用既有 owner，避免重复发送握手过读内容或在延迟 DROP 中保留解析分配。
 - `FlowMetadata.sniff_host` 独立于 `dns_host`。`routing_host()` 优先使用 sniff_host 供 DOMAIN、domain RULE-SET 及目的组策略；override=false只增加该身份，原 destination/dns_host 不变，IP规则、builtin localhost、DIRECT目标、DNS解析及代理编解码器仍按原拨号身份工作。override=true才把 destination改成识别域名并清除旧dns_host，之后通过正常规则/DNS/出站路径拨号。识别结果仍经过有效域名及skip-domain过滤，不能以 IP 字面量或非法 authority 救活未知Fake-IP。
 - tracked连接的 `metadata.host` 继续描述实际拨号域名或redir-host提示；`sniffHost`单独报告识别值，成功嗅探的`dnsMode`为normal。输入复制预算及最终registry字符串费用均包含新增host，不能因额外字段绕过原保留容量。sniffer策略随候选snapshot一起编译和发布，不添加必需运行资源或监听；完整PUT/SIGHUP可更新策略，失败候选保留旧策略，已固定旧代的连接继续用原策略。具体测试、互通、产物和设备范围由 COMPATIBILITY.md 另行记录，本节不填写验收结论。
+
+
+## HTTP/2 prior-knowledge 嗅探与 HPACK 边界（2026-11-13）
+
+本节扩展上一TCP嗅探批次的HTTP/2边界。现有`sniff.HTTP`同时承接HTTP/1与明文HTTP/2，仍默认禁用，无新的H2协议名或运行资源。入口、策略、字节计数、1+1秒绝对截止、64KiB wire前缀及重放owner不变。它不运行H2 server/client，不发送SETTINGS或ACK，不实现h2c Upgrade、代理H2/gRPC传输或TLS ALPN后应用解密；TLS加密流仍只嗅探SNI。
+
+- 优先复用`hpack =0.3.0`的公开callback decoder，新增依赖只有该包及`log 0.3.9`兼容桥（转发已有log0.4）；具体版本/校验和见Cargo.lock。既有h2的HPACK未公开，直接启动H2 driver会改变被检查流；httlib-hpack等候选也存在需外层防护的截断入口，没有足够收益。选择依据及精确源码审查保留在`target/h2-sniff-dependency-review.md`，没有以维护年份代替边界测试或不加分析地信任库。
+- 外层只扫描HPACK表示边界：有界整数、name index与encoded string长度；完整表示只喂库一次，动态表索引、插入/逐出及Huffman均由库承接。整数最多5 octets匹配该库；encoded name/value各<=8192，未见足够实际字节不分配声明长度。wire size-update先校验<=4096及尚未发出字段，再调用可信setter，避免把不完整size-update送入旧库的已知unwrap路径。每连接只有一个decoder，不对每个prefix重建/重放动态表。
+- 字段最多64，decoded每个name/value<=16KiB、累计name+value<=32KiB。HPACK Huffman最短码为5bit，8192B encoded的数学decoded上界13107B，库按实际输出增长Vec；不是先解码一个无界声明再发现超限。动态表最大4096B，过大entry按库规则逐出；单次name/value临时decoded、HashMap Huffman辅助表和表插入的临时存储仍是额外内存。单条未完成表示最多约16400B；输入以8192B实际片段追加，pending实际峰值可约24KiB、Vec capacity通常32KiB，不能把单条表示长度当buffer或RSS上限。Huffman逐字符串建21个length bucket/257个码项，真实路由器吞吐/CPU未在本批测量。
+- HTTP分流延迟到可区分H2前言后才创建HPACK状态，普通HTTP/1沿用原解析路径。要求精确24B前言，首帧非ACK SETTINGS、stream0和正确len%6/ACK形状；任何帧默认最大16384B。首HEADERS stream非0，HEADERS可含padding/5B priority；未结束header block只接受连续同stream CONTINUATION，保留reserved stream-bit屏蔽语义。未知非header帧只按有界实际wire跳过，不用声明长度预分配，也不借此实现完整H2语义校验。
+- 当前可用frame fragment中的完整字段按Go callback更新最后的精确小写`:authority`及`host`，空值清除该候选；authority优先，非法非空authority不借Host绕过。处理完当前可用的完整字段后即可识别，不能等待帧尾、padding或END_HEADERS；缺字节/坏HPACK尾之前已得到候选也可成功。Host已可用而后authority尚不完整时可先返回Host，后续读不再改结果。重复字段及实际读缓冲分段可能影响早成功时点，因此这不是HTTP/2服务端的重复头一致性或请求合法性验证。资源限制前没有域名则保留原路由和所有字节，原owner继续负责连接/取消/半关闭。
+- hpack生产日志仅报告索引、长度、模式和table accounting，不包含原始field/value。仍在文件日志filter的每次级别替换上固定`hpack=off`以防按不可信流量放大；API LogBus独立应用目标白名单也不接收hpack目标。旧vendor过滤测试覆盖debug/info目标与级别变化，未放宽应用日志。
+
+库测试覆盖增量前言/重复prefix、HPACK literal/static/Huffman/dynamic/eviction/resize、各CONTINUATION拆点及padding/priority、早成功与异常尾、帧头立即拒绝及字符串/总量/字段/wire边界。collector与三种代理入口/共享透明TUN流适配器复用原策略与重放设施。最终各层验证、失败和设备限制见COMPATIBILITY.md，不能由HPACK字段可解析推导完整HTTP/2或设备接管通过。

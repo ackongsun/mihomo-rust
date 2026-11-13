@@ -36,6 +36,7 @@ MAXIMA = (256, 64, 8)
 PLANNED_CASES = 4
 OBSERVE_TIMEOUT = 8.0
 NO_ADMISSION_WINDOW = .15
+MIN_HEALTH_DWELL = .005
 
 
 def configuration(mixed, api, health, disabled):
@@ -241,6 +242,30 @@ def release_head(stream):
         stream.close()
 
 
+def release_probe(label, stream, accepted_at, future, *, group=False):
+    # Single-node delay rejects a successful sub-millisecond probe as delay=0.
+    # Give this synthetic origin a nonzero delay without repeating any request.
+    remaining = MIN_HEALTH_DWELL - (time.monotonic() - accepted_at)
+    if remaining > 0:
+        time.sleep(remaining)
+    dwell = round(time.monotonic() - accepted_at, 6)
+    status, body = None, ""
+    try:
+        release_head(stream)
+        response = future.result(timeout=6)
+        status = response.status
+        body = redact(getattr(response, "body", b"").decode("utf-8", errors="replace"))[:256]
+        (require_group_delay if group else require_delay)(response)
+    except Exception as error:
+        detail = redact(str(error))[:256]
+        emit("HEALTH_PROBE_RESULT", label=label, status=status, body=body,
+             origin_dwell_seconds=dwell, success=False, error=detail)
+        raise AssertionError(f"health probe {label!r} status={status!r} body={body!r} "
+                             f"origin_dwell_seconds={dwell:.6f}: {detail!r}") from error
+    emit("HEALTH_PROBE_RESULT", label=label, status=status, body=body,
+         origin_dwell_seconds=dwell, success=True)
+
+
 def require_no_head(origin):
     readable, _, _ = select.select([origin.listener], [], [], NO_ADMISSION_WINDOW)
     require(not readable, "health request bypassed the shared shrunken budget")
@@ -282,11 +307,10 @@ def health_limits(binary, directory):
                     stream.close()
                     raise AssertionError("unexpected health capacity request reached origin")
                 require(path not in held and path in futures, "duplicate or unknown health probe")
-                held[path] = stream
+                held[path] = (stream, time.monotonic())
             def release(label, *, group=False):
-                release_head(held.pop(label))
-                response = futures[label].result(timeout=6)
-                (require_group_delay if group else require_delay)(response)
+                stream, accepted_at = held.pop(label)
+                release_probe(label, stream, accepted_at, futures[label], group=group)
             try:
                 launch("/old-a")
                 launch("/old-b")
@@ -313,9 +337,10 @@ def health_limits(binary, directory):
                 emit("CAPACITY_EVIDENCE", engine="rust", budget="health", old_new_generations_shared=True,
                      single_probe_over_capacity_status=503, queued_probe_endpoint="group delay",
                      group_members=["DIRECT"], transmission_is_admission_barrier=False,
-                     negative_origin_observation_seconds=NO_ADMISSION_WINDOW, functional_action_retries=0)
+                     negative_origin_observation_seconds=NO_ADMISSION_WINDOW,
+                     minimum_origin_dwell_seconds=MIN_HEALTH_DWELL, functional_action_retries=0)
             finally:
-                for stream in held.values():
+                for stream, _ in held.values():
                     stream.close()
 
 

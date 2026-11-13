@@ -491,7 +491,7 @@ def summary(strict, policy, engines):
             "strict_passed": strict.passed, "strict_failed": failed,
             "rust_policy_passed": policy.passed, "rust_policy_failed": policy.failed,
             "functional_request_retries": 0, "metadata_go_equivalence": False,
-            "http2_supported": False, "quic_supported": False,
+            "http2_tested": False, "quic_supported": False,
             "tls_scope": "MemoryBIO ClientHello raw replay; no external TLS handshake"}
 
 
@@ -510,7 +510,7 @@ def main():
     strict, policy = Checks(), Checks()
     emit("SCOPE", engines=list(binaries), common_groups_per_engine=COMMON_GROUPS,
          functional_request_retries=0, metadata_go_equivalence=False,
-         http2_supported=False, quic_supported=False, endpoints="loopback fixtures only",
+         http2_tested=False, quic_supported=False, endpoints="loopback fixtures only",
          fragmented_write_gap_seconds=FRAGMENT_GAP, explicit_tls_handshake=False)
     with tempfile.TemporaryDirectory(prefix="mihomo-sniff-interop-") as temporary:
         root = Path(temporary)

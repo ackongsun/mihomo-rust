@@ -232,11 +232,11 @@ class MetadataTests(unittest.TestCase):
         request.assert_called_once_with(12001, "GET", "/connections")
         stream.sendall.assert_not_called()
 
-    def test_scope_does_not_claim_http2_quic_or_fake_go_equivalence(self):
+    def test_scope_does_not_claim_http2_coverage_quic_or_fake_go_equivalence(self):
         report = subject.summary(SimpleNamespace(passed=6, failed=0),
                                  SimpleNamespace(passed=1, failed=0), ["rust"])
         self.assertEqual(report["functional_request_retries"], 0)
-        self.assertFalse(report["http2_supported"])
+        self.assertFalse(report["http2_tested"])
         self.assertFalse(report["quic_supported"])
         self.assertFalse(report["metadata_go_equivalence"])
         self.assertEqual(report["common_groups_per_engine"], 6)
