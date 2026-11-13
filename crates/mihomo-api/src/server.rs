@@ -156,3 +156,7 @@ mod tests;
 #[cfg(test)]
 #[path = "streaming_tests.rs"]
 mod streaming_tests;
+
+#[cfg(test)]
+#[path = "log_stream_tests.rs"]
+mod log_stream_tests;

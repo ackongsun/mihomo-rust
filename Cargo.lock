@@ -1695,6 +1695,7 @@ dependencies = [
  "mihomo-core",
  "mihomo-dns",
  "mihomo-inbound",
+ "mihomo-log",
  "mihomo-protocol",
  "mihomo-rule-provider",
  "mihomo-shadowsocks",
@@ -1719,6 +1720,7 @@ name = "mihomo-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "form_urlencoded",
  "futures-util",
  "http-body-util",
@@ -1729,6 +1731,7 @@ dependencies = [
  "mihomo-common",
  "mihomo-config",
  "mihomo-core",
+ "mihomo-log",
  "mihomo-rules",
  "mihomo-transport",
  "rcgen",
@@ -1743,6 +1746,9 @@ dependencies = [
  "tokio-tungstenite",
  "tower",
  "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "tz-rs",
  "url",
 ]
 
@@ -1836,6 +1842,15 @@ dependencies = [
  "mihomo-auth",
  "mihomo-common",
  "mihomo-protocol",
+]
+
+[[package]]
+name = "mihomo-log"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3434,6 +3449,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "tz-rs"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fc6c929ffa10fb34f4a3c7e9a73620a83ef2e85e47f9ec3381b8289e6762f42"
 
 [[package]]
 name = "unicase"

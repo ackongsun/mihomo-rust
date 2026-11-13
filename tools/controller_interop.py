@@ -603,8 +603,7 @@ def run_policies(policies, candidate):
     if candidate.name != "rust":
         return
     for method, path, body in [("PUT", "/configs", {"payload": "mixed-port: 0"}),
-                               ("POST", "/upgrade/ui", None),
-                               ("GET", "/logs", None)]:
+                               ("POST", "/upgrade/ui", None)]:
         def unsupported(method=method, path=path, body=body):
             response = expect_status(request(candidate.api, method, path, body=body), 501)
             require(isinstance(response.json().get("message"), str), "unsupported operation lacks a fixed reason")

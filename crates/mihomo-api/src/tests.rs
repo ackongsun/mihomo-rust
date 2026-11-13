@@ -566,7 +566,7 @@ fn bounded_json_serialization_never_allocates_an_unbounded_response() {
 async fn known_unimplemented_surfaces_return_501_and_missing_or_wrong_methods_stay_distinct() {
     let (snapshot, config) = fixture("");
     let app = app(snapshot, &config);
-    for path in ["/logs", "/ui", "/ui/index.html"] {
+    for path in ["/ui", "/ui/index.html"] {
         assert_eq!(
             request(app.clone(), Method::GET, path, Body::empty(), AUTH)
                 .await

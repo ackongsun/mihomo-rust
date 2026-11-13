@@ -1,8 +1,16 @@
 # miwifi 已下载订阅与 Rust 迁移缺口
 
-原文审计核对时间：2026-11-08。最新控制面周期流接线与待验范围见2026-11-13首节；已验TCP连接REST、DNS HTTPS/策略及规则资源记录分别保留；本地UI、REDIR及TUN/Reality功能基线单列保留；原始逐文件审计基线：`ab54ebf`。以下首节记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
+原文审计核对时间：2026-11-08。最新日志事件流接线与待验范围见2026-11-13首节；已验TCP连接REST、DNS HTTPS/策略及规则资源记录分别保留；本地UI、REDIR及TUN/Reality功能基线单列保留；原始逐文件审计基线：`ab54ebf`。以下首节记录当前结果，后续各批表保留历史时点。只读检查路由器已有文件、Nikki 设置和进程配置目录；没有更新订阅、修改路由器配置或连接真实代理节点。本文只保留数量、协议枚举和固定诊断，不保存节点地址、名称、UUID、密码、公钥或订阅链接。
 
 
+
+## 2026-11-13：日志事件HTTP/WS接线
+
+`GET /logs`已接HTTP逐行JSON及WS text后续事件；精确level查询、structured发送时本地HH:mm:ss和空fields数组与Go对齐，缺省info，文件silent不关闭debug订阅。新mihomo-log只暴露九个已审计模板及最多八个安全标量/枚举字段，未知message、敏感字段和第三方wire诊断不出流；不转发任意tracing文本，也不读取或回放日志文件。
+
+总线256槽、payload最多1024B，生产者不await，无receiver不保留；每日志流64KiB、含换行JSON最多8KiB，仍受原32连接/8MiB共享输出和5秒阻塞写期限约束。HTTP合法SHUT_WR保持接收，60秒无可交付事件后Connection:close；过滤与lag不续命。WS无该quiet强制期限，关闭和取消回收receiver/预算，socket/编码buffer先销毁。Go无订阅ack，工具100ms quiet窗口只作一次有界观察，不重连、不重放触发。
+
+最终1619项Rust、396项Python通过；十包ASan/TSan各1087项通过，时间测试改用独立系统date后API各119项补跑通过。Go/Rust日志9组共同对照（两端18项）及相关回归合计513项严格检查通过，另19项Rust策略检查单列。ARM64静态主程序11,794,616B（约11.25MiB），SHA256 `6da9e5aa86d086f390828a0208793fb16653cd43831771f47670207b37f6fb02`。miwifi私有环境合计68项库测试、8项CLI检查通过：两种日志各单次触发debug/debug/info，文件silent仍为0B，structured时间与独立设备date一致。补齐OpenWrt缺少TZif时的`/etc/TZ` POSIX/DST回退，复用alloc-only tz-rs，不修改环境或设备时区。首轮采集期限、临时变量覆盖、UTC差异与旧时间oracle失败均保留，详见COMPATIBILITY.md；最终续验仅重跑受影响API和CLI。各轮私有资源已清理，最终两轮核对生产PID13785及宿主网络不变；没有读取真实订阅、修改UCI、切换生产服务或连接真实节点。配置重载、内部DNS/资源连接展示、完整Nikki/LAN接管及负载长稳仍待迁移或验收。
 
 ## 2026-11-13：控制面周期流接线
 

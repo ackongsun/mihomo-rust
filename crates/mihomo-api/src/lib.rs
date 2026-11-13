@@ -12,6 +12,8 @@ use tokio::sync::Semaphore;
 mod auth;
 mod connections;
 mod health;
+mod log_clock;
+mod logs;
 mod router;
 mod server;
 mod statistics;
@@ -34,6 +36,7 @@ pub(crate) struct ApiState {
     pub(crate) snapshot: Arc<RuntimeSnapshot>,
     pub(crate) health: Arc<health::HealthState>,
     pub(crate) statistics: Arc<statistics::Statistics>,
+    pub(crate) logs: mihomo_log::LogBus,
     config: Arc<ConfigView>,
     secret: Arc<[u8]>,
     cors: ControllerCors,
@@ -69,6 +72,7 @@ impl ApiState {
             snapshot,
             health,
             statistics,
+            logs: mihomo_log::LogBus::global(),
             config: Arc::new(ConfigView {
                 runtime: config.runtime.clone(),
                 port: config.general.port.unwrap_or(0),

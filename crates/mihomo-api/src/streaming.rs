@@ -32,6 +32,7 @@ pub(crate) enum Kind {
     Connections,
     Traffic,
     Memory,
+    Logs,
 }
 
 #[derive(Clone)]
@@ -59,22 +60,24 @@ impl StreamConnection {
 
 pub(crate) struct UpgradeJob {
     upgrade: OnUpgrade,
-    stream: OutputStream,
+    stream: Subscription,
 }
 impl UpgradeJob {
     pub(crate) async fn run(self) {
         let Ok(Ok(socket)) = tokio::time::timeout(WRITE_TIMEOUT, self.upgrade).await else {
             return;
         };
-        let config = websocket_config(self.stream.kind);
+        // Drop the socket/encoder before the subscription releases its budget,
+        // including when the accepted handler is aborted during an await.
+        let mut stream = self.stream;
+        let config = websocket_config(stream.kind());
         let mut socket =
             WebSocketStream::from_raw_socket(TokioIo::new(socket), Role::Server, Some(config))
                 .await;
-        let mut stream = self.stream;
         loop {
             tokio::select! {
-                _ = stream.ticks.tick() => {
-                    let Ok(bytes) = stream.frame() else { break; };
+                frame = stream.next_frame(false) => {
+                    let Ok(Some(bytes)) = frame else { break; };
                     let Ok(text) = String::from_utf8(bytes) else { break; };
                     if !matches!(tokio::time::timeout(WRITE_TIMEOUT, socket.send(Message::Text(text.into()))).await, Ok(Ok(()))) {
                         break;
@@ -117,6 +120,7 @@ pub(crate) fn reservation(request: &Request) -> Option<usize> {
         .as_str();
     match path {
         "/traffic" | "/memory" => Some(SMALL_RESERVATION),
+        "/logs" => Some(crate::logs::RESERVATION),
         "/connections" | "/connections/" if is_websocket(request) => Some(CONNECTIONS_RESERVATION),
         _ => None,
     }
@@ -136,6 +140,14 @@ pub(crate) fn open(state: ApiState, mut request: Request, kind: Kind) -> Respons
             StatusCode::SERVICE_UNAVAILABLE,
             "Controller output capacity exceeded",
         );
+    };
+    let log_options = if matches!(kind, Kind::Logs) {
+        match crate::logs::Options::parse(request.uri()) {
+            Ok(options) => Some(options),
+            Err(()) => return crate::logs::invalid_level(),
+        }
+    } else {
+        None
     };
     if is_websocket(&request) {
         let period = match kind {
@@ -168,31 +180,41 @@ pub(crate) fn open(state: ApiState, mut request: Request, kind: Kind) -> Respons
         }
         *slot = Some(UpgradeJob {
             upgrade: hyper::upgrade::on(&mut request),
-            stream: OutputStream::new(state, kind, period, permit),
+            stream: Subscription::new(state, kind, period, permit, log_options),
         });
         connection.active.store(true, Ordering::Release);
         response.extensions_mut().insert(StreamingResponse);
         response
     } else {
-        let stream = OutputStream::new(state, kind, Duration::from_secs(1), permit);
+        let stream = Subscription::new(state, kind, Duration::from_secs(1), permit, log_options);
         if let Some(connection) = request.extensions().get::<StreamConnection>() {
             connection.active.store(true, Ordering::Release);
         }
-        let body = futures_util::stream::unfold(stream, |mut stream| async move {
-            stream.ticks.tick().await;
-            let bytes = match stream.frame() {
-                Ok(bytes) => Bytes::from_owner(FrameBytes {
-                    bytes,
-                    _permit: stream.permit.clone(),
-                }),
-                Err(error) => return Some((Err(error), stream)),
-            };
-            Some((Ok::<_, io::Error>(bytes), stream))
+        let body = futures_util::stream::unfold(Some(stream), |stream| async move {
+            let mut stream = stream?;
+            match stream.next_frame(true).await {
+                Ok(Some(bytes)) => {
+                    let bytes = Bytes::from_owner(FrameBytes {
+                        bytes,
+                        _permit: stream.permit().clone(),
+                    });
+                    Some((Ok::<_, io::Error>(bytes), Some(stream)))
+                }
+                Ok(None) => None,
+                Err(error) => Some((Err(error), None)),
+            }
         });
         let mut response = Response::new(Body::from_stream(body));
         response
             .headers_mut()
             .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        if matches!(kind, Kind::Logs) {
+            // The bounded idle period ends this response. Do not reuse a
+            // connection whose original ordinary lifetime was waived.
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, "close".parse().unwrap());
+        }
         response.extensions_mut().insert(StreamingResponse);
         response
     }
@@ -226,10 +248,51 @@ fn websocket_config(kind: Kind) -> WebSocketConfig {
         .write_buffer_size(0)
         .max_write_buffer_size(match kind {
             Kind::Connections => RESPONSE_LIMIT + 16 * 1024,
+            Kind::Logs => crate::logs::FRAME_LIMIT + 4096,
             _ => 4096,
         })
         .max_message_size(Some(4096))
         .max_frame_size(Some(4096))
+}
+
+enum Subscription {
+    Periodic(OutputStream),
+    Logs(crate::logs::LogStream),
+}
+impl Subscription {
+    fn new(
+        state: ApiState,
+        kind: Kind,
+        period: Duration,
+        permit: StreamPermit,
+        options: Option<crate::logs::Options>,
+    ) -> Self {
+        match options {
+            Some(options) => Self::Logs(crate::logs::LogStream::new(&state.logs, options, permit)),
+            None => Self::Periodic(OutputStream::new(state, kind, period, permit)),
+        }
+    }
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Periodic(stream) => stream.kind,
+            Self::Logs(_) => Kind::Logs,
+        }
+    }
+    fn permit(&self) -> &StreamPermit {
+        match self {
+            Self::Periodic(stream) => &stream.permit,
+            Self::Logs(stream) => &stream.permit,
+        }
+    }
+    async fn next_frame(&mut self, http: bool) -> io::Result<Option<Vec<u8>>> {
+        match self {
+            Self::Periodic(stream) => {
+                stream.ticks.tick().await;
+                stream.frame().map(Some)
+            }
+            Self::Logs(stream) => stream.next_frame(http).await,
+        }
+    }
 }
 
 struct OutputStream {
@@ -259,6 +322,7 @@ impl OutputStream {
 
     fn frame(&mut self) -> io::Result<Vec<u8>> {
         let mut bytes = match self.kind {
+            Kind::Logs => return Err(io::Error::other("invalid periodic stream kind")),
             Kind::Connections => connections::snapshot_bytes(&self.state, RESPONSE_LIMIT - 1)?,
             Kind::Traffic => router::serialized_json(&self.state.statistics.current(), 1023)?,
             Kind::Memory => {

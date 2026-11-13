@@ -732,3 +732,25 @@ workspace Release、ARM64 musl Release及设备库harness构建通过。主机�
 总记录`target/streaming-final-acceptance.json`。分项证据：`target/streaming-{check-final,python-batch,release-final,cross-final,final-asan,final-tsan}.log`、`target/streaming-interop-final.{jsonl,stderr}`、`target/streaming-{tcp-connections,udp-connections,tcp,http,controller,udp}-regression.{jsonl,stderr}`、`target/streaming-real-time-{acceptance.log,summary.json}`、`target/streaming-final-{frozen-inputs,artifacts}.json`及`target/streaming-final-musl-test-{artifacts.jsonl,build.log}`。设备库记录为`target/streaming-device-first-{acceptance.log,summary.json}`，CLI续验为`target/streaming-device-cli-final-{acceptance.log,summary.json}`；前者保留局部成功与脚本失败，后者不伪报重跑库测试。红测为`target/streaming-old-udp-release-red.jsonl`。
 
 早期/定向记录为`target/streaming-python-first.log`、`target/streaming-go-baseline.{jsonl,stderr}`及`target/streaming-{targeted-first,targeted-second,api-reviewed,check-first}.log`，不代替最终产物验收。日志事件流、配置重载及内部DNS/资源连接展示仍未实现，不把本批称为完整控制面或生产Nikki替代。RSS跨平台、musl构建和私有设备验证须独立记录；未连接真实节点，不外推LAN/IPv6接管或负载长稳，历史TCP/UDP/VMess/Reality未归因失败继续保留。
+
+
+## 2026-11-13：有界日志HTTP/WS与安全tracing桥接
+
+新增`GET /logs`的HTTP逐行JSON和WebSocket text事件流，复用现有controller认证、CORS、原连接owner与输出预算。级别缺省/空值info，精确接受debug/info/warning/error/silent；warn、INFO、trace等在升级前400。普通格式为type/payload（warning），只有format=structured启用发送时本地HH:mm:ss、level/message和空fields数组（warn）。chrono复用既有0.4.45格式化；Linux缺少TZif时补齐`/etc/TZ`的有界POSIX回退，详见下述设备记录。末尾换行计入8KiB帧上限。订阅不补发启动日志、回放文件或输出周期心跳。
+
+- 新`mihomo-log`只发布九个已审计应用message模板和最多八个数值/布尔/固定枚举字段，拒绝未知格式化message、任意Debug、敏感字段和第三方wire内容。事件不可由外部任意字符串构造；这是一份有界安全投影，不声称所有应用tracing都已暴露。mode真实更改以AtomicU8.swap判断后记录固定DEBUG；选择操作成功记录固定INFO，不包含用户节点名。
+- 文件EnvFilter只作用fmt Layer，桥接Layer独立；文件silent仍允许debug订阅。现有文件格式、路径、旋转、异步输出保持原能力。总线256槽、每payload最多1024B，无receiver不保留，无producer await或每订阅者队列；慢订阅按lag丢旧消息。日志每流64KiB、WS输入frame/message各4KiB、写/send/flush5秒，原32连接和8MiB输出预算不增加。
+- HTTP合法写半关闭仍可接收后续日志，不把读EOF当作full-close。无可交付事件60秒后以Connection:close退出，过滤事件和lag不续期；该有界idle是明确Rust策略，不冒充Go协议或即时判断客户端完全断开。WS静默连接不受此60秒强制关闭，Ping/Close/EOF、服务shutdown和取消回收owner/receiver/预算。socket及编码buffer先于subscription/permit销毁，正常与abort均如此，既有周期流也应用该销毁顺序修正。
+
+工具`tools/log_interop.py`及9项合成自测已完成；独立Go-only **9组通过**，完整Python **396项通过**。工具覆盖权限/非法级别升级前拒绝、HTTP/WS默认info及文件silent下debug、structured本地时间/空fields、format大小写回退和warning/error/silent过滤低级事件。共同触发只使用授权mode/选择操作及一次loopback SOCKS echo，不重试功能动作。Go的101先于Subscribe且无订阅ack，工具明确记录100ms静默观察不是严格协议屏障；Rust单测另以receiver_count和预算确认ready。
+
+最终`./build.sh check`的fmt、严格Clippy与workspace **1619项Rust通过**，0失败/忽略；完整Python设施 **396项通过**。新日志库12项、API119项（含5项时区边界）和core原子mode并发用例均纳入门禁。
+
+- 新Release日志Go/Rust **9组共同对照、两端18项严格通过**；周期流16、TCP连接20、UDP连接16、基础TCP176、HTTP30、controller176、UDP61项严格回归通过，合计 **513项严格检查**。另有19项Rust策略检查，不能并入共同严格数；HTTP/UDP已知差异继续单列。旧6b319f9产物的Go9通过/Rust9失败红测保留，不用新产物绿色覆盖历史失败。
+- config/dns/rule-provider/transport/routing/outbound/core/api/app/log十包ASan与TSan各 **1087项通过**，nightly重建std且RUSTFLAGS/RUSTDOCFLAGS一致，无新增忽略或豁免；时间oracle修正后，API各119项另行补跑通过。该oracle修正只改测试文件，530份冻结输入逐文件核对，生产源码与产物未变，因此保留同一Release/互通证据；不宣称第三方C/汇编全插桩、全workspace或设备sanitizer已覆盖。
+- workspace Release、ARM64 musl主程序及库harness构建通过。主机 **11,783,088B**，SHA256 `5b52c04648feb6a94565c60b7e4f7e3e69461c85efb78ef59fe904b11a9234fc`；ARM64 musl **11,794,616B（约11.25MiB）**，SHA256 `6da9e5aa86d086f390828a0208793fb16653cd43831771f47670207b37f6fb02`，ELF64/AArch64、无INTERP/NEEDED。OpenWrt时区修复增加33,672B；tz-rs 0.7.3仅启用alloc、无传递依赖、无内置时区数据库，规则按structured订阅缓存并在发送时计算DST。
+- miwifi私有namespace合计 **68项唯一库测试、8项CLI检查通过**，其中已通过且源码未变的app/log/core共15项保留，修时间oracle后续验API53项及CLI。覆盖合成配置校验、connections GET/DELETE、普通与结构化日志、非法级别400及未授权401。两种格式各单次触发三条debug/debug/info，文件silent保持0B；structured本地时间与独立设备date在08:19:24–08:19:44窗口内一致。每次触发记录collector存活和相对时间，无功能请求重试。当前验收轮次均清理私有资源；后两轮确认生产PID13785及可执行文件、宿主网络不变，没有切换Nikki、修改UCI/宿主路由防火墙、读取真实订阅或连接真实节点。
+
+失败与修正均保留：首轮门禁因新增测试未用import被Clippy拒绝，删除后通过；原子mode定向筛选首次命中0项，不计通过，修正筛选后1项通过。首轮设备4.7秒采集器仅收到两条DEBUG，第三次操作仍204，且临时变量覆盖了报告的生产身份基线，该轮不据此认定生产前后身份一致。后续延长采集器期限并记录单次触发时序，三事件均收到，但独立date揭示产品真实缺口：设备TZ未设、localtime悬空，chrono输出UTC，比`/etc/TZ=CST-8`的系统时间少8小时。补齐POSIX回退前先成组编写5项边界测试（原实现3通过/2失败），再实现并集中验收。修复后的设备日志套件仍有1/13失败，原测试也使用会回退UTC的chrono作oracle；改用独立系统date后保留原时间窗口断言并续验通过，没有放宽本地时间要求。最终采集中三次触发的总开销约9.9/11.4秒，采集器有界20.7秒；这些时序属于本轮，不能反推首轮每次操作的精确耗时。
+
+最终汇总为`target/logs-final-acceptance.json`，独立产物保存在`target/accepted-logs-6da9e5aa86d0/`。最终证据含`target/logs-accepted-{check-final.log,frozen-inputs.json,api-asan.log,api-tsan.log,device-summary.json}`、`target/logs-clock-{artifacts.json,regressions-summary.json,asan-final.log,tsan-final.log,device-summary.json}`及对应原始日志/JSONL；三次设备未通过记录为`target/logs-device-final-summary.json`、`target/logs-device-cli-summary.json`、`target/logs-clock-device-summary.json`。分项早期记录及原子筛选0项日志继续保留，旧时区产物独立保存在`target/logs-preclock-artifacts/`；不沿用6b319f9统计流产物hash或旧绿色。配置重载、内部DNS/资源连接展示及完整Nikki/LAN/IPv6生产接管仍未完成；不连接真实节点，不以主机测试代替OpenWrt验收，历史TCP/UDP/VMess/Reality未归因失败继续保留。

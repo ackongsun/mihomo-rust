@@ -30,6 +30,7 @@ fn api(groups: &[(&str, &[&str])]) -> ApiState {
         TlsClient::from_roots(rustls::RootCertStore::empty()).unwrap(),
     ));
     ApiState {
+        logs: mihomo_log::LogBus::global(),
         statistics: Arc::new(
             crate::statistics::Statistics::new(snapshot.connections().clone()).unwrap(),
         ),

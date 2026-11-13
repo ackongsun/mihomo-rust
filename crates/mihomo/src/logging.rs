@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use file_rotate::{compression::Compression, suffix::AppendCount, ContentLimit, FileRotate};
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{layer::SubscriberExt, EnvFilter, Layer};
 
 pub fn init(
     path: PathBuf,
@@ -20,12 +20,15 @@ pub fn init(
         .buffered_lines_limit(1024)
         .lossy(true)
         .finish(file);
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(writer)
-        .with_ansi(false)
-        .with_target(true)
-        .with_env_filter(filter)
-        .finish();
+    let subscriber = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(writer)
+                .with_ansi(false)
+                .with_target(true)
+                .with_filter(filter),
+        )
+        .with(mihomo_log::layer(mihomo_log::LogBus::global()));
     tracing::subscriber::set_global_default(subscriber).context("installing tracing subscriber")?;
     Ok(guard)
 }

@@ -366,3 +366,25 @@ async fn forced_probe_rejects_unknown_fake_ip_before_any_proxy_or_direct_dial() 
         .is_err());
     snapshot.shutdown_resolver().await;
 }
+
+#[test]
+fn concurrent_mode_updates_report_only_the_operation_that_changed_the_value() {
+    let snapshot = state("rules: ['MATCH,DIRECT']");
+    let start = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        let one = scope.spawn(|| {
+            start.wait();
+            snapshot.set_mode_if_changed(RoutingMode::Direct)
+        });
+        let two = scope.spawn(|| {
+            start.wait();
+            snapshot.set_mode_if_changed(RoutingMode::Direct)
+        });
+        start.wait();
+        assert_eq!(usize::from(one.join().unwrap()) + usize::from(two.join().unwrap()), 1);
+    });
+    assert_eq!(snapshot.mode(), RoutingMode::Direct);
+    assert!(!snapshot.set_mode_if_changed(RoutingMode::Direct));
+    assert!(snapshot.set_mode_if_changed(RoutingMode::Rule));
+    assert_eq!(snapshot.mode(), RoutingMode::Rule);
+}

@@ -2,7 +2,9 @@
 
 用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
 
-控制面周期流批次已接线：`/connections` WebSocket立即推送快照并按`interval`更新，`/traffic`与`/memory`支持HTTP逐行JSON及WebSocket。流量采用共享一秒采样窗口与实时累计，内存来自真实进程RSS；连接升级后仍由原owner持有并受预算和关闭监督。1588项Rust、387项Python、九包ASan/TSan各1056项通过；Go/Rust对照与相关回归495项严格检查通过，miwifi私有namespace52项库测试及7项CLI检查通过。ARM64静态主程序 **11,690,448B（约11.15MiB）**，边界与历史失败见[兼容记录](COMPATIBILITY.md)；未切换生产Nikki。日志事件流、配置重载及内部DNS/资源连接展示仍未接入。
+日志事件流批次已接线：`GET /logs`支持HTTP逐行JSON和WebSocket、级别过滤及普通/结构化格式；tracing仅投影已审计模板，文件`silent`仍可订阅DEBUG，不读取或回放日志文件。补齐OpenWrt仅有`/etc/TZ`时的本地时间。1619项Rust、396项Python、十包ASan/TSan各1087项通过；Go/Rust及回归513项严格检查通过，miwifi私有环境68项库测试和8项CLI检查通过。ARM64静态主程序 **11,794,616B（约11.25MiB）**，原始失败与验收边界见[兼容记录](COMPATIBILITY.md)；未切换生产Nikki。配置重载及内部DNS/资源连接展示仍待迁移。
+
+前一控制面周期流批次已接线：`/connections` WebSocket立即推送快照并按`interval`更新，`/traffic`与`/memory`支持HTTP逐行JSON及WebSocket。流量采用共享一秒采样窗口与实时累计，内存来自真实进程RSS；连接升级后仍由原owner持有并受预算和关闭监督。1588项Rust、387项Python、九包ASan/TSan各1056项通过；Go/Rust对照与相关回归495项严格检查通过，miwifi私有namespace52项库测试及7项CLI检查通过。ARM64静态主程序 **11,690,448B（约11.15MiB）**，边界与历史失败见[兼容记录](COMPATIBILITY.md)；未切换生产Nikki；该批时日志事件流尚未接入，本批另列。
 
 前一UDP连接跟踪批次已接入SOCKS、透明UDP与TUN：按实际客户端源IP/端口聚合，跨目标累计应用字节，保留首包的元数据、规则和路由链；API删除后保留SOCKS控制连接与UDP端点，后续报文建立新UUID。1562项Rust、377项Python通过，九包ASan/TSan各1030项通过；Go/Rust连接对照与相关回归合计479项严格检查通过，miwifi私有namespace101项库测试及4项CLI检查通过。ARM64静态主程序 **11,500,136B（约10.97MiB）**，边界与历史失败见[兼容记录](COMPATIBILITY.md)；该批未切换生产Nikki；其时WebSocket及traffic/memory流尚未接线，本批周期流合同与验收另列。
 
@@ -36,8 +38,8 @@ Linux TUN 的已验提交 `dd7f932` 已通过私有 namespace 的完整矩阵与
 
 - **运行时**：`tokio`（多线程异步调度器）
 - **HTTP 数据面**：`hyper` + `hyper-util` + `http-body-util`（HTTP/1）
-- **控制面**：`axum` + `tower-http` + 既有 `hyper`（HTTP REST）；`tokio-tungstenite`（周期流，集中验收中）；日志事件与重载仍未实现
-- **日志**：`tracing` + `tracing-subscriber` + `tracing-appender`，复用 `rolling-file` 按大小轮转
+- **控制面**：`axum` + `tower-http` + 既有 `hyper`（HTTP REST）；`tokio-tungstenite`（周期流与日志事件）；日志桥接已验限定范围，配置重载仍未实现
+- **日志**：`tracing` + `tracing-subscriber` + `tracing-appender`，复用 `file-rotate` 按大小轮转
 - **TLS**：`rustls` + `tokio-rustls`（常规代理传输）；`mihomo-tls` 保留精确 TLS 记录供 VLESS Vision 交接原始流，Reality 独立定制 ClientHello 与认证，均保留 rustls 验证引擎
 - **DNS**：`hickory-resolver`/Hickory wire 类型（共享有界地址解析、普通 UDP/TCP DNS 服务）；`hyper`/`h2`/`rustls`（DoH）；`lru`（Fake-IP 双向映射）
 - **Linux 透明 socket**：`socket2` + `nix`（有界原始目标接收与 Tokio 接线）
@@ -189,9 +191,9 @@ file 使用相对运行目录的 `path`，始终只读；后台约每秒检查�
 
 节点和组的 `/delay` 接入真实 HTTP HEAD，强制经过指定节点或组当前链，绕过普通规则和 mode，不改变手动选择；HTTPS 验证证书，不跟随重定向。探测最多 8 个并发、组请求 admission 最多 2 个、总期限最多 30 秒；历史每项最多 10 条，每节点最多 4 个 URL、全局最多 256 个 URL。控制监听最多 32 个 HTTP 连接，头限 8 KiB/64 字段、body 限 64 KiB；普通响应 1 MiB、规则响应 4 MiB，全局输出预算 8 MiB。完整截止和资源所有权见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
-`GET /connections` 提供 TCP/UDP 连接快照、实际路由链和应用字节计数；`DELETE /connections/{id}` 与 `DELETE /connections` 请求关闭实际连接，未知 ID 也返回 204。HTTP keepalive 每次请求独立追踪，SOCKS、CONNECT/101、透明 TCP 与 TUN 共用路径均接入。UDP 按规范化后的客户端源 IP/端口聚合，跨目标保留首包元数据、规则和链，后续数据报仍重新选路；删除会关闭该来源的上游通道，SOCKS 控制连接和 UDP 端点继续可用，下一有效数据报建立新 UUID。仅成功发送的应用载荷和成功交回客户端的有效回复计数，不包含协议封装或被拒包。空列表为 null，TCP/UDP 共用累计计数，连接关闭后累计量保留。内部 DNS/资源连接不追踪，GeoIP/ASN/进程路径等未采集字段保持空值，memory 为未采样的 0；这些值不代表完整设备流量或 RSS。
+`GET /connections` 提供 TCP/UDP 连接快照、实际路由链和应用字节计数；`DELETE /connections/{id}` 与 `DELETE /connections` 请求关闭实际连接，未知 ID 也返回 204。HTTP keepalive 每次请求独立追踪，SOCKS、CONNECT/101、透明 TCP 与 TUN 共用路径均接入。UDP 按规范化后的客户端源 IP/端口聚合，跨目标保留首包元数据、规则和链，后续数据报仍重新选路；删除会关闭该来源的上游通道，SOCKS 控制连接和 UDP 端点继续可用，下一有效数据报建立新 UUID。仅成功发送的应用载荷和成功交回客户端的有效回复计数，不包含协议封装或被拒包。空列表为 null，TCP/UDP 共用累计计数，连接关闭后累计量保留。内部 DNS/资源连接不追踪，GeoIP/ASN/进程路径等未采集字段保持空值，memory 初始为 0，控制器运行后读取最近一次真实 RSS 采样；累计量不代表完整设备流量。
 
-traffic/memory/logs、重载/升级及 connections WebSocket 等未接线操作明确返回 501，相应有效配置仍拒绝。普通 HTTP query token 不作为认证；仅 WebSocket Upgrade 的非空 token 按 Go 优先校验，这不表示事件流已实现。阶段门禁、Go/Rust对照、交叉编译及私有设备验收分别记录于兼容文档；不代表完整Nikki兼容、生产接管或负载长稳验收。
+`/connections`支持WebSocket周期快照，`/traffic`和`/memory`提供HTTP逐行JSON及WS统计流。`GET /logs`提供后续日志事件；`level`缺省/空值为`info`，只接受精确的`debug/info/warning/error/silent`，其他值在升级前400；`format=structured`返回本地`HH:mm:ss`发送时间、level/message和空fields数组，其余format回退type/payload。日志流只暴露已审计应用模板，不转发任意tracing文本；没有首帧、历史回放或伪心跳。HTTP无可交付事件60秒关闭，合法写半关闭仍能接收事件；WS可保持静默并处理Ping/Close。普通HTTP query token不作为认证，仅精确WebSocket Upgrade的非空token按Go优先校验。重载/升级等未接线操作仍501；分阶段验证与当前限制见兼容记录，不代表完整Nikki兼容或生产接管。
 
 启用本地 UI 时，在运行目录下预先安装 `ui/index.html` 等资源，并设置：
 

@@ -28,8 +28,13 @@ futures-util.workspace = true
 httparse.workspace = true
 tokio-tungstenite.workspace = true
 memory-stats.workspace = true
+mihomo-log.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+tz-rs.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 rustls.workspace = true
 tokio-rustls.workspace = true

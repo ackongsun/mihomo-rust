@@ -21,6 +21,7 @@ members = [
     "crates/mihomo-tls",
     "crates/mihomo-geodata",
     "crates/mihomo-dns",
+    "crates/mihomo-log",
     "crates/mihomo-api",
     "crates/mihomo-tun",
     "crates/mihomo",
@@ -75,6 +76,8 @@ shadowsocks = { version = "=1.24.0", default-features = false, features = ["aead
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 memory-stats = { version = "=1.2.0", default-features = false, features = ["always_use_statm"] }
+chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
+tz-rs = { version = "=0.7.3", default-features = false, features = ["alloc"] }
 maxminddb = { version = "=0.29.0", default-features = false }
 lru = { version = "0.18.2", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await", "sink"] }
@@ -100,6 +103,7 @@ mihomo-reality = { path = "crates/mihomo-reality", version = "0.1.0" }
 mihomo-tls = { path = "crates/mihomo-tls", version = "0.1.0" }
 mihomo-geodata = { path = "crates/mihomo-geodata", version = "0.1.0" }
 mihomo-dns = { path = "crates/mihomo-dns", version = "0.1.0" }
+mihomo-log = { path = "crates/mihomo-log", version = "0.1.0" }
 mihomo-api = { path = "crates/mihomo-api", version = "0.1.0" }
 mihomo-tun = { path = "crates/mihomo-tun", version = "0.1.0" }
 

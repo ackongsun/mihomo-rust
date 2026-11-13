@@ -87,7 +87,7 @@ pub(crate) fn router(state: ApiState) -> Router {
         .route("/providers/rules/{name}/", axum::routing::put(update_rule_provider))
         .route("/traffic", get(crate::streaming::traffic))
         .route("/memory", get(crate::streaming::memory))
-        .route("/logs", get(unsupported))
+        .route("/logs", get(crate::logs::subscribe))
         .route("/connections", get(crate::connections::snapshot).delete(crate::connections::close_all))
         .route("/connections/", get(crate::connections::snapshot).delete(crate::connections::close_all))
         .route("/connections/{id}", axum::routing::delete(crate::connections::close_one))
@@ -199,7 +199,7 @@ async fn boundary(State(state): State<ApiState>, mut request: Request, next: Nex
             .is_some_and(|path| {
                 matches!(
                     path.as_str(),
-                    "/connections" | "/connections/" | "/traffic" | "/memory"
+                    "/connections" | "/connections/" | "/traffic" | "/memory" | "/logs"
                 )
             })
     {
@@ -444,7 +444,10 @@ async fn select(State(state): State<ApiState>, Path(name): Path<String>, bytes: 
         return error(StatusCode::BAD_REQUEST, "Body invalid");
     };
     match state.snapshot.try_select_group(&name, &selection.name) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            tracing::info!("controller proxy selection accepted");
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(SelectionError::UnknownGroup) => error(StatusCode::NOT_FOUND, "Resource not found"),
         Err(SelectionError::NotSelector) => error(StatusCode::BAD_REQUEST, "Must be a Selector"),
         Err(SelectionError::UnknownMember) => error(
@@ -515,7 +518,9 @@ async fn patch_configs(State(state): State<ApiState>, bytes: Bytes) -> Response 
             Some("global") => RoutingMode::Global,
             _ => return error(StatusCode::BAD_REQUEST, "Body invalid"),
         };
-        state.snapshot.set_mode(mode);
+        if state.snapshot.set_mode_if_changed(mode) {
+            tracing::debug!(mode = mode.as_str(), "controller routing mode updated");
+        }
     }
     StatusCode::NO_CONTENT.into_response()
 }

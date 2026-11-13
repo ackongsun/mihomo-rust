@@ -15,6 +15,7 @@ nix = { workspace = true, features = ["fs"] }
 mihomo-tun.workspace = true
 ipnet.workspace = true
 mihomo-api.workspace = true
+mihomo-log.workspace = true
 mihomo-dns.workspace = true
 mihomo-config.workspace = true
 mihomo-common.workspace = true

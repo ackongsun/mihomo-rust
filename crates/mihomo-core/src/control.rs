@@ -68,6 +68,11 @@ impl RuntimeSnapshot {
         self.mode.store(mode as u8, Ordering::Relaxed);
     }
 
+    /// Atomically update the mode and report whether this operation changed it.
+    pub fn set_mode_if_changed(&self, mode: RoutingMode) -> bool {
+        self.mode.swap(mode as u8, Ordering::Relaxed) != mode as u8
+    }
+
     pub fn proxy_names(&self) -> &[String] {
         self.routes.names()
     }
