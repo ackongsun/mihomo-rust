@@ -34,6 +34,8 @@ use crate::{
 mod shared_tls_owner_tests;
 
 const MAX_PROBES: usize = 8;
+const MAX_PENDING_PROBES: usize = 16;
+const MAX_ADMISSION_WAIT: Duration = Duration::from_secs(10);
 const MAX_EXTRA_URLS: usize = 256;
 const MAX_URL_BYTES: usize = 2048;
 const MAX_TIMEOUT_MS: u64 = 30_000;
@@ -131,6 +133,7 @@ pub(crate) struct HealthState {
     snapshot: Arc<RuntimeSnapshot>,
     tls: TlsClient,
     budget: Arc<Budget>,
+    pending: Arc<Semaphore>,
     groups: Arc<Semaphore>,
     histories: Arc<Mutex<HistoryStore>>,
 }
@@ -141,6 +144,7 @@ pub(crate) struct CachedHealth {
     snapshot: Weak<RuntimeSnapshot>,
     tls: TlsClient,
     budget: Arc<Budget>,
+    pending: Arc<Semaphore>,
     groups: Arc<Semaphore>,
     histories: Arc<Mutex<HistoryStore>>,
 }
@@ -157,6 +161,7 @@ impl CachedHealth {
             snapshot,
             tls: self.tls.clone(),
             budget: self.budget.clone(),
+            pending: self.pending.clone(),
             groups: self.groups.clone(),
             histories: self.histories.clone(),
         }
@@ -204,8 +209,17 @@ impl HealthState {
     }
 
     fn with_tls(snapshot: Arc<RuntimeSnapshot>, tls: TlsClient) -> Self {
+        Self::for_generation(snapshot, tls, Arc::new(Semaphore::new(MAX_PENDING_PROBES)))
+    }
+
+    pub(crate) fn for_generation(
+        snapshot: Arc<RuntimeSnapshot>,
+        tls: TlsClient,
+        pending: Arc<Semaphore>,
+    ) -> Self {
         Self {
             budget: snapshot.health_probe_budget(),
+            pending,
             snapshot,
             tls,
             groups: Arc::new(Semaphore::new(2)),
@@ -213,8 +227,8 @@ impl HealthState {
         }
     }
 
-    pub(crate) fn for_generation(snapshot: Arc<RuntimeSnapshot>, tls: TlsClient) -> Self {
-        Self::with_tls(snapshot, tls)
+    pub(crate) fn pending_budget(&self) -> Arc<Semaphore> {
+        self.pending.clone()
     }
 
     pub(crate) fn tls_client(&self) -> TlsClient {
@@ -226,6 +240,7 @@ impl HealthState {
             snapshot: Arc::downgrade(&self.snapshot),
             tls: self.tls.clone(),
             budget: self.budget.clone(),
+            pending: self.pending.clone(),
             groups: self.groups.clone(),
             histories: self.histories.clone(),
         }
@@ -310,8 +325,7 @@ impl HealthState {
         deadline: Instant,
     ) -> ProbeResult {
         if Instant::now() >= deadline {
-            self.record(name, &url.key, None, false);
-            return ProbeResult::Timeout;
+            return ProbeResult::Unavailable;
         }
         let start = Instant::now();
         let result = timeout_at(deadline, probe_head(&self.snapshot, &self.tls, name, url)).await;
@@ -332,6 +346,22 @@ impl HealthState {
         }
     }
 
+    async fn admit(&self, deadline: Instant) -> Result<Permit, ()> {
+        // A zero queue allowance still permits immediately available work.
+        // Tokio's shared FIFO budget prevents this fast path overtaking waiters.
+        if let Ok(permit) = self.budget.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        if self.budget.is_closed() || Instant::now() >= deadline {
+            return Err(());
+        }
+        let _pending = self.pending.clone().try_acquire_owned().map_err(|_| ())?;
+        match timeout_at(deadline, self.budget.clone().acquire_owned()).await {
+            Ok(Ok(permit)) if Instant::now() < deadline => Ok(permit),
+            _ => Err(()),
+        }
+    }
+
     async fn queued_probe<'a>(
         &'a self,
         name: &'a str,
@@ -339,11 +369,12 @@ impl HealthState {
         expected: &'a Expected,
         deadline: Instant,
     ) -> (&'a str, ProbeResult) {
-        let result = match timeout_at(deadline, self.budget.clone().acquire_owned()).await {
-            Ok(Ok(_permit)) => self.probe(name, url, expected, deadline).await,
-            _ => {
-                self.record(name, &url.key, None, false);
-                ProbeResult::Timeout
+        let result = if Instant::now() >= deadline {
+            ProbeResult::Unavailable
+        } else {
+            match self.admit(deadline).await {
+                Ok(_permit) => self.probe(name, url, expected, deadline).await,
+                Err(()) => ProbeResult::Unavailable,
             }
         };
         (name, result)
@@ -371,6 +402,7 @@ enum ProbeResult {
     Success(u16),
     Failure,
     Timeout,
+    Unavailable,
 }
 
 struct HealthUrl {
@@ -557,7 +589,18 @@ impl Query {
         })
     }
     fn deadline(&self) -> Instant {
-        Instant::now() + Duration::from_millis((self.timeout.max(0) as u64).min(MAX_TIMEOUT_MS))
+        Instant::now() + self.network_timeout()
+    }
+    fn network_timeout(&self) -> Duration {
+        Duration::from_millis((self.timeout.max(0) as u64).min(MAX_TIMEOUT_MS))
+    }
+    fn admission_deadline(&self) -> Instant {
+        // Reserve the full network timeout within the controller's existing
+        // 31-second operation limit, with one second for response delivery.
+        Instant::now()
+            + Duration::from_millis(MAX_TIMEOUT_MS)
+                .saturating_sub(self.network_timeout())
+                .min(MAX_ADMISSION_WAIT)
     }
 }
 
@@ -576,7 +619,7 @@ pub(crate) async fn proxy_delay(
         state.health.record(&name, &query.url.key, None, false);
         return error(StatusCode::GATEWAY_TIMEOUT, "Timeout");
     }
-    let Ok(_permit) = state.health.budget.clone().try_acquire_owned() else {
+    let Ok(_permit) = state.health.admit(query.admission_deadline()).await else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Health check capacity exhausted",
@@ -591,6 +634,10 @@ pub(crate) async fn proxy_delay(
             crate::router::json_serialized(&json!({"delay": delay}), PROXY_DELAY_RESPONSE_LIMIT)
         }
         ProbeResult::Timeout => error(StatusCode::GATEWAY_TIMEOUT, "Timeout"),
+        ProbeResult::Unavailable => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Health check capacity exhausted",
+        ),
         _ => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "An error occurred in the delay test",
@@ -603,11 +650,12 @@ pub(crate) async fn group_delay(
     Path(name): Path<String>,
     request: Request,
 ) -> Response {
-    let Some(info) = state
-        .snapshot
-        .proxy_info(&name)
-        .filter(|info| info.kind == "Selector")
-    else {
+    let Some(info) = state.snapshot.proxy_info(&name).filter(|info| {
+        matches!(
+            info.kind,
+            "Selector" | "URLTest" | "Fallback" | "LoadBalance"
+        )
+    }) else {
         return error(StatusCode::NOT_FOUND, "Resource not found");
     };
     let members = info
@@ -615,9 +663,29 @@ pub(crate) async fn group_delay(
         .iter()
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
-    let Ok(query) = Query::parse(&request, true) else {
+    let Ok(mut query) = Query::parse(&request, true) else {
         return error(StatusCode::BAD_REQUEST, "Body invalid");
     };
+    if info.kind == "URLTest" {
+        let Some(plan) = state
+            .snapshot
+            .automatic_group_plans()
+            .iter()
+            .find(|plan| plan.name == name)
+        else {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Group health check configuration unavailable",
+            );
+        };
+        let Ok(url) = HealthUrl::parse(&plan.url) else {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Group health check configuration unavailable",
+            );
+        };
+        query.url = url;
+    }
     if query.timeout <= 0 {
         return error(
             StatusCode::GATEWAY_TIMEOUT,
@@ -641,7 +709,9 @@ pub(crate) async fn group_delay(
         );
     }
     let mut results = BTreeMap::new();
+    let mut attempted = false;
     while let Some((name, result)) = probes.next().await {
+        attempted |= result != ProbeResult::Unavailable;
         if let ProbeResult::Success(delay) = result {
             results.insert(name, delay);
         }
@@ -654,10 +724,17 @@ pub(crate) async fn group_delay(
         }
     }
     if results.is_empty() {
-        error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "get delay: all proxies timeout",
-        )
+        if attempted {
+            error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "get delay: all proxies timeout",
+            )
+        } else {
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Health check capacity exhausted",
+            )
+        }
     } else {
         reply_json(json!(results))
     }

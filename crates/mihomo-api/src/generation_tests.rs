@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::FutureExt;
 use mihomo_config::parse_config_str;
 use mihomo_core::{RoutingMode, RuntimeGenerations};
 use serde_json::Value;
@@ -469,4 +470,255 @@ async fn a_live_traffic_subscription_retains_shared_statistics_without_retaining
         .is_some());
     assert_eq!(fixture.budget.available_permits(), before);
     fixture.finish().await;
+}
+
+type GenerationDelay =
+    std::pin::Pin<Box<dyn std::future::Future<Output = axum::response::Response> + Send>>;
+
+fn health_generation_config(epoch: usize) -> Config {
+    parse_config_str(&format!(
+        "profile: {{store-selected: false, store-fake-ip: false}}\n\
+         runtime: {{health-check-concurrency: 8}}\n\
+         proxy-groups: [{{name: generation-{epoch}, type: select, proxies: [DIRECT]}}]\n\
+         rules: ['MATCH,REJECT']"
+    ))
+    .unwrap()
+}
+
+fn generation_delay(source: &ApiSource, origin: &TcpListener, identity: &str) -> GenerationDelay {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair(
+            "url",
+            &format!(
+                "http://{}/generation-{identity}",
+                origin.local_addr().unwrap()
+            ),
+        )
+        .append_pair("timeout", "4000")
+        .finish();
+    let request = axum::http::Request::builder()
+        .uri(format!("/proxies/DIRECT/delay?{query}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    Box::pin(crate::health::proxy_delay(
+        axum::extract::State(source.request_state().unwrap()),
+        axum::extract::Path("DIRECT".to_owned()),
+        request,
+    ))
+}
+
+fn assert_no_generation_probe_history(state: &ApiState) {
+    let mut view = serde_json::json!({});
+    state.health.overlay_proxy("DIRECT", &mut view);
+    assert_eq!(view["history"], serde_json::json!([]));
+    assert_eq!(view["extra"], serde_json::json!({}));
+    assert_eq!(view["alive"], true);
+}
+
+async fn no_generation_probe_connection(origin: &TcpListener) {
+    assert!(timeout(Duration::from_millis(20), origin.accept())
+        .await
+        .is_err());
+}
+
+async fn admitted_generation_head(
+    origin: &TcpListener,
+    future: &mut GenerationDelay,
+    identity: &str,
+) -> TcpStream {
+    timeout(WAIT, async {
+        tokio::select! {
+            response = future.as_mut() => panic!("probe completed before the owned origin replied: {}", response.status()),
+            socket = async {
+                let (mut socket, _) = origin.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    assert!(head.len() < 8192);
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                assert!(head.starts_with(format!("HEAD /generation-{identity} HTTP/1.1\r\n").as_bytes()));
+                socket
+            } => socket,
+        }
+    })
+    .await
+    .expect("admitted generation probe must reach its owned HEAD origin")
+}
+
+#[tokio::test]
+async fn health_pending_limit_is_shared_across_restored_old_and_new_generation_requests() {
+    let original = health_generation_config(0);
+    let generations = RuntimeGenerations::from_config(&original).unwrap();
+    let source =
+        ApiSource::with_generations(generations.clone(), &original, PreparedUi::disabled())
+            .unwrap();
+    let old = generations.pin().unwrap();
+    let weak = Arc::downgrade(old.snapshot());
+    let network = old.snapshot().health_probe_budget();
+    let mut occupied = (0..8)
+        .map(|_| network.clone().try_acquire_owned().unwrap())
+        .collect::<Vec<_>>();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_state = source.request_state().unwrap();
+    let mut old_waiters = Vec::new();
+    for index in 0..8 {
+        let mut waiter = generation_delay(&source, &origin, &format!("old-{index}"));
+        assert!(
+            waiter.as_mut().now_or_never().is_none(),
+            "occupied network work must queue locally"
+        );
+        old_waiters.push(waiter);
+    }
+    let candidate = generations
+        .compile_candidate(&health_generation_config(1))
+        .unwrap();
+    drop(generations.try_commit(&old, candidate).unwrap());
+    drop(old);
+    let new_state = source.request_state().unwrap();
+    assert!(Arc::ptr_eq(
+        &network,
+        &new_state.snapshot.health_probe_budget()
+    ));
+    let mut new_waiters = Vec::new();
+    for index in 0..8 {
+        let mut waiter = generation_delay(&source, &origin, &format!("new-{index}"));
+        assert!(
+            waiter.as_mut().now_or_never().is_none(),
+            "sixteen total pending probes must fit across generations"
+        );
+        new_waiters.push(waiter);
+    }
+    let mut seventeenth = generation_delay(&source, &origin, "rejected");
+    let response = seventeenth
+        .as_mut()
+        .now_or_never()
+        .expect("the seventeenth pending request must reject immediately");
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop((seventeenth, response));
+    no_generation_probe_connection(&origin).await;
+    assert_eq!(network.in_use(), 8);
+    assert_no_generation_probe_history(&old_state);
+    assert_no_generation_probe_history(&new_state);
+    drop(old_state);
+    drop(old_waiters);
+    assert!(
+        weak.upgrade().is_none(),
+        "cancelled old waiters must release the retired snapshot"
+    );
+    drop(occupied.pop().unwrap());
+    let mut first = new_waiters.remove(0);
+    let mut upstream = admitted_generation_head(&origin, &mut first, "new-0").await;
+    assert_eq!(network.in_use(), 8);
+    for waiter in &mut new_waiters {
+        assert!(waiter.as_mut().now_or_never().is_none());
+    }
+    no_generation_probe_connection(&origin).await;
+    upstream
+        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(WAIT, first.as_mut()).await.unwrap().status(),
+        axum::http::StatusCode::OK
+    );
+    drop(first);
+    drop(new_waiters);
+    drop(occupied);
+    assert_eq!(network.available_permits(), 8);
+    let mut view = serde_json::json!({});
+    source
+        .request_state()
+        .unwrap()
+        .health
+        .overlay_proxy("DIRECT", &mut view);
+    assert_eq!(view["history"].as_array().unwrap().len(), 1);
+    assert_eq!(view["alive"], true);
+    new_state.snapshot.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn generation_refresh_cannot_reset_pending_capacity_or_overtake_an_older_waiter() {
+    let original = health_generation_config(0);
+    let generations = RuntimeGenerations::from_config(&original).unwrap();
+    let source =
+        ApiSource::with_generations(generations.clone(), &original, PreparedUi::disabled())
+            .unwrap();
+    let initial = source.request_state().unwrap();
+    let weak = Arc::downgrade(&initial.snapshot);
+    let network = initial.snapshot.health_probe_budget();
+    let mut occupied = (0..8)
+        .map(|_| network.clone().try_acquire_owned().unwrap())
+        .collect::<Vec<_>>();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut oldest = generation_delay(&source, &origin, "oldest");
+    assert!(oldest.as_mut().now_or_never().is_none());
+    drop(initial);
+    let mut current_waiters = Vec::new();
+    for epoch in 1..=8 {
+        // Keep only the single oldest retirement pin. The previous current
+        // waiters are cancelled before publishing another generation.
+        drop(std::mem::take(&mut current_waiters));
+        let old = generations.pin().unwrap();
+        let candidate = generations
+            .compile_candidate(&health_generation_config(epoch))
+            .unwrap();
+        drop(generations.try_commit(&old, candidate).unwrap());
+        drop(old);
+        for index in 0..15 {
+            let mut waiter = generation_delay(&source, &origin, &format!("epoch-{epoch}-{index}"));
+            assert!(waiter.as_mut().now_or_never().is_none());
+            current_waiters.push(waiter);
+        }
+        let mut excess = generation_delay(&source, &origin, &format!("epoch-{epoch}-rejected"));
+        let response = excess
+            .as_mut()
+            .now_or_never()
+            .expect("refresh must not create another set of pending slots");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop((excess, response));
+        assert_no_generation_probe_history(&source.request_state().unwrap());
+        assert!(
+            weak.upgrade().is_some(),
+            "the oldest queued request must keep its own snapshot"
+        );
+        no_generation_probe_connection(&origin).await;
+    }
+    drop(occupied.pop().unwrap());
+    let mut upstream = admitted_generation_head(&origin, &mut oldest, "oldest").await;
+    for waiter in &mut current_waiters {
+        assert!(
+            waiter.as_mut().now_or_never().is_none(),
+            "a new generation must not overtake the older FIFO waiter"
+        );
+    }
+    no_generation_probe_connection(&origin).await;
+    upstream
+        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(WAIT, oldest.as_mut()).await.unwrap().status(),
+        axum::http::StatusCode::OK
+    );
+    drop(oldest);
+    assert!(
+        weak.upgrade().is_none(),
+        "completed old work and weak history cache must release retirement pins"
+    );
+    assert_no_generation_probe_history(&source.request_state().unwrap());
+    drop(current_waiters);
+    drop(occupied);
+    assert_eq!(network.available_permits(), 8);
+    source
+        .request_state()
+        .unwrap()
+        .snapshot
+        .shutdown_resolver()
+        .await;
 }

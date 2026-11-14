@@ -123,6 +123,7 @@ impl ApiServer {
             move |socket| {
                 let app = app.clone();
                 async move {
+                    let socket = Arc::new(socket);
                     let health = Arc::new(AtomicBool::new(false));
                     let service_health = health.clone();
                     let streaming = StreamConnection::default();
@@ -144,23 +145,38 @@ impl ApiServer {
                         .timer(TokioTimer::new())
                         .header_read_timeout(Duration::from_secs(5));
                     let connection = builder
-                        .serve_connection(TokioIo::new(WriteTimeoutIo::new(socket)), service)
+                        .serve_connection(
+                            TokioIo::new(WriteTimeoutIo::new(
+                                mihomo_transport::SharedTcpStream::new(socket.clone()),
+                            )),
+                            service,
+                        )
                         .with_upgrades();
                     tokio::pin!(connection);
                     let started = Instant::now();
-                    if tokio::time::timeout_at(started + Duration::from_secs(30), &mut connection)
+                    let operation = async {
+                        if tokio::time::timeout_at(
+                            started + Duration::from_secs(30),
+                            &mut connection,
+                        )
                         .await
                         .is_err()
-                    {
-                        if streaming.active() {
-                            let _ = (&mut connection).await;
-                        } else if health.load(Ordering::Acquire) {
-                            let _ = tokio::time::timeout_at(
-                                started + Duration::from_secs(35),
-                                &mut connection,
-                            )
-                            .await;
+                        {
+                            if streaming.active() {
+                                let _ = (&mut connection).await;
+                            } else if health.load(Ordering::Acquire) {
+                                let _ = tokio::time::timeout_at(
+                                    started + Duration::from_secs(35),
+                                    &mut connection,
+                                )
+                                .await;
+                            }
                         }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = mihomo_transport::wait_for_tcp_error(&socket) => return,
+                        _ = operation => {}
                     }
                     if let Some(upgrade) = streaming.take_upgrade() {
                         // Keep the accepted handler and its permit alive for
@@ -197,3 +213,7 @@ mod log_stream_tests;
 #[cfg(test)]
 #[path = "generation_tests.rs"]
 mod generation_tests;
+
+#[cfg(test)]
+#[path = "server_error_tests.rs"]
+mod error_tests;

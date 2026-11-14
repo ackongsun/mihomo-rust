@@ -22,6 +22,10 @@ fn api(groups: &[(&str, &[&str])]) -> ApiState {
         .map(|(name, members)| json!({"name": name, "type": "select", "proxies": members}))
         .collect();
     let config = parse_config_str(&json!({"proxies": nodes, "proxy-groups": groups, "rules": ["MATCH,REJECT"], "profile": {"store-selected": false}}).to_string()).unwrap();
+    api_config(config)
+}
+
+fn api_config(config: mihomo_config::Config) -> ApiState {
     let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
     snapshot.initialize_resolver().unwrap();
     // These HTTP-only probes need no native trust loading. Build the same
@@ -125,7 +129,7 @@ async fn closed(mut sockets: Vec<TcpStream>) {
 }
 
 #[tokio::test]
-async fn eight_handler_probes_reach_origin_ninth_is_rejected_and_abort_releases_every_socket() {
+async fn eight_handler_probes_reach_origin_ninth_queues_then_reaches_origin_after_release() {
     let state = api(&[]);
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut tasks = Vec::new();
@@ -137,18 +141,34 @@ async fn eight_handler_probes_reach_origin_ninth_is_rejected_and_abort_releases_
         sockets.push(head(&origin).await);
     }
     assert_eq!(state.health.budget.available_permits(), 0);
-    let response = tokio::time::timeout(
-        WAIT,
-        proxy_delay(
-            State(state.clone()),
-            Path("DIRECT".into()),
-            request(&origin, 5000),
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let mut ninth = Box::pin(proxy_delay(
+        State(state.clone()),
+        Path("DIRECT".into()),
+        request(&origin, 5000),
+    ));
+    assert!(ninth.as_mut().now_or_never().is_none());
     assert!(origin.accept().now_or_never().is_none());
+    cancelled(tasks.pop().unwrap()).await;
+    let mut admitted = tokio::select! {
+        socket = head(&origin) => socket,
+        _ = &mut ninth => panic!("queued ninth returned before its real HEAD response"),
+    };
+    assert_eq!(state.health.budget.in_use(), MAX_PROBES);
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    admitted
+        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(WAIT, ninth).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["delay"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    sockets.push(admitted);
     for task in tasks {
         cancelled(task).await;
     }
@@ -187,13 +207,14 @@ async fn individual_and_group_probes_share_the_same_eight_network_slots() {
     };
     sockets.push(admitted);
     assert_eq!(state.health.budget.available_permits(), 0);
-    let response = proxy_delay(
+    let mut individual = Box::pin(proxy_delay(
         State(state.clone()),
         Path("DIRECT".into()),
         request(&origin, 5000),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    ));
+    assert!(individual.as_mut().now_or_never().is_none());
+    assert!(origin.accept().now_or_never().is_none());
+    drop(individual);
     drop(queued);
     for task in tasks {
         cancelled(task).await;
@@ -266,7 +287,7 @@ async fn group_deadline_includes_waiting_for_shared_slots_and_all_queued_members
         .as_mut()
         .now_or_never()
         .expect("all queued batches must share the original absolute deadline");
-    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(start.elapsed(), Duration::from_millis(101));
     assert!(origin.accept().now_or_never().is_none());
     assert_eq!(state.health.groups.available_permits(), 2);
@@ -277,11 +298,10 @@ async fn group_deadline_includes_waiting_for_shared_slots_and_all_queued_members
     );
     {
         let store = state.health.histories.lock().unwrap();
-        assert_eq!(store.nodes.len(), members.len());
-        assert!(store
-            .nodes
-            .values()
-            .all(|node| !node.alive && node.history.len() == 1));
+        assert!(
+            store.nodes.is_empty(),
+            "local queue expiry is not a node failure"
+        );
     }
     drop(probe);
     drop(occupied);
@@ -377,6 +397,17 @@ async fn routed_eight_pending_single_probes_preserve_connections_and_configs_out
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (mut tasks, sockets) = routed_held_probes(&state, &origin).await;
         assert_eq!(state.health.budget.available_permits(), 0);
+        let mut waiting = Vec::new();
+        for _ in 0..16 {
+            let mut pending =
+                Box::pin(crate::router::router(state.clone()).oneshot(routed_request(
+                    &origin,
+                    5000,
+                    "/proxies/DIRECT/delay",
+                )));
+            assert!(pending.as_mut().now_or_never().is_none());
+            waiting.push(pending);
+        }
         assert!(state.output_budget.available_permits() >= 2 * 1024 * 1024);
         for path in ["/connections", "/configs"] {
             let request = axum::http::Request::builder()
@@ -394,6 +425,7 @@ async fn routed_eight_pending_single_probes_preserve_connections_and_configs_out
             );
             drop(response);
         }
+        drop(waiting);
         routed_abort_all(&mut tasks).await;
         closed(sockets).await;
         assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
@@ -408,26 +440,30 @@ async fn routed_eight_pending_single_probes_preserve_connections_and_configs_out
 }
 
 #[tokio::test]
-async fn routed_ninth_probe_reports_health_capacity_and_abort_returns_all_reservations() {
+async fn routed_ninth_probe_queues_and_cancellation_returns_its_small_reservation() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let state = api(&[]);
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (mut tasks, sockets) = routed_held_probes(&state, &origin).await;
-        let response = crate::router::router(state.clone())
-            .oneshot(routed_request(&origin, 5000, "/proxies/DIRECT/delay"))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let mut ninth = Box::pin(crate::router::router(state.clone()).oneshot(routed_request(
+            &origin,
+            5000,
+            "/proxies/DIRECT/delay",
+        )));
+        assert!(ninth.as_mut().now_or_never().is_none());
         assert_eq!(
-            bytes.as_ref(),
-            b"{\"message\":\"Health check capacity exhausted\"}"
+            state.output_budget.available_permits(),
+            crate::OUTPUT_BUDGET - 9 * PROXY_DELAY_RESPONSE_LIMIT
         );
         assert!(
             origin.accept().now_or_never().is_none(),
-            "rejected ninth probe must not contact origin"
+            "queued ninth probe must not contact origin before admission"
         );
-        drop(bytes);
+        drop(ninth);
+        assert_eq!(
+            state.output_budget.available_permits(),
+            crate::OUTPUT_BUDGET - 8 * PROXY_DELAY_RESPONSE_LIMIT
+        );
         routed_abort_all(&mut tasks).await;
         closed(sockets).await;
         assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
@@ -570,4 +606,601 @@ async fn routed_group_delay_keeps_one_mib_reservation_and_serializes_more_than_f
     })
     .await
     .expect("routed group health output must retain its one-MiB contract");
+}
+
+fn occupied_network(state: &ApiState) -> Vec<mihomo_budget::Permit> {
+    (0..MAX_PROBES)
+        .map(|_| state.health.budget.clone().try_acquire_owned().unwrap())
+        .collect()
+}
+
+fn history(state: &ApiState, name: &str) -> Value {
+    let mut value = json!({});
+    state.health.overlay_proxy(name, &mut value);
+    value
+}
+
+#[tokio::test]
+async fn sixteen_api_waiters_are_bounded_and_cancelling_one_restores_one_pending_slot() {
+    let state = api(&[]);
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied = occupied_network(&state);
+    let mut waiting = Vec::new();
+    for _ in 0..16 {
+        let mut probe = Box::pin(proxy_delay(
+            State(state.clone()),
+            Path("DIRECT".into()),
+            request(&origin, 5000),
+        ));
+        assert!(probe.as_mut().now_or_never().is_none());
+        waiting.push(probe);
+    }
+    let response = proxy_delay(
+        State(state.clone()),
+        Path("DIRECT".into()),
+        request(&origin, 5000),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        to_bytes(response.into_body(), 4096).await.unwrap().as_ref(),
+        b"{\"message\":\"Health check capacity exhausted\"}"
+    );
+    assert!(origin.accept().now_or_never().is_none());
+    assert!(state.health.histories.lock().unwrap().nodes.is_empty());
+    drop(waiting.pop());
+    let mut replacement = Box::pin(proxy_delay(
+        State(state.clone()),
+        Path("DIRECT".into()),
+        request(&origin, 5000),
+    ));
+    assert!(replacement.as_mut().now_or_never().is_none());
+    assert_eq!(
+        proxy_delay(
+            State(state.clone()),
+            Path("DIRECT".into()),
+            request(&origin, 5000)
+        )
+        .await
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(replacement);
+    drop(waiting);
+    // The full sixteen-slot queue must be reusable after cancellation.
+    let mut reused = Vec::new();
+    for _ in 0..16 {
+        let mut probe = Box::pin(proxy_delay(
+            State(state.clone()),
+            Path("DIRECT".into()),
+            request(&origin, 5000),
+        ));
+        assert!(probe.as_mut().now_or_never().is_none());
+        reused.push(probe);
+    }
+    drop(reused);
+    drop(occupied);
+    assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
+    assert!(origin.accept().now_or_never().is_none());
+    assert!(state.health.histories.lock().unwrap().nodes.is_empty());
+    state.snapshot.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn two_group_fanouts_share_the_same_sixteen_waiting_slots_with_individual_requests() {
+    let state = api(&[
+        ("first", &["a", "b", "c", "d", "e", "f", "g", "h"]),
+        ("second", &["i", "j", "k", "l", "m", "n", "o", "p"]),
+    ]);
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied = occupied_network(&state);
+    let mut first = Box::pin(group_delay(
+        State(state.clone()),
+        Path("first".into()),
+        request(&origin, 5000),
+    ));
+    let mut second = Box::pin(group_delay(
+        State(state.clone()),
+        Path("second".into()),
+        request(&origin, 5000),
+    ));
+    assert!(first.as_mut().now_or_never().is_none());
+    assert!(second.as_mut().now_or_never().is_none());
+    assert_eq!(state.health.groups.available_permits(), 0);
+    assert_eq!(
+        proxy_delay(
+            State(state.clone()),
+            Path("DIRECT".into()),
+            request(&origin, 5000)
+        )
+        .await
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(first);
+    let mut individuals = Vec::new();
+    for _ in 0..8 {
+        let mut probe = Box::pin(proxy_delay(
+            State(state.clone()),
+            Path("DIRECT".into()),
+            request(&origin, 5000),
+        ));
+        assert!(probe.as_mut().now_or_never().is_none());
+        individuals.push(probe);
+    }
+    assert_eq!(
+        proxy_delay(
+            State(state.clone()),
+            Path("DIRECT".into()),
+            request(&origin, 5000)
+        )
+        .await
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(individuals);
+    drop(second);
+    drop(occupied);
+    assert!(origin.accept().now_or_never().is_none());
+    assert!(state.health.histories.lock().unwrap().nodes.is_empty());
+    assert_eq!(state.health.groups.available_permits(), 2);
+    assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
+    state.snapshot.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn queued_single_requests_keep_fifo_order_when_a_new_fast_path_arrives() {
+    let state = api(&[("names", &["first", "second", "third"])]);
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut occupied = occupied_network(&state);
+    let mut first = Box::pin(proxy_delay(
+        State(state.clone()),
+        Path("first".into()),
+        request(&origin, 5000),
+    ));
+    let mut second = Box::pin(proxy_delay(
+        State(state.clone()),
+        Path("second".into()),
+        request(&origin, 5000),
+    ));
+    assert!(first.as_mut().now_or_never().is_none());
+    assert!(second.as_mut().now_or_never().is_none());
+    drop(occupied.pop());
+    let mut socket = tokio::select! {
+        socket = head(&origin) => socket,
+        _ = &mut first => panic!("first waiter completed before its actual HEAD"),
+    };
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    socket
+        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(first.await.status(), StatusCode::OK);
+    // Second already owns the FIFO position even before being polled again.
+    let mut third = Box::pin(proxy_delay(
+        State(state.clone()),
+        Path("third".into()),
+        request(&origin, 5000),
+    ));
+    assert!(third.as_mut().now_or_never().is_none());
+    assert!(origin.accept().now_or_never().is_none());
+    let mut next = tokio::select! {
+        socket = head(&origin) => socket,
+        _ = &mut second => panic!("second waiter completed without its HEAD"),
+    };
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    next.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(second.await.status(), StatusCode::OK);
+    assert_eq!(
+        history(&state, "first")["history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        history(&state, "second")["history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(history(&state, "third")["history"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    drop(third);
+    closed(vec![socket, next]).await;
+    drop(occupied);
+    assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
+    state.snapshot.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn single_admission_expiry_is_exact_and_does_not_change_existing_history() {
+    for (network_ms, waiting_ms) in [(100, 10_000), (25_000, 5_000), (30_000, 0), (32_767, 0)] {
+        let state = api(&[]);
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state
+            .health
+            .record("DIRECT", "http://synthetic.invalid/prior", Some(7), true);
+        let before = history(&state, "DIRECT");
+        let occupied = occupied_network(&state);
+        tokio::time::pause();
+        let admission_deadline = Instant::now() + Duration::from_millis(waiting_ms);
+        let mut queued = Box::pin(proxy_delay(
+            State(state.clone()),
+            Path("DIRECT".into()),
+            request(&origin, network_ms),
+        ));
+        let response = if waiting_ms == 0 {
+            queued
+                .as_mut()
+                .now_or_never()
+                .expect("zero admission allowance must not wait")
+        } else {
+            assert!(queued.as_mut().now_or_never().is_none());
+            tokio::time::advance(Duration::from_millis(waiting_ms - 1)).await;
+            assert!(queued.as_mut().now_or_never().is_none());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            // The business cutoff remains unchanged. Fence the same deadline
+            // so Tokio's millisecond timer wheel has processed its due tick.
+            tokio::time::sleep_until(admission_deadline).await;
+            let observed = Instant::now();
+            assert!(observed >= admission_deadline);
+            assert!(observed - admission_deadline <= Duration::from_millis(1));
+            queued
+                .as_mut()
+                .now_or_never()
+                .expect("admission expired at its original absolute deadline")
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(history(&state, "DIRECT"), before);
+        assert!(origin.accept().now_or_never().is_none());
+        drop(queued);
+        drop(occupied);
+        tokio::time::resume();
+        assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
+        state.snapshot.shutdown_resolver().await;
+    }
+}
+
+#[tokio::test]
+async fn closing_shared_network_budget_wakes_queued_single_without_history_or_dial() {
+    let state = api(&[("chosen", &["one"])]);
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    state
+        .health
+        .record("DIRECT", "http://synthetic.invalid/prior", Some(7), true);
+    let before = history(&state, "DIRECT");
+    let occupied = occupied_network(&state);
+    let mut queued = Box::pin(proxy_delay(
+        State(state.clone()),
+        Path("DIRECT".into()),
+        request(&origin, 5000),
+    ));
+    assert!(queued.as_mut().now_or_never().is_none());
+    let mut queued_group = Box::pin(group_delay(
+        State(state.clone()),
+        Path("chosen".into()),
+        request(&origin, 5000),
+    ));
+    assert!(queued_group.as_mut().now_or_never().is_none());
+    state.health.budget.close();
+    assert_eq!(
+        tokio::time::timeout(WAIT, &mut queued)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        tokio::time::timeout(WAIT, &mut queued_group)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(history(&state, "DIRECT"), before);
+    assert!(history(&state, "one")["history"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(origin.accept().now_or_never().is_none());
+    drop(queued);
+    drop(queued_group);
+    drop(occupied);
+    assert_eq!(state.health.budget.in_use(), 0);
+    assert_eq!(state.health.groups.available_permits(), 2);
+    state.snapshot.shutdown_resolver().await;
+}
+
+async fn single_network_clock_after_queue(success: bool) {
+    let state = api(&[]);
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut occupied = occupied_network(&state);
+    tokio::time::pause();
+    let mut queued = Box::pin(proxy_delay(
+        State(state.clone()),
+        Path("DIRECT".into()),
+        request(&origin, 5000),
+    ));
+    assert!(queued.as_mut().now_or_never().is_none());
+    tokio::time::advance(Duration::from_secs(9)).await;
+    assert!(queued.as_mut().now_or_never().is_none());
+    assert!(state.health.histories.lock().unwrap().nodes.is_empty());
+    drop(occupied.pop());
+    let admitted_at = Instant::now();
+    assert!(queued.as_mut().now_or_never().is_none());
+    tokio::time::resume();
+    let mut socket = tokio::select! {
+        socket = head(&origin) => socket,
+        _ = &mut queued => panic!("queue wait consumed the network timeout"),
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(500)).await;
+    assert!(queued.as_mut().now_or_never().is_none());
+    if success {
+        tokio::time::resume();
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(WAIT, &mut queued).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let delay = serde_json::from_slice::<Value>(&bytes).unwrap()["delay"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            (500..5000).contains(&delay),
+            "delay must include network work and exclude nine-second queue wait: {delay}"
+        );
+    } else {
+        let elapsed = admitted_at.elapsed();
+        assert!(elapsed < Duration::from_millis(4999));
+        tokio::time::advance(Duration::from_millis(4999) - elapsed).await;
+        assert!(queued.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let network_deadline = admitted_at + Duration::from_millis(5000);
+        tokio::time::sleep_until(network_deadline).await;
+        let observed = Instant::now();
+        assert!(observed >= network_deadline);
+        assert!(observed - network_deadline <= Duration::from_millis(1));
+        let response = queued
+            .as_mut()
+            .now_or_never()
+            .expect("admitted network deadline must not renew");
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        tokio::time::resume();
+    }
+    let view = history(&state, "DIRECT");
+    assert_eq!(view["history"].as_array().unwrap().len(), 1);
+    assert_eq!(view["alive"], success);
+    if !success {
+        assert_eq!(view["history"][0]["delay"], 0);
+    }
+    drop(queued);
+    closed(vec![socket]).await;
+    drop(occupied);
+    assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
+    state.snapshot.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn successful_single_probe_reports_only_network_delay_after_nine_seconds_queued() {
+    single_network_clock_after_queue(true).await;
+}
+
+#[tokio::test]
+async fn single_probe_gets_its_full_network_timeout_after_nine_seconds_queued() {
+    single_network_clock_after_queue(false).await;
+}
+
+#[tokio::test]
+async fn group_actual_network_timeout_is_504_but_unadmitted_members_keep_history_untouched() {
+    let state = api(&[("chosen", &["a", "b"])]);
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut occupied = occupied_network(&state);
+    drop(occupied.pop());
+    let mut probe = Box::pin(group_delay(
+        State(state.clone()),
+        Path("chosen".into()),
+        request(&origin, 100),
+    ));
+    let socket = tokio::select! {
+        socket = head(&origin) => socket,
+        _ = &mut probe => panic!("group completed without an actual admitted HEAD"),
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(101)).await;
+    let response = probe
+        .as_mut()
+        .now_or_never()
+        .expect("group retains one absolute deadline");
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(history(&state, "a")["alive"], false);
+    assert_eq!(history(&state, "a")["history"].as_array().unwrap().len(), 1);
+    assert_eq!(history(&state, "a")["history"][0]["delay"], 0);
+    assert!(history(&state, "b")["history"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(origin.accept().now_or_never().is_none());
+    drop(probe);
+    tokio::time::resume();
+    closed(vec![socket]).await;
+    drop(occupied);
+    assert_eq!(state.health.groups.available_permits(), 2);
+    assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
+    state.snapshot.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn all_four_group_kinds_use_query_url_except_urltest_uses_its_configured_url() {
+    let configured = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let queried = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let configured_url = format!("http://{}/lifecycle", configured.local_addr().unwrap());
+    let groups: Vec<_> = ["select", "url-test", "fallback", "load-balance"]
+        .into_iter()
+        .map(|kind| {
+            let mut group = json!({"name": kind, "type": kind, "proxies": ["one"]});
+            if kind != "select" {
+                group["url"] = json!(configured_url);
+                group["interval"] = json!(3600);
+            }
+            group
+        })
+        .collect();
+    let config = parse_config_str(
+        &json!({"proxies": [{"name": "one", "type": "direct"}],
+        "proxy-groups": groups, "rules": ["MATCH,REJECT"], "profile": {"store-selected": false}})
+        .to_string(),
+    )
+    .unwrap();
+    let state = api_config(config);
+    for kind in ["select", "url-test", "fallback", "load-balance"] {
+        let mut probe = Box::pin(group_delay(
+            State(state.clone()),
+            Path(kind.into()),
+            request(&queried, 5000),
+        ));
+        let (selected, unused) = if kind == "url-test" {
+            (&configured, &queried)
+        } else {
+            (&queried, &configured)
+        };
+        let mut socket = tokio::select! {
+            socket = head(selected) => socket,
+            response = &mut probe => panic!("{kind} group returned {} before its HEAD", response.status()),
+        };
+        assert!(unused.accept().now_or_never().is_none());
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(WAIT, &mut probe).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let values: BTreeMap<String, u16> =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(
+            values.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["one"]
+        );
+        drop(probe);
+        closed(vec![socket]).await;
+    }
+    let invalid = axum::http::Request::builder()
+        .uri("/delay?url=not-http&timeout=100")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        group_delay(State(state.clone()), Path("url-test".into()), invalid)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    for name in ["one", "missing"] {
+        assert_eq!(
+            group_delay(
+                State(state.clone()),
+                Path(name.into()),
+                request(&queried, 100)
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert!(configured.accept().now_or_never().is_none());
+    assert!(queried.accept().now_or_never().is_none());
+    state.snapshot.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn nonpositive_requested_timeout_keeps_its_explicit_504_contract_when_network_is_full() {
+    let state = api(&[("chosen", &["one"])]);
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied = occupied_network(&state);
+    for timeout in ["0", "-1"] {
+        let make_request = || {
+            axum::http::Request::builder()
+                .uri(format!(
+                    "/delay?url=http://{}/lifecycle&timeout={timeout}",
+                    origin.local_addr().unwrap()
+                ))
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            proxy_delay(State(state.clone()), Path("DIRECT".into()), make_request())
+                .await
+                .status(),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(
+            group_delay(State(state.clone()), Path("chosen".into()), make_request())
+                .await
+                .status(),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+    }
+    assert_eq!(
+        history(&state, "DIRECT")["history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(history(&state, "DIRECT")["alive"], false);
+    assert!(history(&state, "one")["history"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(origin.accept().now_or_never().is_none());
+    drop(occupied);
+    state.snapshot.shutdown_resolver().await;
+}
+
+#[tokio::test]
+async fn single_admission_rejects_a_permit_granted_at_the_nominal_deadline_without_timer_fence() {
+    let state = api(&[]);
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    state
+        .health
+        .record("DIRECT", "http://synthetic.invalid/prior", Some(7), true);
+    let before = history(&state, "DIRECT");
+    let mut occupied = occupied_network(&state);
+    tokio::time::pause();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut queued = Box::pin(proxy_delay(
+        State(state.clone()),
+        Path("DIRECT".into()),
+        request(&origin, 5000),
+    ));
+    assert!(queued.as_mut().now_or_never().is_none());
+    tokio::time::advance(Duration::from_millis(9999)).await;
+    assert!(queued.as_mut().now_or_never().is_none());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(Instant::now(), deadline);
+    // Wake the actual FIFO acquisition with a real permit at the exact cutoff.
+    // The explicit admission guard must reject it even if Sleep is not ready.
+    drop(occupied.pop());
+    let response = queued
+        .as_mut()
+        .now_or_never()
+        .expect("a ready permit at the nominal cutoff must be rejected immediately");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(Instant::now(), deadline);
+    assert!(origin.accept().now_or_never().is_none());
+    assert_eq!(history(&state, "DIRECT"), before);
+    assert_eq!(state.health.budget.in_use(), MAX_PROBES - 1);
+    assert_eq!(state.health.budget.available_permits(), 1);
+    drop(queued);
+    drop(occupied);
+    tokio::time::resume();
+    assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
+    state.snapshot.shutdown_resolver().await;
 }

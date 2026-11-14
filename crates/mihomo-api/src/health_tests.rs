@@ -114,16 +114,49 @@ async fn expired_group_work_does_not_dial_when_a_network_slot_is_available() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = HealthUrl::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let expected = Expected::parse("").unwrap();
-    assert_eq!(
-        state
-            .queued_probe("DIRECT", &url, &expected, Instant::now())
-            .await
-            .1,
-        ProbeResult::Timeout
-    );
+    let result = state
+        .queued_probe("DIRECT", &url, &expected, Instant::now())
+        .await
+        .1;
+    assert!(!matches!(result, ProbeResult::Success(_)));
     assert!(listener.accept().now_or_never().is_none());
+    assert!(state.histories.lock().unwrap().nodes.is_empty());
     assert_eq!(state.budget.available_permits(), MAX_PROBES);
     state.snapshot.shutdown_resolver().await;
+}
+
+#[test]
+fn delay_query_validation_remains_strict_before_any_admission_or_group_url_override() {
+    let request = |query: &str| {
+        axum::http::Request::builder()
+            .uri(format!("/delay?{query}"))
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    for group in [false, true] {
+        for invalid in [
+            "timeout=100",
+            "url=http://127.0.0.1/&timeout=bad",
+            "url=ftp://127.0.0.1/&timeout=100",
+            "url=http://127.0.0.1/&timeout=100&expected=invalid",
+            "url=http://user:password@127.0.0.1/&timeout=100",
+        ] {
+            assert!(Query::parse(&request(invalid), group).is_err());
+        }
+        for timeout in ["0", "-1", "30000"] {
+            assert_eq!(
+                Query::parse(
+                    &request(&format!("url=http://127.0.0.1/&timeout={timeout}")),
+                    group
+                )
+                .unwrap()
+                .timeout,
+                timeout.parse::<i64>().unwrap()
+            );
+        }
+    }
+    assert!(Query::parse(&request("url=http://127.0.0.1/&timeout=32768"), false).is_err());
+    assert!(Query::parse(&request("url=http://127.0.0.1/&timeout=2147483648"), true).is_err());
 }
 
 #[test]

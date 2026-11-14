@@ -15,6 +15,7 @@ pub mod dns_exchange;
 mod dns_provider;
 mod doh;
 pub mod proxy_stream;
+mod shared_tcp;
 pub mod stream_relay;
 pub mod tcp_dial;
 mod tcp_liveness;
@@ -25,6 +26,7 @@ mod udp_buffers;
 pub mod websocket;
 
 pub use address_resolver::AddressResolver;
+pub use shared_tcp::SharedTcpStream;
 pub use stream_relay::{relay_bidirectional, RelayStats};
 pub use tcp_dial::connect_destination;
 pub use tcp_liveness::configure as configure_tcp_liveness;

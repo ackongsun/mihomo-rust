@@ -1732,3 +1732,25 @@ SOCKS测试通过真实Supervisor在挂起setup中完整reload，并在RST后同
 最终742份源码/设施清单SHA256 `ef2cf27ebb6ede165300550038fbb577ba063d1c4da2a9bd8b1ac507e90b78a3`，前741输入仅http_forward/http_compat_io及旧tcp_setup测试3个文件变化，新增http_early_fin_tests。host主程序 **7,688,048B**、SHA `f2b0b4f0efa75e0b4986ad0b651555f93d17f1456efa35fda05217b063ff3d3f`；ARM64 musl静态ELF **8,446,392B（约8.05MiB）**、SHA `d7e438f01ad45852c1472c587fd56a1d827a028c19c13bdf98ae908804479ffa`，machine183、无INTERP/DYNAMIC，较前批增加256B。仍z/fat/unwind、lock/features/依赖及默认容量保持，不由此推导RSS、吞吐或设备收益。
 
 证据前缀 `target/early-fin-*` 保存原RED测试/patch、初始与最终输入、首次门禁失败、独立close对照、定向/最终门禁/Release/cross/app Release、相同设施的旧/新进程结果、Go共同与常规回归、产物SHA、audit及stage-result；不复制二进制归档，不重建sanitizer。上述验收仅合成loopback。另按用户当轮测速反馈查询既有miwifi核心版本/日志并做4次既有节点延时对照，未切换/重启服务或改配置，这些真实节点诊断不计本批验收；观察到部署版本仍在b39单节点输出预算修复之前、面板批量2秒期限及自动组测速404，后续测速修复仍待实现。当前新产物未做OpenWrt、透明内核、LAN或长稳验收，整体迁移目标继续active。
+
+## 控制面测速准入、自动组接口与 RST 取消（2026-11-14）
+
+本批修复上节已确认的核心侧测速缺口：原单节点在共享8个网络槽满时立即503；组成员等待过期会把尚未发包的节点写成失败；组接口仅接受Selector，URLTest/Fallback/LoadBalance返回404。现保留原健康网络Budget，增加同一控制器跨代共享的16个等待位，单节点与组成员共用FIFO。单节点最多等待min(10秒,30秒减clamp后的网络timeout)，准入后才开始网络deadline和delay计量；30秒请求不排队但空闲快路径仍可立即使用。本地队满/排队过期/预算关闭503，不写alive/history；组沿用单一总deadline，全部未入网503、实际失败无成功504、部分成功只返回成功成员。显式非正timeout的原504合同保留，原每代两组门/每组8个成员future、单节点4KiB/组1MiB/输出总8MiB及控制连接32保持。
+
+GroupDelay现接受四种已实现组，仍测试去重后的直接成员；URLTest沿固定Go源码使用同snapshot计划中的配置URL，其他组使用请求URL，query仍严格校验。仅叶节点/未知名称继续404。手动API历史和自动路由健康继续独立，不发布自动组选路结果，也不增加Go ForceSet/选择缓存重置副作用，不称完整Go组测速重选等价。面板本身的批量2秒clamp未改，服务端尊重传入网络timeout；本地成功不代表已解除真实线路延时或客户端误判。
+
+先成组更新原容量合同并补跨代/时钟/组类型用例。首次编译因generation_tests父模块为server而缺crate::health限定失败，原日志保留；只修一处限定后，真实API RED **154过/17失败**。另补真实ApiServer边界，原half_close(true)在等待服务时不主动读RST，入网测速未在3秒内回收；该组RED **1过/1失败**，合法FIN对照原已通过。控制器继续保留half_close(true)，连接owner改为同任务等待原ERROR/SO_ERROR，错误先到直接return并丢弃Hyper/service，不落入升级job；正常FIN、WebSocket接管及原30/35秒绝对期限保持。
+
+transport新增薄SharedTcpStream，让IO driver和错误future共持同一Arc<TcpStream>，没有重复FD/reactor、独立任务、线程或新依赖。读路径直接复用Tokio try_read_buf及ReadBuf的BufMut实现，无本地unsafe或逐读清零；写/vectored处理实际WouldBlock、TCP flush和socket2写半关闭保持。新增两项真实socket用例校验零容量read不等待/不消费SO_ERROR、65537B全量收发、vectored尾回复及独立半关闭。
+
+首个修后API定向 **171过/2失败**，两项均在精确Instant截止后立即now_or_never，强于Tokio计时合同。独立最小探针仅复用现成rlib，5秒/10秒各3个样本，6项均在精确截止Pending、同deadline sleep_until轮盘fence后Ready，clock差恰1ms；Tokio1.54.1源码明确向上取整至毫秒，advance也不保证计时器首poll已处理。首个rlib误选未含test-util的编译失败保留，修正特性指纹选择后诊断成功，无新增依赖构建，临时诊断binary已删除。仅两用例增加同一nominal deadline的轮盘fence并要求差≤1ms，原deadline前1ms Pending与全部业务断言保持；再追加精确截止归还真实许可仍当场503/noHEAD/history不变的用例，无fence证明生产拒绝late grant。生产未因此增宽任何deadline。最终API **174项**、薄IO **2项**、fmt/严格Clippy及完整门禁 **2548项/63 suites/0失败忽略**，workspace Release、API Release **174项**、薄IO Release **2项**与ARM64 musl构建通过。
+
+跨代用例通过既有ApiSource每次恢复请求状态，旧8/新8合计16等待、第17拒绝，取消后真实HEAD可再准入且旧Weak释放；连续8次发布保持一个最早旧waiter和15个当前waiter，额度不随新代扩大，最早请求先真实到达origin，未绕过四代退休上限。单节点/组共享16等待、预算关闭、队列复用、网络deadline从准入后计、delay排除9秒等待、实际网络超时504及本地无history污染均覆盖。组配置/请求URL使用两个owned origin严格区分；API缓存仍弱持snapshot，不把旧Weak释放当作RSS收益。
+
+原生设施首次9fb版本对旧Release **2过/6失败**，其中自动组提前404因设施先等origin被表现为超时；a5cf版本同时观察API与origin，实际捕获三个404。7a版本再移除API请求顺序等同origin accept顺序的假设：先答完对应origin，再统一收各控制请求，保留HEAD/字节/状态/期限/RST/零功能重试断言。三版源码和原日志分别保存，旧核均2/6；最终同一源码SHA `7a0289bbb02569111abd6dd026ba87ef614c70b0b42e1fd012242cbb3bed3f0d` 对旧host SHA `f2b0b4f0efa75e0b4986ad0b651555f93d17f1456efa35fda05217b063ff3d3f` **2过/6失败**，对新Release **8项全过**。覆盖第9请求实际排队后到HEAD、8活跃+16等待/第17拒绝且configs/connections仍200、24控制请求RST回收后再填满、组全本地503且历史原样、四种组准确配置/查询origin及叶/未知404，8个核心均TERM退出0。取消整批时已知RST处理前仍可能唤醒排队工作，所有实际origin均逐一关闭回收，不宣称客户端发RST后绝无入网竞态；独立取消未入网future的无拨号合同另由Rust用例覆盖。自动组先完成两次初始HEAD并观察last-probe-age-ms后才记录manual offset，不将readiness算功能通过。
+
+固定Go `ac017cdd`（SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`）所选控制面 **176严格/13 Rust策略**、TCP **176严格/1一致观察**、HTTP **30严格/3差异观察**、HTTP重载 **11共同组/两端22严格及6 Rust策略**通过。新8项设施为Rust独立资源/接口合同，未称Go也采用16等待位或同取消策略；四组配置URL的Go侧行为本批查源码，未新增完整Go四组进程矩阵。Python设施源未改，未另跑其全量或全部加密协议矩阵，不混加观察或关闭无关历史失败。
+
+最终744份源码/设施清单SHA256 `a28561ded2ea9f5f1690420ab074afa568c64746d54cae86bdbd8941adb0a4dd`；前742输入中仅API的health/lib/server及三测试文件、transport lib共7个既有Rust文件变化，新增server_error_tests和shared_tcp两个Rust文件。初版与最终源码只差health_lifecycle_tests计时oracle/late-grant测试，生产逐字一致。host主程序 **7,688,080B**、SHA `56380027bd0483d0c52085366fb1c99f57d3cc7a3ab350f0480687ff53884f17`；ARM64 musl静态ELF **8,450,456B（约8.06MiB）**、SHA `7fdc5ff49d424098dbe6a910c1e923ab38b9d70ea00a2c7d80aa7f24a8663ed3`，machine183、无INTERP/DYNAMIC，较前批增加4064B。仍z/fat/unwind、lock/features/依赖及TCP256/UDP64/health8保持；未测新RSS、吞吐或真实节点时延。
+
+证据前缀 `target/ui-delay-*`：原测试patch/全文和编译失败、RED v2及server RED、旧核三版设施/JSON/log、首个修后171/2、独立计时探针/原失败、最终focused/gate/Release/cross、三版source链及RED重建输入、原生8项与所选Go回归、产物SHA、audit/stage-result。三Agent测试分工及生产/设施只读交叉审查；本批没有SSH、部署、路由器重启/配置或UI资产修改、真实节点请求、sanitizer重建或核心二进制多份归档。设备仍是上轮诊断的旧核心，未将主机验收当作当前路由器已恢复或OpenWrt/透明路径/长稳通过，整体迁移目标继续active。

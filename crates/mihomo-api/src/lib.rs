@@ -122,6 +122,7 @@ pub(crate) struct GenerationApi {
     output_budget: Arc<Semaphore>,
     ui: PreparedUi,
     tls: mihomo_transport::TlsClient,
+    health_pending: Arc<Semaphore>,
     health: Mutex<Vec<health::CachedHealth>>,
     config_reloader: Option<Arc<dyn ConfigReloader>>,
 }
@@ -144,6 +145,7 @@ impl ApiSource {
         Ok(Self::Generations(Arc::new(GenerationApi {
             generations,
             tls: state.health.tls_client(),
+            health_pending: state.health.pending_budget(),
             health: Mutex::new(vec![cached]),
             statistics: state.statistics,
             logs: state.logs,
@@ -187,6 +189,7 @@ impl ApiSource {
                         let health = health::HealthState::for_generation(
                             snapshot.clone(),
                             shared.tls.clone(),
+                            shared.health_pending.clone(),
                         );
                         // Core permits four retained generations plus current.
                         // Eviction drops history only; in-flight requests keep
