@@ -1,106 +1,29 @@
 # mihomo-rust
 
-本轮接入 `dns.fake-ip-filter-mode: rule`：支持八类有序域名规则，首命中决定 fake-ip/real-ip，未命中默认 fake-ip。复用现有 GeoSite、domain/classical provider 和运行代资源；正则通过独立有界叶包复用 fancy-regex，支持常用 lookaround/后向引用，明确拒绝未对齐语法。动态资源更新重新匹配，兼容重载保留活跃 Fake-IP 池、游标及旧地址反查。
+用 Rust 迁移 mihomo，优先复用成熟生态，按外部行为与固定 Go 参考对照。现有实现已覆盖常见显式代理的主要使用闭环；是否可以替换家庭路由器上的 Nikki 核心，仍取决于透明接管方式、实际配置和设备验收。
 
-最终门禁 **2298项 Rust（62 suites，0失败/忽略）**、新功能 **74组Go/Rust共同场景、12组启动拒绝对照和10项Rust策略**通过，连同九个相关原生回归工具和CLI3项通过。首次发现的正则前向引用校验缺口已修复并重新对照，原始失败保留；本轮没有部署或设备运行验收，历史未解决项不关闭。相关六库 **ASan/TSan各1349项（无报告）**、Release和ARM64 musl构建通过，musl主程序 **14,020,920B（约13.37MiB）**；Python设施652项沿用本批工具源码未变的通过结果。范围详见[兼容记录](COMPATIBILITY.md)。
+## 当前能力与使用边界
 
-前一批让同一运行代的代理与加密 DNS 复用 TLS 客户端配置：按启用功能合并验证需求，DNS 始终验证证书，代理 skip-verify 独立；失败缓存、候选隔离和取消均有边界验收。先完成信任初始化再进入 DNS 缓存 IO，普通节点/禁用 DNS/Reality 本身不触发原生信任。复用现有 rustls Arc 配置，没有新增依赖。
+| 范围 | 当前实现 | 验证与限制 |
+| --- | --- | --- |
+| 显式入口 | mixed、HTTP forward/CONNECT、SOCKS4/4a/5、认证 | 有本地主机及历史设备基础验证；共享超时、取消、背压和半关闭路径 |
+| 常用出站 | DIRECT/REJECT、SOCKS5/HTTP、经典 SS/SS2022、VMess AEAD、VLESS Reality/Vision、Trojan，支持各自已接线的 TCP/UDP 与 WS/WSS | 有本地原生 Go 互通；固定 Reality 指纹及受支持传输范围见下文，gRPC/H2 等仍隔离 |
+| DNS | normal、IPv4 Fake-IP、redir-host、缓存、DoH/DoT、respect-rules、policy/fallback、本地 GeoSite、黑白名单及有序 rule 过滤 | 已接线并有本地对照；IPv6 Fake-IP、DoQ、地理库自动下载未实现 |
+| 规则与代理组 | 基础域名/IP/端口/进程规则、RULE-SET、inline/file/HTTP/MRS 资源、手动选择、静态 url-test/fallback/load-balance | 规则资源可动态刷新；proxy-provider 动态节点成员仍未实现 |
+| 控制与运行管理 | REST、连接跟踪与关闭、traffic/memory/log 流、滚动文件日志、选择持久化、受监督配置重载 | 已验收范围见兼容记录；透明入口/TUN等固定资源变化仍可能要求重启 |
+| Linux 透明入口 | REDIR、TPROXY、基本用户态 TUN，TCP/UDP 与 DNS 劫持 | 历史私有 netns/loopback UID 路径已验；不等于当前产物的 LAN、IPv6、加密透明路径或 Nikki 生产接管验收 |
 
-`./build.sh check` **2217项 Rust（61 suites，0失败/忽略）**、相关四库 **ASan/TSan各1090项（无诊断）**、Release、十个本地互通工具及 CLI **3项**通过。ARM64 musl 静态主程序 **13,880,496B（约13.24MiB）**。本轮仅验证了共享行为与兼容边界，尚未量测启动耗时/峰值RSS；测速/API/资源下载的TLS owner仍独立。未部署或访问路由器，历史失败未关闭，迁移继续进行；证据见[兼容记录](COMPATIBILITY.md)。
+日常显式代理已具备主要功能。路由器使用需要外部提供可支持的静态 `proxies` 配置及相应路由/防火墙；非空 `proxy-providers`、依赖核心自行执行的 TUN `auto-route`/`auto-redirect` 等仍会拒绝。Nikki 若在外部完成这些工作，缺口未必阻断部署，但必须以实际生成配置和设备流量验证。
 
-前一批完成实现质量 review 的五项修复：WebSocket 握手双向唤醒、安全配置/重载诊断、出站能力查询集中、DNS 端点共用语法和 DNS 服务循环可读性。新增纯叶包复用既有 URL 与 PKI 类型；重载接口及正常配置接受范围保留。后续架构收敛建议见 [架构记录](ARCHITECTURE.md)。
+当前默认及硬上限为 TCP256、UDP64、测速并发8。尚无当前版本家庭多设备负载、峰值 RSS、吞吐和数日长稳结论；不根据二进制体积或测试数量推断容量足够，也不未经测量直接扩大额度。
 
-最终 `./build.sh check` **2205项 Rust（61 suites，0失败/忽略）**、Release、相关六库 **ASan/TSan各1259项（无诊断）**、八组本地互通工具和 CLI **3项**通过；ARM64 musl 静态主程序 **13,880,688B（约13.24MiB）**。仅本轮所选检查全绿，历史 TSan、SS2022 夹具及 TUN helper.pid 失败未关闭；Python设施本轮未重跑。按要求未访问或部署路由器，未进行本轮 OpenWrt 运行验收，迁移仍在进行。详见[兼容记录](COMPATIBILITY.md)。
+完成当前功能批次后，开发重点转为架构与可日用收敛：先保留结构化错误和后台任务身份，再统一启动/重载资源计划，测量热点分配、DNS 调度和容量占用。暂不继续扩展长尾协议、指纹或规则。按当前要求不部署，后续设备验收另行安排。
 
-前一批接入 `dns.fake-ip-filter` 的本地 GeoSite selector：复用运行代 catalog，普通域名与 GeoSite OR 后统一应用黑白名单；重载保留 Fake-IP reverse 映射，过滤器、catalog 与 DNS 应答缓存按代隔离。仅 active Fake-IP 要求资源，`-t` 保持纯配置校验。该批时 rule 模式和 rule-set 过滤未接线，已由后续批次实现；IPv6 Fake-IP 与自动下载仍未实现。
+分批结果、固定 Go 版本、产物身份及历史未解决项保存在 [COMPATIBILITY.md](COMPATIBILITY.md)，架构边界和依赖选型见 [ARCHITECTURE.md](ARCHITECTURE.md)。历史批次通过不能替代当前产物的 OpenWrt 验收。
 
-`./build.sh check` **2169项 Rust（58 suites，0失败/忽略）**、Python **619项**、Release、相关四库 **ASan1060项**及 ARM64 musl 静态构建通过；新功能原生 Go/Rust **88组共同对照**与本地 CLI **5项检查**通过。musl 主程序 **13,717,240B（约13.08MiB）**。**整体验证仍未全绿**：TSan1058通过/2失败并报告2处errno竞争；扩展SS2022回归116严格通过/1项Go库夹具就绪前退出，原因未证实。原始失败保留，没有盲目重跑；未部署或进行本批设备功能验收。范围见[兼容记录](COMPATIBILITY.md)。
+## 最近验证
 
-前一本地 `GeoSite.dat` 批次：顶层 `GEOSITE` 规则、两种 DNS nameserver-policy（含 direct-follow）与活动 fallback GeoSite 过滤共享运行代内的只读 catalog，仅编译实际引用的 selector。支持 Go 默认 succinct 的四种域名类型及属性存在筛选；正则采用明确受限的 Go 公共语法子集。未引用时不读文件，`-t` 只做纯配置校验；下载/更新未实现；classical provider GEOSITE、fake-IP GeoSite filter 和 `mph` 仍明确拒绝。
-
-该批 `./build.sh check` **2143项 Rust（58 suites、0失败/忽略）**及 Release 通过。新增 GeoSite 原生 Go/Rust **146组共同对照、2项 Rust 策略**通过，覆盖 TCP45/HTTP45/UDP45/DNS11；单位为成对场景，不与旧工具逐端断言混加。Python **603项中602通过、1失败**：既有 TUN supervisor 用例在等待 helper.pid 阶段失败，原因未证实；单项诊断通过不能关闭原失败。相关八库 **ASan/TSan各1324项（无诊断）**及ARM64 musl静态构建通过，主程序 **13,716,456B（约13.08MiB）**；本批未做设备操作或运行验收。Python失败仍使本批验证并非全绿；当前证据和原始失败见[兼容记录](COMPATIBILITY.md)。
-
-前一批接入 SS2022 TCP/UDP 出站：支持三种 `2022-blake3-*` method，AES 支持最多 7 个 EIH，复用固定生态版本的公共 v2 crypto，并以薄 framing 限制连接缓冲和关联状态。
-
-Rust 门禁 **2097项**、Python **583项**、相关四包 **ASan/TSan各945项**及 Release 通过；SS2022 互通 **117项严格检查、6项Rust策略**通过，另有19项观察。原生 Go CLI 与独立 Go 库 fixture 分开验收，后者覆盖 EIH 和 Rust 完整 UDP 边界；12工具原生回归共794项严格、33项策略，另有fallback64组共同对照。ARM64 musl静态主程序 **13,220,888B（约12.61MiB）**，较上一Trojan批次增加143,416B。该SS2022轮TSan无诊断，但不关闭前批errno报告的未归因问题；该批没有Rust SS入站或设备运行验收，范围见[兼容记录](COMPATIBILITY.md)。
-
-前一Trojan批次接入TCP/UDP出站及TLS/WSS，复用现有rustls、WebSocket和SOCKS地址编解码，使用RustCrypto SHA224。支持原域名SNI、证书验证、自定义ALPN、多目标UDP和early-data；`udp:false`保持失败关闭，不复制Go跳过规则后DIRECT回退的行为。
-
-该Trojan批次`./build.sh check` **2066项Rust**、**562项Python设施**及相关四库 **ASan920项**通过。Trojan Go/Rust **52项共同严格检查、2项Rust策略、2项Go观察**通过；十工具合计 **593项严格、21项策略**，另有fallback **64组共同对照**。**TSan920项断言全部通过，但报告1处errno竞争并退出101，仍未通过**。Release与ARM64 musl构建通过，静态主程序 **13,077,472B（约12.47MiB）**。本批未访问或部署路由器，验收与产物见[兼容记录](COMPATIBILITY.md)。
-
-前一DoT批次接入 DNS-over-TLS：`tls://`上游默认端口853，复用现有rustls与DNS TCP消息边界，支持域名独立引导、各解析角色、policy/fallback及`respect-rules`。强制证书校验，不新增依赖或后台连接池。功能与分层验收见[兼容记录](COMPATIBILITY.md)。
-
-该DoT批次`./build.sh check` **2040项Rust**、**546项Python设施**及相关五库 **ASan1167项**通过。DoT Go/Rust **9组共同场景、18项严格检查**通过；本轮九工具覆盖 **541项严格、19项策略**，另有fallback **64组共同对照**（不同统计单位，不重复合并）。Release与ARM64 musl通过，静态主程序 **13,007,256B（约12.40MiB）**。**TSan1166通过、1失败、1处errno报告，仍未通过**；未访问或部署路由器。
-
-前一 HTTP/2 嗅探批次为 `sniffer.sniff.HTTP` 接入明文 HTTP/2 prior-knowledge 的 `:authority`/`host` 嗅探，复用有界 HPACK 解码、原有入口/策略、1+1秒截止和精确字节重放。支持 CONTINUATION、padding/priority、Huffman及动态表；这不表示提供HTTP/2代理传输、gRPC、h2c Upgrade或TLS解密。
-
-该HTTP/2批次 **2023项Rust**、**538项Python设施**、相关两库 **ASan 517项**通过。新增H2 Go/Rust **6组共同场景、12项严格检查**；最终原生矩阵共 **781项严格、31项策略**，另有Rust容量4项和文件日志4项。Release/ARM64 musl构建通过，静态主程序 **12,985,552B（约12.38MiB）**。**TSan 516通过/1失败并报1处errno竞争，仍未通过**；未做本批设备运行或生产部署，范围见[兼容记录](COMPATIBILITY.md)。
-
-前一 TCP 嗅探批次接通可选 TCP 嗅探：SOCKS4/5、HTTP CONNECT 与透明/TUN TCP 的共用连接路径可从 HTTP/1 authority 或 TLS SNI 选路。TLS 复用 rustls Acceptor，HTTP 复用 httparse；默认关闭，预读有界且完整重放，支持配置重载。HTTP/2、QUIC及真实设备运行不在本批已验证范围；分层验收结果见[兼容记录](COMPATIBILITY.md)。
-
-该TCP嗅探批次 `./build.sh check` **2005项Rust**、**513项Python设施**、相关九库 **ASan 1294项**通过；新增嗅探Go/Rust **6组共同场景、12项严格检查**及Rust Fake-IP策略通过，连同既有原生工具合计 **769项严格、31项策略**，另有Rust容量4组与文件日志4组。Release与ARM64 musl构建通过，静态主程序 **12,958,056B（约12.36MiB）**。**TSan虽1294项断言全部通过，但有1份errno竞争报告并非零退出，仍未通过**；未宣称修复此前Darwin问题。本批未访问设备或切换Nikki，范围见[兼容记录](COMPATIBILITY.md)。
-
-前一容量批次接通运行时容量调整：完整 HTTP `PUT /configs`、SIGHUP 和库重载入口可修改 TCP 连接、UDP association/flow 及健康探测并发限额。缩容只限制新准入，不撤销已准入连接或探测；健康预算跨新旧运行代共享。旧自动组退休先停止新探测，已入网探测按原 deadline 排空，全局停机仍取消并回收。`runtime` 是 Rust 扩展，原默认值及硬上限保持；实际预算与配置视图按顺序安装，成功回执确认安装完成，不承诺跨组件瞬时原子切换。行为范围见下文及[兼容记录](COMPATIBILITY.md)，本说明不作为设备验收或 Go 原生等价结论。
-
-该容量批次 `./build.sh check` **1968项Rust**、**495项Python设施**、相关八库 **ASan 1317项**通过；实际二进制新增容量4组通过，既有Go/Rust回归 **757项严格检查、30项策略**及Rust文件日志4组通过。Release与ARM64 musl构建通过，静态主程序 **12,848,504B（约12.25MiB）**。**TSan 1315通过、2失败并报告2处errno竞争，未通过**；相同工具链纯std复现缺失文件错误分类污染，原因与证据边界见[兼容记录](COMPATIBILITY.md)。该容量批次未访问设备或切换Nikki。
-
-前一 PATCH 批次接通 `PATCH /configs` 的 `mode` 与 `log-level` 联合更新：复用现有日志过滤器和重载准入，失败保留两项旧值，GET及后续PUT/文件重载保持一致；不新建运行代或重读provider/DNS。**1936项Rust**、**475项Python**、相关五库 **ASan/TSan各1089项**通过；新增Go/Rust PATCH **8组共同场景、16项严格检查**通过，连同既有工具合计 **757项严格、30项策略**，另有Rust文件日志4项。ARM64静态主程序 **12,827,256B（约12.23MiB）**。本批没有PATCH设备功能验收或生产部署；macOS原生信任库曾间歇报错，失败与诊断保留，尚未精确归因。完整范围见[兼容记录](COMPATIBILITY.md)。
-
-前一文件日志批次接通路径与轮转热更新：完整 HTTP `PUT /configs`、SIGHUP 和已附加文件日志 control 的库入口可更新 `log.log-file`、`log.log-max-size`、`log.log-max-backups` 及级别。复用单个 tracing-appender worker，日志提交失败回滚候选缓存，保护配置、provider 和 GeoIP 文件。**1909项Rust**、**464项Python**、相关三包 **ASan/TSan各669项**通过；12个原生Go/Rust工具 **741项严格检查、29项策略**通过，另有Rust实际文件轮转4项及SIGHUP验收。miwifi私有环境 **58项库测试**通过，未切换生产Nikki；没有设备CLI或LAN接管验收。ARM64静态主程序 **12,821,920B（约12.23MiB）**。当时的 PATCH 日志级别缺口由后续 PATCH 批次补齐；容量现由本批接线，TUN及透明入口完整重绑仍待推进；证据与边界见[兼容记录](COMPATIBILITY.md)。
-
-前一独立 DNS 批次支持 UDP/TCP 监听动态启用、迁移和关闭，HTTP无需 `force`，SIGHUP与库入口也已接线。同址更新保留TCP会话；迁移完成旧查询并释放旧端口后才确认成功，绑定冲突保留旧配置。**1847项Rust**、**446项Python**、相关三包 **ASan/TSan各599项**通过；Go/Rust含新增DNS对照合计 **739项严格检查、27项策略**通过。miwifi私有环境完成 **23项新增库测试、1项既有Linux回归及7条CLI记录**，现役Nikki与宿主网络未变。ARM64静态主程序 **12,745,216B（约12.15MiB）**；验收范围及原始失败见[兼容记录](COMPATIBILITY.md)。该DNS批次之后的日志与容量更新见上文；TUN及透明入口完整重绑仍待推进。
-
-前一 HTTP 批次将 `PUT /configs` 接入受监督重载：支持内存 YAML、运行目录内的配置文件和固定默认文件；非空 `payload` 优先。缺省 `force=false` 更新认证、规则等配置并保留实际传统监听，`force=true` 支持 HTTP/SOCKS/mixed 端口迁移、关闭、再启用及原端口协议交换，旧连接继续传输。新增端口预绑定失败时保留旧运行代；成功响应等待监听安装确认。controller 保留原地址、认证和 CORS。该批次的 DNS/TUN、容量、日志及透明入口完整动态切换尚未实现；独立 DNS 监听现由本批继续接线，仍不能称完整 Go 重载。
-
-本批 **1824项Rust**、**431项Python设施**、相关app/API **ASan/TSan各471项**通过；新HTTP重载Go/Rust **16项严格检查、4项策略**及既有回归通过，合计 **727项严格检查、24项策略**。ARM64静态主程序 **12,718,112B（约12.13MiB）**；首轮夹具失败及仍未归因的TUN设施事件保留在[兼容记录](COMPATIBILITY.md)。本批未部署路由器。
-
-前一 SIGHUP 批次接入了受监督的固定监听资源重载：Unix `SIGHUP` 重读启动运行目录的 `config.yaml`，规则、认证、节点、组和兼容 DNS 策略准备成功后发布，新请求使用新代，旧连接保留原代。失败保留现役服务，停机等待已准入提交并先排空连接再关闭 resolver。**1790项Rust**、**415项Python设施**、本批 app library **ASan/TSan各311项**通过；新SIGHUP Go/Rust对照 **8项共同严格检查、1项Rust策略**通过，另有既有功能 **703项严格检查、19项策略**回归通过。该批次`PUT /configs`仍返回501；端口、controller、TUN、容量及日志切换尚未实现，本批未做OpenWrt设备验收或切换Nikki。完整证据及历史失败见[兼容记录](COMPATIBILITY.md)。
-
-DNS、透明UDP、TUN与controller已绑定入口改为按请求/新流取得当前运行代，旧流保持原代，活动统计流不再阻止旧snapshot释放。**1756项Rust**、相关三包**ASan511项**、既有Go/Rust**703项严格检查及19项策略**通过；TSan为510通过/1失败并报告1项既有特征的Darwin errno告警，完整记录见[兼容记录](COMPATIBILITY.md)。主机Release及ARM64静态构建通过，musl主程序**12,486,984B（约11.91MiB）**。受监督重载协调器及重绑/日志切换仍待接线，`PUT /configs`继续501，本批未做OpenWrt设备验收或切换Nikki。
-
-运行代缓存事务与活跃选择继承已接到内部 owner：provider 缓存与最终手动选择一起激活，失败回滚，恢复失败阻断后续写入；准备期间的选择变更会在提交时再次同步。**1735 项 Rust**、相关三包 **ASan/TSan 各540 项**和本地 Go/Rust **444 项严格检查、19 项策略检查**通过；主机 Release 与 ARM64 musl 构建通过，静态路由器主程序 **12,494,816B（约11.92MiB）**。公开重载协调器仍待接线，`PUT /configs`继续501；本批未做 OpenWrt 设备验收或切换生产 Nikki，验收边界见[兼容记录](COMPATIBILITY.md)。
-
-用 Rust 重构 [mihomo](https://github.com/MetaCubeX/mihomo) 的代理内核，目标是在资源受限设备（OpenWrt）上逐步兼容 Go mihomo 的配置、数据面与控制 API，并对齐既有 `../mihomo-cpp` 实现的外部行为。验证流程参照 mihomo-cpp 标准。
-
-启动准备已支持SIGINT/SIGTERM合作取消：停止订阅下载，等待已开始的资源IO及清理，取消时正常退出且不初始化日志。1706项Rust、404项Python、十一包ASan1186项、现有Go/Rust513项严格检查及19项Rust策略通过；miwifi分阶段完成108项库测试与11项CLI检查。TSan为1185通过/1失败并有2项errno告警，已用无依赖标准库程序复现错误码污染；首轮设备端口冲突等原始记录另行保留，详见[兼容记录](COMPATIBILITY.md)。ARM64静态主程序 **11,886,624B（约11.34MiB）**。完整重载协调器仍待接线，`PUT /configs`继续501，未切换生产Nikki。
-
-运行代后台已与监听/连接任务分离，兼容候选直接共享活跃Fake-IP映射及游标，退休后台不关闭旧流所需resolver。1687项Rust、十一包ASan1168项、既有Go/Rust513项严格检查及19项Rust策略、miwifi私有环境90项库测试与9项CLI检查通过；TSan因已独立复现的Darwin errno/TLS告警非零退出，未记为全绿。ARM64静态主程序 **11,824,904B（约11.28MiB）**。完整提交/取消协调器及公开重载仍待接线，`PUT /configs`继续501；证据与限制见[兼容记录](COMPATIBILITY.md)，未切换生产Nikki。
-
-重载候选的缓存写入隔离已落地：选择、Fake-IP及规则资源在候选准备时不覆盖现役缓存，发布后拒绝旧代迟到写入；规则下载使用私有暂存目录。1664项Rust通过，十一包ASan及最终TSan各1145项通过；首轮TSan的errno告警已独立复现并保留，详见[兼容记录](COMPATIBILITY.md)。现有功能Go/Rust回归513项严格检查及19项Rust策略、miwifi私有环境67项库测试与9项CLI检查通过。ARM64静态主程序 **11,806,680B（约11.26MiB）**。多文件激活事务、活跃Fake-IP继承及完整资源协调器仍待接线，`PUT /configs`继续501；未切换生产Nikki。
-
-配置热重载的运行代基础已落地：共享进程级连接记录/累计量，原子发布认证与路由快照，旧隧道继续传输；退休代有界，并拒绝过期候选与旧对象重新发布。1636项Rust、十包ASan/TSan各1104项通过，现有功能Go/Rust回归513项严格检查通过；另有5组Go-only重载合同观察，不能当作Rust公开重载互通。miwifi私有环境43项库测试与9项CLI检查通过，ARM64静态主程序 **11,775,840B（约11.23MiB）**。完整资源协调器尚未接线，`PUT /configs`仍返回501；范围及证据见[兼容记录](COMPATIBILITY.md)，未切换生产Nikki。
-
-日志事件流批次已接线：`GET /logs`支持HTTP逐行JSON和WebSocket、级别过滤及普通/结构化格式；tracing仅投影已审计模板，文件`silent`仍可订阅DEBUG，不读取或回放日志文件。补齐OpenWrt仅有`/etc/TZ`时的本地时间。1619项Rust、396项Python、十包ASan/TSan各1087项通过；Go/Rust及回归513项严格检查通过，miwifi私有环境68项库测试和8项CLI检查通过。ARM64静态主程序 **11,794,616B（约11.25MiB）**，原始失败与验收边界见[兼容记录](COMPATIBILITY.md)；未切换生产Nikki。配置重载及内部DNS/资源连接展示仍待迁移。
-
-前一控制面周期流批次已接线：`/connections` WebSocket立即推送快照并按`interval`更新，`/traffic`与`/memory`支持HTTP逐行JSON及WebSocket。流量采用共享一秒采样窗口与实时累计，内存来自真实进程RSS；连接升级后仍由原owner持有并受预算和关闭监督。1588项Rust、387项Python、九包ASan/TSan各1056项通过；Go/Rust对照与相关回归495项严格检查通过，miwifi私有namespace52项库测试及7项CLI检查通过。ARM64静态主程序 **11,690,448B（约11.15MiB）**，边界与历史失败见[兼容记录](COMPATIBILITY.md)；未切换生产Nikki；该批时日志事件流尚未接入，本批另列。
-
-前一UDP连接跟踪批次已接入SOCKS、透明UDP与TUN：按实际客户端源IP/端口聚合，跨目标累计应用字节，保留首包的元数据、规则和路由链；API删除后保留SOCKS控制连接与UDP端点，后续报文建立新UUID。1562项Rust、377项Python通过，九包ASan/TSan各1030项通过；Go/Rust连接对照与相关回归合计479项严格检查通过，miwifi私有namespace101项库测试及4项CLI检查通过。ARM64静态主程序 **11,500,136B（约10.97MiB）**，边界与历史失败见[兼容记录](COMPATIBILITY.md)；该批未切换生产Nikki；其时WebSocket及traffic/memory流尚未接线，本批周期流合同与验收另列。
-
-前一TCP连接批次支持REST快照、实际路由链、应用字节计数与主动关闭，覆盖SOCKS、HTTP/CONNECT/101及透明TCP/TUN共用路径。1536项Rust、371项Python通过；主机Go/Rust连接10组共同严格对照通过，miwifi私有namespace90项库测试及4项CLI检查通过。该批ARM64静态主程序 **11,445,944B（约10.92MiB）**，验收边界与历史失败见[兼容记录](COMPATIBILITY.md)；该批未切换现用Nikki。
-
-前一普通 DNS 缓存批次支持有界LRU、正负TTL、stale刷新及并发miss合并，并修复规则发布后新查询加入旧解析的问题。1508项Rust、351项Python、七包ASan/TSan各874项通过；主机缓存Go/Rust16组共同严格及基础TCP176项回归通过，miwifi私有namespace168项库测试、11项CLI功能检查通过。ARM64静态主程序 **11,311,416B（约10.79MiB）**。ARC当前回退LRU，差异与旧失败保留于[兼容记录](COMPATIBILITY.md)；该批未切换现用Nikki，生产接管与负载长稳继续单列。
-
-前一 DNS 批次接入 HTTPS DoH（HTTP/1、HTTP/2）、显式独立引导、域名/RULE-SET 上游策略及 proxy/direct 角色策略。1482项Rust、338项Python、七包ASan/TSan各848项通过；主机Go/Rust DoH 10组、策略16组共同严格对照通过，miwifi私有namespace 133项库测试及11项CLI功能检查通过。ARM64静态主程序 **11,205,496B（约10.69MiB）**。普通DNS缓存/stale、GeoSite、DoT/DoQ、完整Nikki/LAN接管与长稳仍待迁移；本批未切换现用核心。差异、原始失败及验收边界见[兼容记录](COMPATIBILITY.md)。
-
-前一规则资源批次接入 `rule-providers`／`RULE-SET`：支持 inline/file/http、YAML/text/MRS、初载与手动/定时更新，失败保留旧规则、缓存和更新时间。1435项Rust、312项Python、六包ASan/TSan各669项通过；主机Go/Rust规则集TCP 34组、UDP 12组共同严格对照及miwifi私有namespace 79项通过。ARM64 musl主程序 **10,215,904B（约9.74MiB）**。proxy-provider、GeoSite、完整Nikki/LAN接管与负载长稳仍待后续验收，范围及历史失败见[兼容记录](COMPATIBILITY.md)。
-
-前一普通 DNS fallback 批次已完成限定验收：GeoIP/CIDR/domain、lazy-query、完整主备应答选择及内部角色隔离已接线。1189项Rust、300项Python、十二包ASan/TSan各795项、主机Go/Rust64组严格对照通过；miwifi私有CLI五条路径及Linux库497项通过，清理与宿主网络检查通过。该批ARM64 musl主程序 **9,097,088B（约8.68MiB）**；高级DNS与完整Nikki接管仍有缺口。
-
-前一本地 UI 批次提供已安装资源、分离公开 UI 与认证 REST，并保留连接/文件操作上限。1113项Rust、246项Python、ASan/TSan各660项通过；主机Go对照51组共同严格，miwifi私有实例53组共同严格及Linux单元156项通过。其ARM64 musl主程序9,058,064B；自动下载/升级仍未实现。
-
-> 当前为 **0.1 TCP/UDP 代理运行时切片**：mixed/HTTP/SOCKS4/5 入站、认证、基础/GEOIP 规则和 select 组已接入 DIRECT、SOCKS5/HTTP、经典 Shadowsocks AEAD/SS2022、VMess AEAD 与 VLESS/Reality 出站；HTTP 支持 CONNECT、流式转发、keep-alive 与 101 Upgrade；SOCKS5 UDP ASSOCIATE 已接入规则/select → DIRECT/REJECT/SOCKS5/经典 Shadowsocks AEAD/SS2022/VMess/XUDP 出站。尚不能替换生产环境中的完整 mihomo；Go 行为差异和未验收范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
-
-Linux REDIR 本批已完成 TCP REDIRECT 原始目标恢复与同端口 UDP TPROXY：私有 namespace 双栈 DIRECT/SOCKS 矩阵88次功能尝试、76共同严格/13Rust策略/6Go观察（Rust项含另5项启动及2项TERM），另2项地址族回归通过，三轮身份清理及宿主网络不变检查通过。1057项Rust门禁、207项Python设施、十包ASan/TSan各604项、Linux库493项及独立probe12项通过；普通12工具Go回归1752严格/59Rust策略/4Go观察通过。ARM64 musl主程序 **8,701,592B（约8.70MB）**。UDP NAT REDIRECT仍不支持，LAN/veth、生产Nikki接管、实际加密节点和负载长稳仍待验，详见[兼容记录](COMPATIBILITY.md)。
-
-controller 批次支持认证/CORS、HTTP REST 查询、手动选择、rule/direct/global、选择持久化及真实 HTTP/HTTPS HEAD 延迟探测。该批940项Rust门禁、68项Python设施、八包ASan/TSan各476项通过；miwifi私有实例8组短测/精确3次HEAD/重启恢复通过并清理。本地UI和周期流由后续批次接入；该批时遥测/WebSocket尚未实现，配置重载和完整Nikki对接仍缺，未切换现用服务。
-
-Linux TUN 的已验提交 `dd7f932` 已通过私有 namespace 的完整矩阵与MTU1280边界：完整矩阵224次功能尝试、168项共同严格，边界48次尝试、16项共同严格；Rust过MTU回包已验，两轮身份清理及宿主网络指纹不变通过。范围限loopback UID拓扑下DIRECT/SOCKS出站、`stack: mixed`用户态基本TUN，不能据此称LAN/veth、Nikki接管、生产加密真实节点或负载长稳已验。历史失败和旧54项平台/3项启动证据继续分开保留，见[兼容记录](COMPATIBILITY.md)。
-
-随后 Reality 惰性选项阶段接纳固定Chrome120/Firefox120的ALPN列表与PQ布尔兼容字段，仍使用profile原有ALPN与经典密钥组，不增加Auto/133/PQ能力。合并后**1036项Rust门禁、172项Python设施、ASan/TSan各583项**通过，主机/musl Release与Linux严格clippy通过；15个Reality节点静态编译可接受，但5份订阅原文仍全部失败，未连接实际节点。固定新Release的12工具分项回归1752共同严格/59Rust策略/4Go控制面观察通过；初轮Go Reality一项UDP超时仍未归因，原失败与补充验证分别保留。上述TUN验收归于已封存的 `dd7f932`/`2af694…` 产物，不覆盖后续REDIR改动；本批REDIR验收另记。
-
-前一 TPROXY 批次新增 Linux `tproxy-port` TCP/UDP入口，共享规则、Fake-IP和出站。该批主机fmt/clippy与 **875项Rust测试**、Linux cross/clippy、设备11项平台测试＋6项启动专项、57项Python设施及普通Go回归1512严格/47策略通过；设备私有namespace **loopback-uid矩阵80项通过**（76共同严格、2项Rust别名策略、2项Go观察），已清理且未改生产服务。范围不含LAN/veth、Nikki接管或设备加密透明协议。该批主机/musl Release已重建；最终六包ASan/TSan各 **388项通过**；中途两项进程3秒断言偶发失败的历史及未明根因保留，未调整阈值或以重跑解释为已修复。这些结果不覆盖当前 controller 改动。
-
-更早的 DNS/Fake-IP 批次已通过 850 项 Rust 门禁、34 项 Python 设施、Release/musl、Go DNS190/190、ASan/TSan 各352项，以及 miwifi 隔离 TCP DNS、Fake-IP→域名选路/70001B 传输和重启持久化短测；这些证据不覆盖新增透明入口或 controller。该DNS批普通10工具992项严格/15项策略通过，VMess仅诊断条件通过；后续 TPROXY 批普通VMess520/32通过，但不解释或关闭历史失败。详细进展见 [COMPATIBILITY.md](COMPATIBILITY.md)，实际订阅缺口与优先级见 [MIWIFI_COMPATIBILITY.md](MIWIFI_COMPATIBILITY.md)。
+IP后缀规则批次：Rust门禁2318项、Python663项、相关五库ASan/TSan各1052项通过；新增Go/Rust共同场景26组、启动拒绝4组、Rust策略3项通过，十套相关原生回归及CLI3项通过。Release/ARM64 musl构建通过，静态主程序14,023,304B（约13.37MiB）。仅本批所选检查通过，没有部署或当前产物的OpenWrt运行验收；历史失败保留在兼容记录。
 
 ## 技术栈
 
@@ -262,6 +185,8 @@ HTTP/2嗅探要求前言后首帧为非ACK SETTINGS，单帧最多16KiB，HEADER
 自动代理组支持 `url-test`、`fallback` 和 `load-balance`，可嵌套在手动 `select` 中。`url-test` 使用成功 HEAD 探测的延迟选择成员，并按 `tolerance`（毫秒）保留相近的当前成员；`fallback` 按配置顺序选择可用成员；`load-balance.strategy` 支持 `consistent-hashing`、`round-robin`、`sticky-sessions`。一致哈希采用 rendezvous 算法，保持目的地址分配稳定，但不承诺与 Go 选择相同节点。`url` 支持 HTTP/HTTPS，`interval` 为秒（默认 300），`timeout` 为毫秒（默认及最大 5000）；探测仅在服务运行后启动，跨代共享 `runtime.health-check-concurrency` 额度（默认及最大 8），旧代退休按原期限排空在途探测，全局关闭时取消并回收。首次探测前允许使用候选，全部失败则拒绝连接；成员/URL配置保持静态，proxy-provider、lazy 和其他未列选项仍不支持。
 
 `NETWORK,tcp|udp,目标`、`SRC-PORT,端口表达式,目标`、`DST-PORT,端口表达式,目标`、`IN-PORT,端口表达式,目标` 支持 TCP/UDP，按原规则顺序首个匹配生效。端口可写 `53/80/443/1000-2000`，闭区间支持倒序、最多28个 `/` 片段，值域0..65535；这些规则不触发DNS。`IN-PORT` 使用逻辑代理监听端口，SOCKS UDP使用SOCKS/mixed配置端口，`SRC-PORT`使用实际UDP发送方端口。TUN没有代理监听端口，按0匹配（与Go不同TUN栈的内部端口存在策略差异）。Rust拒绝溢出端口及多余修饰符，详见兼容记录。
+
+`IP-SUFFIX,地址/位数,目标[,src][,no-resolve]` 比较同一地址族的末尾 N 位，与 CIDR 的前缀匹配不同。例如 `IP-SUFFIX,192.0.2.129/9,REJECT` 可以匹配 `198.51.0.129`，不会先把 payload 的 host bits 清零。IPv4 支持0..32、IPv6支持0..128；`/0` 仍要求已知且同族的地址。`src` 或 `SRC-IP-SUFFIX,地址/位数,目标` 匹配来源，不触发 DNS；`no-resolve` 禁止新增解析，但可使用已有目标 IP。支持 classical 规则资源，API保留原始地址拼写和后缀位数；重复/未知修饰符按 Rust 的严格策略拒绝。
 
 `PROCESS-NAME,程序名,目标` 已接入 TCP/UDP 规则。Linux 按本机来源 socket 查询进程 executable 的文件名，HTTP/CONNECT/SOCKS 保留源端口供查询；ASCII 名称忽略大小写。查询使用最多 4 个共享 blocking 许可，并限制 socket/PID/fd 扫描量。路由器转发的远端主机流量、无法识别的进程及非 Linux 平台继续匹配后续规则，不把代理客户端自报名称当作进程身份。本机 UDP 暂无查询缓存，密集数据报性能仍待优化。`GEOIP,CN` 等规则仍需运行目录内有效的本地 MMDB，`-t` 不检查资源存在性。
 

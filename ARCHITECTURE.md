@@ -759,3 +759,12 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - 纯compiled code通过Arc共享，bind不重新编译，每runtime有独立cache和复用scratch；空catalog不创建Mutex/cache/scratch。匹配只在内部Mutex期间执行，不调用外部backend、不跨await。catalog最多64正则，每源4096B、1024 AST节点、深32、16captures/16delegates，单delegate NFA64KiB、单式compiled128KiB、合计compiled4MiB；cache合计512KiB，scratch256KiB（branch2048/oldsave4096/saves1024）。单式1M weighted fuel，整次查询4M并与本地普通规则共享；这不声称计量外部provider算法或wall-clock时间。
 - 模式适配限定ASCII DNS presentation≤1024B、无literal LF/CR。支持ASCII literal/class、贪婪/懒惰量词、ims局部旗标、lookahead、定宽lookbehind、atomic group、已定义的numbered或unique named backreference，含重复/断言内capture；默认case转为ASCII对，避免Rust Unicode simple-fold与Go simple-lower混同。raw非ASCII、超ASCII escape、Unicode properties、variable lookbehind、balancing/conditional、duplicate/mixed numbering及forward refs等尚不等价语法明确拒绝激活；未宣称完整regexp2。 引用准入在优化前按源顺序追踪已闭合capture，不能仅凭最终capture总数放过前向或未闭合引用；分支、量词和断言中已闭合的后向引用继续有效。
 - 解析前约束包括直接数字和两种命名形式数字引用，避免上游BitSet按引用ID放大；analyzer与委托builder的真实width加乘检查溢出并返回CompileLimit，不能仅用AST节点权重代替。审查确认路径后先修复，再验证边界用例，没有运行未修复的大ID输入。上游dependency unit suite未作为workspace执行，其源码保留；实际项目测试和Go共同范围见COMPATIBILITY，主机验证不能代替OpenWrt运行、RSS或延迟验收。
+
+
+## IP 后缀规则与可日用收敛（2026-11-14）
+
+- `IP-SUFFIX` / `SRC-IP-SUFFIX` 共用固定大小的 `IpSuffix`，复用标准 `IpAddr` 解析及整数 XOR/trailing_zeros 比较同族低 N 位，不新增依赖、正则引擎、任务、IO或逐流分配。保留原地址的host bits；`/0`不匹配未知或异族地址，mapped IPv6 payload仍为IPv6，不在matcher内隐式Unmap。入口已有的源/目标规范化单独保留。
+- 规则纯编译保留原payload用于API与连接身份；`IP-SUFFIX`接受src/no-resolve，来源别名只接受可选no-resolve，重复/未知参数拒绝。大小写按既有Rust规则解析；Go精确小写参数和忽略额外参数的宽松行为另列策略，不扩展旧IP-CIDR/GEOIP参数接受范围。
+- 目的规则复用既有按顺序惰性DNS，来源规则不申请解析，no-resolve仍使用已有地址；classical内部顺序、外层RULE-SET的src交换及no-resolve继续复用现有owner。provider预算包含固定Rule大小和payload/target实际capacity，不以新增规则绕过发布预算。DNS host-only上下文没有源/目标IP，连/0也不命中，不为资源匹配触发DNS。
+- 当前常见显式代理、DNS、静态自动组、规则资源、控制面和重载已形成主要闭环；后续优先做可日用收敛，不继续追长尾功能。先保留结构化错误与服务任务身份，再统一启动/重载资源派生，测量热点分配、DNS调度、容量占用和峰值RSS；保留现有纯编译→准备→发布/退休分层，不引入通用插件/任务框架。
+- Nikki是否可直接替换仍取决于外部静态配置生成、路由/防火墙接管和当前产物设备验收。非空proxy-provider及核心TUN自动接管仍有功能缺口；LAN/IPv6/加密透明路径、容量和长稳缺证据不能靠架构重构宣称已完成。当前不部署，README改为当前能力摘要，历史逐批结果留在COMPATIBILITY。

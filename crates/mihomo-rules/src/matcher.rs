@@ -116,6 +116,10 @@ impl Rule {
             } | Self::GeoIp {
                 no_resolve: false,
                 ..
+            } | Self::IpSuffix {
+                source: false,
+                no_resolve: false,
+                ..
             }
         )
     }
@@ -184,6 +188,14 @@ impl Rule {
                 .or(resolved_ip)
                 .is_some_and(|ip| net.contains(&ip)),
             Self::SrcIpCidr { net, .. } => flow.source_ip.is_some_and(|ip| net.contains(&ip)),
+            Self::IpSuffix { suffix, source, .. } => {
+                let address = if *source {
+                    flow.source_ip
+                } else {
+                    flow.destination.as_ip().or(resolved_ip)
+                };
+                address.is_some_and(|address| suffix.contains(address))
+            }
             Self::GeoIp { country, .. } => {
                 country == "lan" && flow.destination.as_ip().or(resolved_ip).is_some_and(is_lan)
             }

@@ -639,3 +639,6 @@ fn provider_geoip_preflight_failure_does_not_publish_or_poison_retry() {
         Some("REJECT")
     );
 }
+
+#[path = "ip_suffix_provider_tests.rs"]
+mod ip_suffix_tests;

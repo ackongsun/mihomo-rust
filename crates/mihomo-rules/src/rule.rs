@@ -1,7 +1,7 @@
 use ipnet::IpNet;
 use thiserror::Error;
 
-use crate::{PortKind, PortRanges};
+use crate::{IpSuffix, PortKind, PortRanges};
 
 /// A single compiled routing rule.
 ///
@@ -58,6 +58,13 @@ pub enum Rule {
         target: String,
         no_resolve: bool,
     },
+    IpSuffix {
+        suffix: IpSuffix,
+        payload: String,
+        target: String,
+        source: bool,
+        no_resolve: bool,
+    },
     GeoIp {
         country: String,
         target: String,
@@ -84,6 +91,7 @@ impl Rule {
             | Rule::Port { target, .. }
             | Rule::IpCidr { target, .. }
             | Rule::SrcIpCidr { target, .. }
+            | Rule::IpSuffix { target, .. }
             | Rule::GeoIp { target, .. }
             | Rule::GeoSite { target, .. } => target,
         }
@@ -157,14 +165,46 @@ fn parse_provider_rule(raw: &str, tokens: &[&str]) -> Result<Rule, RuleError> {
     })
 }
 
+fn parse_ip_suffix_rule(raw: &str, tokens: &[&str], source_alias: bool) -> Result<Rule, RuleError> {
+    if !(3..=5).contains(&tokens.len()) {
+        return Err(invalid(
+            raw,
+            "IP suffix rules expect TYPE,ADDRESS/BITS,TARGET[,src][,no-resolve]",
+        ));
+    }
+    let suffix = IpSuffix::parse(tokens[1]).map_err(|reason| invalid(raw, reason))?;
+    let mut source = source_alias;
+    let mut no_resolve = false;
+    for modifier in &tokens[3..] {
+        if modifier.eq_ignore_ascii_case("src") && !source {
+            source = true;
+        } else if modifier.eq_ignore_ascii_case("no-resolve") && !no_resolve {
+            no_resolve = true;
+        } else {
+            return Err(invalid(raw, "unknown or duplicate IP suffix modifier"));
+        }
+    }
+    Ok(Rule::IpSuffix {
+        suffix,
+        payload: tokens[1].to_string(),
+        target: target_or_err(raw, tokens[2])?,
+        source,
+        no_resolve: no_resolve || source,
+    })
+}
+
 /// Parse a mihomo rule string of the form `TYPE,ARGUMENT,TARGET[,no-resolve]`.
 ///
 /// Supported types: `MATCH`, `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`,
 /// `PROCESS-NAME`, `IP-CIDR` (IPv4), `IP-CIDR6` (IPv6),
-/// `SRC-IP-CIDR` (IPv4/IPv6), `GEOIP`, `GEOSITE`, `NETWORK`, `SRC-PORT`, `DST-PORT`,
+/// `SRC-IP-CIDR` (IPv4/IPv6), `IP-SUFFIX`, `SRC-IP-SUFFIX`, `GEOIP`, `GEOSITE`,
+/// `NETWORK`, `SRC-PORT`, `DST-PORT`,
 /// `IN-PORT`, and `RULE-SET`. Port unions use `/`, with at most 28 values or
 /// ranges. RULE-SET permits `src` and `no-resolve` in either order; `src`
 /// also disables resolution. Its provider data is resolved by the runtime.
+/// IP-SUFFIX uses the low bits of either address family, accepts the same
+/// modifiers, and preserves its original payload; SRC-IP-SUFFIX is the source
+/// alias and permits only an optional no-resolve modifier.
 /// Type tokens are case-insensitive. GeoIP labels are lowercased without
 /// restricting them to ISO codes: Meta databases may contain arbitrary tags.
 /// Parsing never opens a GeoIP database. Other types yield [`RuleError::Unsupported`].
@@ -183,6 +223,9 @@ pub fn parse_rule(raw: &str) -> Result<Rule, RuleError> {
 
     if type_token == "RULE-SET" {
         return parse_provider_rule(raw, &tokens);
+    }
+    if matches!(type_token.as_str(), "IP-SUFFIX" | "SRC-IP-SUFFIX") {
+        return parse_ip_suffix_rule(raw, &tokens, type_token == "SRC-IP-SUFFIX");
     }
 
     // Optional trailing no-resolve token (IP rules only).

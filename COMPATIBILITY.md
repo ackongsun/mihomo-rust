@@ -1,5 +1,7 @@
 # 兼容矩阵（mihomo-rust）
 
+当前能力摘要见 [README](README.md#当前能力与使用边界)。本文件保留逐批验收历史：早期矩阵、测试数量及“本批/尚未实现”描述属于对应时点，当前实现与验证范围以最后相关章节为准。后续通过不自动关闭前批失败，也不能把旧设备验证外推为当前产物的生产验收。
+
 本文件如实记录 mihomo-rust 相对 Go mihomo / mihomo-cpp 的支持与验收状态。所有“对齐”结论必须同时通过：配置语料测试、协议 wire format 测试、Go/Rust 差分或互通测试以及 OpenWrt 目标机资源测试。仅能解析字段不计为功能已完成。
 
 区分四个层级并如实标注：**用例已编写** / **定向验证通过** / **全量回归通过** / **真实 Go 互通通过**。当前处于 0.1 TCP/UDP 运行时切片阶段；主机回归通过不代表完整 Go 兼容或设备验收完成。
@@ -1311,3 +1313,25 @@ Release和ARM64 musl构建通过，ASan为DNS/core/app三库 **945通过/0失败
 最终证据前缀为 `target/fakeip-rule-final-*`，包括703份源码/manifest/tool指纹、门禁/Release/sanitizer/cross环境与退出记录、十工具原始JSON/log、CLI、vendor核对、独立native审计及acceptance。修复前 `target/fakeip-rule-stage-*` 原始失败、输入、host/musl二进制和两个原源码的精确SHA恢复副本一并保留；其Python652与完整Go v2基线按不变源码/合同复用。归档为 `target/accepted-fakeip-rule-565cfe1b6403/`。
 
 **范围限制**：本批最终所选合同通过，不能外推完整regexp2、任意binary-label Fake-IP分配、IPv6合成、动态代理成员、GeoSite自动下载、生产负载或OpenWrt运行验收。历史TSan/GeoIP、SS2022 Go fixture和TUN helper.pid未关闭。本轮没有SSH、部署、Nikki切换、真实订阅或代理节点流量；整体迁移目标保持active。
+
+
+## IP-SUFFIX 与 SRC-IP-SUFFIX（2026-11-14）
+
+按同地址族的末 N 位匹配，保留原地址的host bits，IPv4 0..32、IPv6 0..128；/0仍要求已知同族IP，mapped IPv6 payload不隐式Unmap。复用std IpAddr与XOR/trailing_zeros，无新增依赖/任务/IO。IP-SUFFIX支持src/no-resolve，来源别名支持可选no-resolve，重复/未知参数严格拒绝；参数ASCII忽略大小写及严格性与Go的精确小写/忽略额外参数分列。普通目的规则复用既有惰性DNS，source不解析、no-resolve保留已有IP匹配，classical/外层RULE-SET的src交换及DNS host-only未知IP语义完整接线。API和连接身份保留原payload拼写，provider按固定Rule与payload/target实际capacity计费。
+
+先补11组rules、6组core、2组provider与1组API测试后实现；独立逐位oracle遍历IPv4全部33种/IPv6全部129种位宽，覆盖hostbits、族/mapped、缺失IP、参数拒绝及顺序。core用owned受控DNS验证top-level/classical先前匹配零DNS、实际到达才解析、后续no-resolve使用已解析地址；UDP的命中DROP与fallback DIRECT可区分。资源测试验证预算恰好足够可发布、少1B拒绝，不把IP后缀当CIDR前缀。旧f2785ba二进制实际-t退出1拒绝IP-SUFFIX的RED已保留；新增单元组未在旧实现逐组运行，不宣称全部RED已执行。
+
+Go工具原始预跑第一轮在ready接线发生Candidate.config字符串/字典TypeError，未得到完整矩阵；第二轮完整Go为24共同通过/2失败/4拒绝通过，IPv6非字节命中与真实DIRECT共用的fixture低65位期望有误。独立整数mask诊断显示ffff:ffff:ffff:ffff::1/65低65位为2^64+1，而::1为1。修正命中/DIRECT输入为ffff:ffff:ffff:fffe::1/65，不命中保留与其bit64一位差的ffff；原HIT、MISS和echo require断言未放宽。原两轮log/JSON/source/指纹保留，工具合同升级ip-suffix-v2-owned-loopback；成组新增调用级ready及独立数学oracle设施回归，最终11项定向通过。
+
+最终独立完整Go基线26共同场景、4启动拒绝通过；paired **26组共同/52项逐端、4组拒绝/8项逐端、3项Rust参数策略**通过。marker覆盖SOCKS5/HTTP/UDP、hostbits/非字节/族、src、no-resolve、Classical与外层src交换；24普通行有精确DNS查询ledger（实际解析1次，其余0）。IPv6 marker行只是地址metadata，真实网络路径另由owned ::1 DIRECT与半关闭完整echo验证；API库存及held连接身份各为实际观测。API/owned-direct两行没有另行断言DNS ledger，不能把它们计为零DNS证明；classical允许解析的域名正路径由core受控DNS覆盖，原生矩阵不外推该项。
+
+独立只读审计核对完整标签、Go/Rust二进制SHA、oracle、原始PASS日志/JSON/exit0和708份冻结输入，并确认旧失败false与全部require AST保留。十套既有本地原生回归（Fake-IP rule/GeoSite、provider TCP、普通DNS、旧rule-set、DNS/HTTP reload、provider UDP、DoT/DoH）均在新产物重跑exit0，CLI3项通过；不同单位不混加，逐套计数保留在native-summary。未复用旧工具结果冒充本轮执行。
+
+
+最终 `./build.sh check` **2318通过/62 suites/0失败忽略**，fmt与Clippy通过；最终Python全量 **663项通过**。rules/rule-provider/core/API/app五库 **ASan、TSan各1052通过/5 suites/0失败忽略/0诊断**，两次Cargo均exit0，nightly重建std、RUSTFLAGS/RUSTDOCFLAGS一致；ASAN_OPTIONS/LSAN_OPTIONS/TSAN_OPTIONS为空、RUST_TEST_THREADS未设置。Rust门禁期间仅Python设施修复并行，Rust冻结清单与最终708份输入对应子集逐个SHA一致，未把变更中的Rust作为同一通过产物。不是全workspace sanitizer、第三方C/汇编全插桩或设备验证，本批无诊断不关闭历史errno/GeoIP等报告。
+
+Release与ARM64 musl构建通过。主机主程序 **14,184,336B**，SHA256 `caa8e2361535dadd00d31144555707194fe662d711d9d3dce0d4a91731513368`；musl **14,023,304B（约13.37MiB）**，SHA256 `8550a07c94758f4e61167abb13184b166dcc5f284649442049259c5cbc4c6eb9`，ELF machine183、无PT_INTERP/PT_DYNAMIC。比前批增加2,384B，不据此推导RSS、吞吐或启动延迟。
+
+证据前缀为 `target/ip-suffix-stage-*`、`target/ip-suffix-rust-stage-*`、`target/ip-suffix-final-*`，包含原RED、两轮工具失败及源码、最终合同/oracle/基线、门禁/Release/Python/sanitizer/cross、十一套原生工具/CLI和独立审计/acceptance；归档 `target/accepted-ip-suffix-8550a07c9475/` 保存源码、日志/身份及主程序，sanitizer可执行文件的原路径与SHA另列，不称归档包含全部测试二进制。
+
+**实用性与后续**：常见显式代理闭环已齐，当前批次后转向架构、诊断和资源实测，不继续追长尾功能。Nikki生产替换仍需外部静态配置/路由接管及当前产物的LAN、IPv6、加密透明路径与长稳验收；proxy-provider与核心TUN自动接管的缺口按实际部署需求决定，不能忽略字段伪装完成。本轮无SSH/部署/真实订阅或节点流量；历史TSan/GeoIP、SS2022 Go fixture与TUN helper.pid未关闭，整体目标继续active。

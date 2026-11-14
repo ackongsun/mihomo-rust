@@ -334,6 +334,9 @@ pub(crate) fn classical_memory(rules: &[Rule]) -> Result<usize> {
                 .capacity()
                 .checked_add(target.capacity())
                 .and_then(|n| n.checked_add(28 * size_of::<(u16, u16)>())),
+            Rule::IpSuffix {
+                payload, target, ..
+            } => payload.capacity().checked_add(target.capacity()),
             Rule::GeoIp {
                 country, target, ..
             } => country.capacity().checked_add(target.capacity()),

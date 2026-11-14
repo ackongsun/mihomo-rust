@@ -161,6 +161,12 @@ impl Serialize for RuleEntry<'_> {
                 map.serialize_entry("type", "SrcIPCIDR")?;
                 map.serialize_entry("payload", &DisplayPayload(net))?;
             }
+            Rule::IpSuffix {
+                source, payload, ..
+            } => {
+                map.serialize_entry("type", if *source { "SrcIPSuffix" } else { "IPSuffix" })?;
+                map.serialize_entry("payload", payload)?;
+            }
             Rule::Network { network, .. } => {
                 map.serialize_entry("type", "Network")?;
                 map.serialize_entry("payload", network.as_str())?;

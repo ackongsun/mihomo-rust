@@ -616,3 +616,76 @@ fn classical_geosite_requires_resource_aware_updates_before_it_can_be_accepted()
     .unwrap_err();
     assert!(matches!(error, crate::Error::Unsupported(_)));
 }
+
+#[test]
+fn classical_ip_suffixes_share_the_existing_parser_and_resolution_flags() {
+    for (source, needs_resolution) in [
+        ("IP-SUFFIX,203.0.112.7/9", true),
+        ("IP-SUFFIX,203.0.112.7/9,no-resolve", false),
+        ("IP-SUFFIX,203.0.112.7/9,src", false),
+        ("SRC-IP-SUFFIX,203.0.112.7/9", false),
+    ] {
+        let compiled = compile_inline(
+            Behavior::Classical,
+            &patterns(&[source]),
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(compiled.needs_resolution(), needs_resolution, "{source}");
+        assert!(!compiled.needs_geoip());
+        assert!(!compiled.needs_process());
+        let flow = FlowMetadata::new(
+            Network::Tcp,
+            Destination::Ip("192.0.2.7".parse().unwrap()),
+            443,
+        )
+        .with_source_addr("192.0.2.7:12345".parse().unwrap());
+        assert!(compiled.matches(&flow, None), "{source}");
+    }
+}
+
+#[test]
+fn classical_ip_suffix_payload_storage_is_charged_before_publication() {
+    let payload = patterns(&["IP-SUFFIX,2001:0DB8:0:0:0:0:0:ABCD/65"]);
+    let compiled = compile_inline(Behavior::Classical, &payload, &Limits::default()).unwrap();
+    let rules = compiled.classical_rules().unwrap();
+    let mihomo_rules::Rule::IpSuffix {
+        payload: text,
+        target,
+        ..
+    } = &rules[0]
+    else {
+        panic!("expected suffix rule")
+    };
+    assert_eq!(
+        compiled.memory_bytes(),
+        std::mem::size_of::<mihomo_rules::Rule>() + text.capacity() + target.capacity()
+    );
+    let exact = Limits {
+        compiled_bytes: compiled.memory_bytes(),
+        ..Limits::default()
+    };
+    assert!(compile_inline(Behavior::Classical, &payload, &exact).is_ok());
+    let insufficient = Limits {
+        compiled_bytes: exact.compiled_bytes - 1,
+        ..exact
+    };
+    assert!(matches!(
+        compile_inline(Behavior::Classical, &payload, &insufficient),
+        Err(Error::Limit(_))
+    ));
+    for invalid in [
+        "IP-SUFFIX,192.0.2.7/33",
+        "SRC-IP-SUFFIX,::/129",
+        "IP-SUFFIX,192.0.2.7/9,unknown",
+    ] {
+        assert!(matches!(
+            compile_inline(
+                Behavior::Classical,
+                &patterns(&[invalid]),
+                &Limits::default()
+            ),
+            Err(Error::Invalid(_))
+        ));
+    }
+}

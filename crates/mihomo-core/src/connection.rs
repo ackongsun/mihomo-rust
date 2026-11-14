@@ -876,6 +876,12 @@ pub(super) fn rule_identity(rule: &mihomo_rules::Rule) -> (String, String) {
         Rule::ProcessName { name, .. } => ("ProcessName", name.clone()),
         Rule::IpCidr { net, .. } => ("IPCIDR", net.to_string()),
         Rule::SrcIpCidr { net, .. } => ("SrcIPCIDR", net.to_string()),
+        Rule::IpSuffix {
+            source, payload, ..
+        } => (
+            if *source { "SrcIPSuffix" } else { "IPSuffix" },
+            payload.clone(),
+        ),
         Rule::GeoIp { country, .. } => ("GeoIP", country.to_ascii_uppercase()),
         Rule::GeoSite { category, .. } => ("GeoSite", category.clone()),
     };

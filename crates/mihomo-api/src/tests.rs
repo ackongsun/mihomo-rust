@@ -1154,3 +1154,33 @@ async fn rule_provider_routes_share_authentication_cors_and_body_limits() {
         StatusCode::PAYLOAD_TOO_LARGE
     );
 }
+
+#[tokio::test]
+async fn rules_inventory_preserves_ip_suffix_host_bits_spelling_and_source_identity() {
+    let config = parse_config_str("rules: ['IP-SUFFIX,2001:0DB8:0:0:0:0:0:ABCD/65,DIRECT', 'IP-SUFFIX,192.0.2.7/9,REJECT,src', 'SRC-IP-SUFFIX,::FFFF:192.0.2.7/128,DIRECT,no-resolve']").unwrap();
+    let snapshot = Arc::new(RuntimeSnapshot::from_config(&config).unwrap());
+    let (status, _, body) = request(
+        app(snapshot, &config),
+        Method::GET,
+        "/rules",
+        Body::empty(),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let view: Value = serde_json::from_slice(&body).unwrap();
+    let rules = view["rules"].as_array().unwrap();
+    for (index, (kind, payload, target)) in [
+        ("IPSuffix", "2001:0DB8:0:0:0:0:0:ABCD/65", "DIRECT"),
+        ("SrcIPSuffix", "192.0.2.7/9", "REJECT"),
+        ("SrcIPSuffix", "::FFFF:192.0.2.7/128", "DIRECT"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            rules[index],
+            json!({"index":index,"type":kind,"payload":payload,"proxy":target,"size":-1})
+        );
+    }
+}
