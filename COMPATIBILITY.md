@@ -1648,3 +1648,26 @@ Rust生产及构建输入自首版冻结v1起完全不变，之后只调整两�
 host主程序 **7,688,000B**，SHA `452537c7c5fa804c4623dffb6009bbc1d19925b2acc7fbd5ccb69b45b0a838bf`；ARM64 musl静态ELF **8,439,008B（约8.05MiB）**，SHA `190d919518d46e22486f00b447291c75f31df06965623d7295fdb1164a718664`，machine183、无INTERP/DYNAMIC。相对前批增加280B，仍z/fat/unwind，依赖、lock、features未改，不据此推导运行RSS或吞吐。
 
 证据前缀 `target/connect-response-*`：真实RED/patch及原HEAD重建源码、test-chain、各版冻结输入、设施初版/两次平台失败与诊断、preflight hold、focused/gate/Release/cross/Release库、Python各版、首次60项原始字节ledger和20项Go补观察、原生TCP/HTTP、audit与stage-result。所有失败保留，不复制二进制归档；无SSH、部署、sanitizer重建或OpenWrt运行验收，整体迁移目标继续active。
+
+
+## REJECT-DROP 的 RST 回收与合法 FIN（2026-11-14）
+
+旧raw SOCKS4/5、HTTP CONNECT和内核透明TCP的DROP分支只等待guard取消或60秒计时器，不观察下游传输错误。真实RST之后，连接记录和TCP额度在3秒验收窗口内仍未释放；这是最多原期限的资源保留，不是已证明的无界泄漏，也未据此认定历史设备变慢的根因。
+
+新增私有app `reject_drop` owner，复用Tokio1.54.1 ERROR就绪与SO_ERROR，不增加依赖、队列、后台任务或持续payload读取。先查pending错误，再等ERROR；明确错误即退出并由原owner释放socket/guard/运行代及TCP许可。普通FIN不能推断full-close，原60秒绝对期限、零应用流量及接收背压保持；数据/FIN不续期。ERROR已缓存但SO_ERROR为None时只每250ms复查，不再次轮询sticky ready，不伪造WouldBlock；这个异常分支仍受原取消/期限约束。
+
+raw SOCKS、解包Hyper且释放pre-read后的CONNECT和raw透明TCP共用helper。透明内部私有泛型on_drop callback区分内核socket与generic嵌入流；后者继续保留stream到原取消/期限结束。TUN原外层aborted select不变，普通HTTP保留Hyper原断开管理，不新增并发reader。没有改变配置、认证、路由、默认TCP256/UDP64/测速8或全局输出额度。
+
+先增加7项runtime集成，真实RED为app过滤目标 **9通过/4失败**，失败独立包含SOCKS4、SOCKS5、CONNECT RST及未读data后RST，没有编译失败。目标地址由bound未listen的本地socket持有，测试使用set_zero_linger并回读选项；RST阶段使用实时时钟，不靠虚拟时钟自动跳过60秒。直接保留实际TCP Budget Arc，验证tracker0、permit1和新协议握手，不以仅看空tracker代替额度归还。两个RED涉及的测试源文件从RED到最终逐字一致，SHA链保留。
+
+新增6项helper unit与2项raw透明handler回归，共15项新测试；最终过滤定向 **21项**、fmt/严格Clippy及Rust全量 **2496项/63 suites**、app Release **537项**通过，0失败/忽略。覆盖RST/未读data/FIN后RST组合，正常data和FIN不结束error等待且实际字节仍可读取、FIN后能回写tail，缓存ERROR已消费后的Pending/取消，固定60秒、future drop关闭socket、控制取消与停机。runtime在第30秒发送数据并FIN，第59秒仍持有，原第60秒结束且计数0；有持续写入时取消的检查只证明实际有写入后仍能回收，不宣称内核收窗已饱和或已量测最坏背压容量。
+
+新host Release真实CLI按SOCKS4/SOCKS5/CONNECT三个独立进程各执行普通RST、4096B未读data+RST、data+FIN后RST三轮，共 **9轮RST**；每轮API观察active null、累计应用字节0，同进程随后握手重新准入，末轮后再完成一次新握手及FIN→API取消。真实GET配置确认TCP上限1，controller用于readiness，不预占数据额度；共12个不同tracker哈希身份，3个核心均TERM exit0，binary SHA前后一致。观察仅受3秒完成期限约束，不把poll耗时当RST传播延迟/吞吐或RSS收益。补充脚本第一次因换行转义SyntaxError在执行前退出，未发功能请求；原脚本/失败日志保留，修正并通过py_compile后才执行以上9轮，无功能请求重试。
+
+同一新Release与固定Go `ac017cdd`（SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`）常规TCP **176严格检查/1一致观察**、HTTP **30严格检查/3差异观察**通过，观察不计共同严格。固定Go dropConn.ReadBuffer显式sleep60秒、Close/deadline不直接打断，源码显示owner可能继续等待；本批没有单独运行Go真实RST生命周期差分，不把Rust早回收说成共同Go能力。
+
+最终737份源码/设施清单SHA256 `f98ff6fed948b57ef5b9e4cc6e296e3acf36baddc5a3651cfc30d97dcb636baf`，原734份仅6个app Rust文件改变，新增helper及两测试文件；所有阶段与最终源码一致。既有Python工具和测试未修改，本批未重跑Python全量，也不沿用旧694项冒充本批重验。独立只读交叉审查核对fallback与各入口socket/guard/permit作用域；TUN aborted保留。
+
+host主程序 **7,688,016B**，SHA `a887ce3b43f03df3878229295953ffac182e5b420190c2bbbfc9a268548f8793`；ARM64 musl静态ELF **8,441,544B（约8.05MiB）**，SHA `1842589d4b7b214c33ffd0fd4c5eb189ec7d3c24742b5a90ee63d413e06a23b1`，machine183、无INTERP/DYNAMIC；比前批增加2536B，仍z/fat/unwind，lock/features/依赖未变。体积不是运行RSS或容量保证，没有重测设备RSS、吞吐或长稳。
+
+证据前缀 `target/reject-drop-*` 包括已完成macOS kqueue诊断的原脚本/输出/来源说明（含此前contextmanager设施失败）、真实RED/patch及测试SHA链、737冻结清单、focused/gate/Release/cross/Release app、脚本首个语法失败与修后输入SHA、真实CLI JSON、原生TCP/HTTP log/exit、audit与stage-result。kqueue诊断未重新运行以改写首次证据；不复制二进制归档。ERROR在Linux映射EPOLLERR仅源码核实及musl编译，raw透明handler用普通本地TCP调用的测试不等于真实REDIR/TPROXY内核接管；TUN、OpenWrt、LAN及设备负载未重新验收。无SSH、部署、sanitizer重建，不关闭历史未解决项，整体迁移目标继续active。

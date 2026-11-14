@@ -1,16 +1,16 @@
 //! Transparent TCP preserves optional sniff read-ahead before routing and dialing.
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use mihomo_common::{Destination, FlowMetadata, Network};
-use mihomo_core::{ConnectionContext, RuntimeSnapshot, TrackedTcp};
+use mihomo_core::{ConnectionContext, ConnectionGuard, RuntimeSnapshot, TrackedTcp};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REJECT_DROP_DELAY: Duration = Duration::from_secs(60);
 
 fn representable(address: SocketAddr) -> bool {
     address.port() != 0
@@ -72,6 +72,9 @@ pub(crate) async fn serve_tcp(
         Some(inbound_port),
         snapshot,
         context,
+        |socket, guard: ConnectionGuard| async move {
+            crate::reject_drop::wait(socket, guard.cancelled()).await;
+        },
     )
     .await
 }
@@ -89,19 +92,36 @@ where
 {
     let mut context = ConnectionContext::new("Tun", None);
     context.inbound_name = "DEFAULT-TUN".to_string();
-    serve_stream_with_context(socket, source, target, inbound_port, snapshot, context).await
+    serve_stream_with_context(
+        socket,
+        source,
+        target,
+        inbound_port,
+        snapshot,
+        context,
+        |socket, guard: ConnectionGuard| async move {
+            // Generic streams have no kernel SO_ERROR interface. TUN retains
+            // its independent aborted() observer in the owning runtime.
+            crate::reject_drop::until_cancelled(guard.cancelled()).await;
+            drop(socket);
+        },
+    )
+    .await
 }
 
-async fn serve_stream_with_context<S>(
+async fn serve_stream_with_context<S, D, F>(
     mut socket: S,
     source: SocketAddr,
     target: SocketAddr,
     inbound_port: Option<u16>,
     snapshot: Arc<RuntimeSnapshot>,
     context: ConnectionContext,
+    on_drop: D,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    D: FnOnce(S, ConnectionGuard) -> F,
+    F: Future<Output = ()>,
 {
     let mut flow = transparent_flow(source, target, inbound_port)?;
     let captured = crate::tcp_sniff::inspect(&mut socket, &[], &snapshot, &mut flow).await?;
@@ -116,10 +136,7 @@ where
         Ok(TrackedTcp::Stream(upstream, guard)) => (upstream, guard),
         Ok(TrackedTcp::Drop(guard)) => {
             drop(captured);
-            tokio::select! {
-                _ = guard.cancelled() => {}
-                _ = tokio::time::sleep(REJECT_DROP_DELAY) => {}
-            }
+            on_drop(socket, guard).await;
             return Ok(());
         }
         // There is no proxy-protocol acknowledgement on a transparent stream.

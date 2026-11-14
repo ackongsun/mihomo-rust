@@ -317,11 +317,7 @@ async fn relay_upgrade(upgrade: Upgrade, snapshot: &RuntimeSnapshot) -> io::Resu
                     let PrefixedStream { socket, prefix, .. } = parts.io.into_inner().into_inner();
                     drop(prefix);
                     drop(parts.read_buf);
-                    tokio::select! {
-                        _ = guard.cancelled() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-                    }
-                    drop(socket);
+                    crate::reject_drop::wait(socket, guard.cancelled()).await;
                     return Ok(());
                 }
                 Err(error) => return Err(error),

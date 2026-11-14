@@ -32,7 +32,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - SOCKS 每连接 8 KiB 握手缓冲，协议探测与 SOCKS 握手共 15 秒。HTTP 每次请求头读取另限 15 秒、原始头 8 KiB/64 字段；HTTP 头观察适配约 16 KiB 堆缓冲，Hyper 自身缓冲也显式受限。10 秒总拨号期限包括按需 DNS 和代理握手；大块数据由有界中继/流式 body 承接，不按 Content-Length 分配或给整个上传强加连接建立时限。
 - 规则匹配不分配或解析文本；仅到达允许解析的目标 IP 规则时调用共享异步地址 resolver，`no-resolve` 不触发解析。同角色 DIRECT 复用选路 IP；显式独立 `direct-nameserver` 按该角色重新解析。默认 localhost hosts 在规则前映射为 127.0.0.1，自定义 hosts 明确拒绝；普通 DNS/Fake-IP、DoH/DoT、上游策略及有界应答缓存见下文，GeoSite见文末本地资源合同，DoQ仍未实现。
 - 保持单一 Tokio 运行时；HTTP 数据面复用 Hyper，而非翻译 C++ Reactor/pump。`rust-toolchain.toml` 跟随 stable。协议库的 HTTP 编解码接口仍可独立测试，运行时主要由 Hyper 处理 framing，仅边界观察适配复用已有 Http1BodyFramer。
-- TCP 成功握手先于上游拨号，SOCKS5 BND 使用入站 socket 地址；HTTP 成功与认证失败均保留请求版本。REJECT 在成功握手后 EOF，REJECT-DROP 延迟 60 秒，普通 HTTP 转发则延迟后 502；等待均可被服务/客户端取消。已通过固定 Go 基线的相应用例；仍不等于全部差分或设备验收。
+- TCP 成功握手先于上游拨号，SOCKS5 BND 使用入站 socket 地址；HTTP 成功与认证失败均保留请求版本。REJECT 在成功握手后 EOF，REJECT-DROP 延迟 60 秒，普通 HTTP 转发则延迟后 502；服务/控制关闭可取消，内核TCP的明确传输错误现也可提前回收，正常FIN仍保持原等待（详见文末）。已通过固定 Go 基线的相应用例；仍不等于全部差分或设备验收。
 
 ## 网络与端口规则（2026-11-13）
 
@@ -900,3 +900,13 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - 原Vec预留8192+4096B、读取块4096B不变；读前累计未决头小于8192B，单次追加最多4096B，临时存储有界。每跳过一个信息头只drain该前缀，最多8次；没有按Content-Length分配、增加后台任务/队列或修改TCP/UDP/测速额度。最终越读前缀仍最多4095B，耗尽即释放的合同保持；容量不等于RSS。
 - 不新增内部计时器：所有响应共享调用方原建立deadline，不因信息响应续期；截断EOF仍ConnectionReset，底层错误保留kind，取消销毁唯一stream owner及缓冲。成组测试使用受控分片IO和duplex，覆盖合并/分片、边界、早到数据、半关闭、EOF与取消；真实进程验收只访问合成plain HTTP节点，不外推新TLS、透明路径或设备运行结果。
 - `tools/connect_response_probe.py` 复用既有Candidate/GoLoopbackBridge，backend只服务一条连接，另持有未listen的临时loopback目标socket，防止错误DIRECT回退触及其他服务。成功、拒绝、实际字节SHA/长度、EOF/reset、正常退出和binary SHA均单列。Go失败拨号在5秒ctx内可能重试，观察窗口8秒，Rust仍4秒；backend的connections=1只表示服务过一条连接，不证明核心只拨号一次，也不能把该观察当作单adapter拒绝延迟。Go扩展观察与Rust严格断言、200共同基线分列，超时不当作拒绝通过。
+
+
+## REJECT-DROP 的内核错误与半关闭（2026-11-14）
+
+- app私有 `reject_drop` 模块共用原60秒期限/取消future，并对SOCKS4/5、HTTP CONNECT与内核透明TCP的DROP socket等待明确错误。复用Tokio1.54.1 `ready(Interest::ERROR)` 和 `take_error`，不读取/丢弃应用载荷、不发送探测数据、不改变接收背压与应用流量统计；普通转发仍走原中继，不为每条正常连接新增观察任务或定时查询。
+- 先检查pending SO_ERROR，再等待ERROR就绪并检查真实错误；正常FIN只关闭对端写半边，不据此推断整个连接消失。若ERROR已缓存但SO_ERROR为None，不循环poll同一ready位，也不合成WouldBlock以绕过Tokio IO契约；仅此异常分支每250ms复查SO_ERROR，外层原60秒deadline和控制/服务取消继续有效。正常路径没有该周期检查；payload、FIN和错误复查都不延长期限。
+- helper按值持有唯一TcpStream，直到取消、原期限或明确错误后销毁；外层guard/运行代和TCP admission permit按原owner作用域释放。SOCKS先释放握手/嗅探buffer，CONNECT先解包Hyper并释放pre-read，随后进入相同等待；预读数据不在DROP中长期保留。普通HTTP保持Hyper原有断开管理，不新增并发reader争用其socket。
+- 透明共用函数通过私有on_drop callback选择等待策略，不增加公开trait、动态分派或堆装箱。真实内核TCP入口使用错误观察；generic嵌入流没有SO_ERROR，继续等原取消/期限并显式保留stream到结束。TUN拥有的 `aborted()` 外层select保持，对RST及栈停止仍可立即取消该generic路径；不把generic EOF当RST，不因收敛等待逻辑去掉TUN独立中止通知。
+- 固定Go的dropConn.ReadBuffer显式sleep60s，Close/deadline不会直接打断该sleep，源码显示其owner可能继续等待；本批早回收属于Rust资源策略增强，Go实际RST生命周期未做同项设备/进程差分。普通close若只产生FIN，仍可能保留到60秒，不能承诺所有客户端关闭都提前释放。
+- 真实macOS kqueue诊断与Rust socket测试区分FIN、RST、未读数据+RST、FIN后RST；单连接runtime回归直接观察budget许可和tracker，并用新握手证明可再准入。有持续写入时取消的测试未证明内核接收窗口已饱和，不称其完成最坏背压/内存容量验收。Linux ERROR映射依Mio EPOLLERR源码及musl编译，本批不宣称实际TPROXY/REDIR内核、TUN或OpenWrt运行已重新验收。

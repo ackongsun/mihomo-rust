@@ -27,7 +27,6 @@ const MAX_UDP_ASSOCIATIONS: usize = 64;
 const HANDSHAKE_CAPACITY: usize = 8192;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REJECT_DROP_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 enum ListenerKind {
@@ -1059,12 +1058,7 @@ async fn handle_connection(
         Ok(TrackedTcp::Drop(guard)) => {
             drop(captured);
             drop(buffer);
-            // The owner retains its permit throughout virtual DROP, while a
-            // control close or listener shutdown can end the wait immediately.
-            tokio::select! {
-                _ = guard.cancelled() => {}
-                _ = tokio::time::sleep(REJECT_DROP_DELAY) => {}
-            }
+            crate::reject_drop::wait(socket, guard.cancelled()).await;
             return Ok(());
         }
         // Acknowledgement has already been sent. Go closes on a route/dial

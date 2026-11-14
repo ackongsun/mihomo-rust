@@ -31,6 +31,7 @@ mod provider_http;
 mod provider_store;
 #[cfg(test)]
 mod provider_store_tests;
+mod reject_drop;
 mod reload;
 mod reload_diagnostics;
 mod reload_policy;

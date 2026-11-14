@@ -361,3 +361,64 @@ async fn tracked_transparent_socket_uses_actual_accepted_local_address() {
         state.shutdown_resolver().await;
     }
 }
+
+
+async fn raw_reject_drop_pair(
+    inbound_type: &'static str,
+) -> (
+    TcpStream,
+    tokio::net::TcpSocket,
+    Arc<RuntimeSnapshot>,
+    tokio::task::JoinHandle<io::Result<()>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = TcpStream::connect(address).await.unwrap();
+    let (socket, _) = listener.accept().await.unwrap();
+    let target = tokio::net::TcpSocket::new_v4().unwrap();
+    target.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let state = snapshot("rules: ['MATCH,REJECT-DROP']");
+    let current = state.clone();
+    let destination = target.local_addr().unwrap();
+    let owner = tokio::spawn(serve_tcp(socket, destination, address.port(), inbound_type, current));
+    bounded(async {
+        while state.connections().snapshot().connections.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }).await;
+    (client, target, state, owner)
+}
+
+#[tokio::test]
+async fn raw_reject_drop_rst_releases_transparent_owner_and_tracker() {
+    for inbound_type in ["Redir", "TProxy"] {
+        let (client, _target, state, owner) = raw_reject_drop_pair(inbound_type).await;
+        assert_eq!(state.connections().snapshot().connections.len(), 1);
+        client.set_zero_linger().unwrap();
+        drop(client);
+        bounded(owner).await.unwrap().unwrap();
+        let view = state.connections().snapshot();
+        assert!(view.connections.is_empty());
+        assert_eq!((view.upload_total, view.download_total), (0, 0));
+        state.shutdown_resolver().await;
+    }
+}
+
+#[tokio::test]
+async fn raw_reject_drop_fin_keeps_transparent_owner_until_original_deadline() {
+    for inbound_type in ["Redir", "TProxy"] {
+        let (mut client, _target, state, owner) = raw_reject_drop_pair(inbound_type).await;
+        client.shutdown().await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(!owner.is_finished());
+        assert_eq!(state.connections().snapshot().connections.len(), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        bounded(owner).await.unwrap().unwrap();
+        assert_eq!(bounded(client.read(&mut [0])).await.unwrap(), 0);
+        assert!(state.connections().snapshot().connections.is_empty());
+        state.shutdown_resolver().await;
+    }
+}
