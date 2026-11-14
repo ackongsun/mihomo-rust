@@ -1694,3 +1694,23 @@ host主程序 **7,688,016B**，SHA `a887ce3b43f03df3878229295953ffac182e5b420190
 最终738份源码/设施清单SHA256 `0c621fa837e2c041dc3f3252b4335f660797b8ac18dc7ee17c446e2548c4d6d7`；原737份仅3个app Rust文件及两份已有Python工具/设施改变，新增一个Rust测试文件。原RED测试源、原8项前缀/两追加case、所有phase exit/输入SHA与当前源码一致。host主程序 **7,688,032B**，SHA `8dbf1f01f240c4f37447a8ed1c9cb2280cb8bb7f570f56cb37eb5cb8eb1e346f`；ARM64 musl静态ELF **8,442,816B（约8.05MiB）**，SHA `6c737de1d7cebdf64ebf86af5eec72b67381f32ce05f66df07f6557c1bd41383`，machine183、无INTERP/DYNAMIC，较前批增加1272B。仍z/fat/unwind、lock/features/依赖未变；Weak/owner释放不等于已量测RSS下降、吞吐或设备长稳改善。
 
 证据前缀 `target/http-generation-*`：原RED/patch及测试源、前缀SHA链、738冻结输入、focused/Python/gate/Release/cross/Release app、原生reload KEEPALIVE/SCOPE/SUMMARY及TCP/HTTP log/exit、构建前后产物SHA、audit与stage-result。两Agent交叉只读核对IO lease、认证引用/内存锁与原生fixture资源关闭，未新增验证请求；不复制二进制归档。无SSH、部署、sanitizer重建或当前产物OpenWrt/透明路径运行验收，整体迁移目标继续active。
+
+## TCP 上游建立期间的客户端 RST 取消（2026-11-14）
+
+旧SOCKS4/5、已接管HTTP CONNECT及内核透明TCP在等待上游拨号/代理握手时不观察下游错误，客户端真实RST后仍可能保留未完成上游、TCP许可与运行代到原10秒建立期限。现将原DROP的ERROR/SO_ERROR观察复用到transport liveness模块，在原owner中与一次 `connect_tcp_tracked` future竞争；明确下游错误先到就取消未完成建立并释放，不把客户端RST伪报为节点失败。合法FIN、未读业务数据、空闲流和原10秒绝对期限保持；不加后台任务、重复FD或持续读/丢弃payload，250ms复查仍只限已缓存ERROR却无SO_ERROR的原异常路径。
+
+CONNECT在OnUpgrade完成后提前downcast，复用泛型PrefixedStream及Bytes，按Hyper预读→compat缓存→原socket顺序无拷贝重放；sniff/relay继续读组合流，DROP释放各层前缀。普通HTTP与101的监督合同保持。透明helper只用一对静态回调区分raw socket与generic stream；generic/TUN无SO_ERROR，仍由原外层aborted/全局取消处理，不以EOF假充RST。没有增加依赖、修改profile、扩大额度或添加连接池。
+
+先补13项Rust用例（SOCKS5项、HTTP3项、透明4项、前缀空读取1项），真实RED为 **556通过/4失败**，不是编译失败；四失败分别是SOCKS4、SOCKS5、HTTP CONNECT、raw透明入口RST后未及时释放。所有原RED测试全文SHA保持不变。修后app **560项**通过；随后只将透明helper两个私有生命周期回调配成tuple参数，测试不变，最终完整fmt/严格Clippy及Rust门禁 **2519项/63 suites/0失败忽略**、app Release **560项**、workspace Release与ARM64 musl构建通过。中间focused输入与最终输入分列保存，不把早期focused说成最终源码再次定向运行。
+
+SOCKS测试通过真实Supervisor在挂起setup中完整reload，并在RST后同一个3秒实时时钟窗口内验证backend关闭、单TCP许可回收、旧snapshot/auth Weak释放，再用真实协议握手及第二次backend CONNECT证明可再次准入。HTTP覆盖空/合并early字节的RST与替代隧道、FIN-only/queued/queued+FIN、停机；透明raw helper用普通本地TCP调用，覆盖Redir/TProxy类型、8193B排队字节/计数、FIN后tail及owner abort。原10秒期限包含第9秒部分代理应答但不续期的对照；generic peer drop仍等原期限。raw helper测试不等于真实REDIR/TPROXY内核接管或TUN运行验收。
+
+独立进程设施首次对上一版host核心（SHA `8dbf1f01f240c4f37447a8ed1c9cb2280cb8bb7f570f56cb37eb5cb8eb1e346f`）实际为 **5通过/7失败**：6个RST场景均等backend关闭超时，另1个HTTP空CONNECT在前端ACK之前FIN，读取初始应答时EOF。源码表明原脚本在request_tunnel中先SHUT_WR再读ACK，而本批合同要求前端ACK和backend完整CONNECT后才FIN；源码时序偏离已确认，具体失败调度未做诊断，不将其称为新核心回归或已修产品问题。原脚本SHA `f5895e8b3170230b7661b45a0d61be0783e5fef5912b00a893e5628942e3746c`及原报告/日志保留。最终设施将初始FIN与RST后替代流的FIN时点都校正到已挂起setup，保留全部实际EOF、字节、tail及3秒断言；原ACK前FIN观察继续未关闭。
+
+新Release在最终设施（SHA `0777fb1c24bf50ebb51d4eb72c00a3e4e6e67d5db0d6e2786bb2fe5af3dc402d`）下 **12项通过**：SOCKS4/5/HTTP三入口各RST空/early与FIN空/early，功能请求0重试，所有核心TERM退出0。每个RST后的单一3秒窗口包含backend实际关闭、唯一TCP槽再次准入、第二次backend完整CONNECT及完整双向载荷/FIN tail；允许旧backend终态EOF/reset，本次实际6项均EOF。方法协商readiness屏障只做050100→0500→FIN→实际EOF，不发CONNECT，重试与功能分列；本次12项各1次readiness。readiness设施在首次执行前已修正，不能当作已发生的功能故障或新增严格检查。未测吞吐或RSS，不从这个短窗口推导设备性能。
+
+同一新Release与固定Go `ac017cdd`（SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`）常规TCP **176严格检查/1一致观察**、HTTP **30严格检查/3差异观察**、HTTP重载 **11共同组/两端22严格检查及6 Rust策略**通过。观察不混入严格数，RST提前取消属于Rust资源合同，未宣称Go同能力或完整reload等价；Go池复用及用户名等既有差异保持。Python工具/设施源未改，本批未另跑700项Python全量或全部加密协议矩阵，历史已记录失败不因所选回归通过而关闭。
+
+最终741份源码/设施输入SHA256 `ff98b6565d12d61fd3ea0d6f9e7e3a8b2e85a35ad070c7090f62ae91539fc97c`，相对前批738输入仅9个既有Rust文件变化，新增3个Rust测试文件。host主程序 **7,688,048B**，SHA `8b6662c0ce345703242eda5b1b6b47b023e632c71088859c035b31cbceb87d34`；ARM64 musl静态ELF **8,446,136B（约8.05MiB）**，SHA `dcc11503203fd9a0ab3312d65a6a8696e600b1e7c863dc2d0921e0d00b1ed969`，machine183、无INTERP/DYNAMIC，较前批增加3320B。仍z/fat/unwind、lock/features/依赖与默认TCP256/UDP64/health8保持；取消及Weak释放不等于已量测RSS下降。
+
+证据前缀 `target/tcp-setup-*`：阶段计划、RED原patch/测试全文与SHA、741输入及focused/final源链、首次与最终进程设施源码身份/JSON/log/exit、gate/Release/cross/app Release、三项Go原生回归、产物前后SHA、audit与stage-result。三Agent分工测试及生产/设施只读交叉审查；没有SSH、部署、真实订阅/节点、sanitizer重建或二进制多份归档。当前产物未做OpenWrt、LAN/透明内核、加密设备负载或长稳验收，整体迁移目标继续active。

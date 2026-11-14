@@ -4,7 +4,28 @@ use std::io;
 use std::time::Duration;
 
 use socket2::{SockRef, TcpKeepalive};
+use tokio::io::Interest;
 use tokio::net::TcpStream;
+
+const ERROR_RECHECK: Duration = Duration::from_millis(250);
+
+/// Wait for a terminal kernel error without reading data or treating a legal
+/// write half-close as disconnection. The caller owns cancellation/deadlines.
+pub async fn wait_for_error(stream: &TcpStream) -> io::Result<()> {
+    if let Some(error) = stream.take_error()? {
+        return Err(error);
+    }
+    stream.ready(Interest::ERROR).await?;
+    loop {
+        if let Some(error) = stream.take_error()? {
+            return Err(error);
+        }
+        // Another operation may have consumed SO_ERROR while ERROR readiness
+        // remains cached. Avoid spinning on that event or faking WouldBlock.
+        // Healthy sockets create no timer; only this exceptional path polls.
+        tokio::time::sleep(ERROR_RECHECK).await;
+    }
+}
 
 /// Apply kernel keepalive and bounded unacknowledged-write detection.
 pub fn configure(stream: &TcpStream) -> io::Result<()> {

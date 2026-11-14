@@ -1,6 +1,44 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[tokio::test]
+async fn prefixed_stream_empty_read_preserves_prefix_without_waiting_for_socket() {
+    for prefix in [Vec::new(), b"early-tunnel-bytes".to_vec()] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = PrefixedStream {
+            socket,
+            prefix: prefix.clone().into(),
+            offset: 0,
+        };
+        std::future::poll_fn(|cx| {
+            let mut out = ReadBuf::new(&mut []);
+            assert!(matches!(
+                Pin::new(&mut stream).poll_read(cx, &mut out),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(stream.offset, 0);
+            assert_eq!(&stream.prefix[..], prefix.as_slice());
+            Poll::Ready(())
+        })
+        .await;
+        client.write_all(b"tail").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut actual = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut actual))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut expected = prefix;
+        expected.extend_from_slice(b"tail");
+        assert_eq!(actual, expected);
+        assert!(stream.prefix.is_empty());
+    }
+}
+
 #[test]
 fn fqdn_authorities_normalize_routing_destinations_and_preserve_wire_host() {
     for require_port in [false, true] {

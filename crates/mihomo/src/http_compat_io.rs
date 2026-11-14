@@ -51,6 +51,10 @@ impl<T> HttpCompatIo<T> {
     pub(crate) fn into_inner(self) -> T {
         self.inner
     }
+
+    pub(crate) fn get_ref(&self) -> &T {
+        &self.inner
+    }
 }
 
 fn frame_body(headers: &[httparse::Header<'_>]) -> Option<Http1BodyDescriptor> {

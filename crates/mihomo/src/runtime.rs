@@ -1040,13 +1040,15 @@ async fn handle_connection(
     .to_string();
     context.inbound_user = request.user;
     // Bound DNS, TCP establishment and proxy negotiation as one operation.
-    let upstream = snapshot
-        .connect_tcp_tracked(
+    let upstream = tokio::select! {
+        biased;
+        _ = mihomo_transport::wait_for_tcp_error(&socket) => return Ok(()),
+        result = snapshot.connect_tcp_tracked(
             &flow,
             tokio::time::Instant::now() + CONNECT_TIMEOUT,
             context,
-        )
-        .await;
+        ) => result,
+    };
     let (mut upstream, guard) = match upstream {
         Ok(TrackedTcp::Stream(upstream, guard)) => (upstream, guard),
         Ok(TrackedTcp::Drop(guard)) => {

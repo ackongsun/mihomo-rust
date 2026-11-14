@@ -72,9 +72,12 @@ pub(crate) async fn serve_tcp(
         Some(inbound_port),
         snapshot,
         context,
-        |socket, guard: ConnectionGuard| async move {
-            crate::reject_drop::wait(socket, guard.cancelled()).await;
-        },
+        (
+            |socket, guard: ConnectionGuard| async move {
+                crate::reject_drop::wait(socket, guard.cancelled()).await;
+            },
+            async |socket: &mut TcpStream| mihomo_transport::wait_for_tcp_error(socket).await,
+        ),
     )
     .await
 }
@@ -99,40 +102,46 @@ where
         inbound_port,
         snapshot,
         context,
-        |socket, guard: ConnectionGuard| async move {
-            // Generic streams have no kernel SO_ERROR interface. TUN retains
-            // its independent aborted() observer in the owning runtime.
-            crate::reject_drop::until_cancelled(guard.cancelled()).await;
-            drop(socket);
-        },
+        (
+            |socket, guard: ConnectionGuard| async move {
+                // Generic streams have no kernel SO_ERROR interface. TUN retains
+                // its independent aborted() observer in the owning runtime.
+                crate::reject_drop::until_cancelled(guard.cancelled()).await;
+                drop(socket);
+            },
+            async |_socket: &mut S| std::future::pending::<io::Result<()>>().await,
+        ),
     )
     .await
 }
 
-async fn serve_stream_with_context<S, D, F>(
+async fn serve_stream_with_context<S, D, F, E>(
     mut socket: S,
     source: SocketAddr,
     target: SocketAddr,
     inbound_port: Option<u16>,
     snapshot: Arc<RuntimeSnapshot>,
     context: ConnectionContext,
-    on_drop: D,
+    (on_drop, on_error): (D, E),
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     D: FnOnce(S, ConnectionGuard) -> F,
     F: Future<Output = ()>,
+    E: std::ops::AsyncFnOnce(&mut S) -> io::Result<()>,
 {
     let mut flow = transparent_flow(source, target, inbound_port)?;
     let captured = crate::tcp_sniff::inspect(&mut socket, &[], &snapshot, &mut flow).await?;
-    let (mut upstream, guard) = match snapshot
-        .connect_tcp_tracked(
+    let upstream = tokio::select! {
+        biased;
+        _ = on_error(&mut socket) => return Ok(()),
+        result = snapshot.connect_tcp_tracked(
             &flow,
             tokio::time::Instant::now() + CONNECT_TIMEOUT,
             context,
-        )
-        .await
-    {
+        ) => result,
+    };
+    let (mut upstream, guard) = match upstream {
         Ok(TrackedTcp::Stream(upstream, guard)) => (upstream, guard),
         Ok(TrackedTcp::Drop(guard)) => {
             drop(captured);
@@ -174,3 +183,7 @@ pub(crate) fn self_target(target: SocketAddr, listen: SocketAddr, local_ips: &[I
 mod tests {
     include!("transparent_tcp_tests.rs");
 }
+
+#[cfg(test)]
+#[path = "transparent_setup_tests.rs"]
+mod setup_tests;

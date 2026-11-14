@@ -124,25 +124,28 @@ impl hyper::body::Body for TrackedBody {
     }
 }
 
-struct PrefixedStream {
-    socket: TcpStream,
-    prefix: Vec<u8>,
+struct PrefixedStream<S = TcpStream> {
+    socket: S,
+    prefix: Bytes,
     offset: usize,
 }
 
-impl AsyncRead for PrefixedStream {
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.offset < this.prefix.len() && out.remaining() != 0 {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if this.offset < this.prefix.len() {
             let count = out.remaining().min(this.prefix.len() - this.offset);
             out.put_slice(&this.prefix[this.offset..this.offset + count]);
             this.offset += count;
             if this.offset == this.prefix.len() {
-                this.prefix = Vec::new();
+                this.prefix = Bytes::new();
                 this.offset = 0;
             }
             return Poll::Ready(Ok(()));
@@ -151,7 +154,7 @@ impl AsyncRead for PrefixedStream {
     }
 }
 
-impl AsyncWrite for PrefixedStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -206,7 +209,7 @@ pub(crate) async fn serve(
     });
     let io = TokioIo::new(HttpCompatIo::new(PrefixedStream {
         socket,
-        prefix,
+        prefix: prefix.into(),
         offset: 0,
     }));
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -311,27 +314,35 @@ async fn relay_upgrade(upgrade: Upgrade) -> io::Result<()> {
             let downstream = tokio::time::timeout(SETUP_TIMEOUT, downstream)
                 .await?
                 .map_err(io::Error::other)?;
-            // Read through Upgraded so Hyper's already buffered tunnel bytes
-            // participate in sniffing and are replayed exactly once.
-            let mut downstream = TokioIo::new(downstream);
+            let parts = downstream
+                .downcast::<TokioIo<HttpCompatIo<PrefixedStream>>>()
+                .map_err(|_| io::Error::other("unexpected HTTP upgrade transport"))?;
+            // Preserve Hyper's pre-read before the compatibility adapter's
+            // remaining input, while exposing the owned socket for errors.
+            let mut downstream = PrefixedStream {
+                socket: parts.io.into_inner(),
+                prefix: parts.read_buf,
+                offset: 0,
+            };
             let captured =
                 crate::tcp_sniff::inspect(&mut downstream, &[], &snapshot, &mut flow).await?;
             // As in Go, CONNECT's 200 precedes route establishment.
-            let (mut upstream, guard) = match snapshot
-                .connect_tcp_tracked(&flow, tokio::time::Instant::now() + SETUP_TIMEOUT, context)
-                .await
-            {
+            let upstream = tokio::select! {
+                biased;
+                _ = mihomo_transport::wait_for_tcp_error(&downstream.socket.get_ref().socket) => return Ok(()),
+                result = snapshot.connect_tcp_tracked(
+                    &flow, tokio::time::Instant::now() + SETUP_TIMEOUT, context,
+                ) => result,
+            };
+            let (mut upstream, guard) = match upstream {
                 Ok(TrackedTcp::Stream(upstream, guard)) => (upstream, guard),
                 Ok(TrackedTcp::Drop(guard)) => {
                     drop(captured);
                     // Free parser pre-read allocations for the delayed DROP.
-                    let parts = downstream
-                        .into_inner()
-                        .downcast::<TokioIo<HttpCompatIo<PrefixedStream>>>()
-                        .map_err(|_| io::Error::other("unexpected HTTP upgrade transport"))?;
-                    let PrefixedStream { socket, prefix, .. } = parts.io.into_inner().into_inner();
+                    let PrefixedStream { socket, prefix, .. } = downstream;
                     drop(prefix);
-                    drop(parts.read_buf);
+                    let PrefixedStream { socket, prefix, .. } = socket.into_inner();
+                    drop(prefix);
                     crate::reject_drop::wait(socket, guard.cancelled()).await;
                     return Ok(());
                 }
