@@ -14,6 +14,9 @@ mod readers;
 #[path = "reject_drop_runtime_tests.rs"]
 mod reject_drop;
 
+#[path = "http_generation_runtime_tests.rs"]
+mod http_generation;
+
 async fn ui_runtime_ports<const N: usize>() -> [SocketAddr; N] {
     let mut reservations = Vec::new();
     for _ in 0..N {

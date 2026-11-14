@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """One-shot native Go/Rust PUT /configs interoperability on synthetic loopback.
 
-Nine shared groups cover payload/path precedence, exact force semantics,
+Eleven shared groups cover payload/path precedence, exact force semantics,
 traditional TCP listener migration, same-port SOCKS to mixed reassignment, default-file identity,
-controller retention, malformed YAML and log-level updates. Rust-only
+controller retention, malformed YAML, ordinary HTTP keepalive across reload
+and log-level updates. Rust-only
 path/body/transaction/resource and drained-file filtering policies are counted
 separately. Invalid/conflicting log destinations fail transactionally; Rust-only
 capacity changes are verified by reload_capacity_interop.py; enabling TUN
@@ -30,8 +31,10 @@ import tempfile
 import time
 from urllib.parse import urlencode
 
-from controller_interop import ControllerCandidate, TOKEN, request
+from controller_interop import ControllerCandidate, TOKEN, read_head as read_origin_head, request
 from go_loopback import GoLoopbackBridge
+from http_interop import (read_head as read_http_message_head, read_n as read_http_body,
+                          read_response as read_http_response)
 from reload_signal_interop import (IO_TIMEOUT, MAX_CONFIG_BYTES, MAX_LOG_BYTES, MAX_READY_ATTEMPTS,
                                    READY_IO_TIMEOUT, READY_TIMEOUT, Origin,
                                    SignalCandidate, Suite, Tunnel, WorkflowFailure,
@@ -39,7 +42,7 @@ from reload_signal_interop import (IO_TIMEOUT, MAX_CONFIG_BYTES, MAX_LOG_BYTES, 
                                    connect_socks)
 from tcp_interop import EchoEndpoint, binary_path, emit, free_port, http_head, remaining, require
 
-COMMON_GROUPS = 9
+COMMON_GROUPS = 11
 LOG_LEVEL_CYCLE = ("info", "silent", "debug", "warning", "error", "info")
 REPLACEMENT_SECRET = "synthetic-http-reload-replacement-secret"
 OLD_ORIGIN = "https://old.synthetic.test"
@@ -280,6 +283,165 @@ def inactive(port):
         return
     with stream:
         raise AssertionError("disabled listener still accepts TCP")
+
+
+def keepalive_configuration(current, stage, route):
+    require(stage in ("payload", "policy") and route in ("DIRECT", "REJECT"),
+            "unknown ordinary HTTP reload fixture stage")
+    updated = copy.deepcopy(current)
+    updated["authentication"] = [f"http-user-{stage}:http-{stage}-synthetic-password"]
+    updated["proxy-groups"][0]["name"] = "http-keepalive-" + stage
+    updated["rules"][-1] = "MATCH," + route
+    return updated
+
+
+def ordinary_request(stream, origin, path, config=None, *, keep_alive=False):
+    require(path in ("/slow-before-reload", "/after-reload", "/fresh-auth",
+                     "/before-failed-reload", "/after-failed-reload"),
+            "unknown ordinary HTTP fixture path")
+    auth = ""
+    if config is not None:
+        token = base64.b64encode(":".join(credentials(config)).encode()).decode("ascii")
+        auth = f"Proxy-Authorization: Basic {token}\r\n"
+    persistence = "Proxy-Connection: keep-alive\r\n" if keep_alive else ""
+    # No client half-close: Hyper treats ordinary HTTP EOF as cancellation.
+    stream.sendall((f"GET http://127.0.0.1:{origin.port}{path} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{origin.port}\r\n{auth}{persistence}\r\n").encode())
+
+
+def fixed_http_head(reader):
+    parsed = read_http_message_head(reader)
+    require(parsed is not None, "ordinary HTTP response omitted its head")
+    start, headers = parsed
+    fields = start.split(b" ", 2)
+    require(len(fields) >= 2 and fields[0] in (b"HTTP/1.0", b"HTTP/1.1")
+            and fields[1] == b"200", "ordinary origin response was not 200")
+    length = headers.get("content-length", "")
+    require(length.isascii() and length.isdecimal() and int(length) <= 4096
+            and "transfer-encoding" not in headers,
+            "ordinary response must have one bounded Content-Length")
+    return headers, int(length)
+
+
+def ordinary_origin(origin, path):
+    upstream, peer = origin.listener.accept()
+    try:
+        require(peer[0] == "127.0.0.1", "ordinary HTTP origin escaped loopback")
+        upstream.settimeout(IO_TIMEOUT)
+        head = read_origin_head(upstream)
+        require(head.split(b"\r\n", 1)[0] == f"GET {path} HTTP/1.1".encode(),
+                "ordinary HTTP origin request path or method differs")
+        require(b"proxy-authorization:" not in head.lower(),
+                "ordinary HTTP forwarded proxy credentials")
+        return upstream
+    except BaseException:
+        upstream.close()
+        raise
+
+
+def origin_response_head(upstream, body):
+    require(len(body) <= 4096, "ordinary origin body exceeds its bound")
+    # Go's HTTP Transport can pool a prior upstream. Explicit close plus the
+    # actual socket close below forces its next request through a fresh dial.
+    upstream.sendall((f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n"
+                      "Connection: close\r\n\r\n").encode())
+
+
+def ordinary_error(reader, status):
+    response = read_http_response(reader)
+    require(response is not None and response["status"] == status,
+            "ordinary HTTP error status differs")
+    require(len(response["body"]) <= 4096, "ordinary HTTP error body exceeds its bound")
+    require(reader.read(1) == b"", "ordinary HTTP error did not close the client")
+    return len(response["body"])
+
+
+def no_ordinary_origin(origin):
+    readable, _, _ = select.select([origin.listener], [], [], .1)
+    if readable:
+        leaked, _ = origin.listener.accept()
+        leaked.close()
+        raise AssertionError("rejected ordinary request reached its origin")
+
+
+def ordinary_reload_rules(candidate, current, origin):
+    require(current["mode"] == "rule" and current["rules"][-1] == "MATCH,DIRECT",
+            "slow-body fixture must begin with DIRECT routing")
+    updated = keepalive_configuration(current, "payload", "REJECT")
+    body = b"old-response-prefix\x00old-response-tail\xff"
+    prefix = body[:7]
+    with ExitStack() as owners:
+        client = owners.enter_context(socket.create_connection(
+            ("127.0.0.1", candidate.tunnel_port), timeout=IO_TIMEOUT))
+        client.settimeout(IO_TIMEOUT)
+        reader = owners.enter_context(client.makefile("rb"))
+        ordinary_request(client, origin, "/slow-before-reload", current, keep_alive=True)
+        upstream = owners.enter_context(ordinary_origin(origin, "/slow-before-reload"))
+        origin_response_head(upstream, body)
+        upstream.sendall(prefix)
+        headers, length = fixed_http_head(reader)
+        require(length == len(body) and read_http_body(reader, len(prefix)) == prefix,
+                "slow old response prefix differs")
+        require(headers.get("proxy-connection", "").lower() == "keep-alive",
+                "old response did not retain the client connection")
+        put(candidate, payload=updated)
+        ready(candidate, updated)
+        assert_view(view(candidate), updated)
+        upstream.sendall(body[len(prefix):])
+        upstream.shutdown(socket.SHUT_WR)
+        upstream.close()
+        require(read_http_body(reader, length - len(prefix)) == body[len(prefix):],
+                "reload interrupted or corrupted the old response body")
+        # This is the same trusted client socket, with no second credentials.
+        ordinary_request(client, origin, "/after-reload")
+        trusted_error_bytes = ordinary_error(reader, 502)
+        no_ordinary_origin(origin)
+    errors = []
+    for config, status in ((current, 403), (updated, 502)):
+        with socket.create_connection(("127.0.0.1", candidate.tunnel_port), timeout=IO_TIMEOUT) as fresh:
+            fresh.settimeout(IO_TIMEOUT)
+            with fresh.makefile("rb") as reader:
+                ordinary_request(fresh, origin, "/fresh-auth", config)
+                errors.append(ordinary_error(reader, status))
+        no_ordinary_origin(origin)
+    emit("KEEPALIVE_EVIDENCE", engine=candidate.name, case="slow-body-then-new-rules-and-auth",
+         old_body_bytes=len(body), same_client_trusted_status=502, fresh_statuses=[403, 502],
+         bounded_error_body_bytes=[trusted_error_bytes, *errors], origin_connections=1,
+         old_upstream_explicitly_closed=True, functional_request_retries=0)
+    return updated
+
+
+def ordinary_failed_reload(candidate, current, origin):
+    valid = keepalive_configuration(current, "policy", "DIRECT")
+    put(candidate, payload=valid)
+    ready(candidate, valid)
+    with ExitStack() as owners:
+        client = owners.enter_context(socket.create_connection(
+            ("127.0.0.1", candidate.tunnel_port), timeout=IO_TIMEOUT))
+        client.settimeout(IO_TIMEOUT)
+        reader = owners.enter_context(client.makefile("rb"))
+        for index, path in enumerate(("/before-failed-reload", "/after-failed-reload")):
+            if index:
+                put(candidate, payload="rules: [\n", expected=400)
+                ready(candidate, valid)
+                assert_view(view(candidate), valid)
+            ordinary_request(client, origin, path, valid if index == 0 else None, keep_alive=index == 0)
+            with ordinary_origin(origin, path) as upstream:
+                body = f"last-good-response-{index}".encode()
+                origin_response_head(upstream, body)
+                upstream.sendall(body)
+                upstream.shutdown(socket.SHUT_WR)
+            headers, length = fixed_http_head(reader)
+            require(length == len(body) and read_http_body(reader, length) == body,
+                    "failed reload changed the last-good ordinary HTTP route or body")
+            if index == 0:
+                require(headers.get("proxy-connection", "").lower() == "keep-alive",
+                        "ordinary first response did not keep the client socket")
+        require(reader.read(1) == b"", "final ordinary HTTP response did not close")
+    emit("KEEPALIVE_EVIDENCE", engine=candidate.name, case="failed-reload-keeps-last-good",
+         origin_connections=2, same_client_socket=True, old_upstream_explicitly_closed=True,
+         failed_reload_status=400, functional_request_retries=0)
+    return valid
 
 
 def same_port_configuration(moved, identity):
@@ -530,6 +692,11 @@ def run_engine(suite, engine, binary, directory):
                 require((directory / "config.yaml").read_bytes() == default_bytes, "reload mutated the default file")
             suite.common(engine, "malformed-yaml-400-keeps-last-valid-configuration", malformed)
 
+            controller = suite.common(engine, "ordinary-keepalive-slow-body-then-new-rules-and-new-session-auth",
+                                      lambda: ordinary_reload_rules(candidate, controller, origin))
+            controller = suite.common(engine, "ordinary-keepalive-failed-reload-retains-last-good-route",
+                                      lambda: ordinary_failed_reload(candidate, controller, origin))
+
             controller = suite.common(engine, "put-log-level-info-silent-debug-warning-error-info-with-functional-data",
                                       lambda: reload_log_levels(candidate, controller, origin))
             if engine == "rust":
@@ -562,7 +729,10 @@ def main():
          unsupported_reload_resources=["TUN"],
          log_level_cycle=list(LOG_LEVEL_CYCLE), go_file_filter_claim=False,
          go_204_alone_is_listener_activation=False, same_port_direction="SOCKS to mixed",
-         mixed_to_socks_go_equivalence=False, same_port_old_go_flow_reset="separate observation")
+         mixed_to_socks_go_equivalence=False, same_port_old_go_flow_reset="separate observation",
+         ordinary_keepalive_upstream_policy="Content-Length and Connection:close; old upstream socket actually closed",
+         go_every_request_reroutes_with_pooled_upstream=False,
+         ordinary_keepalive_user_metadata_equivalence=False)
     with tempfile.TemporaryDirectory(prefix="mihomo-http-reload-interop-") as temporary:
         for engine, binary in [("go", args.go_binary), ("rust", args.rust_binary)]:
             run_engine(suite, engine, binary, Path(temporary) / engine)

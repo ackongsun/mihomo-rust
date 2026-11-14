@@ -1671,3 +1671,26 @@ raw SOCKS、解包Hyper且释放pre-read后的CONNECT和raw透明TCP共用helper
 host主程序 **7,688,016B**，SHA `a887ce3b43f03df3878229295953ffac182e5b420190c2bbbfc9a268548f8793`；ARM64 musl静态ELF **8,441,544B（约8.05MiB）**，SHA `1842589d4b7b214c33ffd0fd4c5eb189ec7d3c24742b5a90ee63d413e06a23b1`，machine183、无INTERP/DYNAMIC；比前批增加2536B，仍z/fat/unwind，lock/features/依赖未变。体积不是运行RSS或容量保证，没有重测设备RSS、吞吐或长稳。
 
 证据前缀 `target/reject-drop-*` 包括已完成macOS kqueue诊断的原脚本/输出/来源说明（含此前contextmanager设施失败）、真实RED/patch及测试SHA链、737冻结清单、focused/gate/Release/cross/Release app、脚本首个语法失败与修后输入SHA、真实CLI JSON、原生TCP/HTTP log/exit、audit与stage-result。kqueue诊断未重新运行以改写首次证据；不复制二进制归档。ERROR在Linux映射EPOLLERR仅源码核实及musl编译，raw透明handler用普通本地TCP调用的测试不等于真实REDIR/TPROXY内核接管；TUN、OpenWrt、LAN及设备负载未重新验收。无SSH、部署、sanitizer重建，不关闭历史未解决项，整体迁移目标继续active。
+
+
+## 普通 HTTP keepalive 的请求运行代与认证引用（2026-11-14）
+
+旧runtime在HTTP handler整个生命周期持初始RuntimeGeneration，ForwardState和relay_upgrade又保初始snapshot；普通keepalive后续请求因此继续旧规则，并使旧路由/DNS资源长期被空闲会话保留。core退休容量同时计snapshot和authenticator引用，只改snapshot字段而留下旧认证Arc也不能释放该退代身份。
+
+生产HTTP现复用既有SnapshotSource，在完整请求认证/语法校验后、首次业务await前pin一次当前snapshot，不重建runtime、路由表、TLS材料或资源。普通请求把pin转入Exchange，由driver/body/101及普通DROP持到实际完成/取消；CONNECT把pin随Upgrade命令移动，覆盖sniff、拨号、raw relay及DROP，接管时不重新选代。失败/send失败/driver abort沿现有owner与JoinSet回收，Watch不反向保Exchange。已开始的旧响应body/trailer与CONNECT/101隧道不迁移，规则/节点更新影响后续新HTTP请求。
+
+认证仍在HTTP handler入口捕获初始配置，保留已有连接级trusted与Rust首用户名OnceLock。匿名入口显式drop初始auth参数；受保护入口仅在未认证时保留Arc，首次成功同步设置用户/trusted后take掉凭据表。共享短Mutex不跨await，Acquire快路径+锁内二次检查处理service clone，不深clone认证表，也不修改core四代计费边界。未认证旧会话仍可占旧认证身份到认证/关闭/头期限；不宣称任意空闲连接都不保旧资源。新连接用新认证，旧匿名/已认证会话信任不因reload撤销，Go同样在HandleConn入口捕获auth对象；Go逐请求用户metadata与Rust固定首用户名仍是既有策略差异，本批不改。
+
+先成组补8项真实Supervisor用例，RED实际 **3通过/5失败**，无编译失败。失败为新请求继续旧路由、partial第二请求头跨发布仍旧路由、慢body结束后的下一请求、匿名/多代可信idle会话不释放旧snapshot/auth。CONNECT/101旧隧道及失败reload保持配置原已通过。随后仅在测试文件尾追加2项认证边界，原8项/imports字节前缀保持不变并保存SHA链：首个partial请求以Weak strong_count确认初始auth已捕获，再reload并补旧凭据，必须走新REJECT得到502而非403/旧200；匿名旧连接跨保护auth更新仍信任，但新无凭据连接407、新凭据连接走新REJECT502。
+
+10项新Rust测试通过真实ProxyServer::bind_in_dir和reload_handle.reload(Config)执行，目标都是owned loopback。慢chunked body及trailer跨reload完整、body未完成时旧Weak仍活，完成后旧引用可释放；6条分别在不同代认证的idle keepalive跨6次reload，旧snapshot/auth逐代释放，未绕过四代上限；已建立CONNECT/101保持旧lease并完成半关闭尾回复。原点在错误旧DIRECT路由时返回明确200 marker，拒绝断言不靠单纯accept timeout。最后app定向与Release各 **547项**、fmt/严格Clippy和Rust全量 **2506项/63 suites**通过，0失败/忽略；Python定向 **32项**、全量 **700项**通过。workspace Release及ARM64 musl构建通过，无新依赖/配置/队列/运行时或默认容量变化。
+
+扩展已有reload_http_interop工具2个共同完整组：①旧38B响应体发前缀后PUT改REJECT及认证，再补全旧body；相同client无第二份凭据的下一GET为502、未到origin，新TCP旧凭据403/新凭据502；②坏YAML PUT400后同keepalive下一GET仍200且保last-good。正常200严格定长读，不半关闭client；错误响应有界解析三种framing、限4096B并要求实际EOF，未强加Go空body（本次两端实际三份错误body均0B）。每次响应Connection:close且实际shutdown/close旧upstream，确保Go下一请求新dial，不是重发失败功能请求。设施新增6项覆盖真实owned origin、定长读取、错误framing/截断/超额和timeout不通过。
+
+同一新Release与固定Go `ac017cdd`（SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`）最终HTTP重载 **11组共同合同/两端合计22项严格检查**、**6项Rust策略**通过；共有4份KEEPALIVE_EVIDENCE，两新增组各两端，功能请求0重试。原有监听迁移、controller保持、文件路径/大小/日志事务等组也保留。Go的HTTP Transport可复用旧连接，其新拨号才读当前全局规则，不能据此推导Go对所有keepalive请求必重选路、完整reload等价或用户名metadata等价。此次没有新增Rust HTTP上游池。
+
+常规原生TCP **176严格检查/1一致观察**、HTTP **30严格检查/3差异观察**通过，观察不计共同严格；HTTP差异仍是Upgrade写半关闭、头资源政策与Connection提名hop字段。所有进程仅访问合成loopback并正常停止，未用生产订阅、外部节点或网络。首次RED证据保留，不把之后绿色称为所有尝试首次全绿；没有修改失败断言或放宽业务期限取绿。
+
+最终738份源码/设施清单SHA256 `0c621fa837e2c041dc3f3252b4335f660797b8ac18dc7ee17c446e2548c4d6d7`；原737份仅3个app Rust文件及两份已有Python工具/设施改变，新增一个Rust测试文件。原RED测试源、原8项前缀/两追加case、所有phase exit/输入SHA与当前源码一致。host主程序 **7,688,032B**，SHA `8dbf1f01f240c4f37447a8ed1c9cb2280cb8bb7f570f56cb37eb5cb8eb1e346f`；ARM64 musl静态ELF **8,442,816B（约8.05MiB）**，SHA `6c737de1d7cebdf64ebf86af5eec72b67381f32ce05f66df07f6557c1bd41383`，machine183、无INTERP/DYNAMIC，较前批增加1272B。仍z/fat/unwind、lock/features/依赖未变；Weak/owner释放不等于已量测RSS下降、吞吐或设备长稳改善。
+
+证据前缀 `target/http-generation-*`：原RED/patch及测试源、前缀SHA链、738冻结输入、focused/Python/gate/Release/cross/Release app、原生reload KEEPALIVE/SCOPE/SUMMARY及TCP/HTTP log/exit、构建前后产物SHA、audit与stage-result。两Agent交叉只读核对IO lease、认证引用/内存锁与原生fixture资源关闭，未新增验证请求；不复制二进制归档。无SSH、部署、sanitizer重建或当前产物OpenWrt/透明路径运行验收，整体迁移目标继续active。

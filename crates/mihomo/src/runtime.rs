@@ -981,16 +981,10 @@ async fn handle_connection(
         } else {
             "DEFAULT-HTTP"
         };
-        let result = crate::http_forward::serve(
-            socket,
-            Vec::new(),
-            authentication.snapshot().clone(),
-            authentication.authenticator().clone(),
-            name,
-        )
-        .await;
+        let auth = authentication.authenticator().clone();
         drop(authentication);
-        return result;
+        return crate::http_forward::serve(socket, Vec::new(), generations.clone(), auth, name)
+            .await;
     }
     let mut buffer = BoundedBuffer::with_capacity(HANDSHAKE_CAPACITY);
     let Some(request) = tokio::time::timeout_at(

@@ -1,6 +1,8 @@
 """HTTP reload fixture contracts; these tests never launch a core."""
+import io
 import json
 from pathlib import Path
+import socket
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -123,7 +125,7 @@ class BoundaryTests(unittest.TestCase):
     def test_file_and_runtime_settings_have_dedicated_behavioral_tools_not_restart_expectations(self):
         changes = subject.fixed_resource_changes()
         self.assertFalse(any("log" in change or "runtime" in change for change, _ in changes))
-        self.assertEqual(subject.COMMON_GROUPS, 9)
+        self.assertEqual(subject.COMMON_GROUPS, 11)
 
     def test_scope_metadata_only_lists_tun_as_unsupported_not_dynamic_capacity(self):
         class StopAfterScope(Exception):
@@ -296,6 +298,80 @@ class LogLevelTests(unittest.TestCase):
         with patch.object(subject.Path, "open") as opened, self.assertRaises(AssertionError):
             subject.assert_file_filter(candidate)
         opened.assert_not_called()
+
+
+class OrdinaryKeepaliveTests(unittest.TestCase):
+    def test_reload_identity_changes_auth_and_route_without_changing_health_or_listeners(self):
+        current = subject.configuration(12001, 12002, 12003, 12004, "controller")
+        changed = subject.keepalive_configuration(current, "payload", "REJECT")
+        self.assertNotEqual(changed["authentication"], current["authentication"])
+        self.assertNotEqual(changed["proxy-groups"][0]["name"], current["proxy-groups"][0]["name"])
+        self.assertEqual(changed["rules"], ["DST-PORT,12003,DIRECT", "MATCH,REJECT"])
+        self.assertEqual(current["rules"][-1], "MATCH,DIRECT")
+        self.assertEqual([changed[key] for key in subject.VIEW_KEYS],
+                         [current[key] for key in subject.VIEW_KEYS])
+
+    def test_same_socket_second_request_omits_auth_and_never_half_closes(self):
+        stream = Mock()
+        origin = SimpleNamespace(port=12005)
+        config = subject.configuration(12001, 12002, 12003, 12004, "controller")
+        subject.ordinary_request(stream, origin, "/slow-before-reload", config, keep_alive=True)
+        subject.ordinary_request(stream, origin, "/after-reload")
+        first, second = [call.args[0] for call in stream.sendall.call_args_list]
+        self.assertIn(b"Proxy-Authorization: Basic ", first)
+        self.assertIn(b"Proxy-Connection: keep-alive\r\n", first)
+        self.assertEqual(second, b"GET http://127.0.0.1:12005/after-reload HTTP/1.1\r\nHost: 127.0.0.1:12005\r\n\r\n")
+        stream.shutdown.assert_not_called()
+        self.assertEqual(stream.sendall.call_count, 2)
+
+    def test_fixed_body_parser_stops_at_length_without_waiting_for_client_eof(self):
+        reader = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nProxy-Connection: keep-alive\r\n\r\nbodyNEXT")
+        headers, length = subject.fixed_http_head(reader)
+        self.assertEqual(headers["proxy-connection"], "keep-alive")
+        self.assertEqual(subject.read_http_body(reader, length), b"body")
+        self.assertEqual(reader.read(), b"NEXT")
+        for head in [b"Content-Length: -1", b"Content-Length: 4097",
+                     b"Content-Length: 2\r\nContent-Length: 2",
+                     b"Content-Length: 2\r\nTransfer-Encoding: chunked", b"X-No-Length: yes"]:
+            with self.subTest(head=head), self.assertRaises(AssertionError):
+                subject.fixed_http_head(io.BytesIO(b"HTTP/1.1 200 OK\r\n" + head + b"\r\n\r\n"))
+
+    def test_error_parser_accepts_bounded_nonempty_and_chunked_go_bodies(self):
+        for wire, length in [
+            (b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror", 5),
+            (b"HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nerror\r\n0\r\n\r\n", 5),
+            (b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nerror", 5),
+        ]:
+            with self.subTest(wire=wire):
+                self.assertEqual(subject.ordinary_error(io.BytesIO(wire), 502), length)
+        for wire in [
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 1\r\n\r\nxy",
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 4097\r\n\r\n" + b"x" * 4097,
+        ]:
+            with self.subTest(wire=wire[:80]), self.assertRaises(AssertionError):
+                subject.ordinary_error(io.BytesIO(wire), 502)
+
+    def test_origin_response_declares_and_performs_close_without_closing_client_early(self):
+        with subject.Origin() as origin:
+            with socket.create_connection(("127.0.0.1", origin.port), timeout=2) as client:
+                client.settimeout(2)
+                client.sendall(f"GET /before-failed-reload HTTP/1.1\r\nHost: 127.0.0.1:{origin.port}\r\n\r\n".encode())
+                with subject.ordinary_origin(origin, "/before-failed-reload") as upstream:
+                    subject.origin_response_head(upstream, b"body")
+                    upstream.sendall(b"body")
+                    upstream.shutdown(socket.SHUT_WR)
+                with client.makefile("rb") as reader:
+                    headers, length = subject.fixed_http_head(reader)
+                    self.assertEqual(headers["connection"], "close")
+                    self.assertEqual(subject.read_http_body(reader, length), b"body")
+                    self.assertEqual(reader.read(1), b"")
+
+    def test_response_parse_timeout_fails_once_instead_of_becoming_a_rejection_pass(self):
+        with patch.object(subject, "read_http_response", side_effect=socket.timeout("once")) as read, \
+             self.assertRaises(socket.timeout):
+            subject.ordinary_error(io.BytesIO(), 502)
+        read.assert_called_once()
 
 
 if __name__ == "__main__":

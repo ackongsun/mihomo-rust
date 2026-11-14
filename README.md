@@ -17,11 +17,13 @@
 
 当前默认及硬上限为 TCP256、UDP64、测速并发8。本机合成DIRECT容量探针已完成四场景各两轮填满、超额拒绝和释放后再填满，采样最高RSS约18–29MiB；不代表真实峰值、加密或透明路径、家庭多设备负载及数日长稳，暂不扩大额度。
 
-Release已采用大小优化与fat LTO：相同完整功能源码的五组对比中，ARM64 musl静态核心从14,148,152B降至8,420,072B（减少40.49%）。当前核心为 **8,441,544B（约8.05MiB）**；保留panic unwind，不裁功能、不加壳。直连及规则驱动DNS TCP/DoT/DoH有界复用已接线，规则路径每次先确定最终节点；HTTP/2仍独占租借，不做同连接并发多路复用。编译内存增加可接受，运行时开销继续独立验证；按当前要求不部署。
+Release已采用大小优化与fat LTO：相同完整功能源码的五组对比中，ARM64 musl静态核心从14,148,152B降至8,420,072B（减少40.49%）。当前核心为 **8,442,816B（约8.05MiB）**；保留panic unwind，不裁功能、不加壳。直连及规则驱动DNS TCP/DoT/DoH有界复用已接线，规则路径每次先确定最终节点；HTTP/2仍独占租借，不做同连接并发多路复用。编译内存增加可接受，运行时开销继续独立验证；按当前要求不部署。
 
 分批结果、固定 Go 版本、产物身份及历史未解决项保存在 [COMPATIBILITY.md](COMPATIBILITY.md)，架构边界和依赖选型见 [ARCHITECTURE.md](ARCHITECTURE.md)。历史批次通过不能替代当前产物的 OpenWrt 验收。
 
 ## 最近验证
+
+HTTP请求运行代批次：修复keepalive跨重载仍走旧规则及空闲可信会话保留旧代的问题；在途body/CONNECT/101保持原代，认证信任保持。app定向及Release各 **547项**、完整门禁 **2506项/63 suites**、Python **700项**通过；Go/Rust HTTP重载 **11共同组/6 Rust策略**、TCP **176严格检查**、HTTP **30严格检查**通过。Go可复用旧上游，本批共同组强制关闭旧上游后比较新拨号；未部署。
 
 REJECT-DROP回收批次：SOCKS4/5、CONNECT与内核透明TCP现可在明确RST/传输错误后提前释放等待，正常FIN仍保留原60秒。无需持续读/丢弃payload，原额度和流量统计保持。完整门禁 **2496项/63 suites**、定向 **21项**、app Release **537项**及主机/ARM64 musl构建通过；真实新核心三入口共 **9轮RST**及再次准入通过，Go TCP **176严格检查**、HTTP **30严格检查**通过。TUN保留原独立aborted通知，真实透明/设备范围见兼容记录，未部署。
 
@@ -183,6 +185,8 @@ python3 -W error -m unittest discover -s tools -p 'test_*.py'
 Unix 下向已启动进程发送 `kill -HUP <pid>` 可重读同一 `<run-dir>/config.yaml`。SIGHUP 支持规则、认证、节点/组、provider、模式及兼容 DNS 策略更新，现也支持独立 DNS 监听迁移、文件日志级别/路径/轮转及 runtime 并发容量更新；传统代理端口、controller 和活动 TUN 变化返回固定的需要重启错误，继续保留旧配置。重复信号在重载进行时被拒绝，不排队覆盖；结果写入配置的滚动日志。
 
 HTTP `PUT /configs` 与 SIGHUP 共用单飞协调器，body 可为 `{"payload":"<完整 YAML>"}`、`{"path":"<运行目录内的绝对配置路径>"}` 或 `{}`（重读固定默认文件）。非空 payload 优先于 path，不写回文件。缺省保留传统监听；`/configs?force=true` 可切换常规 HTTP/SOCKS/mixed 监听并保留旧连接，响应204表示资源提交及监听安装已确认。HTTP始终保留现有controller地址、secret/CORS/UI；独立DNS监听无需force即可变更，同地址保留TCP会话，迁移/关闭时完成已准入查询后关闭旧会话，成功响应等待旧端口释放。文件日志级别、路径和轮转参数可随完整PUT更新，不受force限制；活动TUN及透明入口的完整动态变化仍需后续实现，返回400/409/503时响应使用固定原因。HTTP body 上限64KiB，文件读取上限4MiB，显式文件路径不允许目录穿越、symlink或FIFO；这与Go的外部SAFE_PATHS扩展不同。
+
+普通HTTP keepalive按完整请求处理时获取当前运行代，重载成功后同TCP连接的新请求可使用新规则；在途响应body/trailer和已建立的CONNECT/101隧道继续使用原代。认证仍是连接级信任：更改认证配置不撤销既有匿名/已认证HTTP会话，新连接使用新认证；匿名或首次认证成功后不再保留旧凭据表。尚未认证的连接仍保留初始认证规则至认证或关闭。
 
 完整 PUT/SIGHUP 还可调整以下 `runtime` 选项，不受 HTTP force 限制；PATCH 不接收这些字段。这些是 Rust 扩展，不能直接视作 Go 原生配置等价：
 

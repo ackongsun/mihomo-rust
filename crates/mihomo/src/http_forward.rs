@@ -10,7 +10,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -30,6 +30,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 
+use crate::generation_source::SnapshotSource;
 use crate::http_compat_io::{HttpCompatIo, INTERNAL_FIELDS, INTERNAL_HEAD_BYTES};
 
 const HEADER_LIMIT: usize = 8192;
@@ -56,6 +57,7 @@ enum Upgrade {
         downstream: OnUpgrade,
         flow: Box<FlowMetadata>,
         context: ConnectionContext,
+        snapshot: Arc<RuntimeSnapshot>,
     },
 }
 
@@ -65,8 +67,8 @@ struct ForwardState {
     inbound_addr: SocketAddr,
     inbound_name: &'static str,
     user: Arc<OnceLock<String>>,
-    snapshot: Arc<RuntimeSnapshot>,
-    auth: Arc<Authenticator>,
+    snapshots: SnapshotSource,
+    auth: Arc<Mutex<Option<Arc<Authenticator>>>>,
     trusted: Arc<AtomicBool>,
     commands: mpsc::Sender<Command>,
     budget: Arc<Semaphore>,
@@ -76,11 +78,13 @@ struct ForwardState {
 // cancellation independently of body polling, including under backpressure.
 struct Exchange {
     guard: ConnectionGuard,
+    _snapshot: Arc<RuntimeSnapshot>,
     _finished: oneshot::Sender<()>,
 }
 
 async fn track_exchange(
     guard: ConnectionGuard,
+    snapshot: Arc<RuntimeSnapshot>,
     commands: &mpsc::Sender<Command>,
 ) -> io::Result<Arc<Exchange>> {
     let (finished, completed) = oneshot::channel();
@@ -90,6 +94,7 @@ async fn track_exchange(
         .map_err(|_| io::Error::other("HTTP owner closed"))?;
     Ok(Arc::new(Exchange {
         guard,
+        _snapshot: snapshot,
         _finished: finished,
     }))
 }
@@ -167,20 +172,29 @@ impl AsyncWrite for PrefixedStream {
 pub(crate) async fn serve(
     socket: TcpStream,
     prefix: Vec<u8>,
-    snapshot: Arc<RuntimeSnapshot>,
+    snapshots: impl Into<SnapshotSource>,
     auth: Arc<Authenticator>,
     inbound_name: &'static str,
 ) -> io::Result<()> {
     let source = socket.peer_addr()?;
     let inbound_addr = socket.local_addr()?;
-    let trusted = Arc::new(AtomicBool::new(auth.allow_anonymous()));
+    let anonymous = auth.allow_anonymous();
+    let trusted = Arc::new(AtomicBool::new(anonymous));
+    // Only the initial authentication attempt needs the credentials map.
+    // Anonymous and already trusted sessions retain no retired authenticator.
+    let auth = Arc::new(Mutex::new(if anonymous {
+        drop(auth);
+        None
+    } else {
+        Some(auth)
+    }));
     let (commands, mut received) = mpsc::channel(1);
     let state = ForwardState {
         source,
         inbound_addr,
         inbound_name,
         user: Arc::new(OnceLock::new()),
-        snapshot: snapshot.clone(),
+        snapshots: snapshots.into(),
         auth,
         trusted,
         commands,
@@ -231,7 +245,7 @@ pub(crate) async fn serve(
         Ok(())
     } else {
         match (result, upgrade) {
-            (Ok(()), Some(upgrade)) => relay_upgrade(upgrade, &snapshot).await,
+            (Ok(()), Some(upgrade)) => relay_upgrade(upgrade).await,
             (result, _) => result,
         }
     };
@@ -260,7 +274,7 @@ fn supervise(command: Command, drivers: &mut JoinSet<bool>, upgrade: &mut Option
     }
 }
 
-async fn relay_upgrade(upgrade: Upgrade, snapshot: &RuntimeSnapshot) -> io::Result<()> {
+async fn relay_upgrade(upgrade: Upgrade) -> io::Result<()> {
     match upgrade {
         Upgrade::Forward {
             downstream,
@@ -291,6 +305,7 @@ async fn relay_upgrade(upgrade: Upgrade, snapshot: &RuntimeSnapshot) -> io::Resu
             downstream,
             flow,
             context,
+            snapshot,
         } => {
             let mut flow = *flow;
             let downstream = tokio::time::timeout(SETUP_TIMEOUT, downstream)
@@ -300,7 +315,7 @@ async fn relay_upgrade(upgrade: Upgrade, snapshot: &RuntimeSnapshot) -> io::Resu
             // participate in sniffing and are replayed exactly once.
             let mut downstream = TokioIo::new(downstream);
             let captured =
-                crate::tcp_sniff::inspect(&mut downstream, &[], snapshot, &mut flow).await?;
+                crate::tcp_sniff::inspect(&mut downstream, &[], &snapshot, &mut flow).await?;
             // As in Go, CONNECT's 200 precedes route establishment.
             let (mut upstream, guard) = match snapshot
                 .connect_tcp_tracked(&flow, tokio::time::Instant::now() + SETUP_TIMEOUT, context)
@@ -363,13 +378,22 @@ fn error_response(status: StatusCode, version: Version) -> Response<Body> {
 
 fn authenticate(
     request: &Request<Incoming>,
-    auth: &Authenticator,
+    auth: &Mutex<Option<Arc<Authenticator>>>,
     trusted: &AtomicBool,
     user: &OnceLock<String>,
 ) -> Result<(), StatusCode> {
-    if trusted.load(Ordering::Relaxed) {
+    if trusted.load(Ordering::Acquire) {
         return Ok(());
     }
+    let mut retained = auth
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Service clones share this slot. A preceding successful request may
+    // have released the map after our first trusted check.
+    if trusted.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let auth = retained.as_ref().ok_or(StatusCode::FORBIDDEN)?;
     let value = request
         .headers()
         .get("proxy-authorization")
@@ -393,7 +417,8 @@ fn authenticate(
             }
         }
     }
-    trusted.store(true, Ordering::Relaxed);
+    trusted.store(true, Ordering::Release);
+    drop(retained.take());
     Ok(())
 }
 
@@ -556,7 +581,7 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
         inbound_addr,
         inbound_name,
         user,
-        snapshot,
+        snapshots,
         auth,
         trusted,
         commands,
@@ -587,12 +612,17 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
         let flow = FlowMetadata::new(Network::Tcp, destination, port)
             .with_source_addr(source)
             .with_inbound_port(inbound_addr.port());
+        let snapshot = match snapshots.pin() {
+            Ok(snapshot) => snapshot,
+            Err(_) => return error_response(StatusCode::BAD_GATEWAY, version),
+        };
         let downstream = hyper::upgrade::on(&mut request);
         if commands
             .send(Command::Upgrade(Upgrade::Connect {
                 downstream,
                 flow: Box::new(flow),
                 context,
+                snapshot,
             }))
             .await
             .is_err()
@@ -666,6 +696,10 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
             .insert(CONNECTION, HeaderValue::from_static("close"));
     }
     let request = request.map(|body| streaming_body(body, named));
+    let snapshot = match snapshots.pin() {
+        Ok(snapshot) => snapshot,
+        Err(_) => return error_response(StatusCode::BAD_GATEWAY, version),
+    };
     let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
     let permit = match tokio::time::timeout_at(deadline, budget.acquire_owned()).await {
         Ok(Ok(permit)) => permit,
@@ -676,7 +710,7 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
     let (upstream, guard) = match snapshot.connect_tcp_tracked(&flow, deadline, context).await {
         Ok(TrackedTcp::Stream(upstream, guard)) => (upstream, guard),
         Ok(TrackedTcp::Drop(guard)) => {
-            let Ok(_exchange) = track_exchange(guard, &commands).await else {
+            let Ok(_exchange) = track_exchange(guard, snapshot, &commands).await else {
                 return error_response(StatusCode::BAD_GATEWAY, version);
             };
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -684,7 +718,7 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
         }
         Err(_) => return error_response(StatusCode::BAD_GATEWAY, version),
     };
-    let exchange = match track_exchange(guard, &commands).await {
+    let exchange = match track_exchange(guard, snapshot, &commands).await {
         Ok(exchange) => exchange,
         Err(_) => return error_response(StatusCode::BAD_GATEWAY, version),
     };
