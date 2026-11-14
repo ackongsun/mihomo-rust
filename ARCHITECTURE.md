@@ -781,11 +781,11 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 
 ## 下一阶段架构优先级（2026-11-14）
 
-当前常见显式代理已具备主要功能，DNS 编译诊断、常规 TCP 监听计划及下述 verified TLS 材料共享已完成；本地 DNS 成本探针已完成，下一步依据逐次连接/握手结果评估有界复用。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。
+当前常见显式代理已具备主要功能，DNS 编译诊断、常规 TCP 监听计划及下述 verified TLS 材料共享已完成；本地 DNS 成本探针及直连 TCP/DoT 有界空闲复用已完成；规则驱动连接的复用须先补齐每次路由决策与连接身份的绑定，DoH另行评估。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。
 
 1. **统一启动与重载的纯监听计划（常规 TCP 已完成）。** `tcp_listeners::Plan` 为启动绑定、重载准备和兼容检查提供固定角色的地址计划，详见下节合同。TUN 派生和透明监听仍由原 owner 管理；保留纯编译→准备→发布/退休分层，不引入通用资源框架。
 2. **按角色共享已准备的 TLS 信任材料（verified owner 已完成）。** core verified 代理/DNS、HTTPS 测速与资源下载使用 Snapshot 的成功缓存；控制面初代取共享材料后继续保留监听生命周期，详见下节。普通 TLS、WSS、DoH、Vision 的 profile、verify/skip-verify 和 HTTP-only 惰性合同保持；未量测启动或 RSS 改善。
-3. **以 DNS 成本实测决定复用（本地探针已完成）。** 当前每上游尝试会复制请求并持有独立 future，DoT/DoH 查询独占连接及握手。本地探针已覆盖冷查询、缓存命中、TTL过期、失败上游与并发满载的延迟、握手数和容量占用（不测分配）；接下来评估局部优化或有界连接复用，并保持运行代、DNS角色、路由身份、取消和预算隔离。现有成本不能直接认定为历史访问慢的原因。
+3. **以 DNS 成本实测决定复用（直连 TCP/DoT 已完成）。** 本地探针已覆盖冷查询、缓存命中、TTL过期、失败上游与并发满载的延迟、握手数和容量占用（不测分配），直连TCP/DoT按下节合同独占租借idle连接；规则驱动及DoH仍每次拨号。后续复用须保持运行代、DNS角色、路由身份、取消和预算隔离，不能用Arc指针或DNS policy generation冒充当前实际代理选择。现有成本不能直接认定为历史访问慢的原因。
 
 ## DNS 准备错误的安全诊断边界（2026-11-14）
 
@@ -820,4 +820,16 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - 缓存过期按现有 stale-while-refresh 合同验收：TTL1真实等待1100ms，持有刷新响应期间持续返回旧 marker/TTL1，放行后观察新 marker；刷新就绪观察的次数和耗时单列，实际上游仅两次。冷同键并发通过 exchange 首次 poll barrier 确认全部 caller 在 held answer 放行前经过缓存查找；合并只说明真实请求减少，不表示连接复用。hold 延迟显式标记，不能解释为自然网络 RTT。
 - 满载由16个不同问题占满 shared network budget，第二个独立 client 共用预算并应立即 WouldBlock；取消一个 caller 不释放 owned 网络任务，显式 shutdown 才回收全部许可。场景后排空 caller/driver，要求 origin active/open_connections 都为0、网络槽回到16。服务器峰值 active 只覆盖完整问题的等待/答包生成，不覆盖响应写回；连接另有计数。
 - `origin.rs` 提供持续 DNS frame、HTTP/1 keepalive 和同连接 HTTP/2 streams，避免一问一断人为制造握手成本；独立测试证明同连接双问答。夹具上限为32连接/32请求、H2每连接16流、DNS wire4096B、HTTP头8192B；停止信号传播到持有请求并排空任务。TLS1.3临时IP SAN证书按真实验证流程使用，DoT无ALPN、DoH1只协商http/1.1、DoH2只协商h2。
-- 当前 TLS 材料共享不等于连接或 session 复用；成本数据只用于决定后续有界复用的范围，不能定位历史家庭网络变慢，也不能由主机样本推导OpenWrt容量。N32/C8和N64/C8共70场景显示未缓存加密请求的握手数等于请求数，缓存命中不增加网络请求，支持继续评估有界复用；本批没有实现连接池。未来复用仍须按运行代、角色、路由身份隔离，并单独验收过期连接、取消、故障与预算回收。
+- 本节记录 `73edfcc` 的复用前基线；当时 TLS 材料共享不等于连接或 session 复用。成本数据只用于决定后续有界复用的范围，不能定位历史家庭网络变慢，也不能由主机样本推导OpenWrt容量。N32/C8和N64/C8共70场景显示未缓存加密请求的握手数等于请求数，缓存命中不增加网络请求，支持继续评估有界复用；本批没有实现连接池。未来复用仍须按运行代、角色、路由身份隔离，并单独验收过期连接、取消、故障与预算回收。
+
+
+## 直连 DNS TCP/DoT 的有界空闲复用（2026-11-14）
+
+- 复用现有Tokio、rustls和Semaphore，没有新增依赖或运行时。`DnsClient::State` 私有 `StreamPool`，仅 `dialer=None` 的TCP/DoT（包括UDP截断后的TCP）使用；每次attempt仍先做上游policy选择。规则驱动dialer每问重新执行路由，不复用旧流，避免绕过mode、手动组、健康状态、provider或REJECT变化。DoH保持原单次连接路径；不能宣称全部加密DNS已池化。
+- key包含实际SocketAddr和可选完整DoT端点（含原host/SNI）。每个client独立池，TLS材料在immutable State中固定；不跨role/client/运行代共享socket。命名DoT每次attempt先按原独立bootstrap流程解析并释放bootstrap额度，再按本次实际IP查池；已有连接不能绕过解析失败或固定旧IP。常规直连DoH复用相同引导地址helper，网络路径不变。
+- 仍由外层16个network work许可限制完整attempt及其重建。每key最多保留1条idle，同一个DnsBudget的全部client合计最多8条idle，满时直接关闭本次归还流；idle不占network/routed/bootstrap额度，无排队等待pool许可或pipeline。容器Vec也受8个idle许可限制。DnsBudget是每代创建的资源，不宣称跨重叠运行代的进程全局8连接上限。
+- idle返回后30秒主动关闭；每个使用过idle池的client惰性启动至多一个异步维护任务，不为每连接创建任务或OS线程。空池等待Notify，新增entry唤醒重算最早期限；checkout也清过期项。维护任务只持独立Shared，不回引Pool/State。put先取得worker锁，再无await地检查closed、插入entry并建立worker，取消不能留下无人维护的idle流。
+- 每条流独占租借。仅完整匹配、无discard、非TC的应答显式回池；完整SERVFAIL/REFUSED仍可回池，但保持group原错误语义，不因DNS错误码重试。任务取消、部分读写、握手/证书或协议错误直接drop流，没有Drop自动回池。关闭先同锁封池并drain idle，再取消/join owned查询和维护任务，迟归流被关闭；维护JoinHandle在shutdown await期间仍保留在owner中，首次shutdown被取消后可再次join，Drop同步drain并abort。
+- 仅复用旧流在未收到任何响应字节、无discard且遇EOF/reset/brokenpipe/aborted/notconnected时允许重新建立一次，fresh失败不再重试，始终受原五秒绝对期限约束。读取首个长度字节后立即置received，半个长度头也禁止重放。只接受标准DNS Query；旧流可能已收到问题但未返回应答，因此这一次恢复可能重复发送同一Query，不承诺严格exactly-once，也不重置bootstrap或路由选择。规则驱动路径没有该重试。
+
+- 本批Release探针N32/C8、N64/C8共70场景通过：TCP/DoT无缓存顺序连接数从32/64减至1，DoT握手同样为1；异键并发只降至29/57，符合每key1 idle策略，不把顺序结果外推成并发吞吐收益。DoH仍为32/64次握手。独立Release主程序到持久Go DoT夹具的两次不同问题也从2次握手减至1，证明生产接线；延迟小样本及主机调度差异不代表OpenWrt收益，验证范围见COMPATIBILITY。

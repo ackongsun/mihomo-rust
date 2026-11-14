@@ -1448,3 +1448,32 @@ N64的无缓存顺序场景中，三个加密传输各64次握手；这证明当
 724份源码/manifest/tool输入集合与SHA冻结，门禁、Release example及两轮探针前后均核对。example二进制 **4,872,576B**，SHA256 `ae1ec39c1ffa44063bbed9cd40413c1f1d05efcd09b8be0885a50d8e4c0833f4`，这是开发探针体积，不是核心体积。原始报告为 `target/dns-cost-stage-baseline-32.json` 和 `target/dns-cost-stage-baseline-64.json`；审计为 `target/dns-cost-stage-audit.json`，门禁/命令/exit/输入见同前缀文件，早期编译及首次门禁失败保留。
 
 由于产品运行时未改，本批未重建主程序或musl，未重跑Python/Go矩阵；此前主程序构建与互通结果保持其原范围，不作为本批新验收。按用户要求未重建ASan/TSan缓存。没有SSH、部署、真实配置/节点、OpenWrt运行或长稳验收；历史未解决项保持，整体目标继续active。
+
+
+## 直连 DNS TCP/DoT 有界连接复用（2026-11-14）
+
+依据上一批重复握手账本，实现每DnsClient独立的空闲流池；复用已有Tokio/rustls/Semaphore，无新依赖或配置。仅dialer=None的TCP/DoT及UDP截断后的TCP启用，规则驱动路径仍每问重新执行实际路由，DoH仍单次连接。key包含实际地址和DoT原端点/SNI，TLS与运行代通过immutable State隔离；命名DoT每attempt先独立bootstrap，失败不能借旧TLS绕过，成功才按本次IP查池。
+
+每key最多1 idle，同一DnsBudget所有client合计最多8 idle，满时关闭本次归还流；不占原16个网络工作许可，不新增pool等待队列或pipeline。30秒主动过期，由每个使用过pool的client至多一个惰性异步任务维护；无新OS线程或每连接任务。worker只持Shared，无State回引；put取得worker锁后无await地检查closed、插入并建立维护，避免取消窗口。shutdown同步封池/drain，取消并join查询与维护；迟归直接关闭，Drop回收。预算是同一DnsBudget范围，不是跨重叠运行代的进程全局8条上限。
+
+完整匹配且无discard/非TC才回池；完整SERVFAIL可复用但仍按原group合同返回Other，不重试DNS错误码。只有旧池流未收到任何响应字节且遇明确EOF/reset/brokenpipe/aborted/notconnected才重建一次；fresh、证书、协议及部分应答不重试，所有步骤仍在原5秒绝对deadline内。首个长度字节单独记账，半个头也禁止重放。这次恢复可能重发已送达但未应答的标准Query，不承诺严格exactly-once；规则驱动路径不加该重试。
+
+新增18项Rust边界测试：公共14项涵盖TCP/DoT持久复用、client/SNI/CA隔离、SERVFAIL、discard/TC、两种取消、服务端关闭恢复、租借后半帧、主动TTL、shutdown/drop、共享idle8、routed每问拨号及4连接Barrier只留1 idle；另有命名bootstrap失败不能绕过、重建保持原deadline，以及私有shutdown取消所有权/晚归竞争。首批13项测试的真实RED为 **3通过/10失败**，TCP/DoT断言实际2次accept而期望1次；没有编译失败冒充RED。实现后DNS定向75通过，审查补3项后78通过；既有断连、坏包、取消与超时断言保持，没有修改旧测试降低要求。
+
+最终完整 `./build.sh check` **2409通过/63 suites/0失败忽略**，fmt/Clippy通过。随后只在 `dns_stream_pool.rs` 的cfg(test)区域加worker句柄Some断言与EOF等待超时，针对这两项生命周期测试和transport严格Clippy再次通过。726份输入审计确认其余725份完全一致，该文件生产区逐字不变；门禁/主程序Release的validated输入与后续final输入分别保存，不把测试补强说成整轮再次执行。按用户空间要求，本批未运行ASan/TSan或重建缓存；Python设施未改，未重跑其全量。
+
+相同未改的Release探针执行 **N32/C8、N64/C8各35场景，共70通过**；全部查询账本、SERVFAIL Other、same-key8 caller barrier、stale2请求、满载拒绝/取消、关闭后active/open归零及network16归还通过。连接数对照为：
+
+| 场景 | 旧TCP/DoT连接数（N32/N64） | 新TCP/DoT连接数（N32/N64） | 新DoH1/2连接及握手数（N32/N64） |
+| --- | ---: | ---: | ---: |
+| 未缓存顺序 | 32 / 64 | 1 / 1 | 32 / 64 |
+| SERVFAIL顺序 | 32 / 64 | 1 / 1 | 32 / 64 |
+| 异键并发C8 | 32 / 64 | 29 / 57 | 32 / 64 |
+
+DoT的握手数等于其连接数，TCP没有TLS；缓存命中仍只有prime一次，stale-refresh仍仅2次查询（TCP/DoT可在同流完成）。同key只留1 idle刻意限制了并发后的复用量，本轮不扩大idle、network、TCP/UDP或测速默认容量。原始时延存在明显轮次波动，不用顺序握手减少推导并发吞吐、RSS、公网RTT或设备收益。
+
+新增独立Release主程序验收只用持久Go DoT夹具和临时CA：两个不同域名服务查询均正确，旧固定主程序2次握手、新产物1次，均实际2条问题且无功能请求重试；证明从进程配置到DNS服务的接线，不只测底层client。相同Go fixture/SHA的原生对照 **普通DNS190严格、DoT9共同/18逐端、DoH10共同/20逐端、DNS重载6共同组/3 Rust策略**全部通过，终止退出与原失败保旧合同保持。不同单位不混加，不称全部协议或完整Go reload回归。Go基线ac017cdd，二进制SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`；fixture SHA `f1c8389d416c93d2596f5d44efb5d187861b84a25a78091389deaa329ae4c76e`均核对。
+
+Release与ARM64 musl通过。主机主程序 **14,284,992B**，SHA256 `e7a9bf96fe08c0cb041c6ef28af14bd0543abea072cc6921e327303af59a5c67`；musl静态主程序 **14,129,008B（约13.47MiB）**，SHA256 `cb27d0abe42e0410d16514ef467e790677a046bc0b1ff8d1def7406f9b6d505e`，ELF machine183且无PT_INTERP/PT_DYNAMIC，比前批增加84,848B。体积不代表设备RSS或容量。
+
+证据前缀 `target/dns-stream-pool-*` 包含原RED源码/日志、初版/最终门禁、两份输入与test-only差异、Release/cross/Clippy、两组原始探针及独立主程序前后结果、原生矩阵与audit/stage-result。没有SSH、部署、真实订阅/节点或OpenWrt长稳验收；本轮不关闭历史失败，也未证明家庭网络“变慢后重启恢复”的根因，整体目标继续active。

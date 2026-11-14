@@ -29,11 +29,16 @@ pub const MAX_DNS_MESSAGE_BYTES: usize = u16::MAX as usize;
 const MAX_RECORDS: usize = 1024;
 const MAX_ENDPOINTS: usize = 8;
 const MAX_WORK: usize = 16;
+const MAX_IDLE_STREAMS: usize = 8;
 const MAX_ROUTED_WORK: usize = 8;
 const MAX_BOOTSTRAP_WORK: usize = 4;
 const MAX_DISCARDS: usize = 16;
 const MAX_FALLBACK_DOMAIN_KEY_BYTES: usize = 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
+
+#[path = "dns_stream_pool.rs"]
+mod stream_pool;
+use stream_pool::{StreamKey, StreamPool};
 
 use crate::dns_cache::{CacheKey, DnsCache, RefreshGuard};
 pub use crate::dns_cache::{DnsCacheBudget, DnsCacheOptions};
@@ -175,6 +180,8 @@ pub trait DnsDialer: Send + Sync {
 /// A role's shutdown never closes this budget for other independent roles.
 pub struct DnsBudget {
     network: Arc<Semaphore>,
+    // Idle descriptors do not occupy query work or bootstrap capacity.
+    idle_streams: Arc<Semaphore>,
     // Routed queries may bootstrap a domain-named proxy with this same global
     // budget. Limit them to eight, leaving capacity for bootstrap exchanges.
     routed: Arc<Semaphore>,
@@ -191,6 +198,7 @@ impl DnsBudget {
     pub fn new() -> Self {
         Self {
             network: Arc::new(Semaphore::new(MAX_WORK)),
+            idle_streams: Arc::new(Semaphore::new(MAX_IDLE_STREAMS)),
             routed: Arc::new(Semaphore::new(MAX_ROUTED_WORK)),
             bootstrap: Arc::new(Semaphore::new(MAX_BOOTSTRAP_WORK)),
         }
@@ -230,6 +238,7 @@ struct State {
     options: DnsClientOptions,
     cache: Option<Arc<DnsCache>>,
     inflight: std::sync::Mutex<HashMap<CacheKey, Arc<Pending>>>,
+    streams: StreamPool,
     stop: watch::Sender<bool>,
 }
 
@@ -364,6 +373,7 @@ impl DnsClient {
             .map(|cache| DnsCache::new(cache.capacity, cache.budget.clone()))
             .transpose()?;
         let (stop, _) = watch::channel(false);
+        let streams = StreamPool::new(budget.idle_streams.clone());
         Ok(Self {
             state: Arc::new(State {
                 endpoints,
@@ -373,6 +383,7 @@ impl DnsClient {
                 options,
                 cache,
                 inflight: std::sync::Mutex::new(HashMap::new()),
+                streams,
                 stop,
             }),
             admission: Arc::new(Semaphore::new(MAX_WORK)),
@@ -517,6 +528,7 @@ impl DnsClient {
     pub async fn shutdown(&self) {
         self.admission.close();
         self.state.stop.send_replace(true);
+        self.state.streams.close();
         *self
             .state
             .inflight
@@ -526,12 +538,14 @@ impl DnsClient {
             cache.clear();
         }
         self.jobs.lock().await.shutdown().await;
+        self.state.streams.shutdown().await;
     }
 }
 impl Drop for DnsClient {
     fn drop(&mut self) {
         self.admission.close();
         self.state.stop.send_replace(true);
+        self.state.streams.close();
         *self
             .state
             .inflight
@@ -650,6 +664,7 @@ async fn exchange_owned(
                 &request,
                 state.dialer.as_deref(),
                 &state.options,
+                &state.streams,
             )
             .await;
         }
@@ -660,6 +675,7 @@ async fn exchange_owned(
                 &request,
                 state.dialer.as_deref(),
                 &state.options,
+                &state.streams,
             )
             .await;
         };
@@ -670,6 +686,7 @@ async fn exchange_owned(
                 &request,
                 state.dialer.as_deref(),
                 &state.options,
+                &state.streams,
             )
             .await;
         }
@@ -679,6 +696,7 @@ async fn exchange_owned(
                 &request,
                 state.dialer.as_deref(),
                 &state.options,
+                &state.streams,
             )
             .await
             {
@@ -691,6 +709,7 @@ async fn exchange_owned(
                 &request,
                 state.dialer.as_deref(),
                 &state.options,
+                &state.streams,
             )
             .await;
         }
@@ -717,12 +736,14 @@ async fn exchange_owned(
             &request,
             state.dialer.as_deref(),
             &state.options,
+            &state.streams,
         ));
         let backup = maybe_done(exchange_group(
             backup,
             &request,
             state.dialer.as_deref(),
             &state.options,
+            &state.streams,
         ));
         tokio::pin!(main, backup);
         let mut main_checked = false;
@@ -808,6 +829,7 @@ async fn exchange_group(
     request: &Message,
     dialer: Option<&dyn DnsDialer>,
     options: &DnsClientOptions,
+    streams: &StreamPool,
 ) -> io::Result<Message> {
     if admitted.is_empty() {
         return Err(io::Error::new(
@@ -828,6 +850,7 @@ async fn exchange_group(
                     dialer,
                     options,
                     attempt.bootstrap_permit,
+                    streams,
                 )
                 .await
             }))
@@ -960,6 +983,7 @@ async fn exchange_one(
     dialer: Option<&dyn DnsDialer>,
     options: &DnsClientOptions,
     bootstrap_permit: Option<OwnedSemaphorePermit>,
+    streams: &StreamPool,
 ) -> io::Result<Message> {
     let original_id = request.id;
     request.metadata.id = if matches!(&endpoint, DnsEndpoint::Https(_)) {
@@ -976,14 +1000,14 @@ async fn exchange_one(
         DnsEndpoint::Plain {
             address,
             protocol: DnsProtocol::Tcp,
-        } => exchange_tcp(address, &request, &wire, &mut discarded, dialer).await?,
+        } => exchange_tcp(address, &request, &wire, &mut discarded, dialer, streams).await?,
         DnsEndpoint::Plain {
             address,
             protocol: DnsProtocol::Udp,
         } => match exchange_udp(address, &request, &wire, &mut discarded, dialer).await? {
             UdpResponse::Complete(message) => message,
             UdpResponse::Truncated => {
-                exchange_tcp(address, &request, &wire, &mut discarded, dialer).await?
+                exchange_tcp(address, &request, &wire, &mut discarded, dialer, streams).await?
             }
         },
         DnsEndpoint::Tls(endpoint) => {
@@ -991,6 +1015,30 @@ async fn exchange_one(
                 .tls
                 .as_deref()
                 .ok_or_else(|| invalid_input("DNS TLS resources are missing"))?;
+            if dialer.is_none() {
+                let address = direct_encrypted_address(
+                    &endpoint.host,
+                    endpoint.port,
+                    endpoint.ip,
+                    options,
+                    bootstrap_permit,
+                )
+                .await?;
+                let mut response = exchange_direct_stream(
+                    streams,
+                    StreamKey {
+                        address,
+                        tls: Some(endpoint),
+                    },
+                    &request,
+                    &wire,
+                    &mut discarded,
+                    Some(tls),
+                )
+                .await?;
+                response.metadata.id = original_id;
+                return Ok(response);
+            }
             let stream = connect_encrypted(
                 &endpoint.host,
                 endpoint.port,
@@ -1004,7 +1052,7 @@ async fn exchange_one(
                 .connect_stream(stream, &endpoint.host)
                 .await
                 .map_err(network_error)?;
-            exchange_tcp_stream(stream, &request, &wire, &mut discarded).await?
+            exchange_tcp_stream(stream, &request, &wire, &mut discarded, &mut false).await?
         }
         DnsEndpoint::Https(endpoint) => {
             let tls = options
@@ -1046,6 +1094,28 @@ async fn exchange_one(
     Ok(response)
 }
 
+async fn direct_encrypted_address(
+    host: &str,
+    port: u16,
+    ip: Option<IpAddr>,
+    options: &DnsClientOptions,
+    bootstrap_permit: Option<OwnedSemaphorePermit>,
+) -> io::Result<SocketAddr> {
+    if let Some(ip) = ip {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let bootstrap = DnsBootstrap {
+        host,
+        resolver: options
+            .bootstrap
+            .as_deref()
+            .ok_or_else(|| invalid_input("DNS bootstrap resolver is missing"))?,
+        slot: std::sync::Mutex::new(bootstrap_permit),
+        result: tokio::sync::OnceCell::new(),
+    };
+    Ok(SocketAddr::new(bootstrap.lookup(host).await?, port))
+}
+
 /// Preserve the endpoint's identity through routing while resolving its network
 /// address only through the independent bootstrap role. One attempt owns and
 /// shares the result, releasing its bootstrap slot before the actual dial.
@@ -1057,20 +1127,21 @@ async fn connect_encrypted(
     options: &DnsClientOptions,
     bootstrap_permit: Option<OwnedSemaphorePermit>,
 ) -> io::Result<Box<dyn DnsStream>> {
+    let Some(dialer) = dialer else {
+        let address = direct_encrypted_address(host, port, ip, options, bootstrap_permit).await?;
+        return Ok(Box::new(
+            TcpStream::connect(address).await.map_err(network_error)?,
+        ));
+    };
     if let Some(ip) = ip {
         let address = SocketAddr::new(ip, port);
-        return match dialer {
-            Some(dialer) => dialer
-                .connect_tcp_target(DnsDialTarget {
-                    address,
-                    host: None,
-                })
-                .await
-                .map_err(network_error),
-            None => Ok(Box::new(
-                TcpStream::connect(address).await.map_err(network_error)?,
-            )),
-        };
+        return dialer
+            .connect_tcp_target(DnsDialTarget {
+                address,
+                host: None,
+            })
+            .await
+            .map_err(network_error);
     }
     let resolver = options
         .bootstrap
@@ -1082,20 +1153,10 @@ async fn connect_encrypted(
         slot: std::sync::Mutex::new(bootstrap_permit),
         result: tokio::sync::OnceCell::new(),
     };
-    match dialer {
-        Some(dialer) => dialer
-            .connect_tcp_hostname(host, port, &bootstrap)
-            .await
-            .map_err(network_error),
-        None => {
-            let ip = bootstrap.lookup(host).await?;
-            Ok(Box::new(
-                TcpStream::connect(SocketAddr::new(ip, port))
-                    .await
-                    .map_err(network_error)?,
-            ))
-        }
-    }
+    dialer
+        .connect_tcp_hostname(host, port, &bootstrap)
+        .await
+        .map_err(network_error)
 }
 
 enum UdpResponse {
@@ -1193,18 +1254,81 @@ async fn exchange_udp(
     Err(invalid_data("DNS invalid response budget exhausted"))
 }
 
+async fn connect_direct_stream(
+    key: &StreamKey,
+    tls: Option<&crate::TlsClient>,
+) -> io::Result<Box<dyn DnsStream>> {
+    let stream = TcpStream::connect(key.address)
+        .await
+        .map_err(network_error)?;
+    match &key.tls {
+        Some(endpoint) => Ok(Box::new(
+            tls.ok_or_else(|| invalid_input("DNS TLS resources are missing"))?
+                .connect_stream(stream, &endpoint.host)
+                .await
+                .map_err(network_error)?,
+        )),
+        None => Ok(Box::new(stream)),
+    }
+}
+
+async fn exchange_direct_stream(
+    pool: &StreamPool,
+    key: StreamKey,
+    request: &Message,
+    wire: &[u8],
+    discarded: &mut usize,
+    tls: Option<&crate::TlsClient>,
+) -> io::Result<Message> {
+    let idle = pool.take(&key);
+    let reused = idle.is_some();
+    let mut stream = match idle {
+        Some(stream) => stream,
+        None => connect_direct_stream(&key, tls).await?,
+    };
+    let mut received = false;
+    let response = match exchange_tcp_stream(&mut stream, request, wire, discarded, &mut received)
+        .await
+    {
+        Err(error)
+            if reused && !received && *discarded == 0 && stream_pool::stale_transport(&error) =>
+        {
+            // Only standard Query is accepted. A stale connection can have
+            // accepted query bytes without returning a response; one bounded
+            // replay is allowed, under the parent attempt's original deadline.
+            drop(stream);
+            stream = connect_direct_stream(&key, tls).await?;
+            exchange_tcp_stream(&mut stream, request, wire, discarded, &mut received).await?
+        }
+        result => result?,
+    };
+    if *discarded == 0 && !response.truncation {
+        pool.put(key, stream).await;
+    }
+    Ok(response)
+}
+
 async fn exchange_tcp(
     address: SocketAddr,
     request: &Message,
     wire: &[u8],
     discarded: &mut usize,
     dialer: Option<&dyn DnsDialer>,
+    streams: &StreamPool,
 ) -> io::Result<Message> {
-    let socket: Box<dyn DnsStream> = match dialer {
-        Some(dialer) => dialer.connect_tcp(address).await.map_err(network_error)?,
-        None => Box::new(TcpStream::connect(address).await.map_err(network_error)?),
+    let Some(dialer) = dialer else {
+        return exchange_direct_stream(
+            streams,
+            StreamKey { address, tls: None },
+            request,
+            wire,
+            discarded,
+            None,
+        )
+        .await;
     };
-    exchange_tcp_stream(socket, request, wire, discarded).await
+    let socket = dialer.connect_tcp(address).await.map_err(network_error)?;
+    exchange_tcp_stream(socket, request, wire, discarded, &mut false).await
 }
 
 async fn exchange_tcp_stream<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1212,6 +1336,7 @@ async fn exchange_tcp_stream<S: AsyncRead + AsyncWrite + Unpin>(
     request: &Message,
     wire: &[u8],
     discarded: &mut usize,
+    received: &mut bool,
 ) -> io::Result<Message> {
     socket
         .write_all(&(wire.len() as u16).to_be_bytes())
@@ -1221,7 +1346,12 @@ async fn exchange_tcp_stream<S: AsyncRead + AsyncWrite + Unpin>(
     socket.flush().await.map_err(network_error)?;
     let mut bytes = vec![0; MAX_DNS_MESSAGE_BYTES];
     while *discarded < MAX_DISCARDS {
-        let size = socket.read_u16().await.map_err(network_error)? as usize;
+        // A failed read_u16 can already consume one prefix byte. Record that
+        // first byte separately so a partial response can never be replayed.
+        let high = socket.read_u8().await.map_err(network_error)?;
+        *received = true;
+        let low = socket.read_u8().await.map_err(network_error)?;
+        let size = usize::from(u16::from_be_bytes([high, low]));
         // The buffer is fixed independently of this untrusted length prefix.
         socket
             .read_exact(&mut bytes[..size])
@@ -1344,3 +1474,7 @@ mod cache_tests;
 #[cfg(test)]
 #[path = "dot_tests.rs"]
 mod dot_tests;
+
+#[cfg(test)]
+#[path = "dns_stream_pool_tests.rs"]
+mod stream_pool_tests;

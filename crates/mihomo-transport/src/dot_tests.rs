@@ -563,3 +563,105 @@ async fn tls_handshake_deadline_shutdown_and_caller_cancellation_release_work_an
     })
     .await;
 }
+
+#[tokio::test]
+async fn named_direct_stream_rechecks_bootstrap_before_using_an_idle_tls_connection() {
+    bounded(async {
+        let (tls, config) = material(&rustls::version::TLS13);
+        let budget = Arc::new(DnsBudget::new());
+        let root_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let root_address = root_socket.local_addr().unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bootstrap_count = Arc::new(AtomicUsize::new(0));
+        let root_fail = fail.clone();
+        let root_count = bootstrap_count.clone();
+        let root_server = tokio::spawn(async move {
+            let mut wire = [0; 4096];
+            loop {
+                let (size, peer) = root_socket.recv_from(&mut wire).await.unwrap();
+                root_count.fetch_add(1, Ordering::SeqCst);
+                let request = decode_message(&wire[..size]).unwrap();
+                assert_eq!(request.queries[0].name().to_ascii(), "resolver.test.");
+                let mut reply = response(&request);
+                reply.answers.clear();
+                if root_fail.load(Ordering::SeqCst) {
+                    reply.metadata.response_code = ResponseCode::ServFail;
+                } else {
+                    reply.add_answer(Record::from_rdata(
+                        request.queries[0].name().clone(),
+                        0,
+                        RData::A(A(Ipv4Addr::LOCALHOST)),
+                    ));
+                }
+                root_socket
+                    .send_to(&reply.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let root = Arc::new(
+            DnsClient::new(
+                vec![DnsEndpoint::new(root_address, DnsProtocol::Udp).unwrap()],
+                budget.clone(),
+            )
+            .unwrap(),
+        );
+        let bootstrap = Arc::new(
+            crate::AddressResolver::from_dns_client_with_hosts(
+                root.clone(),
+                Arc::new(hickory_resolver::Hosts::default()),
+                false,
+            )
+            .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let dot_count = Arc::new(AtomicUsize::new(0));
+        let server_count = dot_count.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = TlsAcceptor::from(config).accept(socket).await.unwrap();
+            assert_eq!(stream.get_ref().1.server_name(), Some("resolver.test"));
+            for _ in 0..2 {
+                let request = read_request(&mut stream).await;
+                server_count.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .write_all(&frame(&response(&request).to_vec().unwrap()))
+                    .await
+                    .unwrap();
+                stream.flush().await.unwrap();
+            }
+            // shutdown releases the single TLS connection, even while both
+            // client objects and the bootstrap owner remain alive.
+            let closed = stream.read(&mut [0; 1]).await;
+            assert!(
+                matches!(closed, Ok(0))
+                    || closed.is_err_and(|e| e.kind() == io::ErrorKind::UnexpectedEof)
+            );
+        });
+        let owner = client(
+            DnsEndpoint::parse(&format!("tls://resolver.test:{}", address.port())).unwrap(),
+            tls,
+            budget.clone(),
+            None,
+            Some(bootstrap.clone()),
+        );
+        owner.exchange(query()).await.unwrap();
+        fail.store(true, Ordering::SeqCst);
+        assert!(owner.exchange(query()).await.is_err());
+        assert_eq!(bootstrap_count.load(Ordering::SeqCst), 2);
+        assert_eq!(dot_count.load(Ordering::SeqCst), 1);
+        fail.store(false, Ordering::SeqCst);
+        owner.exchange(query()).await.unwrap();
+        assert_eq!(bootstrap_count.load(Ordering::SeqCst), 3);
+        assert_eq!(dot_count.load(Ordering::SeqCst), 2);
+        owner.shutdown().await;
+        server.await.unwrap();
+        bootstrap.shutdown().await;
+        root.shutdown().await;
+        assert_eq!(budget.available_work(), 16);
+        root_server.abort();
+        assert!(root_server.await.unwrap_err().is_cancelled());
+    })
+    .await;
+}

@@ -680,3 +680,46 @@ async fn address_roles_reuse_one_explicit_hosts_table_without_network_work() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn stream_reconnect_keeps_the_original_absolute_deadline() {
+    bounded_test(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let owner = client(listener.local_addr().unwrap(), DnsProtocol::Tcp);
+        let prime_owner = owner.clone();
+        let prime = tokio::spawn(async move { prime_owner.exchange(query()).await });
+        let (mut first, _) = listener.accept().await.unwrap();
+        let mut buffer = [0; 4096];
+        let size = first.read_u16().await.unwrap() as usize;
+        first.read_exact(&mut buffer[..size]).await.unwrap();
+        let request = decode_message(&buffer[..size]).unwrap();
+        let reply = address_answer(&request).to_vec().unwrap();
+        first.write_u16(reply.len() as u16).await.unwrap();
+        first.write_all(&reply).await.unwrap();
+        prime.await.unwrap().unwrap();
+        let next_owner = owner.clone();
+        let next = tokio::spawn(async move { next_owner.exchange(query()).await });
+        let size = first.read_u16().await.unwrap() as usize;
+        first.read_exact(&mut buffer[..size]).await.unwrap();
+        // The old connection fails four seconds into the second query. Its
+        // single replacement must retain the original one-second remainder.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::time::resume();
+        drop(first);
+        let (mut replacement, _) = listener.accept().await.unwrap();
+        let size = replacement.read_u16().await.unwrap() as usize;
+        replacement.read_exact(&mut buffer[..size]).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        tokio::time::resume();
+        assert_eq!(
+            next.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(replacement.read(&mut [0; 1]).await.unwrap(), 0);
+        owner.shutdown().await;
+        assert_eq!(owner.state.budget.available_work(), 16);
+    })
+    .await;
+}
