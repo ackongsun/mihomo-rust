@@ -88,6 +88,7 @@ impl std::error::Error for Stage {}
 pub(crate) struct SafeDiagnostic {
     pub(crate) stage: Stage,
     pub(crate) field: Option<&'static str>,
+    pub(crate) code: Option<&'static str>,
     pub(crate) io_kind: Option<io::ErrorKind>,
 }
 
@@ -109,6 +110,7 @@ impl PrepareFailure {
                     Stage::ConfigParse
                 },
                 field: error.safe_field(),
+                code: None,
                 io_kind: error.io_kind(),
             }),
         }
@@ -121,6 +123,11 @@ impl PrepareFailure {
                 stage: Stage::Compile,
                 field: match error {
                     mihomo_core::CoreError::Config(error) => error.safe_field(),
+                    mihomo_core::CoreError::DnsCompile(diagnostic) => Some(diagnostic.field()),
+                    _ => None,
+                },
+                code: match error {
+                    mihomo_core::CoreError::DnsCompile(diagnostic) => Some(diagnostic.code()),
                     _ => None,
                 },
                 io_kind: None,
@@ -134,6 +141,7 @@ impl PrepareFailure {
             diagnostic: Some(SafeDiagnostic {
                 stage,
                 field: None,
+                code: None,
                 io_kind: Some(error.kind()),
             }),
         }
@@ -145,6 +153,7 @@ impl PrepareFailure {
             diagnostic: Some(SafeDiagnostic {
                 stage,
                 field: None,
+                code: None,
                 io_kind: None,
             }),
         }
@@ -154,6 +163,11 @@ impl PrepareFailure {
         if crate::preparation::is_cancelled(&error) {
             return ReloadError::Stopped.into();
         }
+        let dns = error.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .and_then(mihomo_dns::compile_diagnostic)
+        });
         Self {
             public: ReloadError::PreparationFailed,
             diagnostic: Some(SafeDiagnostic {
@@ -161,7 +175,8 @@ impl PrepareFailure {
                     .downcast_ref::<Stage>()
                     .copied()
                     .unwrap_or(Stage::Resources),
-                field: None,
+                field: dns.map(|diagnostic| diagnostic.field()),
+                code: dns.map(|diagnostic| diagnostic.code()),
                 io_kind: error
                     .chain()
                     .find_map(|cause| cause.downcast_ref::<io::Error>().map(io::Error::kind)),
@@ -176,6 +191,7 @@ impl PrepareFailure {
                 reason = %self.public,
                 stage = diagnostic.stage.as_str(),
                 field = diagnostic.field,
+                code = diagnostic.code,
                 io_kind = diagnostic.io_kind.map(tracing::field::debug),
                 "runtime configuration reload rejected"
             );

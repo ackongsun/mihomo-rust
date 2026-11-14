@@ -2,6 +2,7 @@
 //! separate upstream clients; synthesized addresses never enter those clients.
 
 mod compiled;
+mod diagnostics;
 mod fake_filter;
 mod fakeip;
 mod fallback;
@@ -14,6 +15,7 @@ mod server;
 pub mod wire;
 
 pub use compiled::CompiledDns;
+pub use diagnostics::{compile_diagnostic, CompileDiagnostic, CompileReason};
 pub use fakeip::FakeIpPool;
 pub use listener_manager::{
     DnsListenerControl, DnsListenerManager, DnsListenerReceipt, PreparedDnsListeners,
@@ -32,6 +34,9 @@ mod fake_ip_rule_set_tests;
 
 #[cfg(test)]
 mod compiled_tests;
+
+#[cfg(test)]
+mod compile_diagnostic_tests;
 
 #[cfg(test)]
 mod fake_filter_tests;

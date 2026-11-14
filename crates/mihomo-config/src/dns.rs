@@ -356,36 +356,33 @@ fn deserialize_nameservers<'de, D: Deserializer<'de>>(
 }
 
 impl NameserverPolicy {
-    fn validate_resources(&self) -> Result<(), ConfigError> {
+    fn validate_resources(&self, path: &'static str) -> Result<(), ConfigError> {
         let mut budget = PolicyBudget::default();
         let mut keys = BTreeSet::new();
         if self.0.len() > MAX_POLICY_ENTRIES {
-            return Err(policy_error());
+            return Err(policy_error(path));
         }
         for (key, servers) in &self.0 {
             if key.len() > MAX_POLICY_KEY_BYTES
                 || !keys.insert(key)
                 || servers.len() > MAX_NAMESERVERS
             {
-                return Err(policy_error());
+                return Err(policy_error(path));
             }
-            budget.add(key.len()).map_err(|_| policy_error())?;
+            budget.add(key.len()).map_err(|_| policy_error(path))?;
             for server in servers {
                 if server.len() > MAX_ENDPOINT_BYTES {
-                    return Err(policy_error());
+                    return Err(policy_error(path));
                 }
-                budget.add(server.len()).map_err(|_| policy_error())?;
+                budget.add(server.len()).map_err(|_| policy_error(path))?;
             }
         }
         Ok(())
     }
 }
 
-fn policy_error() -> ConfigError {
-    ConfigError::validation(
-        "dns.nameserver-policy",
-        "invalid policy structure or resource bounds",
-    )
+fn policy_error(path: &'static str) -> ConfigError {
+    ConfigError::validation(path, "invalid policy structure or resource bounds")
 }
 
 #[derive(Clone, PartialEq)]
@@ -779,6 +776,15 @@ impl DnsUpstream {
     }
 }
 
+// The parser owns fixed, redacted reasons. Only its malformed-value variant
+// takes the role context; unsupported features retain their existing type.
+fn parse_upstream_at(value: &str, path: &'static str) -> Result<DnsUpstream, ConfigError> {
+    DnsUpstream::parse(value).map_err(|error| match error {
+        ConfigError::Validation { reason, .. } => ConfigError::validation(path, reason),
+        other => other,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeIpFilterMode {
     Blacklist,
@@ -888,7 +894,7 @@ impl Dns {
             ));
         }
         for server in &self.fallback {
-            self.validate_upstream(server)?;
+            self.validate_upstream(server, "dns.fallback")?;
         }
         self.fallback_filter.validate()
     }
@@ -959,8 +965,10 @@ impl Dns {
             ));
         }
         self.validate_fallback_resources()?;
-        self.nameserver_policy.validate_resources()?;
-        self.proxy_server_nameserver_policy.validate_resources()?;
+        self.nameserver_policy
+            .validate_resources("dns.nameserver-policy")?;
+        self.proxy_server_nameserver_policy
+            .validate_resources("dns.proxy-server-nameserver-policy")?;
         if self.default_nameserver.len() > MAX_NAMESERVERS
             || self
                 .default_nameserver
@@ -1001,25 +1009,28 @@ impl Dns {
             ));
         }
         for server in &self.default_nameserver {
-            if !matches!(DnsUpstream::parse(server)?, DnsUpstream::Plain { .. }) {
+            if !matches!(
+                parse_upstream_at(server, "dns.default-nameserver")?,
+                DnsUpstream::Plain { .. }
+            ) {
                 return Err(ConfigError::Unsupported(
                     "DNS default-nameserver requires literal UDP/TCP endpoints".into(),
                 ));
             }
         }
-        for servers in [
-            &self.nameserver,
-            &self.proxy_server_nameserver,
-            &self.direct_nameserver,
+        for (path, servers) in [
+            ("dns.nameserver", &self.nameserver),
+            ("dns.proxy-server-nameserver", &self.proxy_server_nameserver),
+            ("dns.direct-nameserver", &self.direct_nameserver),
         ] {
             if servers.len() > 8 {
                 return Err(ConfigError::validation(
-                    "dns",
+                    path,
                     "at most eight nameservers per role are allowed",
                 ));
             }
             for server in servers {
-                self.validate_upstream(server)?;
+                self.validate_upstream(server, path)?;
             }
         }
         for (path, policy) in [
@@ -1044,7 +1055,7 @@ impl Dns {
                     return Err(ConfigError::validation(path, "invalid DNS policy selector"));
                 }
                 for server in servers {
-                    self.validate_upstream(server)?;
+                    self.validate_upstream(server, path)?;
                 }
             }
         }
@@ -1091,9 +1102,9 @@ impl Dns {
         Ok(())
     }
 
-    fn validate_upstream(&self, server: &str) -> Result<(), ConfigError> {
+    fn validate_upstream(&self, server: &str, path: &'static str) -> Result<(), ConfigError> {
         if let DnsUpstream::Https { host, .. } | DnsUpstream::Tls { host, .. } =
-            DnsUpstream::parse(server)?
+            parse_upstream_at(server, path)?
         {
             if host.parse::<IpAddr>().is_err() && self.default_nameserver.is_empty() {
                 return Err(ConfigError::validation(

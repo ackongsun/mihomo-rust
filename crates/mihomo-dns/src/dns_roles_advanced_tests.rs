@@ -471,7 +471,17 @@ fn policy_and_default_upstreams_cannot_refer_to_the_dns_listener() {
                     io::ErrorKind::InvalidInput,
                     "{role}/{listen}/{prefix}"
                 );
-                assert_eq!(error.to_string(), "DNS upstream refers to its own listener");
+                let diagnostic = crate::compile_diagnostic(&error).expect("typed listener loop");
+                assert_eq!(
+                    diagnostic.field(),
+                    match role {
+                        "main-policy" => "dns.nameserver-policy",
+                        "proxy-policy" => "dns.proxy-server-nameserver-policy",
+                        _ => "dns.default-nameserver",
+                    }
+                );
+                assert_eq!(diagnostic.reason(), crate::CompileReason::ListenerLoop);
+                assert_eq!(diagnostic.code(), "listener-loop");
             }
         }
     }

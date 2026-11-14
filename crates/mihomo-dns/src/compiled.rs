@@ -7,6 +7,7 @@ use ipnet::Ipv4Net;
 use mihomo_config::{Dns, EnhancedMode, NameserverPolicy};
 use mihomo_transport::dns_exchange::DnsEndpoint;
 
+use crate::diagnostics::{self, CompileReason};
 use crate::fake_filter::FakeIpFilterPlan;
 use crate::fallback::FallbackPlan;
 use crate::policy::{PolicyPlan, PolicyRuleSets};
@@ -39,24 +40,38 @@ impl CompiledDns {
     /// needed to construct clients when passed a disabled DNS configuration.
     /// Owners that disable DNS should keep it inert and omit compilation.
     pub fn compile(config: &Dns) -> io::Result<Self> {
-        config.validate().map_err(|_| invalid_options())?;
+        config.validate().map_err(|error| {
+            diagnostics::from_config_error(error, "dns", io::ErrorKind::InvalidInput)
+        })?;
         // Disabled standalone construction still builds these clients. Apply
         // their existing capacity contract before retaining any parsed data;
         // DnsRuntime::validate deliberately keeps disabled metadata inert.
-        if config.nameserver.is_empty()
-            || [
-                &config.nameserver,
-                &config.proxy_server_nameserver,
-                &config.direct_nameserver,
-            ]
-            .iter()
-            .any(|role| role.len() > 8)
-        {
-            return Err(invalid_options());
+        if config.nameserver.is_empty() {
+            return Err(diagnostics::error(
+                io::ErrorKind::InvalidInput,
+                "dns.nameserver",
+                CompileReason::InvalidOptions,
+            ));
         }
-        let mode = config
-            .resolved_enhanced_mode()
-            .map_err(|_| invalid_options())?;
+        for (field, role) in [
+            ("dns.nameserver", &config.nameserver),
+            (
+                "dns.proxy-server-nameserver",
+                &config.proxy_server_nameserver,
+            ),
+            ("dns.direct-nameserver", &config.direct_nameserver),
+        ] {
+            if role.len() > 8 {
+                return Err(diagnostics::error(
+                    io::ErrorKind::InvalidInput,
+                    field,
+                    CompileReason::ResourceLimit,
+                ));
+            }
+        }
+        let mode = config.resolved_enhanced_mode().map_err(|error| {
+            diagnostics::from_config_error(error, "dns.enhanced-mode", io::ErrorKind::InvalidInput)
+        })?;
         let fake = config.enable && matches!(mode, Some(EnhancedMode::FakeIp));
         let filter = FakeIpFilterPlan::compile(config)?;
         let empty_policy = NameserverPolicy::default();
@@ -69,20 +84,41 @@ impl CompiledDns {
             &config.proxy_server_nameserver_policy
         } else {
             &empty_policy
-        })?;
-        let endpoints = |list: &[String]| {
+        })
+        .map_err(diagnostics::proxy_policy)?;
+        let endpoints = |list: &[String], field| {
             list.iter()
-                .map(|text| DnsEndpoint::parse(text))
+                .map(|text| {
+                    DnsEndpoint::parse(text).map_err(|error| {
+                        diagnostics::context(error, field, CompileReason::InvalidEndpoint)
+                    })
+                })
                 .collect::<io::Result<Vec<_>>>()
         };
         let plan = Self {
             mode,
             fake_range: fake
-                .then(|| config.fake_ip_network().map_err(|_| invalid_options()))
+                .then(|| {
+                    config.fake_ip_network().map_err(|error| {
+                        diagnostics::from_config_error(
+                            error,
+                            "dns.fake-ip-range",
+                            io::ErrorKind::InvalidInput,
+                        )
+                    })
+                })
                 .transpose()?,
             bootstrap_forbidden_range: (!config.default_nameserver.is_empty()
                 && matches!(mode, Some(EnhancedMode::FakeIp)))
-            .then(|| config.fake_ip_network().map_err(|_| invalid_options()))
+            .then(|| {
+                config.fake_ip_network().map_err(|error| {
+                    diagnostics::from_config_error(
+                        error,
+                        "dns.fake-ip-range",
+                        io::ErrorKind::InvalidInput,
+                    )
+                })
+            })
             .transpose()?,
             filter,
             policy,
@@ -90,32 +126,66 @@ impl CompiledDns {
             fallback_filter: (config.enable && !config.fallback.is_empty())
                 .then(|| FallbackPlan::compile(&config.fallback_filter))
                 .transpose()?,
-            main: endpoints(&config.nameserver)?,
-            proxy: endpoints(&config.proxy_server_nameserver)?,
-            direct: endpoints(&config.direct_nameserver)?,
+            main: endpoints(&config.nameserver, "dns.nameserver")?,
+            proxy: endpoints(
+                &config.proxy_server_nameserver,
+                "dns.proxy-server-nameserver",
+            )?,
+            direct: endpoints(&config.direct_nameserver, "dns.direct-nameserver")?,
             fallback: if config.enable {
-                endpoints(&config.fallback)?
+                endpoints(&config.fallback, "dns.fallback")?
             } else {
                 Vec::new()
             },
-            bootstrap: endpoints(&config.default_nameserver)?,
-            geosite_selectors: config.geosite_selectors().map_err(|_| invalid_options())?,
+            bootstrap: endpoints(&config.default_nameserver, "dns.default-nameserver")?,
+            geosite_selectors: config.geosite_selectors().map_err(|error| {
+                diagnostics::from_config_error(error, "dns", io::ErrorKind::InvalidInput)
+            })?,
             requires_tls: DnsRuntime::requires_tls(config),
             config: Arc::new(config.clone()),
         };
         if config.enable {
-            if let Some(listen) = config.listen_address().map_err(|_| invalid_options())? {
-                for endpoint in plan
+            if let Some(listen) = config.listen_address().map_err(|error| {
+                diagnostics::from_config_error(error, "dns.listen", io::ErrorKind::InvalidInput)
+            })? {
+                for (field, endpoint) in plan
                     .main
                     .iter()
-                    .chain(&plan.proxy)
-                    .chain(&plan.direct)
-                    .chain(&plan.fallback)
-                    .chain(&plan.bootstrap)
-                    .chain(plan.policy.endpoints())
-                    .chain(plan.proxy_policy.endpoints())
+                    .map(|endpoint| ("dns.nameserver", endpoint))
+                    .chain(
+                        plan.proxy
+                            .iter()
+                            .map(|endpoint| ("dns.proxy-server-nameserver", endpoint)),
+                    )
+                    .chain(
+                        plan.direct
+                            .iter()
+                            .map(|endpoint| ("dns.direct-nameserver", endpoint)),
+                    )
+                    .chain(
+                        plan.fallback
+                            .iter()
+                            .map(|endpoint| ("dns.fallback", endpoint)),
+                    )
+                    .chain(
+                        plan.bootstrap
+                            .iter()
+                            .map(|endpoint| ("dns.default-nameserver", endpoint)),
+                    )
+                    .chain(
+                        plan.policy
+                            .endpoints()
+                            .map(|endpoint| ("dns.nameserver-policy", endpoint)),
+                    )
+                    .chain(
+                        plan.proxy_policy
+                            .endpoints()
+                            .map(|endpoint| ("dns.proxy-server-nameserver-policy", endpoint)),
+                    )
                 {
-                    validate_listener(endpoint, listen)?;
+                    validate_listener(endpoint, listen).map_err(|error| {
+                        diagnostics::context(error, field, CompileReason::ListenerLoop)
+                    })?;
                 }
             }
         }
@@ -149,7 +219,9 @@ impl CompiledDns {
     /// retaining the backend. Binding repeats validation for its own backend.
     pub fn validate_rule_sets(&self, backend: &dyn PolicyRuleSets) -> io::Result<()> {
         self.policy.validate_rule_sets(Some(backend))?;
-        self.proxy_policy.validate_rule_sets(Some(backend))?;
+        self.proxy_policy
+            .validate_rule_sets(Some(backend))
+            .map_err(diagnostics::proxy_policy)?;
         self.filter.validate_rule_sets(Some(backend))
     }
 }
@@ -168,11 +240,4 @@ pub(super) fn validate_listener(endpoint: &DnsEndpoint, listen: SocketAddr) -> i
         }
     }
     Ok(())
-}
-
-fn invalid_options() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "invalid or unsupported DNS options",
-    )
 }

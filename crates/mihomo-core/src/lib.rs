@@ -31,6 +31,8 @@ mod automatic_groups;
 mod connection;
 mod control;
 mod dns;
+#[cfg(test)]
+mod dns_compile_diagnostic_tests;
 mod dns_policy;
 #[cfg(test)]
 mod dns_respect_tests;
@@ -96,6 +98,8 @@ pub enum CoreError {
     UnknownRuleProviderProxy,
     #[error("invalid configuration: {0}")]
     Config(#[from] ConfigError),
+    #[error("{0}")]
+    DnsCompile(mihomo_dns::CompileDiagnostic),
     #[error("invalid rule set: {0}")]
     Rule(#[from] RuleError),
     #[error("duplicate outbound name '{0}'")]
@@ -237,11 +241,13 @@ impl RuntimeSnapshot {
     ) -> Result<Self, CoreError> {
         config.validate()?;
         let compiled_dns = if config.dns.enable {
-            Some(mihomo_dns::CompiledDns::compile(&config.dns).map_err(|_| {
-                CoreError::Config(ConfigError::Unsupported(
-                    "DNS runtime options are invalid or unsupported".into(),
-                ))
-            })?)
+            Some(
+                mihomo_dns::CompiledDns::compile(&config.dns).map_err(|error| {
+                    CoreError::DnsCompile(
+                        mihomo_dns::compile_diagnostic(&error).unwrap_or_default(),
+                    )
+                })?,
+            )
         } else {
             None
         };
@@ -256,10 +262,8 @@ impl RuntimeSnapshot {
         if let Some(dns) = &compiled_dns {
             let backend =
                 dns_policy::DnsRuleSetBackend::new(&providers.plans, providers.reader.clone());
-            dns.validate_rule_sets(&backend).map_err(|_| {
-                CoreError::Config(ConfigError::Unsupported(
-                    "DNS policy or fake-IP filter requires existing domain or classical rule providers".into(),
-                ))
+            dns.validate_rule_sets(&backend).map_err(|error| {
+                CoreError::DnsCompile(mihomo_dns::compile_diagnostic(&error).unwrap_or_default())
             })?;
         }
         let mut names: Vec<&str> = mihomo_outbound::BUILTIN_NAMES.into_iter().collect();

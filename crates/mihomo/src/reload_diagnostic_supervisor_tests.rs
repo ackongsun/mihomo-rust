@@ -224,3 +224,57 @@ async fn owned_preparation_cancellation_does_not_report_an_error() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn dns_compile_failures_from_typed_file_and_http_sources_report_field_and_code_once() {
+    let capture = Capture::default();
+    let dispatch = capture.dispatch();
+    let _entered = tracing::dispatcher::set_default(&dispatch);
+    timeout(WAIT, async {
+        let mut fixture = Fixture::new().await;
+        let old = fixture.generations.pin().unwrap();
+        let mut document: serde_yaml::Value = serde_yaml::from_str(&yaml("rule", INLINE)).unwrap();
+        document["dns"]["fake-ip-filter-mode"] = "rule".into();
+        document["dns"]["fake-ip-filter"] = serde_yaml::Value::Sequence(vec![
+            "DOMAIN-REGEX,^私密-private-dns-sentinel$,real-ip".into(),
+        ]);
+        let payload = serde_yaml::to_string(&document).unwrap();
+        for index in 0..3 {
+            let receipt = match index {
+                0 => fixture.handle.reload(parse_config_str(&payload).unwrap()),
+                1 => {
+                    fs::write(fixture.directory.0.join("config.yaml"), &payload).unwrap();
+                    fixture.handle.reload_from_file()
+                }
+                _ => fixture
+                    .handle
+                    .http_request(mihomo_api::ConfigReloadRequest {
+                        payload: payload.clone(),
+                        ..Default::default()
+                    }),
+            }
+            .unwrap();
+            assert_eq!(receipt.await, Err(ReloadError::InvalidConfig));
+            assert!(Arc::ptr_eq(&fixture.generations.pin().unwrap(), &old));
+            let events = capture.events();
+            assert_eq!(events.len(), index + 1);
+            let event = events.last().unwrap();
+            assert!(event.contains("stage=\"compile\""), "{event}");
+            assert!(event.contains("field=\"dns.fake-ip-filter\""), "{event}");
+            assert!(event.contains("code=\"unsupported-regex\""), "{event}");
+            assert!(!event.contains("private-dns-sentinel") && !event.contains("私密"));
+            dns_alive(old.snapshot()).await;
+            old_provider_alive(old.snapshot()).await;
+        }
+        fixture
+            .handle
+            .reload(config("direct"))
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(capture.events().len(), 3);
+        fixture.finish().await;
+    })
+    .await
+    .unwrap();
+}

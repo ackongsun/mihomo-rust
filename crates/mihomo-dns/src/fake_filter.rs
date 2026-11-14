@@ -10,6 +10,7 @@ use mihomo_config::{
 use mihomo_geodata::geosite::GeoSiteCatalog;
 use mihomo_regexp::{CompiledRegexSet, QueryBudget, RegexSet};
 
+use crate::diagnostics::{self, CompileReason};
 use crate::filter::{go_lower, DomainFilter, FakeFilterPlan};
 use crate::policy::{PinnedPolicyRuleSets, PolicyRuleSets};
 
@@ -69,11 +70,18 @@ fn regex(source: &[FakeIpRule<'_>]) -> io::Result<CompiledRegexSet> {
         .filter(|rule| rule.kind == FakeIpRuleKind::DomainRegex)
         .map(|rule| rule.payload.as_ref())
         .collect();
-    CompiledRegexSet::compile(&patterns).map_err(|_| invalid())
+    CompiledRegexSet::compile(&patterns)
+        .map_err(|error| diagnostics::regex(error, io::ErrorKind::InvalidInput))
 }
 
 impl FakeIpFilterPlan {
     pub(super) fn validate(config: &Dns) -> io::Result<()> {
+        Self::validate_inner(config).map_err(|error| {
+            diagnostics::context(error, "dns.fake-ip-filter", CompileReason::InvalidFilter)
+        })
+    }
+
+    fn validate_inner(config: &Dns) -> io::Result<()> {
         if !config.enable {
             return Ok(());
         }
@@ -87,6 +95,12 @@ impl FakeIpFilterPlan {
     }
 
     pub(super) fn compile(config: &Dns) -> io::Result<Self> {
+        Self::compile_inner(config).map_err(|error| {
+            diagnostics::context(error, "dns.fake-ip-filter", CompileReason::InvalidFilter)
+        })
+    }
+
+    fn compile_inner(config: &Dns) -> io::Result<Self> {
         let active = config.enable
             && config.resolved_enhanced_mode().map_err(|_| invalid())?
                 == Some(EnhancedMode::FakeIp);
@@ -114,6 +128,13 @@ impl FakeIpFilterPlan {
             Self::List(plan) => plan.validate_rule_sets(backend),
             Self::Rules(plan) => plan.validate_rule_sets(backend),
         }
+        .map_err(|error| {
+            diagnostics::context(
+                error,
+                "dns.fake-ip-filter",
+                CompileReason::InvalidRuleSetReference,
+            )
+        })
     }
 
     pub(super) fn bind(
@@ -127,6 +148,9 @@ impl FakeIpFilterPlan {
                 .bind(catalog, backend)
                 .map(|filter| FakeIpFilter::Rules(Box::new(filter))),
         }
+        .map_err(|error| {
+            diagnostics::context(error, "dns.fake-ip-filter", CompileReason::ResourceBinding)
+        })
     }
 }
 
@@ -191,12 +215,13 @@ impl RulePlan {
     fn validate_rule_sets(&self, backend: Option<&dyn PolicyRuleSets>) -> io::Result<()> {
         if !self.names.is_empty() {
             backend
-                .ok_or_else(invalid)?
-                .validate(&self.names)
+                .ok_or_else(invalid)
+                .and_then(|backend| backend.validate(&self.names))
                 .map_err(|error| {
-                    io::Error::new(
+                    diagnostics::error(
                         error.kind(),
-                        "DNS rule-mode requires existing domain or classical providers",
+                        "dns.fake-ip-filter",
+                        CompileReason::InvalidRuleSetReference,
                     )
                 })?;
         }
@@ -228,7 +253,7 @@ impl RulePlan {
         let regex = self
             .regex
             .bind()
-            .map_err(|_| io::Error::other("DNS rule-mode regex runtime budget exceeded"))?;
+            .map_err(|error| diagnostics::regex(error, io::ErrorKind::Other))?;
         Ok(RuleFilter {
             entries: self.entries.clone(),
             names: self.names.clone(),

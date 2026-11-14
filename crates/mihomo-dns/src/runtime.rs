@@ -18,6 +18,7 @@ use mihomo_transport::AddressResolver;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::diagnostics::{self, CompileReason};
 use crate::fake_filter::{FakeIpFilter, FakeIpFilterPlan};
 use crate::policy::PolicyRuleSets;
 use crate::redir_host::RedirHostCache;
@@ -44,26 +45,48 @@ pub struct DnsRuntimeResources {
 }
 
 fn upstream_texts(config: &Dns) -> impl Iterator<Item = &String> {
+    upstream_roles(config).map(|(_, text)| text)
+}
+
+fn upstream_roles(config: &Dns) -> impl Iterator<Item = (&'static str, &String)> {
     config
         .nameserver
         .iter()
-        .chain(&config.proxy_server_nameserver)
-        .chain(&config.direct_nameserver)
-        .chain(&config.fallback)
-        .chain(&config.default_nameserver)
+        .map(|text| ("dns.nameserver", text))
+        .chain(
+            config
+                .proxy_server_nameserver
+                .iter()
+                .map(|text| ("dns.proxy-server-nameserver", text)),
+        )
+        .chain(
+            config
+                .direct_nameserver
+                .iter()
+                .map(|text| ("dns.direct-nameserver", text)),
+        )
+        .chain(config.fallback.iter().map(|text| ("dns.fallback", text)))
+        .chain(
+            config
+                .default_nameserver
+                .iter()
+                .map(|text| ("dns.default-nameserver", text)),
+        )
         .chain(
             config
                 .nameserver_policy
                 .0
                 .iter()
-                .flat_map(|(_, servers)| servers),
+                .flat_map(|(_, servers)| servers)
+                .map(|text| ("dns.nameserver-policy", text)),
         )
         .chain(
             config
                 .proxy_server_nameserver_policy
                 .0
                 .iter()
-                .flat_map(|(_, servers)| servers),
+                .flat_map(|(_, servers)| servers)
+                .map(|text| ("dns.proxy-server-nameserver-policy", text)),
         )
 }
 
@@ -100,13 +123,22 @@ impl DnsRuntime {
 
     /// Pure configuration compilation; performs no resource IO.
     pub fn validate(config: &Dns) -> io::Result<()> {
-        config.validate().map_err(|_| invalid_options())?;
+        config.validate().map_err(|error| {
+            diagnostics::from_config_error(error, "dns", io::ErrorKind::InvalidInput)
+        })?;
         if !config.enable {
             return Ok(());
         }
-        if let Some(listen) = config.listen_address().map_err(|_| invalid_options())? {
-            for endpoint in upstream_texts(config) {
-                crate::compiled::validate_listener(&DnsEndpoint::parse(endpoint)?, listen)?;
+        if let Some(listen) = config.listen_address().map_err(|error| {
+            diagnostics::from_config_error(error, "dns.listen", io::ErrorKind::InvalidInput)
+        })? {
+            for (field, endpoint) in upstream_roles(config) {
+                let endpoint = DnsEndpoint::parse(endpoint).map_err(|error| {
+                    diagnostics::context(error, field, CompileReason::InvalidEndpoint)
+                })?;
+                crate::compiled::validate_listener(&endpoint, listen).map_err(|error| {
+                    diagnostics::context(error, field, CompileReason::ListenerLoop)
+                })?;
             }
         }
         FakeIpFilterPlan::validate(config)?;
@@ -158,6 +190,16 @@ impl DnsRuntime {
         compiled: &CompiledDns,
         profile: &Profile,
         directory: &Path,
+        resources: DnsRuntimeResources,
+    ) -> io::Result<Arc<Self>> {
+        Self::bind_resources(compiled, profile, directory, resources)
+            .map_err(|error| diagnostics::context(error, "dns", CompileReason::ResourceBinding))
+    }
+
+    fn bind_resources(
+        compiled: &CompiledDns,
+        profile: &Profile,
+        directory: &Path,
         mut resources: DnsRuntimeResources,
     ) -> io::Result<Arc<Self>> {
         let config = compiled.config();
@@ -187,11 +229,12 @@ impl DnsRuntime {
             resources.geosite.clone(),
             true,
         )?);
-        let proxy_policy = Arc::new(compiled.proxy_policy.bind(
-            resources.rule_sets,
-            resources.geosite.clone(),
-            true,
-        )?);
+        let proxy_policy = Arc::new(
+            compiled
+                .proxy_policy
+                .bind(resources.rule_sets, resources.geosite.clone(), true)
+                .map_err(diagnostics::proxy_policy)?,
+        );
         let fallback_filter = compiled
             .fallback_filter
             .as_ref()

@@ -7,6 +7,7 @@ use mihomo_config::{
 };
 use mihomo_geodata::geosite::{validate_selector, GeoSiteCatalog};
 
+use crate::diagnostics::{self, CompileReason};
 use crate::policy::PolicyRuleSets;
 
 /// Compiled Clash DNS wildcard labels. A bare '*' matches one label; the '+.'
@@ -257,7 +258,16 @@ impl FakeFilterPlan {
         backend: Option<&dyn PolicyRuleSets>,
     ) -> io::Result<()> {
         if !self.names.is_empty() {
-            backend.ok_or_else(invalid_fake)?.validate(&self.names)?;
+            backend
+                .ok_or_else(invalid_fake)
+                .and_then(|backend| backend.validate(&self.names))
+                .map_err(|error| {
+                    diagnostics::context(
+                        error,
+                        "dns.fake-ip-filter",
+                        CompileReason::InvalidRuleSetReference,
+                    )
+                })?;
         }
         Ok(())
     }
@@ -523,7 +533,10 @@ mod tests {
             DomainFilter::validate_fake(&patterns).unwrap();
             let error = DomainFilter::new(&patterns, false).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(error.to_string(), "invalid DNS fake-IP filter");
+            assert_eq!(
+                crate::compile_diagnostic(&error).unwrap().reason(),
+                CompileReason::InvalidRuleSetReference
+            );
         }
     }
 

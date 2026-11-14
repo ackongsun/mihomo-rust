@@ -74,3 +74,6 @@ mod fake_ip_rule_set_tests;
 
 #[cfg(test)]
 mod fake_ip_rule_tests;
+
+#[cfg(test)]
+mod dns_field_context_tests;

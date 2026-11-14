@@ -7,6 +7,7 @@ use mihomo_config::{ConfigError, DnsFallbackFilter as Options};
 use mihomo_geodata::{geosite::GeoSiteCatalog, CountryMatcher};
 use mihomo_transport::dns_exchange::DnsFallbackFilter as Filter;
 
+use crate::diagnostics::{self, CompileReason};
 use crate::filter::{go_lower, DomainFilter};
 
 pub(super) struct FallbackFilter {
@@ -53,26 +54,34 @@ pub(super) struct FallbackPlan {
 impl FallbackPlan {
     pub(super) fn compile(options: &Options) -> io::Result<Self> {
         options.validate().map_err(|error| {
-            io::Error::new(
-                if matches!(error, ConfigError::Unsupported(_)) {
-                    io::ErrorKind::Unsupported
-                } else {
-                    io::ErrorKind::InvalidInput
-                },
-                "invalid or unsupported DNS fallback filter",
-            )
+            let kind = if matches!(error, ConfigError::Unsupported(_)) {
+                io::ErrorKind::Unsupported
+            } else {
+                io::ErrorKind::InvalidInput
+            };
+            diagnostics::from_config_error(error, "dns.fallback-filter", kind)
         })?;
         let cidrs = options
             .ipcidr
             .iter()
             .map(|value| {
                 value.parse().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS fallback CIDR")
+                    diagnostics::error(
+                        io::ErrorKind::InvalidInput,
+                        "dns.fallback-filter.ipcidr",
+                        CompileReason::InvalidFallback,
+                    )
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
         Ok(Self {
-            domains: DomainFilter::new_fallback(&options.domain)?,
+            domains: DomainFilter::new_fallback(&options.domain).map_err(|error| {
+                diagnostics::context(
+                    error,
+                    "dns.fallback-filter.domain",
+                    CompileReason::InvalidFallback,
+                )
+            })?,
             geoip_code: options.geoip.then(|| go_lower(&options.geoip_code)),
             cidrs: cidrs.into(),
             selectors: options.geosite.clone().into(),
@@ -86,13 +95,20 @@ impl FallbackPlan {
     ) -> io::Result<FallbackFilter> {
         if !self.selectors.is_empty() {
             let catalog = geosite.as_ref().ok_or_else(|| {
-                io::Error::new(
+                diagnostics::error(
                     io::ErrorKind::NotFound,
-                    "DNS fallback GeoSite database is required",
+                    "dns.fallback-filter.geosite",
+                    CompileReason::ResourceBinding,
                 )
             })?;
             for selector in self.selectors.iter() {
-                catalog.matches(selector, "")?;
+                catalog.matches(selector, "").map_err(|error| {
+                    diagnostics::context(
+                        error,
+                        "dns.fallback-filter.geosite",
+                        CompileReason::ResourceBinding,
+                    )
+                })?;
             }
         }
         let geoip = match &self.geoip_code {
@@ -101,9 +117,10 @@ impl FallbackPlan {
             Some(code) => GeoIpFilter::Country {
                 code: code.clone(),
                 matcher: geoip.ok_or_else(|| {
-                    io::Error::new(
+                    diagnostics::error(
                         io::ErrorKind::NotFound,
-                        "DNS fallback GeoIP database is required",
+                        "dns.fallback-filter.geoip",
+                        CompileReason::ResourceBinding,
                     )
                 })?,
             },

@@ -18,7 +18,8 @@ use tokio::task::JoinHandle;
 
 const MAIN_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const BACKUP_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
-const MISSING_GEOIP: &str = "DNS fallback GeoIP database is required";
+const MISSING_GEOIP: &str =
+    "DNS preparation failed at dns.fallback-filter.geoip: resource-binding-failed";
 
 fn ip(value: &str) -> IpAddr {
     value.parse().unwrap()
@@ -454,7 +455,9 @@ fn fallback_endpoints_join_the_pure_self_listener_guard_but_inert_metadata_stays
         config.listen = listen.into();
         let error = DnsRuntime::validate(&config).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(error.to_string(), "DNS upstream refers to its own listener");
+        let diagnostic = crate::compile_diagnostic(&error).unwrap();
+        assert_eq!(diagnostic.field(), "dns.fallback");
+        assert_eq!(diagnostic.reason(), crate::CompileReason::ListenerLoop);
     }
     let mut config = configured(
         "127.0.0.1:9".parse().unwrap(),

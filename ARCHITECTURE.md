@@ -778,3 +778,18 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - 修复既有跨owner首错覆盖：SupervisorExit先纯转移已经观察的result，runtime在listener drain前接纳它，不能让排空时的第二个错误覆盖原后台失败；已经先观察的listener错误也不会被替换。take_result不清理资源，finish仍必须在全部serving任务退出后执行。
 - helper/owner只传播错误，main在最终消费边界记录一次service/exit/kind；保留原ReloadError分支，不输出底层配置值/路径/认证文本。文件日志与桥接事件只允许精确静态service/exit值。控制面在最终事件前已排空，因此字段可被桥接不等于最终错误能通过已关闭的API连接送达。
 - 本批范围为受监督任务退出。最终独立flush或启动准备错误不一定经过该包装，仍可能仅有kind或原typed stage；不宣称所有资源错误都有服务标签，也不把本批作为吞吐、RSS或长稳结论。验收与保留失败见COMPATIBILITY。
+
+## 下一阶段架构优先级（2026-11-14）
+
+当前常见显式代理已具备主要功能，完成 DNS 编译诊断后优先收敛以下三项。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。以下为后续计划，尚未实施或量测收益。
+
+1. **统一启动与重载的纯监听计划。** `runtime` 与 `tcp_listeners` 重复推导常规 TCP 监听地址，`reload_policy` 另以字段归一化比较资源变化。先共享小型、无 IO 的常规监听计划，供启动绑定、重载准备和兼容检查使用，再按实际需要纳入 TUN 派生；保留纯编译→准备→发布/退休分层，不引入通用资源框架。验收覆盖端口0、LAN/wildcard/IPv6、重复地址、协议角色换位、绑定失败保旧及透明入口限制。
+2. **按角色共享已准备的 TLS 信任材料。** core 的代理/DNS 已共享本代 TLS，测速、API 和资源下载仍分别构造客户端。后续通过准备阶段注入共享材料，保留普通 TLS、WSS、DoH、Vision 的 profile、verify/skip-verify 边界及 HTTP-only 惰性行为；以加载次数、失败传播、证书校验和重载隔离验证，不提前宣称启动或 RSS 改善。
+3. **先测 DNS 成本，再决定复用。** 当前每上游尝试会复制请求并持有独立 future，DoT/DoH 查询独占连接及握手。先以本地合成端点测量冷查询、缓存命中、TTL过期、失败上游与并发满载的延迟、握手数、分配和容量占用；有证据后再选择局部优化或有界连接复用，并保持运行代、DNS角色、路由身份、取消和预算隔离。现有成本不能直接认定为历史访问慢的原因。
+
+## DNS 准备错误的安全诊断边界（2026-11-14）
+
+- `mihomo-dns` 用 `CompileDiagnostic` 承载静态字段与 `CompileReason` 固定原因码；公开 `io::Result`、原 `ErrorKind` 和接受范围保持。编译、规则集引用校验及资源绑定共用诊断，proxy policy 在已知调用点替换角色，已有 fallback 子字段不会被外层覆盖。禁用/非活动配置的惰性、资源校验先于 pool/persistence IO 的顺序保持。
+- 诊断不保留原配置、正则、provider 名、backend 错误或 source 链。Display/Debug 仅输出静态 field/code，避免 anyhow 启动错误展开绕过脱敏；不按错误文案猜字段、不重新编译正则定位索引。资源绑定只有通用信息时仍归 `dns`，聚合预算不伪造具体条目。
+- core 的 `CoreError::DnsCompile` 保留安全诊断，不把不支持、语法及容量错误统一伪装为 ConfigError::Unsupported；OnceLock 失败再次读取时复制 typed metadata。app 的重载监督器提取 compile/resource 的 field/code，并保留 stage/io_kind，在消费失败处记录一次；HTTP receipt 与旧运行代保留合同不变。典型日志为 `stage="compile" field="dns.fake-ip-filter" code="unsupported-regex"`，绑定失败可为 `stage="dns" field="dns.fallback-filter.geoip" code="resource-binding-failed"`。
+- config 只调整既有 Validation 的角色字段；Unsupported 分类保持。加密上游缺 literal bootstrap 归 `dns.default-nameserver`，respect-rules 缺节点引导解析器归 `dns.proxy-server-nameserver`。本批不新增协议、配置开关、依赖、任务或查询热路径处理。

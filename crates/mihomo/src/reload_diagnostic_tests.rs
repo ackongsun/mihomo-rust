@@ -85,6 +85,7 @@ fn resource_diagnostics_use_typed_stages_and_io_kinds_without_formatting_sources
                 Some(SafeDiagnostic {
                     stage,
                     field: None,
+                    code: None,
                     io_kind: Some(kind)
                 })
             );
@@ -143,6 +144,7 @@ fn config_diagnostics_keep_only_whitelisted_fields_and_never_configuration_text(
             Some(SafeDiagnostic {
                 stage: Stage::ConfigParse,
                 field: expected,
+                code: None,
                 io_kind: None
             })
         );
@@ -172,4 +174,82 @@ fn fixed_policy_reasons_emit_once_and_stopped_emits_nothing() {
     assert!(events[0].contains("runtime changes require restart"));
     assert!(events[1].contains("stage=\"tls\""));
     assert!(events[1].contains("io_kind=PermissionDenied"));
+}
+
+#[test]
+fn dns_compile_diagnostics_remain_safe_through_anyhow_startup_context() {
+    for (filter, code) in [
+        (
+            "DOMAIN-REGEX,^私密-private-dns-sentinel$,real-ip",
+            "unsupported-regex",
+        ),
+        (
+            "DOMAIN-REGEX,[private-dns-sentinel,real-ip",
+            "invalid-regex",
+        ),
+        (
+            "RULE-SET,private-dns-sentinel,real-ip",
+            "rule-set-validation-failed",
+        ),
+    ] {
+        let mut config = mihomo_config::parse_config_str("rules: ['MATCH,DIRECT']").unwrap();
+        config.dns = mihomo_config::Dns {
+            enable: true,
+            enhanced_mode: Some("fake-ip".into()),
+            fake_ip_filter_mode: "rule".into(),
+            fake_ip_filter: vec![filter.into()],
+            nameserver: vec!["127.0.0.1:9".into()],
+            ..Default::default()
+        };
+        let error = mihomo_core::RuntimeSnapshot::from_config(&config).unwrap_err();
+        let failure = PrepareFailure::from_compile(&error);
+        let diagnostic = failure.diagnostic.unwrap();
+        assert_eq!(diagnostic.field, Some("dns.fake-ip-filter"));
+        assert_eq!(diagnostic.code, Some(code));
+        let startup = anyhow::Error::new(error).context("preparing runtime generation");
+        assert_eq!(startup.chain().count(), 2);
+        for rendered in [format!("{startup:?}"), format!("{startup:#}")] {
+            assert!(rendered.contains("dns.fake-ip-filter"), "{rendered}");
+            assert!(rendered.contains(code), "{rendered}");
+            assert!(!rendered.contains("private-dns-sentinel") && !rendered.contains("私密"));
+        }
+    }
+}
+
+#[test]
+fn dns_binding_diagnostic_survives_typed_resource_context_without_source_text() {
+    let config = mihomo_config::Dns {
+        enable: true,
+        nameserver: vec!["127.0.0.1:9".into()],
+        fallback: vec!["127.0.0.2:9".into()],
+        use_hosts: false,
+        use_system_hosts: false,
+        ..Default::default()
+    };
+    let compiled = mihomo_dns::CompiledDns::compile(&config).unwrap();
+    let error = mihomo_dns::DnsRuntime::from_compiled_with_resources(
+        &compiled,
+        &mihomo_config::Profile::default(),
+        std::path::Path::new("."),
+        mihomo_dns::DnsRuntimeResources::default(),
+    )
+    .err()
+    .unwrap();
+    let failure = PrepareFailure::from_resources(anyhow::Error::new(error).context(Stage::Dns));
+    assert_eq!(failure.public, ReloadError::PreparationFailed);
+    assert_eq!(
+        failure.diagnostic,
+        Some(SafeDiagnostic {
+            stage: Stage::Dns,
+            field: Some("dns.fallback-filter.geoip"),
+            code: Some("resource-binding-failed"),
+            io_kind: Some(io::ErrorKind::NotFound),
+        })
+    );
+    let capture = Capture::default();
+    tracing::dispatcher::with_default(&capture.dispatch(), || failure.emit());
+    let events = capture.events();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].contains("field=\"dns.fallback-filter.geoip\""));
+    assert!(events[0].contains("code=\"resource-binding-failed\""));
 }

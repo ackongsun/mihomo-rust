@@ -74,10 +74,11 @@ fn fake_ip_rule_set_missing_wrong_case_literal_modifiers_and_ipcidr_are_rejected
     ] {
         let config = configuration(&[filter], &providers);
         let error = RuntimeSnapshot::from_config(&config).unwrap_err();
-        assert!(matches!(
-            error,
-            CoreError::Config(ConfigError::Unsupported(_))
-        ));
+        let CoreError::DnsCompile(diagnostic) = &error else {
+            panic!("expected typed DNS compile failure: {error:?}");
+        };
+        assert_eq!(diagnostic.field(), "dns.fake-ip-filter");
+        assert_eq!(diagnostic.code(), "rule-set-validation-failed");
         for rendered in [error.to_string(), format!("{error:?}")] {
             assert!(rendered.to_ascii_lowercase().contains("fake-ip"));
             assert!(!rendered.contains("private-name-sentinel"));

@@ -280,6 +280,9 @@ impl RuntimeSnapshot {
     }
 }
 fn copy_error(error: &io::Error) -> io::Error {
+    if let Some(diagnostic) = mihomo_dns::compile_diagnostic(error) {
+        return io::Error::new(error.kind(), diagnostic);
+    }
     io::Error::new(error.kind(), error.to_string())
 }
 

@@ -1357,3 +1357,17 @@ Release与ARM64 musl构建通过。主机主程序 **14,184,336B**，SHA256 `caa
 Release和ARM64 musl构建通过。主机主程序 **14,184,848B**，SHA256 `3d89f55443f3ffb2ef3e298278e4b4632303eef43be7ace75e6ef98b5e4adcaf`；musl **14,035,992B（约13.39MiB）**，SHA256 `30f1aeae809e624367cfb2a2b048b690043ec225bb444ec1d0bbd65ad2f1cb6e`，ELF machine183、无PT_INTERP/PT_DYNAMIC；比前批增加12,688B，不据此推导运行内存或性能。
 
 证据前缀 `target/service-diagnostics-*`，包括RED/初版失败、源码和二进制、最终focused/gate/release/sanitizer/cross、真实IO故障、原生工具及CLI、独立源/native审计与stage-result；归档 `target/staged-service-diagnostics-30f1aeae809e/` 使用staged名称明确保留DoH未通过。最终独立flush仍可能没有服务标签；桥接投影不保证已关闭API的最终事件送达。无SSH、部署、真实订阅/节点、OpenWrt运行或长稳验收；历史TSan、SS2022夹具及TUN helper.pid未关闭，整体目标继续active。
+
+## DNS 准备诊断贯通与实用性收敛（2026-11-14）
+
+本批保持协议和配置接受范围，只完善 DNS 准备失败的静态字段与固定原因码。`CompileDiagnostic` 覆盖完整编译、轻量验证、规则集引用和资源绑定；core 不再将全部失败归为 Unsupported，缓存读取保留 typed metadata，app 的编译/资源重载失败记录 stage/field/code/io_kind。Display/Debug/anyhow 链不保留输入或 backend source；HTTP receipt、失败保旧、惰性配置和绑定先于持久化 IO 的顺序不变。config 修正主/proxy/direct/default/fallback/policy 的 Validation 归属，Unsupported 分类保持。未增加依赖、线程或查询热路径工作。
+
+新增23项成组回归（config7、DNS7、core6、app3），覆盖角色与容量、bootstrap归属、listener-loop、正则不支持/语法/预算、规则集校验、绑定错误及重复缓存读取、anyhow脱敏、typed/file/HTTP来源失败单次日志和旧代继续可用。真实RED为core5项泛化错误失败、资源绑定2项metadata丢失失败；接线首轮暴露5项Debug不含固定code，后续旧listener文案断言改为精确field/reason/code，原ErrorKind和拒绝断言保留。一次构建因ENOSPC中断（连exit记录写入也失败），保留原log及环境失败说明；确认Cargo/rustc退出后仅清理 `target/debug/incremental`，后续关闭增量编译。失败日志及必要二进制另存 `target/dns-diagnostic-retained-failures/`，未覆盖失败取绿。
+
+最终 `./build.sh check` **2360通过/62 suites/0失败忽略**，fmt/Clippy通过。config/DNS/core/app四库 **ASan、TSan各1201通过/4 suites/0失败忽略/0诊断**，均exit0；nightly重建std，RUSTFLAGS/RUSTDOCFLAGS一致，ASAN_OPTIONS/LSAN_OPTIONS/TSAN_OPTIONS为空，RUST_TEST_THREADS未设置。非全workspace或设备sanitizer。716份源码/manifest/tool输入冻结，独立审查逐项核对集合/SHA与最终门禁、新用例标签，未发现弱化断言或扩大配置接受范围。既有Python源码逐文件SHA不变，沿用此前663项结果，本批未重跑其全量。
+
+独立Release进程 **7项通过**：`-t` 对不支持正则、非法正则、缺provider各报告安全field/code；SIGHUP及HTTP各失败一次、各只有1条诊断事件，旧SOCKS仍可响应；随后有效HTTP重载恢复，TERM退出0、日志排空、stdout/stderr为空。所有功能请求单次、无功能重试，仅readiness/event等待。Go/Rust现有DNS重载 **6共同组/3 Rust策略**、HTTP重载 **9共同组/6 Rust策略**通过，均使用当前Release二进制及固定Go `ac017cdd`，Go二进制SHA保持 `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`。本批不重跑无变更的全部加密协议矩阵，不将相关范围通过称为全原生回归通过；前批Go DoH端口占用及其他历史失败未关闭。
+
+Release与ARM64 musl构建通过。主机主程序 **14,201,664B**，SHA256 `9721835243df2f9e312d7e7b8bfd57d91901752f51dec70993e7ad88a728fb43`；musl **14,045,840B（约13.40MiB）**，SHA256 `0099c0750b2d42fb9391ae7f19846ac1eb6c2fbae240ea6531bd1972a611969d`，ELF machine183、无PT_INTERP/PT_DYNAMIC，比前批增加9,848B。体积不代表RSS、启动延迟、吞吐或长稳。
+
+证据为 `target/dns-diagnostic-*`，包括原RED/中间失败、冻结清单、完整门禁与sanitizer环境/日志/退出记录、独立进程及Go重载结果、独立审查及stage-result；归档 `target/accepted-dns-diagnostic-0099c0750b2d/`。常见静态代理配置已具备主要功能，下一阶段优先共享启动/重载监听计划，再评估按角色TLS材料共享与DNS成本实测。动态proxy-provider、核心TUN自动路由及当前设备长稳仍是独立缺口。本轮无SSH、部署、真实订阅或节点流量，整体迁移目标继续active。

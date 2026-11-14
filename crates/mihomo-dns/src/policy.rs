@@ -10,6 +10,8 @@ use mihomo_config::{valid_policy_domain, NameserverPolicy};
 use mihomo_geodata::geosite::{validate_selector, GeoSiteCatalog};
 use mihomo_transport::dns_exchange::{DnsEndpoint, DnsPolicy, DnsPolicySelection};
 
+use crate::diagnostics::{self, CompileReason};
+
 const MAX_ENTRIES: usize = 256;
 const MAX_KEY_BYTES: usize = 1024;
 const MAX_ENDPOINTS: usize = 8;
@@ -87,9 +89,10 @@ fn invalid() -> io::Error {
 }
 
 fn missing_geosite() -> io::Error {
-    io::Error::new(
+    diagnostics::error(
         io::ErrorKind::NotFound,
-        "DNS policy GeoSite database is required",
+        "dns.nameserver-policy",
+        CompileReason::ResourceBinding,
     )
 }
 
@@ -98,18 +101,32 @@ fn validate_rule_set_names(
     backend: Option<&dyn PolicyRuleSets>,
 ) -> io::Result<()> {
     let backend = backend.ok_or_else(|| {
-        io::Error::new(
+        diagnostics::error(
             io::ErrorKind::InvalidInput,
-            "DNS policy rule-set backend is required",
+            "dns.nameserver-policy",
+            CompileReason::InvalidRuleSetReference,
         )
     })?;
-    backend.validate(names)
+    backend.validate(names).map_err(|error| {
+        diagnostics::context(
+            error,
+            "dns.nameserver-policy",
+            CompileReason::InvalidRuleSetReference,
+        )
+    })
 }
 
 fn charge(used: &mut usize, amount: usize, limit: usize) -> io::Result<()> {
-    *used = used.checked_add(amount).ok_or_else(invalid)?;
+    let limit_error = || {
+        diagnostics::error(
+            io::ErrorKind::InvalidInput,
+            "dns.nameserver-policy",
+            CompileReason::ResourceLimit,
+        )
+    };
+    *used = used.checked_add(amount).ok_or_else(limit_error)?;
     if *used > limit {
-        return Err(invalid());
+        return Err(limit_error());
     }
     Ok(())
 }
@@ -148,20 +165,41 @@ impl CompiledPolicy {
 
 impl PolicyPlan {
     pub(super) fn compile(policy: &NameserverPolicy) -> io::Result<Self> {
+        Self::compile_inner(policy).map_err(|error| {
+            diagnostics::context(error, "dns.nameserver-policy", CompileReason::InvalidPolicy)
+        })
+    }
+
+    fn compile_inner(policy: &NameserverPolicy) -> io::Result<Self> {
         if policy.0.len() > MAX_ENTRIES {
-            return Err(invalid());
+            return Err(diagnostics::error(
+                io::ErrorKind::InvalidInput,
+                "dns.nameserver-policy",
+                CompileReason::ResourceLimit,
+            ));
         }
         let mut source_bytes = 0;
         let mut seen = HashSet::new();
         // Check the complete source before parsing endpoints or expanding aliases.
         for (key, servers) in &policy.0 {
-            if key.len() > MAX_KEY_BYTES || servers.len() > MAX_ENDPOINTS || !seen.insert(key) {
+            if key.len() > MAX_KEY_BYTES || servers.len() > MAX_ENDPOINTS {
+                return Err(diagnostics::error(
+                    io::ErrorKind::InvalidInput,
+                    "dns.nameserver-policy",
+                    CompileReason::ResourceLimit,
+                ));
+            }
+            if !seen.insert(key) {
                 return Err(invalid());
             }
             charge(&mut source_bytes, key.len(), MAX_SOURCE_BYTES)?;
             for server in servers {
                 if server.len() > MAX_ENDPOINT_BYTES {
-                    return Err(invalid());
+                    return Err(diagnostics::error(
+                        io::ErrorKind::InvalidInput,
+                        "dns.nameserver-policy",
+                        CompileReason::ResourceLimit,
+                    ));
                 }
                 charge(&mut source_bytes, server.len(), MAX_SOURCE_BYTES)?;
             }
@@ -181,7 +219,11 @@ impl PolicyPlan {
                 .iter()
                 .map(|server| {
                     DnsEndpoint::parse(server).map_err(|error| {
-                        io::Error::new(error.kind(), "invalid DNS policy endpoint")
+                        diagnostics::context(
+                            error,
+                            "dns.nameserver-policy",
+                            CompileReason::InvalidEndpoint,
+                        )
                     })
                 })
                 .collect::<io::Result<Vec<_>>>()?
@@ -327,6 +369,22 @@ impl PolicyPlan {
     }
 
     pub(super) fn bind(
+        &self,
+        backend: Option<Arc<dyn PolicyRuleSets>>,
+        geosite: Option<Arc<GeoSiteCatalog>>,
+        require_geosite: bool,
+    ) -> io::Result<CompiledPolicy> {
+        self.bind_inner(backend, geosite, require_geosite)
+            .map_err(|error| {
+                diagnostics::context(
+                    error,
+                    "dns.nameserver-policy",
+                    CompileReason::ResourceBinding,
+                )
+            })
+    }
+
+    fn bind_inner(
         &self,
         backend: Option<Arc<dyn PolicyRuleSets>>,
         geosite: Option<Arc<GeoSiteCatalog>>,
