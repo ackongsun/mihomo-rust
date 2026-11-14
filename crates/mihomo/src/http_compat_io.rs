@@ -23,6 +23,7 @@ pub(crate) const INTERNAL_FIELDS: usize = RAW_FIELDS + 1;
 enum Mode {
     Head,
     Body(Http1BodyFramer),
+    Connect,
     Opaque,
     Rejected,
 }
@@ -54,6 +55,14 @@ impl<T> HttpCompatIo<T> {
 
     pub(crate) fn get_ref(&self) -> &T {
         &self.inner
+    }
+
+    /// Hyper must finish CONNECT's response before observing a legal FIN.
+    /// After OnUpgrade, the tunnel owner resumes reads, including cached EOF.
+    pub(crate) fn resume_tunnel_reads(&mut self) {
+        if matches!(self.mode, Mode::Connect) {
+            self.mode = Mode::Opaque;
+        }
     }
 }
 
@@ -120,14 +129,14 @@ fn rewrite_head(input: &[u8], output: &mut Vec<u8>) -> Mode {
         output.extend_from_slice(input);
         return Mode::Opaque; // Hyper produces the malformed-request response.
     }
-    let opaque = request.method == Some("CONNECT")
-        || request.headers.iter().any(|header| {
-            header.name.eq_ignore_ascii_case("Connection")
-                && header
-                    .value
-                    .split(|byte| *byte == b',')
-                    .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
-        });
+    let connect = request.method == Some("CONNECT");
+    let opaque = request.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("Connection")
+            && header
+                .value
+                .split(|byte| *byte == b',')
+                .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+    });
     let Some(body) = frame_body(request.headers) else {
         // Do not invent a framing interpretation for an invalid request.
         // Hand it to Hyper unchanged and never scan its payload as headers.
@@ -155,7 +164,9 @@ fn rewrite_head(input: &[u8], output: &mut Vec<u8>) -> Mode {
     }
     output.extend_from_slice(CAPABILITY);
     output.extend_from_slice(b"\r\n");
-    if opaque {
+    if connect {
+        Mode::Connect
+    } else if opaque {
         Mode::Opaque
     } else {
         Mode::Body(Http1BodyFramer::new(body))
@@ -208,9 +219,10 @@ impl<T: AsyncRead + Unpin> AsyncRead for HttpCompatIo<T> {
                 }
                 return Poll::Ready(Ok(()));
             }
+            let connect = matches!(this.mode, Mode::Connect);
             match &mut this.mode {
                 Mode::Rejected => return Poll::Ready(Ok(())),
-                Mode::Opaque => {
+                Mode::Connect | Mode::Opaque => {
                     if !this.input.is_empty() {
                         let count = out.remaining().min(this.input.len());
                         out.put_slice(&this.input.readable()[..count]);
@@ -224,7 +236,24 @@ impl<T: AsyncRead + Unpin> AsyncRead for HttpCompatIo<T> {
                     if this.head.capacity() != 0 {
                         this.head = Vec::new();
                     }
-                    return Pin::new(&mut this.inner).poll_read(cx, out);
+                    if this.eof {
+                        return if connect {
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(Ok(()))
+                        };
+                    }
+                    let before = out.filled().len();
+                    match Pin::new(&mut this.inner).poll_read(cx, out) {
+                        Poll::Ready(Ok(())) if connect && out.filled().len() == before => {
+                            // Hyper's half_close(false) checks EOF before
+                            // writing the response. Defer only this FIN until
+                            // OnUpgrade; data and read errors pass unchanged.
+                            this.eof = true;
+                            return Poll::Pending;
+                        }
+                        result => return result,
+                    }
                 }
                 Mode::Head => {
                     let end = this
@@ -400,7 +429,26 @@ mod tests {
             input.extend_from_slice(payload);
             let mut expected = injected(head);
             expected.extend_from_slice(payload);
-            assert_eq!(transform(&input, 1).await, expected);
+            let (mut sender, receiver) = tokio::io::duplex(1);
+            let write = tokio::spawn(async move {
+                sender.write_all(&input).await.unwrap();
+                sender.shutdown().await.unwrap();
+            });
+            let mut io = HttpCompatIo::new(receiver);
+            let mut output = vec![0; injected(head).len()];
+            io.read_exact(&mut output).await.unwrap();
+            // Model the owner taking over after the full rewritten head.
+            // Standalone transformation must explicitly resume CONNECT EOF.
+            io.resume_tunnel_reads();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                io.read_to_end(&mut output),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            write.await.unwrap();
+            assert_eq!(output, expected);
         }
     }
 

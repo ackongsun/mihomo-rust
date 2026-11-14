@@ -319,8 +319,10 @@ async fn relay_upgrade(upgrade: Upgrade) -> io::Result<()> {
                 .map_err(|_| io::Error::other("unexpected HTTP upgrade transport"))?;
             // Preserve Hyper's pre-read before the compatibility adapter's
             // remaining input, while exposing the owned socket for errors.
+            let mut socket = parts.io.into_inner();
+            socket.resume_tunnel_reads();
             let mut downstream = PrefixedStream {
-                socket: parts.io.into_inner(),
+                socket,
                 prefix: parts.read_buf,
                 offset: 0,
             };
@@ -831,3 +833,7 @@ async fn forward(mut request: Request<Incoming>, state: ForwardState) -> Respons
 #[cfg(test)]
 #[path = "http_forward_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "http_early_fin_tests.rs"]
+mod early_fin_tests;

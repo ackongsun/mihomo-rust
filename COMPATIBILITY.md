@@ -1714,3 +1714,21 @@ SOCKS测试通过真实Supervisor在挂起setup中完整reload，并在RST后同
 最终741份源码/设施输入SHA256 `ff98b6565d12d61fd3ea0d6f9e7e3a8b2e85a35ad070c7090f62ae91539fc97c`，相对前批738输入仅9个既有Rust文件变化，新增3个Rust测试文件。host主程序 **7,688,048B**，SHA `8b6662c0ce345703242eda5b1b6b47b023e632c71088859c035b31cbceb87d34`；ARM64 musl静态ELF **8,446,136B（约8.05MiB）**，SHA `dcc11503203fd9a0ab3312d65a6a8696e600b1e7c863dc2d0921e0d00b1ed969`，machine183、无INTERP/DYNAMIC，较前批增加3320B。仍z/fat/unwind、lock/features/依赖与默认TCP256/UDP64/health8保持；取消及Weak释放不等于已量测RSS下降。
 
 证据前缀 `target/tcp-setup-*`：阶段计划、RED原patch/测试全文与SHA、741输入及focused/final源链、首次与最终进程设施源码身份/JSON/log/exit、gate/Release/cross/app Release、三项Go原生回归、产物前后SHA、audit与stage-result。三Agent分工测试及生产/设施只读交叉审查；没有SSH、部署、真实订阅/节点、sanitizer重建或二进制多份归档。当前产物未做OpenWrt、LAN/透明内核、加密设备负载或长稳验收，整体迁移目标继续active。
+
+## CONNECT 在应答前收到 FIN（2026-11-14）
+
+本批处理上节保留的空CONNECT提前FIN现象。Hyper1.12 dispatch先读后写，half_close(false)的mid-message检查在read_buf为空时探测EOF，并在200尚未写出时返回Incomplete；early字节令缓存非空而暂避此路径。保留全局half_close(false)，避免普通HTTP挂起上游的客户端断开失去取消。HttpCompatIo仅完整合法CONNECT头后暂缓空EOF，data及read错误不变，复用原eof缓存、不轮询已关闭socket；OnUpgrade downcast后、sniff前显式resume，再按Hyper预读→compat缓存→缓存EOF中继。坏framing/partial head/普通Upgrade均不进入此状态，无新依赖、FD、任务、定时器或缓冲队列。
+
+先成组补11项Rust回归，真实RED **7通过/4失败**、原560项被筛出，无编译失败。四失败为HTTP1.0/1.1空CONNECT、认证应答和REJECT的200在预排队FIN下丢失；early字节、partial head、RST、普通GET EOF取消、未满CL/chunked及错误auth/authority配缺body等对照包含在用例中。夹具在构造serve future之前确认内核READ_CLOSED、SO_ERROR为空、完整wire可peek且未消费，成功必须真实200、target accept、全部early仅一次、真实EOF后完整tail及owner/tracker回收。新增11项全文SHA一直保持；修后app **571项**通过。原adapter opaque字节测试增加完整重写头后的显式handoff，整段payload预期及精确比较保持，不以删除断言处理临时EOF状态。
+
+首次门禁在app套件 **570过/1失败** 后停止：既有tcp_setup部分代理应答期限测试在backend_eof读到ConnectionReset54。第9秒try_write成功仅说明发送方接收12B `HTTP/1.1 200`，一次yield不保证核心已读取，原10秒drop可正常复位含未读数据的TCP socket。独立Darwin默认linger对照固定3个未读/3个已读样本，无SO_LINGER设置：未读先MSG_PEEK确认同样12B、SO_ERROR0，正常close后3项均RST54；已读3项均真实EOF，6项资源全关闭。该对照证明平台行为，不证明原失败瞬间的接收队列。仅该期限case的backend终态改为0字节EOF或ConnectionReset，Timeout/其他错误/非零字节仍失败，第9秒pending、原第10秒截止、许可归还及客户端EOF均保留；不全局修改backend_eof。定向1项通过后，最终fmt/严格Clippy及门禁 **2530项/63 suites/0失败忽略**、app Release **571项**、workspace Release及ARM64 musl构建通过。原失败、初始focused输入及最终输入分列保留。
+
+同一个进程设施源码SHA `7c865e68ad8051d7465da4a849fba83bd255a923e29249e990ff891b6f31eeaa` 对旧host核心（SHA `8b6662c0ce345703242eda5b1b6b47b023e632c71088859c035b31cbceb87d34`）实际 **11过/1失败**，唯一失败为http/fin/empty读取初始应答EOF；对本批新Release **12过**。三入口各RST空/early及FIN空/early，初始FIN与RST替代流都在客户端读取ACK前发送，backend可能尚未收到头。源码未换FIN时点、功能请求0重试、RST仍同一3秒窗口内完成真实再准入及全部载荷/EOF/tail，核心全部TERM退出0。原上批f589首次失败继续保留原文，本批固定复现与新验收覆盖同类提前FIN合同，不倒推首次具体调度。
+
+固定Go源码的Peek(1)忽略EOF，之后仍可DialContext，不能解释为Go空FIN必不拨号。独立DIRECT Go/Rust共同工具（SHA `411ae4c90f6a861f5778f4824f24f03a6ed655f262c41d7f2bcb5220d3b5ac76`）实际 **4共同组/两端8严格检查通过**：HTTP1.0/1.1各空/opaque payload，客户端立即FIN再读ACK、200版本正确、真实target accept、精确上传至EOF、完整tail至EOF，Go等待原生post-up marker，全部正常TERM。共同3秒窗口、0功能重试及首尾二进制/脚本/依赖SHA保持；客户端未读ACK不证明服务端调度顺序，真正冷态预排FIN由Rust用例另证。只覆盖DIRECT，不扩大为所有CloseWrite包装、特殊CONNECT正文或生产透明路径保证。
+
+同一新Release及固定Go `ac017cdd`（SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`）常规TCP **176严格/1一致观察**、HTTP **30严格/3差异观察**、HTTP重载 **11共同组/两端22严格及6 Rust策略**通过；观察不混入严格数。Python设施源码未改，本批未另跑Python700项全量或全部加密协议矩阵，没有抹去首次失败或扩大验证范围。
+
+最终742份源码/设施清单SHA256 `ef2cf27ebb6ede165300550038fbb577ba063d1c4da2a9bd8b1ac507e90b78a3`，前741输入仅http_forward/http_compat_io及旧tcp_setup测试3个文件变化，新增http_early_fin_tests。host主程序 **7,688,048B**、SHA `f2b0b4f0efa75e0b4986ad0b651555f93d17f1456efa35fda05217b063ff3d3f`；ARM64 musl静态ELF **8,446,392B（约8.05MiB）**、SHA `d7e438f01ad45852c1472c587fd56a1d827a028c19c13bdf98ae908804479ffa`，machine183、无INTERP/DYNAMIC，较前批增加256B。仍z/fat/unwind、lock/features/依赖及默认容量保持，不由此推导RSS、吞吐或设备收益。
+
+证据前缀 `target/early-fin-*` 保存原RED测试/patch、初始与最终输入、首次门禁失败、独立close对照、定向/最终门禁/Release/cross/app Release、相同设施的旧/新进程结果、Go共同与常规回归、产物SHA、audit及stage-result；不复制二进制归档，不重建sanitizer。上述验收仅合成loopback。另按用户当轮测速反馈查询既有miwifi核心版本/日志并做4次既有节点延时对照，未切换/重启服务或改配置，这些真实节点诊断不计本批验收；观察到部署版本仍在b39单节点输出预算修复之前、面板批量2秒期限及自动组测速404，后续测速修复仍待实现。当前新产物未做OpenWrt、透明内核、LAN或长稳验收，整体迁移目标继续active。

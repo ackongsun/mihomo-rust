@@ -277,7 +277,12 @@ async fn tcp_setup_partial_proxy_response_does_not_extend_original_ten_second_de
         runtime.assert_pending();
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::time::resume();
-        backend_eof(&mut backend).await;
+        // The deadline may drop the socket before the queued partial head is
+        // consumed. Closing a TCP socket with unread data can send RST.
+        match bounded(backend.read(&mut [0; 1])).await {
+            Ok(count) => assert_eq!(count, 0),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
+        }
         runtime.released().await;
         assert_eq!(bounded(client.read(&mut [0; 1])).await.unwrap(), 0);
         runtime.finish().await;
