@@ -477,7 +477,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 | `transport`（记录 TLS） | 精确 TLS 记录、认证握手、Vision 双向 raw 交接 | `mihomo-tls` | 🟡 普通 PKI Vision 与 Reality 共用有界引擎；认证策略由 transport/Reality 配置，TLS 验证保留 rustls；未新增运行时 |
 | `transport`（inbound_handshake） | mixed/HTTP/SOCKS/redir/TPROXY/TUN 入口协议握手 | `mihomo-inbound` | 🟡 SOCKS5 + SOCKS4/4a + HTTP CONNECT 服务端握手、mixed 首字节协议分类已实现+测试（认证复用 `mihomo-auth`、wire 解析复用 `mihomo-protocol`、HTTP 解析用 `httparse`，值语义增量状态机；8 KiB/64 头上限、authority 先于认证校验、407/403/200 认证状态对齐 cpp）；运行时 HTTP forward/CONNECT 由 Hyper 接管，Linux TPROXY/REDIR在app/transport直接接入原始流，无代理握手；TUN在app/mihomo-tun从包层进入，三者私有验收范围单列 |
 | `outbound` | direct/reject 与代理协议 adapter、registry | `mihomo-outbound` | 🟡 注册表、普通 SOCKS5/HTTP CONNECT 异步握手与 TunnelStream 已受测；TCP 工厂、UDP 计划及 SOCKS5 BND 初始化在 core 统一装配，普通 HTTP/SOCKS5 TLS 已接入；经典 SS/SS2022、VMess、VLESS及Trojan的TCP/UDP已接线，范围见各批合同；其他加密协议待接入 |
-| `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（仅 200 成功）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，经典SS/SS2022、VMess、VLESS及Trojan分别由独立crate承接 |
+| `protocol` | SS/SS2022/VMess/VLESS/Trojan/SOCKS 编解码 | `mihomo-protocol` | 🟡 SOCKS5 + SOCKS4/4a wire 编解码已实现+测试（三态 `Parse`、地址/请求/UDP 数据报解析、固定 262B 无分配应答/UDP 头编码、SOCKS4 CONNECT 解析 + 8B 应答编码、SOCKS5 客户端出站握手编解码（问候/RFC1929 认证请求编码、方法/认证/CONNECT 应答解析、REP 1-8 语义化 `ReplyCode`、CONNECT 请求编码）、HTTP CONNECT 客户端编解码（endpoint host 校验、authority 构造、请求头组装（默认头可大小写不敏感覆盖）、Basic 凭据、三态应答头解析（2xx 成功、受限信息响应处理见文末）））；方法协商+RFC1929 认证已在 `mihomo-inbound` 落地，经典SS/SS2022、VMess、VLESS及Trojan分别由独立crate承接 |
 | `outbound`（Trojan） | SHA224请求、UDP分帧与TLS/WSS适配 | `mihomo-trojan` + core/transport | 有界编解码、TCP及显式UDP已接线；默认证书验证，RustCrypto摘要，验证与差异见文末 |
 | `outbound`（SS 适配） | 经典 AEAD/SS2022 TCP、UDP、密钥与重放边界 | `mihomo-shadowsocks` | 🟡 复用成熟生态六种 method；SS2022薄framing、EIH及有界关联状态独立受测，Go CLI/库互通范围分列；插件及SS入站未接入 |
 | `rules` | metadata、规则编译/匹配、sub-rules | `mihomo-rules` + core/provider 内容接口 | 🟡 基础规则、GEOIP/LAN、PROCESS-NAME、RULE-SET 已接线；资源规则保留外层身份与内部顺序，顶层GEOSITE已接线，classical provider GEOSITE/其他PROCESS规则/通用正则/sub-rules待接入 |
@@ -890,3 +890,13 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - `tools/runtime_capacity_probe.py` 仅为开发工具，复用已有Candidate、SOCKS UDP、controller及连接跟踪夹具，不新增产品依赖或默认配置。TCP用调用方驱动socket、UDP共用单个echo线程；观测线程只以ps采样自有PID，样本最多2048，错误传播，不能以0补样。FD软限预检2048而不修改；固定四场景各同进程两轮，分别验证完整载荷、超额拒绝、存量可用、实际关闭及重新准入。
 - 默认256/64/8不写入配置覆盖，由真实 `/configs` 读取确认。混合场景192条TCP和64条UDP关联的控制连接正好占满TCP256。每数据owner前后双向8192B，精确跟踪源/目标端口、应用字节与身份；关闭后活跃null、累计量保留，次轮重新填满证明许可可复用。健康fixture强制hold2.2秒，第9项必须为Health check capacity exhausted，不能用输出预算错误替代。
 - RSS基线及释放后窗口各至少0.5秒、满载至少2.2秒，约100ms采样，记录采样起止、窗口边界、样本数与最大间隔。报告sampled_peak，不是HWM或真正峰值；8KiB传输仅证明实际IO和部分触页，不证明64KiB缓冲全驻留或最坏RSS。释放后RSS未必回落，进程分配器可保留页；本机DIRECT短测不外推加密、透明/TUN或路由器容量，结果见COMPATIBILITY。
+
+
+## HTTP CONNECT 响应序列与隧道切换（2026-11-14）
+
+- 复用 `mihomo-protocol::parse_connect_response` 和原 `mihomo-outbound::http_connect` 异步握手，接受任意2xx为成功；100..199除101外先验证状态行及字段行，再跳过等待最终响应。101继续作为拒绝终态，不将它当作CONNECT隧道或WebSocket升级。固定Go/cpp只认200且不跳过首个1xx，此处是Rust标准兼容增强，不能计作Go共同能力。
+- 信息响应最多8个，所有信息头与最终头累计最多8192B；第9个或累计8193B返回固定InvalidData。先寻找完整终止符再检查不完整头的累计长度，最终头后字节不计头预算，只交给原TunnelStream重放一次。成功CONNECT的Content-Length/Transfer-Encoding只受字段行语法校验，不按其长度、分块或冲突解释隧道载荷。
+- 纯解析器保持原ConnectResponse枚举：2xx为Success，其余携带status的Rejected；outbound负责识别可继续的1xx。完整头也检查8192B，状态reason拒绝除HTAB外的控制字符及DEL；1xx（除101）和2xx的字段行严格验证，最终拒绝保留原提前返回数值状态的策略。不把单头解析器当作完整响应序列或body解析器，不引入第二套HTTP栈。
+- 原Vec预留8192+4096B、读取块4096B不变；读前累计未决头小于8192B，单次追加最多4096B，临时存储有界。每跳过一个信息头只drain该前缀，最多8次；没有按Content-Length分配、增加后台任务/队列或修改TCP/UDP/测速额度。最终越读前缀仍最多4095B，耗尽即释放的合同保持；容量不等于RSS。
+- 不新增内部计时器：所有响应共享调用方原建立deadline，不因信息响应续期；截断EOF仍ConnectionReset，底层错误保留kind，取消销毁唯一stream owner及缓冲。成组测试使用受控分片IO和duplex，覆盖合并/分片、边界、早到数据、半关闭、EOF与取消；真实进程验收只访问合成plain HTTP节点，不外推新TLS、透明路径或设备运行结果。
+- `tools/connect_response_probe.py` 复用既有Candidate/GoLoopbackBridge，backend只服务一条连接，另持有未listen的临时loopback目标socket，防止错误DIRECT回退触及其他服务。成功、拒绝、实际字节SHA/长度、EOF/reset、正常退出和binary SHA均单列。Go失败拨号在5秒ctx内可能重试，观察窗口8秒，Rust仍4秒；backend的connections=1只表示服务过一条连接，不证明核心只拨号一次，也不能把该观察当作单adapter拒绝延迟。Go扩展观察与Rust严格断言、200共同基线分列，超时不当作拒绝通过。

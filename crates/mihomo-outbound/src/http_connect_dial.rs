@@ -8,13 +8,14 @@
 //! [`TunnelStream`] replay prefix, so early tunnel payload is never lost and
 //! never needs a pushback hack.
 //!
-//! Error semantics match cpp: invalid headers or destinations fail with
-//! [`io::ErrorKind::InvalidData`] before anything is written, a non-200
-//! response fails as EPROTO carrying the numeric status in the message, a peer
+//! Invalid headers or destinations fail with [`io::ErrorKind::InvalidData`]
+//! before anything is written. Final responses outside 2xx fail with their
+//! numeric status, and a peer
 //! that closes mid-response surfaces as [`io::ErrorKind::ConnectionReset`]
 //! (cpp's ECONNRESET), and a head exceeding 8 KiB fails like cpp's EMSGSIZE.
-//! There is no built-in handshake deadline; callers may wrap with
-//! `tokio::time::timeout`.
+//! Valid informational heads other than 101 are skipped, up to eight, with
+//! all response heads sharing the 8 KiB cap. There is no built-in handshake
+//! deadline; callers may wrap with `tokio::time::timeout`.
 
 use std::io;
 
@@ -34,6 +35,7 @@ use crate::tunnel_stream::TunnelStream;
 const MAX_HEADERS: usize = 32;
 /// Response-head read chunk size, matching cpp's `kReadChunkBytes`.
 const READ_CHUNK_BYTES: usize = 4096;
+const MAX_INFORMATIONAL_RESPONSES: usize = 8;
 
 fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
@@ -133,11 +135,60 @@ pub async fn http_connect(
     };
     stream.write_all(request.as_bytes()).await?;
 
-    // Read until the first head terminator, enforcing the 8 KiB cap like
-    // cpp's `ConsumeResponseBytes`; bytes past the head become the prefix.
+    // Read one bounded sequence of informational heads and a final response.
+    // Only the final head ends the handshake; later bytes belong to the tunnel.
     let mut response: Vec<u8> = Vec::with_capacity(MAX_HEADER_BYTES + READ_CHUNK_BYTES);
     let mut chunk = vec![0u8; READ_CHUNK_BYTES];
-    let header_end = loop {
+    let mut header_bytes = 0;
+    let mut informational = 0;
+    loop {
+        if let Some(end) = find_terminator(&response) {
+            let header_end = end + 4;
+            if header_bytes + header_end > MAX_HEADER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP CONNECT response heads exceed 8192 bytes",
+                ));
+            }
+            match parse_connect_response(&response[..header_end]) {
+                Parse::Ready((ConnectResponse::Success, _)) => {
+                    let prefix = response[header_end..].to_vec();
+                    return Ok(TunnelStream::new(stream, prefix));
+                }
+                Parse::Ready((ConnectResponse::Rejected { status }, _))
+                    if (100..200).contains(&status) && status != 101 =>
+                {
+                    if informational == MAX_INFORMATIONAL_RESPONSES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "too many HTTP CONNECT informational responses",
+                        ));
+                    }
+                    informational += 1;
+                    header_bytes += header_end;
+                    response.drain(..header_end);
+                    continue;
+                }
+                Parse::Ready((ConnectResponse::Rejected { status }, _)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("HTTP CONNECT proxy rejected the request with status {status}"),
+                    ));
+                }
+                Parse::NeedMore | Parse::Error => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed HTTP CONNECT response",
+                    ));
+                }
+            }
+        }
+        if header_bytes + response.len() >= MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP CONNECT response heads exceed 8192 bytes",
+            ));
+        }
         let count = stream.read(&mut chunk).await?;
         if count == 0 {
             return Err(io::Error::new(
@@ -146,39 +197,7 @@ pub async fn http_connect(
             ));
         }
         response.extend_from_slice(&chunk[..count]);
-        if let Some(end) = find_terminator(&response) {
-            if end + 4 > MAX_HEADER_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP CONNECT response head exceeds 8192 bytes",
-                ));
-            }
-            break end + 4;
-        }
-        if response.len() >= MAX_HEADER_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTP CONNECT response head exceeds 8192 bytes",
-            ));
-        }
-    };
-    let prefix = response[header_end..].to_vec();
-    match parse_connect_response(&response[..header_end]) {
-        Parse::Ready((ConnectResponse::Success, _)) => {}
-        Parse::Ready((ConnectResponse::Rejected { status }, _)) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("HTTP CONNECT proxy rejected the request with status {status}"),
-            ));
-        }
-        Parse::NeedMore | Parse::Error => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "malformed HTTP CONNECT response",
-            ));
-        }
     }
-    Ok(TunnelStream::new(stream, prefix))
 }
 
 #[cfg(test)]
@@ -192,7 +211,7 @@ mod tests {
     }
 
     /// Read the CONNECT request head from `socket` and return it.
-    async fn read_request(socket: &mut TcpStream) -> Vec<u8> {
+    async fn read_request(socket: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
         let mut request = Vec::new();
         loop {
             let mut chunk = [0u8; 256];
@@ -540,5 +559,260 @@ mod tests {
     async fn oversized_credentials_are_rejected_before_any_write() {
         let huge = "x".repeat(5000);
         rejected_locally(&[], Some((&huge, "p"))).await;
+    }
+
+    /// Force transport read boundaries without relying on TCP packet merging.
+    struct ReplyIo {
+        bytes: Vec<u8>,
+        offset: usize,
+        chunk: usize,
+    }
+
+    impl tokio::io::AsyncRead for ReplyIo {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            output: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let count = (this.bytes.len() - this.offset)
+                .min(this.chunk)
+                .min(output.remaining());
+            output.put_slice(&this.bytes[this.offset..this.offset + count]);
+            this.offset += count;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for ReplyIo {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn connect_reply(bytes: Vec<u8>, chunk: usize) -> io::Result<TunnelStream> {
+        assert!(chunk > 0);
+        let endpoint = "127.0.0.1:1".parse().unwrap();
+        let stream = ProxyStream::with_codec(
+            ReplyIo {
+                bytes,
+                offset: 0,
+                chunk,
+            },
+            endpoint,
+            endpoint,
+        );
+        http_connect(stream, &domain("example.com"), 443, &[], None).await
+    }
+
+    #[tokio::test]
+    async fn connect_response_successful_statuses_ignore_body_framing_fields() {
+        let payload = b"0\r\n\r\ntunnel\0\xff";
+        for status in [200, 201, 204, 299] {
+            let mut reply = format!(
+                "HTTP/1.1 {status} Tunnel\r\nContent-Length: 999999\r\nContent-Length: invalid\r\nTransfer-Encoding: chunked\r\n\r\n"
+            ).into_bytes();
+            reply.extend_from_slice(payload);
+            let mut tunnel = connect_reply(reply, usize::MAX).await.unwrap();
+            let mut actual = Vec::new();
+            tunnel.read_to_end(&mut actual).await.unwrap();
+            assert_eq!(actual, payload, "successful CONNECT status {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_response_information_is_skipped_across_coalesced_and_fragmented_reads() {
+        for final_status in [200, 204] {
+            for chunk in [1, 7, usize::MAX] {
+                let mut reply = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102 Processing\r\nX-Step: 2\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </asset>\r\n\r\n".to_vec();
+                reply.extend_from_slice(
+                    format!("HTTP/1.1 {final_status} Tunnel\r\n\r\n").as_bytes(),
+                );
+                reply.extend_from_slice(b"early\0\xff");
+                let mut tunnel = connect_reply(reply, chunk).await.unwrap();
+                let mut actual = Vec::new();
+                tunnel.read_to_end(&mut actual).await.unwrap();
+                assert_eq!(
+                    actual, b"early\0\xff",
+                    "status {final_status}, chunk {chunk}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_response_information_preserves_early_data_and_bidirectional_half_close() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (local, mut remote) = tokio::io::duplex(16384);
+            let endpoint = "127.0.0.1:1".parse().unwrap();
+            let server = async {
+                let request = read_request(&mut remote).await;
+                assert!(request.starts_with(b"CONNECT example.com:443 HTTP/1.1\r\n"));
+                remote.write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 Tunnel\r\nContent-Length: 123\r\n\r\nearly").await.unwrap();
+                let mut upload = Vec::new();
+                remote.read_to_end(&mut upload).await.unwrap();
+                assert_eq!(upload, b"upload\0\xff");
+                remote.write_all(b"tail-after-upload-eof").await.unwrap();
+                remote.shutdown().await.unwrap();
+            };
+            let client = async {
+                let mut tunnel = http_connect(
+                    ProxyStream::with_codec(local, endpoint, endpoint),
+                    &domain("example.com"),
+                    443,
+                    &[],
+                    None,
+                ).await.unwrap();
+                assert_eq!(tunnel.prefix(), b"early");
+                let mut early = [0; 5];
+                tunnel.read_exact(&mut early).await.unwrap();
+                assert_eq!(&early, b"early");
+                assert!(tunnel.prefix().is_empty());
+                tunnel.write_all(b"upload\0\xff").await.unwrap();
+                tunnel.shutdown().await.unwrap();
+                let mut tail = Vec::new();
+                tunnel.read_to_end(&mut tail).await.unwrap();
+                assert_eq!(tail, b"tail-after-upload-eof");
+            };
+            tokio::join!(server, client);
+        }).await.expect("informational CONNECT must preserve both half-close directions");
+    }
+
+    #[tokio::test]
+    async fn connect_response_switching_protocols_is_rejected_before_exposing_a_tunnel() {
+        for interim in [b"".as_slice(), b"HTTP/1.1 100 Continue\r\n\r\n".as_slice()] {
+            let mut reply = interim.to_vec();
+            reply.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nnot-a-connect-tunnel");
+            let error = connect_reply(reply, usize::MAX).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("status 101"));
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_response_eight_informational_heads_are_allowed_but_nine_are_rejected() {
+        for count in [8, 9] {
+            let mut reply = b"HTTP/1.1 103 Early Hints\r\n\r\n".repeat(count);
+            reply.extend_from_slice(b"HTTP/1.1 200 Tunnel\r\n\r\nearly");
+            let result = connect_reply(reply, 7).await;
+            if count == 8 {
+                let mut tunnel = result.unwrap();
+                let mut actual = Vec::new();
+                tunnel.read_to_end(&mut actual).await.unwrap();
+                assert_eq!(actual, b"early");
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_response_cumulative_header_limit_excludes_tunnel_payload() {
+        let payload = vec![0x91; MAX_HEADER_BYTES + 37];
+        for interim in [
+            Vec::new(),
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n".to_vec(),
+        ] {
+            for total in [MAX_HEADER_BYTES, MAX_HEADER_BYTES + 1] {
+                let start = b"HTTP/1.1 200 Tunnel\r\nX-Pad: ";
+                let finish = b"\r\n\r\n";
+                let mut reply = interim.clone();
+                reply.extend_from_slice(start);
+                reply.resize(total - finish.len(), b'x');
+                reply.extend_from_slice(finish);
+                assert_eq!(reply.len(), total);
+                reply.extend_from_slice(&payload);
+                let result = connect_reply(reply, 137).await;
+                if total == MAX_HEADER_BYTES {
+                    let mut tunnel = result.unwrap();
+                    let mut actual = Vec::new();
+                    tunnel.read_to_end(&mut actual).await.unwrap();
+                    assert_eq!(actual, payload);
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_response_malformed_informational_heads_are_not_skipped() {
+        for malformed in [
+            b"HTTP/1.1 100 Continue\r\nBad Line\r\n\r\n".as_slice(),
+            b"HTTP/1.1 102 Processing\r\n: nameless\r\n\r\n".as_slice(),
+            b"HTTP/1.1 103 Early Hints\r\nX: bare\nline\r\n\r\n".as_slice(),
+        ] {
+            let mut reply = malformed.to_vec();
+            reply.extend_from_slice(b"HTTP/1.1 200 Tunnel\r\n\r\nearly");
+            let error = connect_reply(reply, 7).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_response_eof_after_information_or_partial_final_head_is_connection_reset() {
+        for reply in [
+            b"HTTP/1.1 100 Continue\r\n\r\n".as_slice(),
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 T".as_slice(),
+            b"HTTP/1.1 102 Processing\r\nX: incomplete".as_slice(),
+        ] {
+            let error = connect_reply(reply.to_vec(), 7).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_response_cancellation_after_information_closes_owned_transport() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (local, mut remote) = tokio::io::duplex(1024);
+            let (sent, received) = tokio::sync::oneshot::channel();
+            let endpoint = "127.0.0.1:1".parse().unwrap();
+            let server = async {
+                read_request(&mut remote).await;
+                remote.write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 T").await.unwrap();
+                sent.send(()).unwrap();
+                assert_eq!(remote.read(&mut [0; 1]).await.unwrap(), 0);
+            };
+            let client = async {
+                let destination = domain("example.com");
+                let mut handshake = Box::pin(http_connect(
+                    ProxyStream::with_codec(local, endpoint, endpoint),
+                    &destination,
+                    443,
+                    &[],
+                    None,
+                ));
+                tokio::select! {
+                    result = &mut handshake => panic!("incomplete final response completed: {result:?}"),
+                    result = received => result.unwrap(),
+                }
+                std::future::poll_fn(|context| {
+                    match std::future::Future::poll(handshake.as_mut(), context) {
+                        std::task::Poll::Pending => std::task::Poll::Ready(()),
+                        std::task::Poll::Ready(result) => panic!("partial final head did not wait: {result:?}"),
+                    }
+                }).await;
+                drop(handshake);
+            };
+            tokio::join!(server, client);
+        }).await.expect("cancelled informational CONNECT must release its stream owner");
     }
 }

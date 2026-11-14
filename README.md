@@ -17,11 +17,13 @@
 
 当前默认及硬上限为 TCP256、UDP64、测速并发8。本机合成DIRECT容量探针已完成四场景各两轮填满、超额拒绝和释放后再填满，采样最高RSS约18–29MiB；不代表真实峰值、加密或透明路径、家庭多设备负载及数日长稳，暂不扩大额度。
 
-Release已采用大小优化与fat LTO：相同完整功能源码的五组对比中，ARM64 musl静态核心从14,148,152B降至8,420,072B（减少40.49%）。当前核心为 **8,438,728B（约8.05MiB）**；保留panic unwind，不裁功能、不加壳。直连及规则驱动DNS TCP/DoT/DoH有界复用已接线，规则路径每次先确定最终节点；HTTP/2仍独占租借，不做同连接并发多路复用。编译内存增加可接受，运行时开销继续独立验证；按当前要求不部署。
+Release已采用大小优化与fat LTO：相同完整功能源码的五组对比中，ARM64 musl静态核心从14,148,152B降至8,420,072B（减少40.49%）。当前核心为 **8,439,008B（约8.05MiB）**；保留panic unwind，不裁功能、不加壳。直连及规则驱动DNS TCP/DoT/DoH有界复用已接线，规则路径每次先确定最终节点；HTTP/2仍独占租借，不做同连接并发多路复用。编译内存增加可接受，运行时开销继续独立验证；按当前要求不部署。
 
 分批结果、固定 Go 版本、产物身份及历史未解决项保存在 [COMPATIBILITY.md](COMPATIBILITY.md)，架构边界和依赖选型见 [ARCHITECTURE.md](ARCHITECTURE.md)。历史批次通过不能替代当前产物的 OpenWrt 验收。
 
 ## 最近验证
+
+HTTP CONNECT响应批次：支持任意2xx成功响应、有界跳过1xx（101除外），累计头限8KiB、最多8个信息响应；保留早到载荷与半关闭，成功后忽略CL/TE正文framing。完整门禁 **2481项/63 suites**、Python **694项**、两包Release **219项**、workspace Release及ARM64 musl构建通过，新Release **30项Rust进程合同**及常规Go TCP **176严格检查**、HTTP **30严格检查**通过。固定Go仍只认200，增强项的Go观察单列，未部署。
 
 默认容量批次：修复8个单节点测速各预留1MiB而挤占控制面的问题，单节点响应构造、预留和收集改为4KiB，组测速仍1MiB、连接快照预留2MiB、总池仍8MiB。完整门禁 **2467项/63 suites**、Python **681项**、API Release **158项**、workspace Release及ARM64 musl构建通过；新Release四场景双轮容量探针通过，Go控制面 **176严格检查/13策略检查**通过。容量释放不等同RSS回落；未部署或设备验收。
 
@@ -130,6 +132,16 @@ python3 -Werror tools/runtime_capacity_probe.py \
 ```
 
 输出文件必须不存在，FD软限需至少2048（只检查、不修改）。固定TCP256、UDP64、192 TCP+64 UDP和8并发测速四场景，各独立进程内执行两轮，校验实际载荷、连接计数、超额拒绝、释放及重新准入；UDP控制连接也消耗TCP额度。RSS约每100ms采样，JSON记录窗口、单位、样本数及最大间隔，只报告采样最高值；每owner的8KiB载荷不证明全部缓冲驻留，测速包含人为hold，不作为延迟性能数据。不覆盖加密节点、透明入口、TUN、设备吞吐或长稳。
+
+HTTP CONNECT响应开发探针覆盖2xx、信息响应、累计头边界、早到数据和拒绝路径：
+
+```bash
+python3 -Werror tools/connect_response_probe.py \
+  --rust-binary target/release/mihomo --go-binary <go-mihomo-binary> \
+  --output target/connect-response.json
+```
+
+输出文件必须不存在，只使用自有loopback backend及占用保护的合成目标。Rust按上述响应合同严格验收；Go只对200基线要求共同成功，其余记录真实结果，不计共同兼容通过。Go内部失败拨号可占用5秒重试窗口，客户端观察最多8秒，Rust仍4秒；超时不算正常拒绝，不以这些观测推导性能。
 
 本地互通验收只使用合成配置和 loopback 服务；需预先准备固定基线的 Go 二进制，不会读取真实配置：
 
@@ -346,6 +358,8 @@ log:
 日志使用 `tracing` / `tracing-subscriber` 格式化和过滤，`tracing-appender` 提供 1024 条有界异步队列，`file-rotate` 负责大小切分和备份清理。队列满时丢弃日志，不阻塞数据转发；条数限制不等于内存字节上限。日志目录、文件打开或备份路径检查失败会阻止启动；`-t` 只校验配置，不创建日志文件。正常退出由库的 guard 请求有限时排空。运行期 I/O 故障沿用上游行为，可能丢失日志；本批不承诺存储故障后自动退出、恢复或严格容量保证。不同进程须使用不同文件，不与外部 logrotate 共同管理同一文件。验证范围见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
 mixed/HTTP/SOCKS 与透明 TCP 共用 256 个连接额度。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析每角色最多 16 项在途工作，单查询 5 秒、最多 64 个结果；DNS 服务最多 32 个请求和 16 个 TCP 客户端，显式上游各角色共用最多 16 个网络尝试、每角色最多 8 个端点。调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。未实现代理组策略会明确拒绝；REDIR、TPROXY与TUN仅在上文明确的私有拓扑范围验收。其他 UDP 代理出站、https 绝对 URL 转发、尚未列出的加密代理协议、proxy-provider、完整控制面和完整 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
+
+HTTP代理出站（含既有TLS包装）接受任意2xx CONNECT成功，最多跳过8个非101信息响应；累计响应头限8KiB。最终头后的数据立即进入隧道，Content-Length/Transfer-Encoding不作为正文framing。101和最终非2xx仍拒绝；固定Go只认200，这些增强按Rust独立合同验证。
 
 SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，与 TPROXY/REDIR/TUN UDP 共用默认/硬上限 64 个关联/流额度，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联的 DIRECT 路径最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。SOCKS5、SS、VMess、VLESS、Trojan 每关联共用最多 4 条 UDP 通道，每槽有 64 KiB 接收缓冲及最多 64 个授权目标；SOCKS5/SS 使用 connected UDP socket；SOCKS5 另持有 TCP 控制连接，SS 不需要控制连接；按活跃时间淘汰、空闲 60 秒回收。代理握手上限 10 秒，失败静默丢弃而不直连。合法下行也更新来源有效期，连续回包不再被最后一次上行后的 60 秒期限切断。
 

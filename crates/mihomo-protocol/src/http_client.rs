@@ -5,9 +5,9 @@
 //! authority building, a CONNECT request with `Host`/`Proxy-Connection`/
 //! `User-Agent` defaults that user headers override case-insensitively, Basic
 //! `Proxy-Authorization` value encoding, and a strict three-state response
-//! header check in which only `200` succeeds and any other status carries its
-//! numeric code (cpp reports `rejected_status` without validating the response
-//! header lines, reproduced here).
+//! header check. All 2xx establish a tunnel; informational heads can be skipped
+//! by the caller. Final denials retain cpp's numeric `rejected_status` without
+//! interpreting response bodies.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use mihomo_common::Destination;
@@ -174,9 +174,10 @@ pub fn encode_connect_request(
 /// Outcome of a parsed CONNECT response head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectResponse {
-    /// Status 200: the tunnel is established.
+    /// Any 2xx status: the tunnel is established.
     Success,
-    /// Any other three-digit status, which cpp reports as `rejected_status`.
+    /// A non-2xx head. Callers may continue after validated 1xx heads except
+    /// 101; all other statuses reject the CONNECT exchange.
     Rejected { status: u16 },
 }
 
@@ -207,13 +208,14 @@ fn valid_response_header_line(line: &[u8]) -> bool {
 ///
 /// - [`Parse::NeedMore`]: no complete head yet and [`MAX_HEADER_BYTES`] is not
 ///   exceeded; feed more bytes.
-/// - [`Parse::Error`]: structurally invalid (bad status line, malformed header
-///   line, garbage after the terminator, or the byte cap hit without a
-///   complete head).
+/// - [`Parse::Error`]: structurally invalid (bad status line, malformed success
+///   or informational headers, or the head exceeds the byte cap).
 /// - [`Parse::Ready`]: a complete head; `consumed` includes the terminator.
-///   Only status 200 is [`ConnectResponse::Success`]; any other three-digit
-///   status is [`ConnectResponse::Rejected`] without header-line validation,
-///   matching cpp's `SuccessResponse`.
+///   All 2xx are [`ConnectResponse::Success`]. Non-2xx heads return their status;
+///   1xx other than 101 have validated headers so a bounded caller may skip
+///   them. Final denials retain cpp's early status return. Content-Length and
+///   Transfer-Encoding never frame a successful CONNECT body. Bytes after this
+///   head are not consumed or charged against its limit.
 pub fn parse_connect_response(input: &[u8]) -> Parse<(ConnectResponse, usize)> {
     let Some(header_end) = find_header_end(input) else {
         return if input.len() >= MAX_HEADER_BYTES {
@@ -222,6 +224,9 @@ pub fn parse_connect_response(input: &[u8]) -> Parse<(ConnectResponse, usize)> {
             Parse::NeedMore
         };
     };
+    if header_end > MAX_HEADER_BYTES {
+        return Parse::Error;
+    }
     let header = &input[..header_end];
 
     // Status line: "HTTP/1.0 " or "HTTP/1.1 " + 3 digits + space/tab/end.
@@ -241,10 +246,18 @@ pub fn parse_connect_response(input: &[u8]) -> Parse<(ConnectResponse, usize)> {
     if status_line.len() > 12 && status_line[12] != b' ' && status_line[12] != b'\t' {
         return Parse::Error;
     }
+    if !status_line[12..]
+        .iter()
+        .all(|&byte| (byte >= 32 || byte == b'\t') && byte != 127)
+    {
+        return Parse::Error;
+    }
     let status = u16::from(code[0] - b'0') * 100
         + u16::from(code[1] - b'0') * 10
         + u16::from(code[2] - b'0');
-    if status != 200 {
+    let success = (200..300).contains(&status);
+    let informational = (100..200).contains(&status) && status != 101;
+    if !success && !informational {
         return Parse::Ready((ConnectResponse::Rejected { status }, header_end));
     }
 
@@ -261,7 +274,14 @@ pub fn parse_connect_response(input: &[u8]) -> Parse<(ConnectResponse, usize)> {
             // Empty line: the head must end exactly here (the terminator's
             // final CRLF follows).
             return if end + 2 == header.len() {
-                Parse::Ready((ConnectResponse::Success, header_end))
+                Parse::Ready((
+                    if success {
+                        ConnectResponse::Success
+                    } else {
+                        ConnectResponse::Rejected { status }
+                    },
+                    header_end,
+                ))
             } else {
                 Parse::Error
             };
@@ -560,5 +580,106 @@ mod tests {
         assert_eq!(parse_connect_response(&input), Parse::Error);
         input.truncate(MAX_HEADER_BYTES - 1);
         assert_eq!(parse_connect_response(&input), Parse::NeedMore);
+    }
+
+    #[test]
+    fn connect_response_accepts_every_success_status_without_body_framing() {
+        for status in [200, 201, 204, 206, 299] {
+            let head = format!("HTTP/1.1 {status} Connected\r\nContent-Length: 999\r\nTransfer-Encoding: chunked\r\n\r\n");
+            let mut input = head.as_bytes().to_vec();
+            input.extend_from_slice(b"raw tunnel, not a chunked body");
+            assert_eq!(
+                parse_connect_response(&input),
+                Parse::Ready((ConnectResponse::Success, head.len())),
+                "successful CONNECT must switch at the final head for {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn connect_response_validates_informational_and_non_200_success_headers() {
+        for status in [100, 102, 103, 199, 201, 204, 299] {
+            for fields in ["Bad Line", ": no-name", "X: bad\nvalue"] {
+                let head = format!("HTTP/1.1 {status} Response\r\n{fields}\r\n\r\n");
+                assert_eq!(
+                    parse_connect_response(head.as_bytes()),
+                    Parse::Error,
+                    "{status}/{fields:?}"
+                );
+            }
+        }
+        let switched = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: other\r\n\r\n";
+        assert_eq!(
+            parse_connect_response(switched),
+            Parse::Ready((ConnectResponse::Rejected { status: 101 }, switched.len()))
+        );
+    }
+
+    #[test]
+    fn connect_response_complete_header_cap_excludes_following_payload() {
+        for status in [103, 200, 204, 407] {
+            for size in [MAX_HEADER_BYTES, MAX_HEADER_BYTES + 1] {
+                let mut head = format!("HTTP/1.1 {status} Response\r\nX-Pad: ").into_bytes();
+                head.resize(size - 4, b'x');
+                head.extend_from_slice(b"\r\n\r\n");
+                assert_eq!(head.len(), size);
+                head.extend_from_slice(&vec![0x5a; MAX_HEADER_BYTES + 17]);
+                let expected = if size > MAX_HEADER_BYTES {
+                    Parse::Error
+                } else {
+                    Parse::Ready((
+                        if (200..300).contains(&status) {
+                            ConnectResponse::Success
+                        } else {
+                            ConnectResponse::Rejected { status }
+                        },
+                        size,
+                    ))
+                };
+                assert_eq!(
+                    parse_connect_response(&head),
+                    expected,
+                    "status {status}, head bytes {size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn connect_response_interim_head_is_incremental_and_consumes_only_itself() {
+        for status in [100, 102, 103, 199] {
+            let head = format!("HTTP/1.1 {status} Interim\r\nX-Trace: synthetic\r\n\r\n");
+            for split in 0..head.len() {
+                assert_eq!(
+                    parse_connect_response(&head.as_bytes()[..split]),
+                    Parse::NeedMore
+                );
+            }
+            let mut input = head.as_bytes().to_vec();
+            input.extend_from_slice(b"HTTP/1.1 204 Connected\r\n\r\nearly");
+            assert_eq!(
+                parse_connect_response(&input),
+                Parse::Ready((ConnectResponse::Rejected { status }, head.len()))
+            );
+        }
+    }
+
+    #[test]
+    fn connect_response_rejects_control_bytes_in_status_reason() {
+        for status in [100, 103, 200, 204, 407] {
+            for reason in ["bad\nreason", "bad\0reason", "bad\x7freason"] {
+                let head = format!("HTTP/1.1 {status} {reason}\r\n\r\n");
+                assert_eq!(
+                    parse_connect_response(head.as_bytes()),
+                    Parse::Error,
+                    "{status}/{reason:?}"
+                );
+            }
+            let valid = format!("HTTP/1.0 {status} valid\tmessage\r\n\r\n");
+            assert!(matches!(
+                parse_connect_response(valid.as_bytes()),
+                Parse::Ready(_)
+            ));
+        }
     }
 }

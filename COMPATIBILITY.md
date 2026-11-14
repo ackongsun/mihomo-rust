@@ -57,7 +57,7 @@
 | inbound | Linux REDIR TCP＋同端口透明UDP | 🟡 私有内核路径与Go对照通过 | 双栈TCP NAT REDIRECT＋UDP TPROXY，76共同严格/13Rust策略/6Go观察，另2项地址族回归；原始目标失败不回退，必需绑定原子回滚；UDP NAT REDIRECT未支持；非LAN/veth/Nikki/真实加密节点或长稳验收 |
 | inbound | Linux TUN基本TCP/UDP、DNS劫持、本地ICMP echo | 🟡 私有内核矩阵与Go对照通过 | dd7f932/2af694…，loopback UID下DIRECT/SOCKS、stack:mixed；MTU9000完整224次尝试/168共同严格，MTU1280边界48次/16共同严格；Rust过MTU回包已验，Go未验；非生产/LAN接管、自动路由、设备分片重叠或IPv6扩展头验收 |
 | auth | 用户名/口令、HTTP Basic | 🟡 已接入 TCP/UDP 会话 | 21 项测试及运行时认证用例；Debug 隐藏配置凭据，错误不回显认证项 |
-| outbound | 注册表、普通 SOCKS5/HTTP CONNECT、TunnelStream | 🟡 主机全量回归通过 | 60 项测试；凭据/自定义 HTTP headers、早到下行重放、错误码；mTLS/pin/未知协议/额外语义固定原因隔离，选中失败而不直连 |
+| outbound | 注册表、普通 SOCKS5/HTTP CONNECT、TunnelStream | 🟡 主机全量回归通过 | 75 项测试；凭据/自定义 HTTP headers、早到下行重放、错误码及下述有界CONNECT响应序列；mTLS/pin/未知协议/额外语义固定原因隔离，选中失败而不直连 |
 | outbound | 普通 SOCKS5 UDP ASSOCIATE | 🟡 本地真实 Go 互通通过 | 仅显式 udp:true；支持认证/异端口 BND/未指定地址/双栈，域名 BND 为 Rust 扩展；每关联 4 条 LRU 通道，取消/EOF/空闲回收 |
 | outbound | HTTP/SOCKS5 TLS、SOCKS5 UDP 的 TLS control | 🟡 本地真实 Go 互通通过 | ring + rustls/Tokio；TLS12/13、HTTP SNI、默认 roots、skip-verify 保留签名检查；mTLS/pin/uTLS 尚未实现 |
 | outbound | 经典 Shadowsocks AEAD TCP/UDP | 🟡 本地真实 Go 互通通过 | 三 cipher，9 组独立 codec 测试及 core/relay 验收；仅显式 udp:true；bounded replay 和 fail-closed 策略单列 |
@@ -66,7 +66,7 @@
 | transport/outbound | VMess/VLESS WS、WSS 与 early-data | 🟡 本地真实 Go 互通通过 | 无 flow 的 VLESS/VMess TCP 与 UDP/XUDP；HTTP/1 ALPN、Host/SNI、partial ED、stream framing；原生/本地适配设施与独立策略分列，下文有验收边界 |
 | outbound | DIRECT、REJECT、REJECT-DROP | 🟡 已接入 TCP/UDP | DIRECT 支持共享异步地址解析；REJECT 成功握手后 EOF，REJECT-DROP 60 秒可取消延迟；普通 HTTP 延迟后 502；UDP REJECT/DROP 都静默丢弃 |
 | transport | 泛型中继、有界跨监听器共享配额、取消与显式停机 | 🟡 主机全量回归通过 | 本批98项主机库测试、119项Linux库及独立probe12项，非Linux透明bind拒绝；Linux透明socket/cmsg与TUN基本路径另有私有设备证据；含DNS完整消息/资源/角色解析、WS、普通Vision TLS13、部分写入/背压/半关闭与停机清理；REDIR本批私有内核范围另列 |
-| protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 139 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
+| protocol | SOCKS4/5、HTTP CONNECT、HTTP forward/body framing | ✅ 定向验证通过 | 合计 144 项；握手与 body 边界观察已接线，HTTP runtime framing 主要由 Hyper 承接 |
 | rules | MATCH、DOMAIN/SUFFIX/KEYWORD、IP-CIDR/6、SRC-IP-CIDR、GEOIP/LAN、GEOSITE、no-resolve | 🟡 已接入 TCP/UDP | 41 项测试；无分配匹配、Unicode 后缀边界；按规则顺序触发目标 IP 解析，保留解析结果供 DIRECT 使用 |
 | routing | 有界组图、select/url-test/fallback/load-balance、隐式GLOBAL | 🟡 主机及Linux设备定向通过 | 256用户组/16384用户边；自动组定时HEAD健康检查、容差/顺序/哈希/RR/sticky策略，TCP/UDP能力过滤；全部失败拒绝；静态成员，proxy-provider/lazy未支持；未验真实节点自动切换 |
 | core | 规则/RouteId/注册表/组图/连接设置同代构建 | 🟡 已接入 TCP/UDP | 三mode每入口一次原子读取、强制节点不绕过Fake-IP保护、选择缓存与并发保存；隔离节点不直连；TCP连接追踪按下节限定范围接入，重载与UDP追踪待接入 |
@@ -1623,3 +1623,28 @@ SOCKS数值IPv4/IPv6头分别10/22B，上限取实际目标UDP能力与外层扣
 主机主程序 **7,688,000B**，SHA `566e4aaf86d21bcf16e6950eb4e1214e855d906eed38a2882ed4133f4f88b1c6`；ARM64 musl静态ELF **8,438,728B（约8.05MiB）**，SHA `c1eb70cdcca93a1794ccbbf49e954436e233bcfbc2fdeea5315faa5ba81efbba`，machine183、无INTERP/DYNAMIC。相对前批增加256B，保持z/fat/unwind，不拿二进制体积推导RSS。
 
 证据前缀 `target/runtime-capacity-*`：首次失败及原设施输入、API真实RED/patch、编排拒绝、最终冻结清单、focused/Python/gate/Release/cross/API Release、final四场景原始ledger与RSS采样、controller原生log/exit、audit与stage-result。首次失败证据保留，不复制多份二进制归档，不关闭历史设备或sanitizer未解决项；整体迁移目标继续active。
+
+
+## HTTP CONNECT 响应序列与完整头限制（2026-11-14）
+
+本批补齐常见HTTP出站的响应序列语义：任意2xx立即建立隧道；100..199除101外严格验证状态行/字段行后继续等待最终头，最多8个信息响应、所有头累计8192B；101与最终非2xx仍拒绝。成功后Content-Length/Transfer-Encoding不作为body framing，重复/无效长度值也不驱动读正文或分配；最终头后的原始载荷交回既有TunnelStream重放，半关闭保持。固定Go/cpp只认200且只读首个响应，增强能力作为Rust独立合同，不强求复刻旧代码。
+
+纯 `parse_connect_response` 原先在已找到terminator时漏检完整头长度，现在也检查header_end<=8192，且状态reason拒绝除HTAB外的控制字符/DEL。实际outbound旧已有自己的头上限，不能把纯codec缺陷称为生产路径原可绕过8KiB。成功/可继续信息头严格字段语法，最终拒绝保留原提前返回数值状态；ConnectResponse枚举无新增variant，非2xx仍携带status，由握手循环识别可继续1xx。没有引入通用HTTP正文解析器、依赖、配置、任务或线程；临时Vec与4096B读块仍有界，8KiB累计不包含早payload，建立期限仍由原调用方统一控制，不随信息响应续期。
+
+先新增 **14项**回归（protocol5、outbound9），实际RED分别为outbound **1通过/8失败**、protocol **1通过/4失败**，无编译失败。测试模块由原HEAD加RED patch重建后逐字核对最终源码，断言未降低。确定性分片IO与duplex覆盖200/201/204/299、100/102/103合并及1/7字节分片、CL/TE忽略、早到数据与双向半关闭、8/9信息响应、累计8192/8193B（另有超过8KiB载荷）、坏信息头/状态reason、101、EOF和取消owner回收。最终定向及两包Release均 **219项/2 suites**，fmt/严格Clippy与Rust完整门禁 **2481项/63 suites**，0失败/忽略；workspace Release和ARM64 musl构建通过。
+
+新增进程探针运行前的只读审查发现固定模拟目标未占用，在首次功能请求前以preflight hold停止编排，改为每case另持有未listen的临时loopback目标socket，端口传入client与后端目标核验；不让错误DIRECT触及其他服务。设施初版SO_ACCEPTCONN在macOS返回errno42，改用连接拒绝观察又遇实际timeout；两次失败保留，最终以非阻塞accept的EINVAL、独占绑定及退出后可重绑验证，无需向该目标拨号。最终设施 **13项**、全Python **694项**通过，未放宽业务字节或正常关闭断言。
+
+Rust生产及构建输入自首版冻结v1起完全不变，之后只调整两份新Python工具；v1、v2、v3、v4及最终734份清单、差异投影和复用链均保留。Rust门禁/Release/cross/Release两库沿用其原始v1日志，常规TCP/HTTP原生沿用v4，最终Python按最终清单重验，不将旧输入SHA写成最终清单SHA。最终清单SHA256 `e7479f9409f7d70fc155a49526442ed80971dcb42942c50df21bb0c23fdacb7c`。
+
+首轮新进程工具30场景×两端共60次请求：Rust **30/30**、Go **10/30**（含200共同基线）完成，Go其余20项为4秒客户端观察超时，首后端连接已EOF且无应用载荷；所有60个核心均正常TERM exit0，SHA不变。固定Go源码 `ac017cdd` 的 `tunnel.retry` 在单一5秒ctx内最多重试10次，4秒设施先于该窗口结束，不能据此认定Rust失败或把超时当正常拒绝。仅将Go客户端观测上限调整为8秒，Rust保持4秒；不修改Go核心/产品deadline或放宽字节、fixture错误与EOF/reset断言，只补验原20项Go超时场景，保留首轮60项结果，原Rust30和Go10不重跑。
+
+20项Go补观察最终全部在约5.03–5.09秒以EOF结束，核心均exit0、SHA不变；按case+candidate明确保留来源后，Rust30项严格断言、Go200共同基线和29项Go扩展观察均完成。首次60项整体exit1与20个超时不被覆盖或改称通过。首次200共同基线不注入早payload，仍验证上传、半关闭及尾回复；另有独立coalesced/fragmented early场景，不因Go原实现丢失越读载荷而放宽Rust完整性要求。实际Go观察含：合并early返回53B而Rust81B，分片early返回76B而Rust81B；完整8193B头Rust拒绝而Go仍有65B载荷。这些是本地实际差异，不计共同成功，也不由一次观察认定全部底层根因。
+
+该工具backend每case只服务一条连接，connections=1不证明Go只dial一次，listener backlog可承接其内部重拨；观测是完整Go CLI重试后的终态，不能当单HTTP adapter拒绝耗时或性能数据。Go扩展结果只记录真实载荷/关闭行为，观察完成不计共同功能通过。所有端点与目标guard均自有loopback，不读真实订阅、不连接真实代理节点。
+
+常规固定Go原生TCP **176严格检查/1一致观察**、HTTP **30严格检查/3差异观察**通过；HTTP差异仍为Upgrade写半关闭、请求头资源政策、Connection提名hop字段。观察不并入共同严格数，不扩为完整协议、TLS标准增强、透明路径或设备等价。
+
+host主程序 **7,688,000B**，SHA `452537c7c5fa804c4623dffb6009bbc1d19925b2acc7fbd5ccb69b45b0a838bf`；ARM64 musl静态ELF **8,439,008B（约8.05MiB）**，SHA `190d919518d46e22486f00b447291c75f31df06965623d7295fdb1164a718664`，machine183、无INTERP/DYNAMIC。相对前批增加280B，仍z/fat/unwind，依赖、lock、features未改，不据此推导运行RSS或吞吐。
+
+证据前缀 `target/connect-response-*`：真实RED/patch及原HEAD重建源码、test-chain、各版冻结输入、设施初版/两次平台失败与诊断、preflight hold、focused/gate/Release/cross/Release库、Python各版、首次60项原始字节ledger和20项Go补观察、原生TCP/HTTP、audit与stage-result。所有失败保留，不复制二进制归档；无SSH、部署、sanitizer重建或OpenWrt运行验收，整体迁移目标继续active。
