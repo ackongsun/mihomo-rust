@@ -17,11 +17,13 @@
 
 当前默认及硬上限为 TCP256、UDP64、测速并发8。尚无当前版本家庭多设备负载、峰值 RSS、吞吐和数日长稳结论；不根据二进制体积或测试数量推断容量足够，也不未经测量直接扩大额度。
 
-Release已采用大小优化与fat LTO：相同完整功能源码的五组对比中，ARM64 musl静态核心从14,148,152B降至8,420,072B（减少40.49%）。加入本批DoH复用后，新核心为 **8,439,880B（约8.05MiB）**；保留panic unwind，不裁功能、不加壳。直连及规则驱动DNS TCP/DoT/DoH有界复用已接线，规则路径每次先确定最终节点；HTTP/2仍独占租借，不做同连接并发多路复用。编译内存增加可接受，运行时开销继续独立验证；按当前要求不部署。
+Release已采用大小优化与fat LTO：相同完整功能源码的五组对比中，ARM64 musl静态核心从14,148,152B降至8,420,072B（减少40.49%）。DoH复用及UDP大包修复后的当前核心为 **8,440,072B（约8.05MiB）**；保留panic unwind，不裁功能、不加壳。直连及规则驱动DNS TCP/DoT/DoH有界复用已接线，规则路径每次先确定最终节点；HTTP/2仍独占租借，不做同连接并发多路复用。编译内存增加可接受，运行时开销继续独立验证；按当前要求不部署。
 
 分批结果、固定 Go 版本、产物身份及历史未解决项保存在 [COMPATIBILITY.md](COMPATIBILITY.md)，架构边界和依赖选型见 [ARCHITECTURE.md](ARCHITECTURE.md)。历史批次通过不能替代当前产物的 OpenWrt 验收。
 
 ## 最近验证
+
+UDP大包修复：补齐DIRECT、SOCKS5出站及Linux透明socket的队列初始化，复用现有只增大小队列的配置函数，不改用户态缓冲或并发额度。完整门禁 **2459项/63 suites**、Release三包 **1078项**、host及ARM64 musl构建通过；真实Release的DIRECT/双Rust SOCKS5 UDP链到IPv4/IPv6目标共 **4组/16次数据报**完整通过。Go UDP **61严格检查**通过，7项策略观察分列；其旧大包观察未实际发送，不计最大包验收。Linux透明路径仅静态审查与cross构建，未部署或设备验收；socket队列请求值不等于RSS。
 
 DoH复用批次：完整门禁 **2449项/63 suites**、Release三包 **1068项**、host Release及ARM64 musl构建通过。成本探针 **70场景**中，HTTP/1和HTTP/2未缓存顺序32/64问均为1条连接/1次TLS握手；C8异键并发仍29/57条，不外推吞吐收益。真实Release进程的H1/H2直连及规则准备型DIRECT路径共 **4项**，各双不同问题仅1次TLS。所选Go对照TCP **176严格检查**、DNS **190严格检查**、DoT **9共同组**、DoH **10共同组**、DNS重载 **6共同组/3 Rust策略**通过。每key1 idle、同DnsBudget共享8 idle、30秒过期及16/8/4工作额度保持；未部署、未重建sanitizer，不代表设备长稳验收。
 
@@ -332,11 +334,13 @@ log:
 
 mixed/HTTP/SOCKS 与透明 TCP 共用 256 个连接额度。协议探测与 SOCKS 握手共 15 秒，HTTP 每次请求头读取另有 15 秒期限；原始首部上限 8 KiB/64 字段，HTTP 兼容适配额外使用约 16 KiB 有界缓冲。共享 Hickory 地址解析每角色最多 16 项在途工作，单查询 5 秒、最多 64 个结果；DNS 服务最多 32 个请求和 16 个 TCP 客户端，显式上游各角色共用最多 16 个网络尝试、每角色最多 8 个端点。调用者取消不能绕过工作额度。拨号最多两个错峰尝试，DNS/拨号/出站握手期限共 10 秒，HTTP 上传不套用整个请求的总时限，正文由背压控制流式传输。不支持的代理节点保留名称、记录固定隔离原因，选中时失败，绝不静默直连。未实现代理组策略会明确拒绝；REDIR、TPROXY与TUN仅在上文明确的私有拓扑范围验收。其他 UDP 代理出站、https 绝对 URL 转发、尚未列出的加密代理协议、proxy-provider、完整控制面和完整 OpenWrt 验收仍待后续批次；HTTPS 可通过 CONNECT 传输。
 
-SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，与 TPROXY/REDIR/TUN UDP 共用全局 32 个关联/流额度，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联的 DIRECT 路径最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。SOCKS5、SS、VMess、VLESS、Trojan 每关联共用最多 4 条 UDP 通道，每槽有 64 KiB 接收缓冲及最多 64 个授权目标；SOCKS5/SS 使用 connected UDP socket；SOCKS5 另持有 TCP 控制连接，SS 不需要控制连接；按活跃时间淘汰、空闲 60 秒回收。代理握手上限 10 秒，失败静默丢弃而不直连。合法下行也更新来源有效期，连续回包不再被最后一次上行后的 60 秒期限切断。
+SOCKS5 UDP 随认证 TCP 会话建立独立临时端口，与 TPROXY/REDIR/TUN UDP 共用默认/硬上限 64 个关联/流额度，空闲 60 秒回收。客户端 IP 必须与 TCP 对端相同，首个合法数据报固定来源端口；只接收已发送目标的回包，目标记录最多 64 条。每关联的 DIRECT 路径最多三个 64 KiB 堆缓冲，逐数据报重评规则和 select，坏包、拒绝和未支持的代理目标静默丢弃。支持 IPv4/IPv6、域名及空载荷；不支持 SOCKS UDP 分片或 HTTP CONNECT-UDP。TCP 关闭、服务关闭和取消都会释放 UDP 端口与额度。SOCKS5、SS、VMess、VLESS、Trojan 每关联共用最多 4 条 UDP 通道，每槽有 64 KiB 接收缓冲及最多 64 个授权目标；SOCKS5/SS 使用 connected UDP socket；SOCKS5 另持有 TCP 控制连接，SS 不需要控制连接；按活跃时间淘汰、空闲 60 秒回收。代理握手上限 10 秒，失败静默丢弃而不直连。合法下行也更新来源有效期，连续回包不再被最后一次上行后的 60 秒期限切断。
+
+DIRECT和SOCKS5出站的大包能力受外层UDP家族及SOCKS地址封装限制，不能把64KiB缓冲当成wire上限。例如IPv4 SOCKS外层到IPv4/IPv6目标的最大应用载荷分别65497/65485B，其他组合见架构记录。socket只在队列小于131072B时请求增大，保留较大默认值，不改sysctl；超出回包封装能力的整包丢弃，后续正常包继续可用。该能力是Rust独立策略，不能由Go普通包互通推导最大包等价。
 
 Fake-IP UDP 的回复别名也纳入上述四槽：DIRECT 按真实目标与 Fake-IP 别名隔离 connected socket，代理通道缓存键包含别名，避免两个域名落到同一真实端点时互相覆盖。先按真实来源授权，再恢复客户端看到的 Fake-IP；四槽满时按活跃时间淘汰，不能视为无上限 NAT。
 
-透明 UDP 按来源与原始目标的完整地址对隔离流，每流一个串行任务和容量 1 的入站队列；满额/满队列立即丢弃，不逐包建任务。成功上行或经授权下行刷新 60 秒空闲期限；未知 Fake-IP、拒绝和失败不会回退 DIRECT 或改用其他回复源。每 listener 最多复用 64 个 64 KiB 入站载荷缓冲；单入口双栈两个 listener 加共享32流接收缓冲为 **162×65536B=10.125MiB**；TPROXY与REDIR同时双栈最多4个listener，为 **292×65536B=18.25MiB**。这是按需分配的载荷容量，不含协议/TLS、内核、TUN或其他服务，不是RSS或全进程内存上限。回复 socket 当前采用未 connect 的 `send_to`，与 Go 的 connected socket＋接收入包循环不同；同流连续包、双客户端及延迟回复已在设备loopback-uid/NAT隔离拓扑验证；Rust保持两个Fake-IP别名，Go基线返回首别名的差异单列。LAN/veth和其他部署路径仍需验收。
+透明 UDP 按来源与原始目标的完整地址对隔离流，每流一个串行任务和容量 1 的入站队列；满额/满队列立即丢弃，不逐包建任务。成功上行或经授权下行刷新 60 秒空闲期限；未知 Fake-IP、拒绝和失败不会回退 DIRECT 或改用其他回复源。每 listener 最多复用 64 个 64 KiB 入站载荷缓冲；按当前64流上限，单入口双栈两个 listener 加共享流接收缓冲为 **194×65536B=12.125MiB**；TPROXY与REDIR同时双栈最多4个listener，为 **324×65536B=20.25MiB**。这是按需分配的载荷容量，不含协议/TLS、内核、TUN或其他服务，不是RSS或全进程内存上限。回复 socket 当前采用未 connect 的 `send_to`，与 Go 的 connected socket＋接收入包循环不同；同流连续包、双客户端及延迟回复已在设备loopback-uid/NAT隔离拓扑验证；Rust保持两个Fake-IP别名，Go基线返回首别名的差异单列。LAN/veth和其他部署路径仍需验收。
 
 HTTP/SOCKS5 节点可设置 `tls: true`，支持 TLS 1.2/1.3 和 SOCKS5 UDP 的 TLS 控制连接；UDP 数据仍使用标准 SOCKS5 UDP 报文。默认使用系统证书加内置根进行校验；可显式设置 `skip-cert-verify: true`，握手签名仍验证。HTTP 可用 `sni` 覆盖服务器名，SOCKS5 按 Go 固定使用 `server`。系统信任加载失败会在监听前终止启动，`-t` 不读取信任资源；客户端 TLS 配置共享、禁用会话缓存，16 KiB 发送缓冲限制不代表 TLS 总内存。mTLS 和特殊证书指纹尚未接入；VLESS Reality 使用下述独立传输。
 

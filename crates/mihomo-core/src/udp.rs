@@ -453,6 +453,7 @@ impl RuntimeSnapshot {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         };
         let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+        mihomo_transport::configure_udp_buffers(&socket)?;
         socket.connect(SocketAddr::new(ip, handshake.port)).await?;
         Ok(UdpProxy {
             control: handshake.control,

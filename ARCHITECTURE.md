@@ -862,3 +862,13 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - HTTP头及trailers合计8KiB/32字段、body65535B、H2表/窗口/帧/发送缓冲及1 stream限制保持。完整HTTP响应与driver EOF同时就绪时返回完整body，但连接不能复用；完整HTTP200、body/trailers及DNS header/ID/question/非TC全部验证后才归池。完整DNS SERVFAIL可复用，group仍按原合同返回Other，不因DNS失败重试。
 - 仅借出的旧Session遇固定typed传输断连标记且本次无新HTTP明文字节时，允许消费本次同一prepared connector恢复一次；不重新选leaf/bootstrap或重置deadline。HTTP解析、状态、正文、证书、部分应答及H2 RST/GOAWAY不按此恢复。HTTP错误Kind仍为InvalidData，TLS和原始连接错误保留原Kind；不凭远端错误文案判断，不保存远端source。H2控制字节也计入读增量，使恢复更保守；旧端可能已收到Query，一次恢复不保证exactly-once。
 - Session交换future取消后保持不可复用，连接随owner销毁，失败或取消的连接不会通过Drop回池；公共调用者取消仍遵循原owned工作合同，后台任务可合法完成。shutdown/drop仍封池、drain idle、回收owned查询和维护任务，拒绝迟归连接。8 idle是同DnsBudget范围的预算，不是重叠运行代的进程全局上限。测试与新产物身份见COMPATIBILITY；没有OpenWrt运行、RSS或长稳结论。
+
+
+## DIRECT、SOCKS5 UDP 大包与内核队列（2026-11-14）
+
+- 补齐五处已有UDP socket的初始化：SOCKS入站的DIRECT家族socket、共用 `UdpChannel::Direct`、SOCKS5出站socket，以及Linux透明监听和未connect的回复socket。全部复用 `configure_udp_buffers` / `socket2::SockRef`，在socket交给owner前配置；失败保持原IO分类并释放局部socket，SOCKS握手的控制连接也随失败释放。没有新依赖、任务、配置或包队列，不改路由/授权和重试策略；入站endpoint与SS出口原已使用该函数。
+- 该函数只在SO_SNDBUF/SO_RCVBUF小于131072B时请求增大，保留较大默认值，不修改sysctl。修复前macOS默认发送缓冲9216B使60000B数据报发生EMSGSIZE；仅自有socket请求增大后，原始IPv4 65507B、IPv6 65527B可以完整发送。内核可能调整或限制请求值，队列容量和实际内存计费依平台而异；131072B不是RSS或进程内存上限，也不意味着立即常驻分配该值。
+- 常规UDP不使用IPv6扩展头或jumbogram时，原始应用载荷上限为IPv4 65507B、IPv6 65527B。SOCKS外层还要扣除目的地址封装，并受真实目标家族限制：outer4→target4为65497B、outer4→target6为65485B、outer6→target4为65507B、outer6→target6为65505B。数值目的IPv4/IPv6封装分别10/22B；域名头按实际长度另算，不将65536B堆缓冲容量当成可发送UDP wire长度。
+- 大包后的小包和空包必须继续可用，来源和计数保持；超过外层wire能力的回复整包丢弃，不截短、不重放，不因单包错误放弃整个SOCKS关联。原FRAG/RSV、已发送目标表、connected上游来源核验及Fake-IP别名隔离合同保持。本批不新增SOCKS分片或超出既有codec的包大小。
+- 用户态64KiB缓冲、每listener 64个packet buffer、全局UDP64/TCP256/测速8额度保持。按四个透明listener与共享64个流计算的载荷预算仍为 `(4×65+64)×65536 = 20.25MiB`，不含SOCKS/TUN/协议、分配器或内核队列。没有用本机结果推导OpenWrt RSS、峰值吞吐或容量足够。
+- 当前Go固定源码的普通UDP接收缓冲为16KiB，低内存构建为8KiB，读取路径未报告截断；cpp对60000B的独立差异也已记录。Rust最大包完整性作为独立策略验收，普通大小的Go共同对照另列。FlowTable的内存回复夹具只证明共享数据路径；Linux透明两处只作静态审查和正式cross构建，不冒称已验证真实透明内核路径或设备接管。

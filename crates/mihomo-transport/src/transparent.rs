@@ -272,7 +272,9 @@ mod linux {
         }
         let socket = socket(source, Type::DGRAM, Protocol::UDP)?;
         socket.bind(&source.into())?;
-        UdpSocket::from_std(socket.into())
+        let socket = UdpSocket::from_std(socket.into())?;
+        crate::configure_udp_buffers(&socket)?;
+        Ok(socket)
     }
 
     /// Nonblocking transparent UDP listener. No per-socket worker thread or
@@ -295,10 +297,9 @@ mod linux {
         }
 
         pub(super) fn from_socket(socket: Socket, ipv6: bool) -> io::Result<Self> {
-            Ok(Self {
-                socket: UdpSocket::from_std(socket.into())?,
-                ipv6,
-            })
+            let socket = UdpSocket::from_std(socket.into())?;
+            crate::configure_udp_buffers(&socket)?;
+            Ok(Self { socket, ipv6 })
         }
 
         pub fn local_addr(&self) -> io::Result<SocketAddr> {

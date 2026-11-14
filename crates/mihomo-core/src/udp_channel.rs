@@ -48,6 +48,7 @@ impl UdpChannel {
                     IpAddr::V6(Ipv6Addr::UNSPECIFIED)
                 };
                 let socket = UdpSocket::bind(SocketAddr::new(ip, 0)).await?;
+                mihomo_transport::configure_udp_buffers(&socket)?;
                 socket.connect(target).await?;
                 Ok(Self::Direct { socket, target })
             }

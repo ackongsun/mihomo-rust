@@ -1409,3 +1409,96 @@ async fn ss2022_shared_flow_uses_session_replay_state_and_tracks_only_fresh_payl
         .await
         .expect("SS2022 shared flow deadline");
 }
+
+async fn maximum_direct_flow_datagrams(ip: IpAddr, maximum: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let state = snapshot("rules: ['MATCH,DIRECT']");
+        let origin = UdpSocket::bind(SocketAddr::new(ip, 0)).await.unwrap();
+        mihomo_transport::configure_udp_buffers(&origin).unwrap();
+        let destination = origin.local_addr().unwrap();
+        let client = UdpSocket::bind(SocketAddr::new(ip, 0)).await.unwrap();
+        let source = client.local_addr().unwrap();
+        let budget = Arc::new(Budget::new(4));
+        let live = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = live.clone();
+        let observed_attempts = attempts.clone();
+        let (sender, mut replies) = mpsc::channel(1);
+        let mut table = FlowTable::new(state.clone(), budget.clone(), None, move |original| {
+            assert_eq!(original, destination);
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(MemoryReply {
+                sender: sender.clone(),
+                live: observed.clone(),
+                attempts: observed_attempts.clone(),
+                attempting: Arc::new(tokio::sync::Notify::new()),
+            })
+        });
+        let payload: Vec<u8> = (0..maximum).map(|index| (index % 251) as u8).collect();
+        let mut upstream_source = None;
+        let mut total = 0;
+        for payload in [payload.as_slice(), b"after-maximum\0\xff", b""] {
+            assert!(table.dispatch(source, destination, payload));
+            let (received, peer) = receive(&origin).await;
+            assert_eq!(received, payload);
+            if let Some(previous) = upstream_source {
+                assert_eq!(
+                    peer, previous,
+                    "maximum datagram must preserve the live flow"
+                );
+            }
+            upstream_source = Some(peer);
+            assert_eq!(origin.send_to(payload, peer).await.unwrap(), payload.len());
+            let (reply_source, reply_destination, received) =
+                tokio::time::timeout(WAIT, replies.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(reply_source, destination);
+            assert_eq!(reply_destination, source);
+            assert_eq!(received, payload);
+            total += payload.len() as u64;
+        }
+        // Receiving MemoryReply's message may wake this test before the flow
+        // finishes its accounting; wait for that explicit observable state.
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let view = state.connections().snapshot();
+                if view.connections.len() == 1
+                    && (view.connections[0].upload, view.connections[0].download) == (total, total)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(live.load(Ordering::Relaxed), 1);
+        assert_eq!(table.flows.len(), 1);
+        assert_eq!(budget.available_permits(), 3);
+        table.stop().await;
+        assert_eq!(budget.available_permits(), 4);
+        assert_eq!(table.packet_budget.available_permits(), MAX_PACKET_BUFFERS);
+        assert!(table.jobs.is_empty());
+        assert!(table.flows.is_empty());
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        let view = state.connections().snapshot();
+        assert!(view.connections.is_empty());
+        assert_eq!((view.upload_total, view.download_total), (total, total));
+        state.shutdown_resolver().await;
+    })
+    .await
+    .expect("maximum DIRECT UDP datagrams must retain boundaries and release flow resources");
+}
+
+#[tokio::test]
+async fn direct_ipv4_maximum_datagrams_track_bytes_and_keep_following_packets_usable() {
+    maximum_direct_flow_datagrams("127.0.0.1".parse().unwrap(), 65507).await;
+}
+
+#[tokio::test]
+async fn direct_ipv6_maximum_datagrams_track_bytes_and_keep_following_packets_usable() {
+    maximum_direct_flow_datagrams("::1".parse().unwrap(), 65527).await;
+}

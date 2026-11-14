@@ -592,6 +592,133 @@ async fn datagrams_larger_than_eight_kib_remain_complete() {
     association.finish().await;
 }
 
+async fn large_direct_datagrams(control_ip: IpAddr, target_ip: IpAddr, maximum: usize) {
+    let origin = UdpSocket::bind(SocketAddr::new(target_ip, 0))
+        .await
+        .unwrap();
+    let client = UdpSocket::bind(SocketAddr::new(control_ip, 0))
+        .await
+        .unwrap();
+    // The fixture must accept and send the full wire packet independently of
+    // the platform's defaults; only production sockets remain under test.
+    mihomo_transport::configure_udp_buffers(&origin).unwrap();
+    mihomo_transport::configure_udp_buffers(&client).unwrap();
+    let budget = Arc::new(Budget::new(1));
+    let association =
+        Association::open_on("rules: ['MATCH,DIRECT']", budget.clone(), control_ip).await;
+    assert_eq!(association.status, 0);
+    let mut peer = None;
+    let mut transferred = 0;
+    for size in [0, 60000, maximum, 7] {
+        let payload: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let actual = exchange(
+            &association,
+            &client,
+            &origin,
+            Destination::Ip(target_ip),
+            &payload,
+        )
+        .await;
+        if let Some(previous) = peer {
+            assert_eq!(
+                actual, previous,
+                "large packets must not force a new channel"
+            );
+        }
+        peer = Some(actual);
+        transferred += size as u64;
+    }
+    let counters = association.snapshot.connections().snapshot();
+    assert_eq!(counters.upload_total, transferred);
+    assert_eq!(counters.download_total, transferred);
+    association.finish().await;
+    assert_eq!(budget.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn maximum_direct_datagrams_ipv4_control_ipv4_target() {
+    // IPv4 UDP payload limit minus the ten-byte SOCKS IPv4 envelope.
+    large_direct_datagrams(
+        Ipv4Addr::LOCALHOST.into(),
+        Ipv4Addr::LOCALHOST.into(),
+        65497,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn maximum_direct_datagrams_ipv4_control_ipv6_target() {
+    large_direct_datagrams(
+        Ipv4Addr::LOCALHOST.into(),
+        Ipv6Addr::LOCALHOST.into(),
+        65485,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn maximum_direct_datagrams_ipv6_control_ipv4_target() {
+    // The IPv4 target, rather than the IPv6 SOCKS envelope, limits this case.
+    large_direct_datagrams(
+        Ipv6Addr::LOCALHOST.into(),
+        Ipv4Addr::LOCALHOST.into(),
+        65507,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn maximum_direct_datagrams_ipv6_control_ipv6_target() {
+    large_direct_datagrams(
+        Ipv6Addr::LOCALHOST.into(),
+        Ipv6Addr::LOCALHOST.into(),
+        65505,
+    )
+    .await;
+}
+
+async fn oversized_direct_reply(ip: IpAddr, size: usize) {
+    let origin = UdpSocket::bind(SocketAddr::new(ip, 0)).await.unwrap();
+    let client = UdpSocket::bind(SocketAddr::new(ip, 0)).await.unwrap();
+    mihomo_transport::configure_udp_buffers(&origin).unwrap();
+    mihomo_transport::configure_udp_buffers(&client).unwrap();
+    let budget = Arc::new(Budget::new(1));
+    let association = Association::open_on("rules: ['MATCH,DIRECT']", budget.clone(), ip).await;
+    assert_eq!(association.status, 0);
+    let peer = exchange(&association, &client, &origin, Destination::Ip(ip), b"warm").await;
+    let payload = vec![0x73; size];
+    // This packet is legal for the upstream family, but not after the relay
+    // adds the SOCKS header. It must never arrive as a truncated datagram.
+    assert_eq!(origin.send_to(&payload, peer).await.unwrap(), size);
+    no_packet(&client).await;
+    assert_eq!(
+        exchange(
+            &association,
+            &client,
+            &origin,
+            Destination::Ip(ip),
+            b"after"
+        )
+        .await,
+        peer,
+    );
+    let counters = association.snapshot.connections().snapshot();
+    assert_eq!(counters.upload_total, 9);
+    assert_eq!(counters.download_total, 9);
+    association.finish().await;
+    assert_eq!(budget.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn oversized_direct_datagram_reply_ipv4_is_dropped_without_poisoning_the_association() {
+    oversized_direct_reply(Ipv4Addr::LOCALHOST.into(), 65507).await;
+}
+
+#[tokio::test]
+async fn oversized_direct_datagram_reply_ipv6_is_dropped_without_poisoning_the_association() {
+    oversized_direct_reply(Ipv6Addr::LOCALHOST.into(), 65527).await;
+}
+
 #[tokio::test]
 async fn ipv6_control_connection_binds_an_ipv6_udp_association() {
     let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);

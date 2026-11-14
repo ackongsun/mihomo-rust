@@ -149,6 +149,7 @@ struct Upstream {
 impl Upstream {
     async fn bind(ip: IpAddr) -> io::Result<Self> {
         let socket = UdpSocket::bind(SocketAddr::new(ip, 0)).await?;
+        mihomo_transport::configure_udp_buffers(&socket)?;
         Ok(Self {
             socket,
             buffer: vec![0; DATAGRAM_CAPACITY],

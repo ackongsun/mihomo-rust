@@ -1549,3 +1549,32 @@ Release成本探针N32/C8与N64/C8各35场景、合计 **70场景**通过，五�
 新host主程序 **7,688,000B**，SHA `c16af82b0513962d9d37621661d25bc0638b85a7f50890f0c5a7d04ec18c9450`；ARM64 musl静态ELF **8,439,880B（约8.05MiB）**，SHA `6aa81bcfb33ffb4b426a76a02f163c677e9483d5043fa743c21ef52ece97d424`，machine183、无INTERP/DYNAMIC、无symtab、有eh_frame。相对上一版8,420,072B增加19,808B；上一版40.49%的减少仍仅为其同源码profile对比，不将旧产物SHA/体积当本批身份。
 
 证据前缀 `target/doh-pool-*`：730份冻结输入、原RED及首次编译失败、focused-v2/gate/Release/cross、70场景原JSON、process及所选native的log/JSON/exit、最终audit。汇总脚本首版误读一个未产生的focused-v2 exit文件，FileNotFound记录及原脚本保留；修正汇总器后按实际日志/已有exit审计，没有重跑功能请求或改变原结果。独立只读审查核对源码合同、全部计数、730份SHA及新主程序身份，无剩余阻断。无sanitizer重建、SSH、部署、真实订阅/节点、设备运行或长稳验收，不关闭历史失败，也不将本地成本改进当作家庭网络变慢的已证根因。
+
+
+## DIRECT、SOCKS5 UDP 大包透传修复（2026-11-14）
+
+资源审查发现五处UDP socket未接入既有 `configure_udp_buffers`：SOCKS关联普通DIRECT家族socket、统一UdpChannel DIRECT、SOCKS5出站、Linux透明监听及未connect的回复socket。macOS ARM64自有loopback原始socket的默认SO_SNDBUF为9216B，60000B单发在IPv4/IPv6均返回EMSGSIZE；仅修改自有socket队列后，60000B及原始IPv4 65507B、IPv6 65527B都完整收到。此记录证明本机默认队列限制，不能据此推断OpenWrt默认值相同或家庭网络变慢同因。
+
+修复仅在socket返回owner前调用已有函数，收/发队列不足131072B才请求增大，保留较大值、不改sysctl。失败向原owner传播并按RAII关闭socket，SOCKS握手控制连接同样释放；透明回复保持unconnected和原地址绑定。没有新依赖、配置、线程、任务、用户态队列或缓冲。64KiB数据缓冲、TCP256/UDP64/测速8及每listener 64个packet buffer保持；请求队列值不等于实际分配、RSS或进程容量上限。README修正此前残留的UDP32表述，双透明listener按64流估算为12.125MiB、四listener为20.25MiB；这是数据载荷预算，不是RSS，不包含SOCKS/TUN/协议/内核等资源。
+
+先成组新增 **10项**测试：4项SOCKS DIRECT控制/目标地址族组合、2项共享FlowTable DIRECT、2项SOCKS5上游（各含两种目标家族），另2项超限回复负向回归。原始定向RED **18通过/8失败**：4个关联大包、2个FlowTable大包超时，2个SOCKS上游直接报告OS errno40 Message too long；两个超限回复负向在旧实现已通过，没有宣称十项都曾失败。夹具自己的发送/接收socket先配置队列，只留生产socket受测；修复后测试文件与RED冻结SHA完全一致。
+
+无IPv6扩展头或jumbogram时，本批验证的最大应用载荷：
+
+| 数据路径 | IPv4目标 | IPv6目标 |
+| --- | ---: | ---: |
+| 原始DIRECT通道 | 65507B | 65527B |
+| SOCKS外层IPv4 | 65497B | 65485B |
+| SOCKS外层IPv6 | 65507B | 65505B |
+
+SOCKS数值IPv4/IPv6头分别10/22B，上限取实际目标UDP能力与外层扣头后的较小值；域名头另按真实长度计算。测试还检查双向来源、完整字节、后续小包及空包、同通道继续可用、计数、TCP控制EOF、UDP端口释放、全局/packet许可与任务/跟踪回收。合法上游回复若加SOCKS头后超过外层wire能力，整包丢弃、下一个小包仍正常，不截短、不重放；原FRAG/RSV与来源授权合同保持。
+
+同一组真实进程脚本先针对旧Release（SHA `c16af82b0513962d9d37621661d25bc0638b85a7f50890f0c5a7d04ec18c9450`）验收：IPv4 SOCKS外层到IPv4/IPv6目标、DIRECT及双Rust SOCKS5链，共 **0通过/4失败**。每项先发空包成功，60000B单发后超时；origin与客户端只收到先前空包，全部核心正常退出0，原日志/JSON保留。新Release同脚本 **4组/16次数据报通过**，每组空包、60000B、最大65497/65485B及后续小包，逐字节、来源和精确ledger一致；核心退出后再排空夹具，防遗漏迟到重复包。全部功能发送一次，不因EMSGSIZE跳过或重试；Rust二进制SHA前后保持。该进程验收使用IPv4外层，IPv6外层另由Rust库测试验证，不混称进程验证范围。
+
+修后app **522**、core **325**、transport **231**，共 **1078项定向通过**；完整 `./build.sh check` **2459通过/63 suites/0失败忽略**，fmt与严格Clippy通过。源码冻结后普通host Release、ARM64 musl正式cross以及三包Release **1078通过/3 suites/0失败忽略**通过。固定Go `ac017cdd`（SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`）的既有UDP原生对照 **61项严格检查通过/0失败**，包括认证、普通数据报、规则、代理链和失败行为；不同单位不混加，未重跑未改的Python全量或全部加密协议矩阵。
+
+该Go工具另有 **7项策略观察、6项差异**：无关联接收、TCP关闭后、来源端口变化、陌生回包、关联预算及逐包规则，Rust继续保持此前独立策略，观察不计共同严格通过。剩余大包观察中Go/Rust均为 `oversize_exercised=false`，工具客户端在24000B发送前被自身默认队列以EMSGSIZE拒绝，仅8192B基线成功；不能据这份原生结果说最大包已通过。最大包结论只采用上述专门配置夹具的真实Rust进程/库测试。Go固定源码普通接收缓冲16KiB、低内存8KiB且未报告截断，cpp此前对60000B的差异另有记录；本批没有把Rust完整大包能力伪称Go共同等价，也不仿照截断。
+
+新host主程序 **7,688,000B**，SHA `2009a9ee7c89d68faebe540adf0a2bc6cd1033ef747da45216b0693059ea0443`；ARM64 musl静态ELF **8,440,072B（约8.05MiB）**，SHA `85e5644ce53161bbe3a4cdca12f2e005f8bc3c7c41475716fccb9b107ce4f9fc`，AArch64 machine183、无INTERP/DYNAMIC、无symtab且保留eh_frame。相对DoH批次增加192B，profile仍z/fat/unwind，依赖/lock/features未变。
+
+证据前缀 `target/udp-size-*`：原始socket默认值、RED输入/patch及unit/process失败、最终730份冻结输入、focused/gate/Release/cross、process-green、native原log/exit与audit。独立只读审查确认五处调用、资源所有权、测试断言与验证范围；所有失败证据保留。Linux透明两处本机仅静态审查和cross构建，FlowTable内存回复夹具不证明透明内核收发；无SSH、部署、真实订阅/节点、sanitizer重建、设备RSS/吞吐或长稳验收，不关闭历史失败。

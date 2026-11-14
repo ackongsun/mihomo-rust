@@ -282,3 +282,95 @@ async fn udp_proxy_cancellation_during_handshake_or_bound_dns_closes_control() {
         .expect("cancelled proxy initialization must close its TCP owner");
     }
 }
+
+async fn maximum_socks_udp_datagrams(relay_ip: IpAddr, target_ip: IpAddr) {
+    use crate::udp_channel::{UdpChannel, DATAGRAM_CAPACITY};
+    use mihomo_protocol::{parse_socks5_udp_datagram, socks_address_to_destination};
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind(SocketAddr::new(relay_ip, 0))
+            .await
+            .unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let relay = UdpSocket::bind(SocketAddr::new(relay_ip, 0)).await.unwrap();
+        mihomo_transport::configure_udp_buffers(&relay).unwrap();
+        let relay_address = relay.local_addr().unwrap();
+        let target = SocketAddr::new(target_ip, relay_address.port());
+        let state = proxy_snapshot(endpoint, false);
+        let route = state.registry.resolve_name("proxy").unwrap();
+        // No spawned fixture: cancellation drops both handshake futures and
+        // their owned TCP sockets together.
+        let (channel, mut control) = tokio::join!(
+            UdpChannel::open(&state, UdpRoute::Socks5 { route, target }),
+            async {
+                let (mut control, _) = listener.accept().await.unwrap();
+                negotiate(&mut control, false).await;
+                let reply =
+                    encode_socks5_reply(0, &Destination::Ip(relay_ip), relay_address.port())
+                        .unwrap();
+                control.write_all(reply.as_bytes()).await.unwrap();
+                control
+            }
+        );
+        let mut channel = channel.unwrap();
+        let outer_limit: usize = if relay_ip.is_ipv4() { 65507 } else { 65527 };
+        let target_limit: usize = if target_ip.is_ipv4() { 65507 } else { 65527 };
+        let header_length = if target_ip.is_ipv4() { 10 } else { 22 };
+        let maximum = target_limit.min(outer_limit - header_length);
+        let maximum: Vec<u8> = (0..maximum).map(|index| (index % 251) as u8).collect();
+        let mut buffer = vec![0; DATAGRAM_CAPACITY];
+        let mut wire = vec![0; DATAGRAM_CAPACITY];
+        let mut upstream_source = None;
+        for payload in [maximum.as_slice(), b"after-maximum\0\xff", b""] {
+            buffer[..payload.len()].copy_from_slice(payload);
+            assert!(channel
+                .send(target, &mut buffer, 0..payload.len())
+                .await
+                .unwrap());
+            let (length, source) = relay.recv_from(&mut wire).await.unwrap();
+            assert_eq!(length, header_length + payload.len());
+            assert!(length <= outer_limit);
+            let packet = parse_socks5_udp_datagram(&wire[..length]).unwrap();
+            assert_eq!(
+                socks_address_to_destination(&packet.address),
+                Some(Destination::Ip(target_ip))
+            );
+            assert_eq!(packet.address.port, target.port());
+            assert_eq!(packet.payload, payload);
+            if let Some(previous) = upstream_source {
+                assert_eq!(
+                    source, previous,
+                    "large packets must not reopen the UDP channel"
+                );
+            }
+            upstream_source = Some(source);
+            assert_eq!(
+                relay.send_to(&wire[..length], source).await.unwrap(),
+                length
+            );
+            let received = channel.recv(&mut buffer).await.unwrap();
+            let (reply_source, decoded) = channel.decode(&mut buffer[..received]).unwrap();
+            assert_eq!(reply_source, target);
+            assert_eq!(&buffer[decoded], payload);
+        }
+        drop(channel);
+        assert_eq!(control.read(&mut [0; 1]).await.unwrap(), 0);
+        let _released = UdpSocket::bind(upstream_source.unwrap()).await.unwrap();
+        state.shutdown_resolver().await;
+    })
+    .await
+    .expect("maximum SOCKS UDP datagrams must preserve payload and release sockets");
+}
+
+#[tokio::test]
+async fn socks_udp_ipv4_maximum_datagrams_and_following_small_empty_packets() {
+    for target_ip in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
+        maximum_socks_udp_datagrams(Ipv4Addr::LOCALHOST.into(), target_ip).await;
+    }
+}
+
+#[tokio::test]
+async fn socks_udp_ipv6_maximum_datagrams_and_following_small_empty_packets() {
+    for target_ip in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
+        maximum_socks_udp_datagrams(Ipv6Addr::LOCALHOST.into(), target_ip).await;
+    }
+}
