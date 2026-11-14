@@ -17,6 +17,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) struct StreamKey {
     pub address: SocketAddr,
     pub tls: Option<Arc<DotEndpoint>>,
+    pub route: Option<u64>,
 }
 
 struct Idle {
@@ -170,6 +171,7 @@ mod tests {
         StreamKey {
             address: "127.0.0.1:53".parse().unwrap(),
             tls: None,
+            route: None,
         }
     }
 

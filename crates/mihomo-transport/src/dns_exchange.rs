@@ -148,11 +148,42 @@ pub trait DnsDatagram: Send {
     fn recv<'a>(&'a mut self, buffer: &'a mut [u8]) -> DnsFuture<'a, (usize, SocketAddr)>;
 }
 
+/// One completed routing decision and a lazy, one-use connector for that exact
+/// path. `route` is scoped to this client's immutable dialer: equal values must
+/// identify interchangeable final upstream paths, not a group or cache epoch.
+/// `address` is the logical DNS destination after independent bootstrap.
+/// The connector must not select a route or resolve that destination again.
+/// Successful reuse drops the connector without polling it; stale recovery may
+/// consume it once. Idle streams never own the connector.
+pub struct PreparedDnsTcp {
+    pub address: SocketAddr,
+    pub route: u64,
+    pub connect: DnsFuture<'static, Box<dyn DnsStream>>,
+}
+
 /// Optional rule-aware network boundary. Errors propagate without retrying a
 /// direct socket. Truncated UDP answers obtain a fresh TCP routing decision.
 pub trait DnsDialer: Send + Sync {
     fn connect_tcp(&self, address: SocketAddr) -> DnsFuture<'_, Box<dyn DnsStream>>;
     fn connect_udp(&self, address: SocketAddr) -> DnsFuture<'_, Box<dyn DnsDatagram>>;
+    /// Opt in only when the current route can be identified before dialing.
+    /// An error is terminal; only None uses the legacy, unpooled connector.
+    fn prepare_tcp_target<'a>(
+        &'a self,
+        _target: DnsDialTarget<'a>,
+    ) -> DnsFuture<'a, Option<PreparedDnsTcp>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Preserve domain-rule-before-bootstrap ordering. A successful plan owns
+    /// its resolved address; it cannot retain this borrowed bootstrap owner.
+    fn prepare_tcp_hostname<'a>(
+        &'a self,
+        _host: &'a str,
+        _port: u16,
+        _bootstrap: &'a DnsBootstrap<'_>,
+    ) -> DnsFuture<'a, Option<PreparedDnsTcp>> {
+        Box::pin(async { Ok(None) })
+    }
     fn connect_tcp_target<'a>(
         &'a self,
         target: DnsDialTarget<'a>,
@@ -1015,7 +1046,7 @@ async fn exchange_one(
                 .tls
                 .as_deref()
                 .ok_or_else(|| invalid_input("DNS TLS resources are missing"))?;
-            if dialer.is_none() {
+            let Some(dialer) = dialer else {
                 let address = direct_encrypted_address(
                     &endpoint.host,
                     endpoint.port,
@@ -1029,6 +1060,7 @@ async fn exchange_one(
                     StreamKey {
                         address,
                         tls: Some(endpoint),
+                        route: None,
                     },
                     &request,
                     &wire,
@@ -1038,8 +1070,8 @@ async fn exchange_one(
                 .await?;
                 response.metadata.id = original_id;
                 return Ok(response);
-            }
-            let stream = connect_encrypted(
+            };
+            let plan = routed_encrypted_plan(
                 &endpoint.host,
                 endpoint.port,
                 endpoint.ip,
@@ -1048,11 +1080,16 @@ async fn exchange_one(
                 bootstrap_permit,
             )
             .await?;
-            let stream = tls
-                .connect_stream(stream, &endpoint.host)
-                .await
-                .map_err(network_error)?;
-            exchange_tcp_stream(stream, &request, &wire, &mut discarded, &mut false).await?
+            exchange_routed_stream(
+                streams,
+                plan,
+                Some(endpoint.clone()),
+                &request,
+                &wire,
+                &mut discarded,
+                Some(tls),
+            )
+            .await?
         }
         DnsEndpoint::Https(endpoint) => {
             let tls = options
@@ -1280,32 +1317,158 @@ async fn exchange_direct_stream(
     discarded: &mut usize,
     tls: Option<&crate::TlsClient>,
 ) -> io::Result<Message> {
-    let idle = pool.take(&key);
-    let reused = idle.is_some();
-    let mut stream = match idle {
-        Some(stream) => stream,
-        None => connect_direct_stream(&key, tls).await?,
+    let connect_key = key.clone();
+    let connect = Box::pin(async move { connect_direct_stream(&connect_key, tls).await });
+    exchange_pooled_stream(pool, key, request, wire, discarded, connect).await
+}
+
+async fn exchange_pooled_stream(
+    pool: &StreamPool,
+    key: StreamKey,
+    request: &Message,
+    wire: &[u8],
+    discarded: &mut usize,
+    connect: DnsFuture<'_, Box<dyn DnsStream>>,
+) -> io::Result<Message> {
+    let (mut stream, reconnect) = match pool.take(&key) {
+        Some(stream) => (stream, Some(connect)),
+        None => (connect.await?, None),
     };
     let mut received = false;
-    let response = match exchange_tcp_stream(&mut stream, request, wire, discarded, &mut received)
-        .await
-    {
-        Err(error)
-            if reused && !received && *discarded == 0 && stream_pool::stale_transport(&error) =>
+    let response = match (
+        exchange_tcp_stream(&mut stream, request, wire, discarded, &mut received).await,
+        reconnect,
+    ) {
+        (Err(error), Some(connect))
+            if !received && *discarded == 0 && stream_pool::stale_transport(&error) =>
         {
-            // Only standard Query is accepted. A stale connection can have
-            // accepted query bytes without returning a response; one bounded
-            // replay is allowed, under the parent attempt's original deadline.
+            // Rebuild only once using this attempt's prepared path. A query
+            // may have reached the old server without returning response bytes.
             drop(stream);
-            stream = connect_direct_stream(&key, tls).await?;
+            stream = connect.await?;
             exchange_tcp_stream(&mut stream, request, wire, discarded, &mut received).await?
         }
-        result => result?,
+        (result, unused_connect) => {
+            // In particular, release an unpolled connector's Snapshot/route
+            // pins before awaiting pool maintenance. Idle entries own no plan.
+            drop(unused_connect);
+            result?
+        }
     };
     if *discarded == 0 && !response.truncation {
         pool.put(key, stream).await;
     }
     Ok(response)
+}
+
+struct RoutedTcpPlan<'a> {
+    identity: Option<(SocketAddr, u64)>,
+    connect: DnsFuture<'a, Box<dyn DnsStream>>,
+}
+impl RoutedTcpPlan<'_> {
+    fn prepared(plan: PreparedDnsTcp, address: Option<SocketAddr>, port: u16) -> io::Result<Self> {
+        if plan.address.port() != port || address.is_some_and(|address| address != plan.address) {
+            return Err(invalid_input(
+                "DNS prepared destination does not match endpoint",
+            ));
+        }
+        Ok(Self {
+            identity: Some((plan.address, plan.route)),
+            connect: plan.connect,
+        })
+    }
+}
+
+async fn exchange_routed_stream(
+    pool: &StreamPool,
+    plan: RoutedTcpPlan<'_>,
+    endpoint: Option<Arc<DotEndpoint>>,
+    request: &Message,
+    wire: &[u8],
+    discarded: &mut usize,
+    tls: Option<&crate::TlsClient>,
+) -> io::Result<Message> {
+    let tls_endpoint = endpoint.clone();
+    let connect: DnsFuture<'_, Box<dyn DnsStream>> = Box::pin(async move {
+        let stream = plan.connect.await.map_err(network_error)?;
+        match tls_endpoint {
+            Some(endpoint) => Ok(Box::new(
+                tls.ok_or_else(|| invalid_input("DNS TLS resources are missing"))?
+                    .connect_stream(stream, &endpoint.host)
+                    .await
+                    .map_err(network_error)?,
+            ) as Box<dyn DnsStream>),
+            None => Ok(stream),
+        }
+    });
+    match plan.identity {
+        Some((address, route)) => {
+            exchange_pooled_stream(
+                pool,
+                StreamKey {
+                    address,
+                    tls: endpoint,
+                    route: Some(route),
+                },
+                request,
+                wire,
+                discarded,
+                connect,
+            )
+            .await
+        }
+        None => exchange_tcp_stream(connect.await?, request, wire, discarded, &mut false).await,
+    }
+}
+
+async fn routed_encrypted_plan<'a>(
+    host: &'a str,
+    port: u16,
+    ip: Option<IpAddr>,
+    dialer: &'a dyn DnsDialer,
+    options: &'a DnsClientOptions,
+    bootstrap_permit: Option<OwnedSemaphorePermit>,
+) -> io::Result<RoutedTcpPlan<'a>> {
+    if let Some(ip) = ip {
+        let address = SocketAddr::new(ip, port);
+        let target = DnsDialTarget {
+            address,
+            host: None,
+        };
+        return match dialer
+            .prepare_tcp_target(target)
+            .await
+            .map_err(network_error)?
+        {
+            Some(plan) => RoutedTcpPlan::prepared(plan, Some(address), port),
+            None => Ok(RoutedTcpPlan {
+                identity: None,
+                connect: dialer.connect_tcp_target(target),
+            }),
+        };
+    }
+    let bootstrap = DnsBootstrap {
+        host,
+        resolver: options
+            .bootstrap
+            .as_deref()
+            .ok_or_else(|| invalid_input("DNS bootstrap resolver is missing"))?,
+        slot: std::sync::Mutex::new(bootstrap_permit),
+        result: tokio::sync::OnceCell::new(),
+    };
+    match dialer
+        .prepare_tcp_hostname(host, port, &bootstrap)
+        .await
+        .map_err(network_error)?
+    {
+        Some(plan) => RoutedTcpPlan::prepared(plan, None, port),
+        None => Ok(RoutedTcpPlan {
+            identity: None,
+            connect: Box::pin(
+                async move { dialer.connect_tcp_hostname(host, port, &bootstrap).await },
+            ),
+        }),
+    }
 }
 
 async fn exchange_tcp(
@@ -1319,7 +1482,11 @@ async fn exchange_tcp(
     let Some(dialer) = dialer else {
         return exchange_direct_stream(
             streams,
-            StreamKey { address, tls: None },
+            StreamKey {
+                address,
+                tls: None,
+                route: None,
+            },
             request,
             wire,
             discarded,
@@ -1327,6 +1494,25 @@ async fn exchange_tcp(
         )
         .await;
     };
+    if let Some(plan) = dialer
+        .prepare_tcp_target(DnsDialTarget {
+            address,
+            host: None,
+        })
+        .await
+        .map_err(network_error)?
+    {
+        return exchange_routed_stream(
+            streams,
+            RoutedTcpPlan::prepared(plan, Some(address), address.port())?,
+            None,
+            request,
+            wire,
+            discarded,
+            None,
+        )
+        .await;
+    }
     let socket = dialer.connect_tcp(address).await.map_err(network_error)?;
     exchange_tcp_stream(socket, request, wire, discarded, &mut false).await
 }
@@ -1478,3 +1664,7 @@ mod dot_tests;
 #[cfg(test)]
 #[path = "dns_stream_pool_tests.rs"]
 mod stream_pool_tests;
+
+#[cfg(test)]
+#[path = "dns_prepared_pool_tests.rs"]
+mod prepared_pool_tests;

@@ -781,11 +781,11 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 
 ## 下一阶段架构优先级（2026-11-14）
 
-当前常见显式代理已具备主要功能，DNS 编译诊断、常规 TCP 监听计划及下述 verified TLS 材料共享已完成；本地 DNS 成本探针及直连 TCP/DoT 有界空闲复用已完成；规则驱动连接的复用须先补齐每次路由决策与连接身份的绑定，DoH另行评估。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。
+当前常见显式代理已具备主要功能，DNS 编译诊断、常规 TCP 监听计划及下述 verified TLS 材料共享已完成；本地 DNS 成本探针、直连及规则驱动 TCP/DoT 有界空闲复用已接线；规则路径先绑定本次最终路由与连接身份，DoH复用另行评估。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。
 
 1. **统一启动与重载的纯监听计划（常规 TCP 已完成）。** `tcp_listeners::Plan` 为启动绑定、重载准备和兼容检查提供固定角色的地址计划，详见下节合同。TUN 派生和透明监听仍由原 owner 管理；保留纯编译→准备→发布/退休分层，不引入通用资源框架。
 2. **按角色共享已准备的 TLS 信任材料（verified owner 已完成）。** core verified 代理/DNS、HTTPS 测速与资源下载使用 Snapshot 的成功缓存；控制面初代取共享材料后继续保留监听生命周期，详见下节。普通 TLS、WSS、DoH、Vision 的 profile、verify/skip-verify 和 HTTP-only 惰性合同保持；未量测启动或 RSS 改善。
-3. **以 DNS 成本实测决定复用（直连 TCP/DoT 已完成）。** 本地探针已覆盖冷查询、缓存命中、TTL过期、失败上游与并发满载的延迟、握手数和容量占用（不测分配），直连TCP/DoT按下节合同独占租借idle连接；规则驱动及DoH仍每次拨号。后续复用须保持运行代、DNS角色、路由身份、取消和预算隔离，不能用Arc指针或DNS policy generation冒充当前实际代理选择。现有成本不能直接认定为历史访问慢的原因。
+3. **以 DNS 成本实测决定复用（直连及规则驱动 TCP/DoT 已接线）。** 本地探针已覆盖冷查询、缓存命中、TTL过期、失败上游与并发满载的延迟、握手数和容量占用（不测分配），TCP/DoT按文末合同独占租借idle连接；规则驱动路径每次attempt先确定当前最终leaf，DoH仍每次拨号。保持运行代、DNS角色、路由身份、取消和预算隔离，不能用Arc指针或DNS policy generation冒充当前实际代理选择。现有成本不能直接认定为历史访问慢的原因。
 
 ## DNS 准备错误的安全诊断边界（2026-11-14）
 
@@ -833,3 +833,13 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - 仅复用旧流在未收到任何响应字节、无discard且遇EOF/reset/brokenpipe/aborted/notconnected时允许重新建立一次，fresh失败不再重试，始终受原五秒绝对期限约束。读取首个长度字节后立即置received，半个长度头也禁止重放。只接受标准DNS Query；旧流可能已收到问题但未返回应答，因此这一次恢复可能重复发送同一Query，不承诺严格exactly-once，也不重置bootstrap或路由选择。规则驱动路径没有该重试。
 
 - 本批Release探针N32/C8、N64/C8共70场景通过：TCP/DoT无缓存顺序连接数从32/64减至1，DoT握手同样为1；异键并发只降至29/57，符合每key1 idle策略，不把顺序结果外推成并发吞吐收益。DoH仍为32/64次握手。独立Release主程序到持久Go DoT夹具的两次不同问题也从2次握手减至1，证明生产接线；延迟小样本及主机调度差异不代表OpenWrt收益，验证范围见COMPATIBILITY。
+
+
+## 规则驱动 DNS TCP/DoT 的准备与复用（2026-11-14）
+
+- `DnsDialer::prepare_tcp_target` / `prepare_tcp_hostname` 以 `Some(PreparedDnsTcp)` 显式选择复用合同；默认 `None` 继续原有不池化的连接路径，`Err` 立即终止，不能回退DIRECT或旧连接。`PreparedDnsTcp` 只含实际DNS目的SocketAddr、最终leaf身份和一个惰性、一次性connector。没有新依赖、配置字段或运行时；DoH仍不池化。
+- core每个实际上游attempt通过现有规则/providers、mode、组健康和手动选择确定最终leaf一次。命名DoT先以域名匹配规则；REJECT、REJECT-DROP及reject别名在bootstrap前保留原PolicyRejection。允许后按原独立bootstrap取得本次真实IP并释放引导许可；代理codec仅接收IP，不携带dns_host重新解析。旧connect入口与prepare共用plan helper，connector只调用已选leaf，不二次选组。
+- 池归immutable `DnsClient::State`独立拥有；key为实际SocketAddr、可选DoT完整端点/SNI及本client命名空间中的最终leaf RouteId。直连无route，准备型路由有route，不能混用；不跨client、角色或运行代共享socket。相同group、policy generation或Arc地址不能代替最终leaf身份，暖连接不能绕过新拒绝或新节点。
+- 惰性connector临时持Snapshot；命中旧流且无需重建时，在归还流之前显式drop未使用的connector。idle只保存流、key、期限和许可，不保存Snapshot、计划或future；RuleDnsDialer仍仅持Weak。旧流允许的一次断流恢复使用本次同一Prepared计划，不能重新选择leaf或bootstrap，也不重置原五秒deadline。
+- 原容量与回收合同不变：每key最多1 idle、同DnsBudget合计8 idle，network/routed/bootstrap为16/8/4；idle不占活动工作额度，30秒主动过期、每client至多一个惰性维护任务。仅完整匹配、无discard且非TC的应答回池；SERVFAIL不作传输重试，部分应答、证书/协议错误及取消仍销毁流。shutdown/drop封池、清空idle并处理迟归/维护所有权。
+- 当前core68项、transport109项定向及完整门禁2425项/63 suites通过；Release/Go/OpenWrt本批验收另行记录。此接线不能外推设备长稳、吞吐或家庭网络变慢的根因，历史直连批次的测量只保留其当时范围。

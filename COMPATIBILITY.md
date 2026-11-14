@@ -1477,3 +1477,16 @@ DoT的握手数等于其连接数，TCP没有TLS；缓存命中仍只有prime一
 Release与ARM64 musl通过。主机主程序 **14,284,992B**，SHA256 `e7a9bf96fe08c0cb041c6ef28af14bd0543abea072cc6921e327303af59a5c67`；musl静态主程序 **14,129,008B（约13.47MiB）**，SHA256 `cb27d0abe42e0410d16514ef467e790677a046bc0b1ff8d1def7406f9b6d505e`，ELF machine183且无PT_INTERP/PT_DYNAMIC，比前批增加84,848B。体积不代表设备RSS或容量。
 
 证据前缀 `target/dns-stream-pool-*` 包含原RED源码/日志、初版/最终门禁、两份输入与test-only差异、Release/cross/Clippy、两组原始探针及独立主程序前后结果、原生矩阵与audit/stage-result。没有SSH、部署、真实订阅/节点或OpenWrt长稳验收；本轮不关闭历史失败，也未证明家庭网络“变慢后重启恢复”的根因，整体目标继续active。
+
+
+## 规则驱动 DNS TCP/DoT 准备与连接复用（2026-11-14）
+
+本批扩展上一批直连池：显式prepare返回Some的dialer，每个实际上游attempt先执行当前规则/providers、mode、组健康和手动选择，绑定最终leaf与真实DNS上游IP，再借本client池；None保留旧不复用路径，Err终止。命名DoT先以域名规则决定，拒绝不bootstrap；允许仍逐次独立引导，不由暖连接绕过。key包含State隔离、实际SocketAddr、DoT端点/SNI与最终leaf身份。未使用的惰性connector在流回池前释放，避免Snapshot强引用环；一次旧流恢复沿同一计划，不重新选节点或重置期限。
+
+每key1 idle、同DnsBudget最多8 idle、30秒主动过期和原network/routed/bootstrap 16/8/4保持；不增加依赖或配置。DoH未池化，普通未opt-in dialer仍逐问拨号。取消、部分应答、discard/TC、证书/协议失败、shutdown/drop及迟归合同沿前批，完整SERVFAIL可复用但不增加功能请求重试。
+
+先成组补测试：core真实RED **5通过/6失败**，transport真实RED **1通过/9失败**，失败为复用/握手计数及准备路径尚未接线的行为断言。上述RED之后，首轮实现编译遇到E0505借用与所有权错误，修复后进入GREEN定向验收；该编译失败不计行为RED。实现后core **68项**、transport **109项**，合计 **177项定向通过**。覆盖同proxy双问单连接、A→B→REJECT→A、Direct/Global/Rule切换、provider发布后拒绝/恢复、暖池Snapshot释放、named DoT逐次bootstrap与拒绝先行，以及prepare opt-in/legacy/error、计划身份和同计划重连等边界。
+
+首次完整门禁在transport新增测试遇Clippy的MutexGuard跨await诊断；以词法作用域释放测试锁，未放宽检查或行为断言。修后最终 `./build.sh check` **2425通过/63 suites/0失败忽略**，fmt及严格Clippy通过；原首次失败保留。本批Release、原生Go互通和OpenWrt验收未执行，将与构建体积优化阶段统一安排；不引用后续尚未测得的profile结果。未部署，未重建sanitizer缓存，不关闭历史失败或声称生产长稳已验收。
+
+证据为 `target/dns-prepared-core-red.log`、`target/dns-prepared-transport-red.log`、对应exit与冻结输入，以及 `target/dns-prepared-focused-v2.log`、首次与最终门禁日志；完整门禁按63条suite结果核计2425通过；新Release产物身份待后续统一验收补齐。

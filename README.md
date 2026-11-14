@@ -17,11 +17,13 @@
 
 当前默认及硬上限为 TCP256、UDP64、测速并发8。尚无当前版本家庭多设备负载、峰值 RSS、吞吐和数日长稳结论；不根据二进制体积或测试数量推断容量足够，也不未经测量直接扩大额度。
 
-开发重点转为架构与可日用收敛：服务任务身份、退出分类及 DNS 准备错误的安全字段/原因码已接入，启动/重载的常规 TCP 监听已共用纯计划，verified TLS 材料也已按角色共享；直连 DNS TCP/DoT 已实现有界空闲连接复用，规则驱动路径和 DoH 保持每次拨号；主机结果不代替设备测量。暂不继续扩展长尾协议、指纹或规则。按当前要求不部署，后续设备验收另行安排。
+开发重点转为架构与可日用收敛：服务任务身份、退出分类及 DNS 准备错误的安全字段/原因码已接入，启动/重载的常规 TCP 监听已共用纯计划，verified TLS 材料也已按角色共享；直连及规则驱动 DNS TCP/DoT 已接入有界空闲连接复用，规则路径每次尝试先按当前策略确定最终节点；DoH 保持每次拨号；主机结果不代替设备测量。暂不继续扩展长尾协议、指纹或规则。按当前要求不部署，后续设备验收另行安排。
 
 分批结果、固定 Go 版本、产物身份及历史未解决项保存在 [COMPATIBILITY.md](COMPATIBILITY.md)，架构边界和依赖选型见 [ARCHITECTURE.md](ARCHITECTURE.md)。历史批次通过不能替代当前产物的 OpenWrt 验收。
 
 ## 最近验证
+
+规则驱动 DNS 复用批次：core **68项**、transport **109项**，合计 **177项定向验证通过**；最终完整门禁 **2425项/63 suites**、fmt及严格Clippy通过。覆盖路由拒绝、手动组/模式/provider变化、命名DoT逐次引导、同计划断流恢复及运行代所有权。本批 Release、原生Go对照和OpenWrt验收尚未执行，后续与构建体积优化阶段统一验证；未部署。
 
 直连 DNS 连接复用批次：完整门禁 **2409项/63 suites** 通过，随后仅加强两项生命周期测试并定向验证、严格Clippy通过；生产源码与门禁/Release逐字一致。Release/ARM64 musl构建通过；两组成本探针 **70场景**、普通DNS **190严格检查**、DoT **9共同组**、DoH **10共同组**、DNS重载 **6共同组/3 Rust策略**通过。真实Release核心两次不同域名查询的TLS握手从2次减为1次；未缓存顺序TCP/DoT在32/64次查询中均只建1条连接。每key最多1 idle、同DnsBudget最多8 idle、30秒主动过期，工作额度仍16；规则驱动/DoH尚未复用。musl静态主程序14,129,008B（约13.47MiB）。无部署、设备长稳或sanitizer重建。
 
@@ -264,7 +266,9 @@ GEOIP 规则使用 `GEOIP,CN,DIRECT`，可追加 `,no-resolve` 禁止该规则�
 
 非 LAN GEOIP 规则需在 `-d` 运行目录放置最多 64 MiB 的本地 `Country.mmdb`、`geoip.db` 或 `geoip.metadb`：文件名大小写不敏感，多个文件按实际名称词典序选择。正常启动在绑定监听前加载一次，缺失或无效元数据使启动失败；`-t` 仍只校验配置，不读取数据库。加载不代表逐条记录校验，遇到坏记录时匹配报错、连接/数据报失败，不转成未命中或直连；不自动下载。`geodata-mode: true` 与 GeoIP.dat 仍未接入；本地 GeoSite、规则资源及 MRS 分别见下文和上文。
 
-DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal`、`fake-ip` 和 `redir-host`。上游支持 UDP/TCP 的 IP 字面量、HTTPS DoH及TLS DoT，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`、`https://dns.example.org/dns-query`、`tls://dns.example.org:853`。DoH 使用 GET，支持验证证书的 HTTP/1 与 HTTP/2；DoT默认端口853，使用TLS1.2/1.3和DNS TCP消息边界，强制证书校验。两者每次查询独占连接，不提供公共 DNS 回退。
+DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `nameserver`，支持 `normal`、`fake-ip` 和 `redir-host`。上游支持 UDP/TCP 的 IP 字面量、HTTPS DoH及TLS DoT，可写 `udp://127.0.0.1:1053`、`tcp://[::1]:1053`、`https://dns.example.org/dns-query`、`tls://dns.example.org:853`。DoH 使用 GET，支持验证证书的 HTTP/1 与 HTTP/2；DoT默认端口853，使用TLS1.2/1.3和DNS TCP消息边界，强制证书校验。TCP/DoT可独占租借有界空闲连接，DoH仍每次查询独占连接；不提供公共 DNS 回退。
+
+规则驱动TCP/DoT每次实际上游尝试先按当前mode、规则资源、组健康和手动选择确定最终节点，再按本client、实际IP/端口、DoT身份及最终节点借流；暖连接不能绕过新的REJECT。命名DoT先判域名规则，拒绝时不做引导解析；允许时仍逐次独立引导。每key最多1条空闲连接，同一DnsBudget合计最多8条，30秒主动回收，网络/routed/bootstrap额度仍为16/8/4；不跨client或运行代共享。仅明确支持准备路由的dialer启用规则路径复用，详情见架构记录。
 
 HTTPS/TLS 域名必须配置独立的 `default-nameserver`（仅字面 IP UDP/TCP），不沿用主策略、hosts 或 Fake-IP；同一次端点尝试共享引导成功/失败结果，新查询仍可重试。DoT适用于各解析角色、fallback和nameserver-policy，main/fallback沿用`respect-rules`；IP地址不触发引导，域名SNI与证书身份不因代理转发而改变。`tls://`仅允许空路径或`/`，不支持证书跳过、名称覆盖、代理fragment或其他URL选项。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通应答默认启用有界 LRU 缓存，支持正答、带普通 RR 的负答和 stale 刷新；容量与行为见下文。DoQ、HTTP/3 和 URL 原 query/userinfo 仍拒绝；本地 GeoSite policy 见下文。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
 
