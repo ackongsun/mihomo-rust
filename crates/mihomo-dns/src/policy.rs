@@ -27,12 +27,20 @@ pub trait PolicyRuleSets: Send + Sync {
     }
     fn validate(&self, names: &[String]) -> io::Result<()>;
     fn pin(&self, domain: &str, initial: bool) -> io::Result<Box<dyn PinnedPolicyRuleSets>>;
+    /// Ordered Fake-IP rules retain the original presentation-key case for
+    /// classical DOMAIN/SUFFIX/KEYWORD. Domain providers keep their own trie
+    /// case behavior. Existing policy implementations can reuse their pin.
+    fn pin_rule_filter(&self, domain: &str) -> io::Result<Box<dyn PinnedPolicyRuleSets>> {
+        self.pin(domain, false)
+    }
 }
 
 pub trait PinnedPolicyRuleSets: Send {
     fn generation(&self) -> u64 {
         0
     }
+    /// Membership for this pin's host and immutable resource generation. The
+    /// result must be stable for repeated names during this pin's lifetime.
     fn matches(&self, names: &[String]) -> bool;
 }
 

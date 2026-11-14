@@ -9,7 +9,10 @@ use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor
 use serde::{Deserialize, Deserializer};
 use serde_yaml::Value;
 
-use crate::{parse::MAXIMUM_CONFIG_BYTES, ConfigError, EnhancedMode};
+use crate::{
+    fake_ip_rule_provider_names, parse::MAXIMUM_CONFIG_BYTES, parse_fake_ip_rule,
+    validate_fake_ip_rules, ConfigError, EnhancedMode, FakeIpRuleKind,
+};
 
 pub(crate) fn deserialize_redacted<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -780,6 +783,7 @@ impl DnsUpstream {
 pub enum FakeIpFilterMode {
     Blacklist,
     Whitelist,
+    Rule,
 }
 
 impl Dns {
@@ -842,10 +846,20 @@ impl Dns {
             }
         }
         if self.resolved_enhanced_mode()? == Some(EnhancedMode::FakeIp) {
-            for pattern in &self.fake_ip_filter {
-                if let Some(payload) = fake_ip_geosite_payload(pattern) {
-                    for selector in payload.split(',') {
-                        add(selector)?;
+            if self.resolved_filter_mode()? == FakeIpFilterMode::Rule {
+                validate_fake_ip_rules(&self.fake_ip_filter)?;
+                for raw in &self.fake_ip_filter {
+                    let rule = parse_fake_ip_rule(raw)?;
+                    if rule.kind == FakeIpRuleKind::GeoSite {
+                        add(&rule.payload)?;
+                    }
+                }
+            } else {
+                for pattern in &self.fake_ip_filter {
+                    if let Some(payload) = fake_ip_geosite_payload(pattern) {
+                        for selector in payload.split(',') {
+                            add(selector)?;
+                        }
                     }
                 }
             }
@@ -890,6 +904,7 @@ impl Dns {
         match self.fake_ip_filter_mode.to_ascii_lowercase().as_str() {
             "blacklist" => Ok(FakeIpFilterMode::Blacklist),
             "whitelist" => Ok(FakeIpFilterMode::Whitelist),
+            "rule" => Ok(FakeIpFilterMode::Rule),
             _ => Err(ConfigError::Unsupported(
                 "DNS fake IP filter mode is not supported".into(),
             )),
@@ -1034,20 +1049,26 @@ impl Dns {
             }
         }
         self.fake_ip_network()?;
-        self.resolved_filter_mode()?;
-        if self.fake_ip_filter.len() > 1024
-            || self
-                .fake_ip_filter
-                .iter()
-                .any(|pattern| !valid_filter(pattern))
-        {
-            return Err(ConfigError::validation(
-                "dns.fake-ip-filter",
-                "invalid or unsupported domain filter, or filter count exceeds its bound",
-            ));
-        }
-        if self.resolved_enhanced_mode()? == Some(EnhancedMode::FakeIp) {
-            fake_ip_rule_set_names(&self.fake_ip_filter)?;
+        if self.resolved_filter_mode()? == FakeIpFilterMode::Rule {
+            validate_fake_ip_rules(&self.fake_ip_filter)?;
+            if self.resolved_enhanced_mode()? == Some(EnhancedMode::FakeIp) {
+                fake_ip_rule_provider_names(&self.fake_ip_filter)?;
+            }
+        } else {
+            if self.fake_ip_filter.len() > 1024
+                || self
+                    .fake_ip_filter
+                    .iter()
+                    .any(|pattern| !valid_filter(pattern))
+            {
+                return Err(ConfigError::validation(
+                    "dns.fake-ip-filter",
+                    "invalid or unsupported domain filter, or filter count exceeds its bound",
+                ));
+            }
+            if self.resolved_enhanced_mode()? == Some(EnhancedMode::FakeIp) {
+                fake_ip_rule_set_names(&self.fake_ip_filter)?;
+            }
         }
         let mut unsupported = false;
         let mut names = Vec::new();

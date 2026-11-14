@@ -4,11 +4,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use ipnet::Ipv4Net;
-use mihomo_config::{Dns, EnhancedMode, FakeIpFilterMode, NameserverPolicy};
+use mihomo_config::{Dns, EnhancedMode, NameserverPolicy};
 use mihomo_transport::dns_exchange::DnsEndpoint;
 
+use crate::fake_filter::FakeIpFilterPlan;
 use crate::fallback::FallbackPlan;
-use crate::filter::{DomainFilter, FakeFilterPlan};
 use crate::policy::{PolicyPlan, PolicyRuleSets};
 use crate::DnsRuntime;
 
@@ -20,7 +20,7 @@ pub struct CompiledDns {
     pub(super) mode: Option<EnhancedMode>,
     pub(super) fake_range: Option<Ipv4Net>,
     pub(super) bootstrap_forbidden_range: Option<Ipv4Net>,
-    pub(super) filter: FakeFilterPlan,
+    pub(super) filter: FakeIpFilterPlan,
     pub(super) policy: PolicyPlan,
     pub(super) proxy_policy: PolicyPlan,
     pub(super) fallback_filter: Option<FallbackPlan>,
@@ -58,22 +58,7 @@ impl CompiledDns {
             .resolved_enhanced_mode()
             .map_err(|_| invalid_options())?;
         let fake = config.enable && matches!(mode, Some(EnhancedMode::FakeIp));
-        let filter = if fake {
-            FakeFilterPlan::compile(
-                &config.fake_ip_filter,
-                matches!(
-                    config
-                        .resolved_filter_mode()
-                        .map_err(|_| invalid_options())?,
-                    FakeIpFilterMode::Whitelist
-                ),
-            )?
-        } else {
-            if config.enable {
-                DomainFilter::validate_fake(&config.fake_ip_filter)?;
-            }
-            FakeFilterPlan::compile(&[], false)?
-        };
+        let filter = FakeIpFilterPlan::compile(config)?;
         let empty_policy = NameserverPolicy::default();
         let policy = PolicyPlan::compile(if config.enable {
             &config.nameserver_policy

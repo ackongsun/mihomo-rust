@@ -93,7 +93,7 @@ fn fake_ip_rule_set_inactive_references_are_lazy_and_disabled_syntax_stays_inert
 }
 
 #[test]
-fn fake_ip_rule_set_errors_are_sanitized_and_rule_filter_mode_remains_rejected() {
+fn fake_ip_rule_set_errors_are_sanitized_and_malformed_rule_filters_remain_rejected() {
     for filter in [
         "rule-set:private-name-sentinel,",
         "rule-set:private-name-sentinel\nvalue",
@@ -106,10 +106,13 @@ fn fake_ip_rule_set_errors_are_sanitized_and_rule_filter_mode_remains_rejected()
         let mut config = configuration(&[]);
         config.dns.enhanced_mode = Some(mode.into());
         config.dns.fake_ip_filter_mode = "rule".into();
-        assert!(matches!(
-            config.validate(),
-            Err(ConfigError::Unsupported(_))
-        ));
+        for rule in ["MATCH", "DOMAIN,,real-ip"] {
+            config.dns.fake_ip_filter = vec![rule.into()];
+            assert!(matches!(
+                config.validate(),
+                Err(ConfigError::Validation { .. })
+            ));
+        }
     }
 }
 

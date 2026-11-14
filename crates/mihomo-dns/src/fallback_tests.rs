@@ -1,5 +1,6 @@
 use super::*;
 use crate::fallback::FallbackFilter;
+use crate::filter::DomainFilter;
 use hickory_resolver::proto::op::{Edns, Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::{
     rdata::{A, SOA, TXT},

@@ -742,3 +742,20 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - `DnsRuntime::from_compiled_with_resources` 不再接收第二份 raw DNS；修改原始配置不能使 plan 与绑定配置错配。policy 的 compiled blocks、filter patterns/selectors/provider names 和 fallback CIDR 通过 Arc 共享不可变存储；backend/catalog 每次绑定分别验证，动态 serving pin 仍只在查询期获取。clients、应答缓存、预算、停止状态和默认 pool 每实例独立，只有显式 inherited pool 可共享活跃映射与游标。全部活动资源绑定继续先于 hosts/pool/persistence IO。
 - 独立 `from_config*` 入口自行编译后绑定，不能绕过校验。`DnsRuntime::validate` 保留既有轻量校验合同，与完整编译区分；core 对 disabled DNS 不建立计划。normal/redir 仍校验 Fake-IP 语法而不绑定其资源或活动64引用限制；disabled standalone 构造仍解析其实际使用的 main/proxy/direct/bootstrap，而不解析惰性 fallback。完整编译先应用 client 的端点数量容量限制，避免 disabled 的独立入口在失败前保留无界端点列表。
 - policy 的两种公开构造仍保留 GeoSite 预绑定要求的区别；条目、原文和 retained storage 预算不放宽。无新增依赖、配置字段或协议支持。本批减少重复构造的代码路径，不宣称已测得启动延迟、峰值 RSS 或证明历史访问慢的根因。Fake-IP rule mode 继续拒绝，留给后续迁移批次。
+
+
+## Fake-IP 有序 rule 过滤与有界正则（2026-11-14）
+
+- 新模式使用独立窄语法入口，复用 `CompiledDns` 的纯编译→资源绑定→运行代所有权。支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、DOMAIN-REGEX、DOMAIN-WILDCARD、GEOSITE、RULE-SET、MATCH；首命中按 fake-ip/real-ip 决定，未命中和空列表默认合成。类型和动作按 Go simple Unicode 大小写，字段只修剪 ASCII 空格；REGEX 取末字段动作并重新拼接内部逗号，MATCH 忽略第二字段之后内容。普通规则不借用全局 routing parser，旧路由参数严格性不变。
+- rule 源最多1024条、每整条4096B、合计1MiB；黑白名单既有253B/1024条和classifier语法保持。enabled normal/redir验证纯语法和正则profile而不绑定过滤资源；disabled保留Rust惰性。active Fake-IP最多64个不同provider，GeoSite按单payload并入规则/policy/fallback共用的64项预算；不存在classifier的comma OR/第二colon截断。全部条目和定义必须在pool/persistence IO前有效，前面的MATCH不能隐藏后面的坏规则或缺资源。
+- Go原生探针确认普通域名/通配只lower payload、保留wire查询case，REGEX默认IgnoreCase。classical provider也存在此差异：只在新的 `pin_rule_filter` 上下文按该规则匹配，domain/MRS保留其自身case行为，旧DNS黑白名单、policy和通用routing matcher均不改变。上下文仍只有Host、TCP和零端口，无客户端、进程或IP解析；src/no-resolve在这一零值上下文不改变结果。
+- 新rule入口复用transport已用于policy/fallback的 `dns_matcher_domain`：按Go的ASCII presentation保留大小写，以十进制转义非打印原始字节并去尾点。不能用Hickory的八进制to_ascii代替。该复用只改变新rule的匹配key，旧路径与既有Fake-IP池的hostname/persistence边界保留；任意binary label的Fake-IP分配不是本批共同保证，原生二进制label共同用例通过real-ip分支验证匹配语义。
+- 动态RULE-SET按需pin一次serving catalog；同一查询的后续引用使用同一版本，所有bool/Err返回都先释放pin，再进入pool分配或真实DNS await。两个固定64槽的query-local bool表分别记住provider/GeoSite成员结果，消除1024条重复外部资源规则的扫描放大；它们不跨查询或资源发布保存。资源错误与正则执行越限必须传播，不当nonmatch或默认真实DNS处理。
+
+### 正则生态与容量
+
+- 固定Go使用regexp2 1.12.0的IgnoreCase，现有GeoSite受限RE2实现不能代替lookaround/backreference。新叶包 `mihomo-regexp` 隔离基于MIT fancy-regex 0.16.2的小fork；原始crate archive、逐源SHA、许可证与修改边界保存在vendor目录。复用已有regex-automata0.4.18/regex-syntax0.8.11，仅新增bit-set0.8.0/bit-vec0.8.0，无C依赖、DNS、Tokio或第二运行时。
+- 外部Builder不足以落实项目预算：原hard-expression编译未传options，backtrack_limit仅计回溯；本地适配传递编译选项，使用不可变PikeVM NFA与每次绑定独立的显式cache，限制VM所有vector、逐指令/内部循环/字节比较扣fuel，委托调用前按实际NFA状态/边数、剩余输入与capture slots保守收费。没有运行时动态编译或线程局部cache pool。
+- 纯compiled code通过Arc共享，bind不重新编译，每runtime有独立cache和复用scratch；空catalog不创建Mutex/cache/scratch。匹配只在内部Mutex期间执行，不调用外部backend、不跨await。catalog最多64正则，每源4096B、1024 AST节点、深32、16captures/16delegates，单delegate NFA64KiB、单式compiled128KiB、合计compiled4MiB；cache合计512KiB，scratch256KiB（branch2048/oldsave4096/saves1024）。单式1M weighted fuel，整次查询4M并与本地普通规则共享；这不声称计量外部provider算法或wall-clock时间。
+- 模式适配限定ASCII DNS presentation≤1024B、无literal LF/CR。支持ASCII literal/class、贪婪/懒惰量词、ims局部旗标、lookahead、定宽lookbehind、atomic group、已定义的numbered或unique named backreference，含重复/断言内capture；默认case转为ASCII对，避免Rust Unicode simple-fold与Go simple-lower混同。raw非ASCII、超ASCII escape、Unicode properties、variable lookbehind、balancing/conditional、duplicate/mixed numbering及forward refs等尚不等价语法明确拒绝激活；未宣称完整regexp2。 引用准入在优化前按源顺序追踪已闭合capture，不能仅凭最终capture总数放过前向或未闭合引用；分支、量词和断言中已闭合的后向引用继续有效。
+- 解析前约束包括直接数字和两种命名形式数字引用，避免上游BitSet按引用ID放大；analyzer与委托builder的真实width加乘检查溢出并返回CompileLimit，不能仅用AST节点权重代替。审查确认路径后先修复，再验证边界用例，没有运行未修复的大ID输入。上游dependency unit suite未作为workspace执行，其源码保留；实际项目测试和Go共同范围见COMPATIBILITY，主机验证不能代替OpenWrt运行、RSS或延迟验收。

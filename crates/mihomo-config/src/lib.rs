@@ -14,6 +14,7 @@
 mod controller;
 mod dns;
 pub mod error;
+mod fake_ip_rule;
 mod logging;
 pub mod model;
 pub mod parse;
@@ -29,6 +30,10 @@ pub use dns::{
     DnsFallbackFilter, DnsTransport, DnsUpstream, FakeIpFilterMode, NameserverPolicy, Profile,
 };
 pub use error::{ConfigError, YamlConfigError};
+pub use fake_ip_rule::{
+    fake_ip_rule_provider_names, parse_fake_ip_rule, validate_fake_ip_rules, FakeIpRule,
+    FakeIpRuleAction, FakeIpRuleKind,
+};
 pub use logging::{LogConfig, LogLevel};
 pub use model::{Config, Dns, EnhancedMode, General, ProxyGroup, ProxyNode};
 pub use parse::{load_config_file, parse_config_str};
@@ -66,3 +71,6 @@ mod diagnostic_tests;
 
 #[cfg(test)]
 mod fake_ip_rule_set_tests;
+
+#[cfg(test)]
+mod fake_ip_rule_tests;

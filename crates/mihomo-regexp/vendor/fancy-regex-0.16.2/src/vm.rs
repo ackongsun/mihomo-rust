@@ -1,0 +1,1121 @@
+// Copyright 2016 The Fancy Regex Authors.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+//! Backtracking VM for implementing fancy regexes.
+//!
+//! Read <https://swtch.com/~rsc/regexp/regexp2.html> for a good introduction for how this works.
+//!
+//! The VM executes a sequence of instructions (a program) against an input string. It keeps track
+//! of a program counter (PC) and an index into the string (IX). Execution can have one or more
+//! threads.
+//!
+//! One of the basic instructions is `Lit`, which matches a string against the input. If it matches,
+//! the PC advances to the next instruction and the IX to the position after the matched string.
+//! If not, the current thread is stopped because it failed.
+//!
+//! If execution reaches an `End` instruction, the program is successful because a match was found.
+//! If there are no more threads to execute, the program has failed to match.
+//!
+//! A very simple program for the regex `a`:
+//!
+//! ```text
+//! 0: Lit("a")
+//! 1: End
+//! ```
+//!
+//! The `Split` instruction causes execution to split into two threads. The first thread is executed
+//! with the current string index. If it fails, we reset the string index and resume execution with
+//! the second thread. That is what "backtracking" refers to. In order to do that, we keep a stack
+//! of threads (PC and IX) to try.
+//!
+//! Example program for the regex `ab|ac`:
+//!
+//! ```text
+//! 0: Split(1, 4)
+//! 1: Lit("a")
+//! 2: Lit("b")
+//! 3: Jmp(6)
+//! 4: Lit("a")
+//! 5: Lit("c")
+//! 6: End
+//! ```
+//!
+//! The `Jmp` instruction causes execution to jump to the specified instruction. In the example it
+//! is needed to separate the two threads.
+//!
+//! Let's step through execution with that program for the input `ac`:
+//!
+//! 1. We're at PC 0 and IX 0
+//! 2. `Split(1, 4)` means we save a thread with PC 4 and IX 0 for trying later
+//! 3. Continue at `Lit("a")` which matches, so we advance IX to 1
+//! 4. `Lit("b")` doesn't match at IX 1 (`"b" != "c"`), so the thread fails
+//! 5. We continue with the previously saved thread at PC 4 and IX 0 (backtracking)
+//! 6. Both `Lit("a")` and `Lit("c")` match and we reach `End` -> successful match (index 0 to 2)
+
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use regex_automata::nfa::thompson::pikevm::{self, PikeVM as Regex};
+use regex_automata::util::look::LookMatcher;
+use regex_automata::util::primitives::NonMaxUsize;
+use regex_automata::Anchored;
+use regex_automata::Input;
+
+use crate::backend::error::RuntimeError;
+use crate::backend::prev_codepoint_ix;
+use crate::backend::Assertion;
+use crate::backend::Error;
+use crate::backend::Formatter;
+use crate::backend::Result;
+use crate::backend::{codepoint_len, RegexOptions};
+
+/// Enable tracing of VM execution. Only for debugging/investigating.
+const OPTION_TRACE: u32 = 1 << 0;
+/// When iterating over all matches within a text (e.g. with `find_iter`), empty matches need to be
+/// handled specially. If we kept matching at the same position, we'd never stop. So what we do
+/// after we've had an empty match, is to advance the position where matching is attempted.
+/// If `\G` is used in the pattern, that means it no longer matches. If we didn't tell the VM about
+/// the fact that we skipped because of an empty match, it would still treat `\G` as matching. So
+/// this option is for communicating that to the VM. Phew.
+pub(crate) const OPTION_SKIPPED_EMPTY_MATCH: u32 = 1 << 1;
+
+// TODO: make configurable
+pub(crate) const MAX_STACK: usize = 2048;
+pub(crate) const MAX_OLDSAVE: usize = 4096;
+pub(crate) const MAX_SAVES: usize = 1024;
+
+#[derive(Clone)]
+/// Delegate matching to the regex crate
+pub struct Delegate {
+    /// The regex
+    pub inner: Regex,
+    /// Runtime-local cache index.
+    pub cache_index: usize,
+    /// Precomputed conservative work factor.
+    pub work_factor: usize,
+    /// The regex pattern as a string
+    pub pattern: String,
+    /// The first group number that this regex captures (if it contains groups)
+    pub start_group: usize,
+    /// The last group number
+    pub end_group: usize,
+}
+
+impl core::fmt::Debug for Delegate {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        // Ensures it fails to compile if the struct changes
+        let Self {
+            inner: _,
+            cache_index: _,
+            work_factor: _,
+            pattern,
+            start_group,
+            end_group,
+        } = self;
+
+        f.debug_struct("Delegate")
+            .field("pattern", pattern)
+            .field("start_group", start_group)
+            .field("end_group", end_group)
+            .finish()
+    }
+}
+
+/// Instruction of the VM.
+#[derive(Clone, Debug)]
+pub enum Insn {
+    /// Successful end of program
+    End,
+    /// Match any character (including newline)
+    Any,
+    /// Match any character (not including newline)
+    AnyNoNL,
+    /// Assertions
+    Assertion(Assertion),
+    /// Match the literal string at the current index
+    Lit(String), // should be cow?
+    /// Split execution into two threads. The two fields are positions of instructions. Execution
+    /// first tries the first thread. If that fails, the second position is tried.
+    Split(usize, usize),
+    /// Jump to instruction at position
+    Jmp(usize),
+    /// Save the current string index into the specified slot
+    Save(usize),
+    /// Save `0` into the specified slot
+    Save0(usize),
+    /// Set the string index to the value that was saved in the specified slot
+    Restore(usize),
+    /// Repeat greedily (match as much as possible)
+    RepeatGr {
+        /// Minimum number of matches
+        lo: usize,
+        /// Maximum number of matches
+        hi: usize,
+        /// The instruction after the repeat
+        next: usize,
+        /// The slot for keeping track of the number of repetitions
+        repeat: usize,
+    },
+    /// Repeat non-greedily (prefer matching as little as possible)
+    RepeatNg {
+        /// Minimum number of matches
+        lo: usize,
+        /// Maximum number of matches
+        hi: usize,
+        /// The instruction after the repeat
+        next: usize,
+        /// The slot for keeping track of the number of repetitions
+        repeat: usize,
+    },
+    /// Repeat greedily and prevent infinite loops from empty matches
+    RepeatEpsilonGr {
+        /// Minimum number of matches
+        lo: usize,
+        /// The instruction after the repeat
+        next: usize,
+        /// The slot for keeping track of the number of repetitions
+        repeat: usize,
+        /// The slot for saving the previous IX to check if we had an empty match
+        check: usize,
+    },
+    /// Repeat non-greedily and prevent infinite loops from empty matches
+    RepeatEpsilonNg {
+        /// Minimum number of matches
+        lo: usize,
+        /// The instruction after the repeat
+        next: usize,
+        /// The slot for keeping track of the number of repetitions
+        repeat: usize,
+        /// The slot for saving the previous IX to check if we had an empty match
+        check: usize,
+    },
+    /// Negative look-around failed
+    FailNegativeLookAround,
+    /// Set IX back by the specified number of characters
+    GoBack(usize),
+    /// Back reference to a group number to check
+    Backref {
+        /// The save slot representing the start of the capture group
+        slot: usize,
+        /// Whether the backref should be matched case insensitively
+        casei: bool,
+    },
+    /// Begin of atomic group
+    BeginAtomic,
+    /// End of atomic group
+    EndAtomic,
+    /// Delegate matching to the regex crate
+    Delegate(Delegate),
+    /// Anchor to match at the position where the previous match ended
+    ContinueFromPreviousMatchEnd,
+    /// Continue only if the specified capture group has already been populated as part of the match
+    BackrefExistsCondition(usize),
+}
+
+/// Sequence of instructions for the VM to execute.
+#[derive(Debug, Clone)]
+pub struct Prog {
+    /// Instructions of the program
+    pub body: Vec<Insn>,
+    pub(crate) n_saves: usize,
+}
+
+impl Prog {
+    pub(crate) fn new(body: Vec<Insn>, n_saves: usize) -> Prog {
+        Prog { body, n_saves }
+    }
+
+    #[doc(hidden)]
+    pub(crate) fn debug_print(&self, writer: &mut Formatter<'_>) -> core::fmt::Result {
+        for (i, insn) in self.body.iter().enumerate() {
+            writeln!(writer, "{:3}: {:?}", i, insn)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Branch {
+    pc: usize,
+    ix: usize,
+    nsave: usize,
+}
+
+#[derive(Debug)]
+struct Save {
+    slot: usize,
+    value: usize,
+}
+
+struct State {
+    /// Saved values indexed by slot. Mostly indices to s, but can be repeat values etc.
+    /// Always contains the saves of the current state.
+    saves: Vec<usize>,
+    /// Stack of backtrack branches.
+    stack: Vec<Branch>,
+    /// Old saves (slot, value)
+    oldsave: Vec<Save>,
+    /// Number of saves at the end of `oldsave` that need to be restored to `saves` on pop
+    nsave: usize,
+    explicit_sp: usize,
+    /// Maximum size of the stack. If the size would be exceeded during execution, a `StackOverflow`
+    /// error is raised.
+    max_stack: usize,
+    fuel: usize,
+    #[allow(dead_code)]
+    options: u32,
+}
+
+// Each element in the stack conceptually represents the entire state
+// of the machine: the pc (index into prog), the index into the
+// string, and the entire vector of saves. However, copying the save
+// vector on every push/pop would be inefficient, so instead we use a
+// copy-on-write approach for each slot within the save vector. The
+// top `nsave` elements in `oldsave` represent the delta from the
+// current machine state to the top of stack.
+
+impl State {
+    fn new(n_saves: usize, max_stack: usize, options: u32) -> State {
+        State {
+            saves: {
+                let mut v = Vec::with_capacity(MAX_SAVES);
+                v.resize(n_saves, usize::MAX);
+                v
+            },
+            stack: Vec::with_capacity(MAX_STACK),
+            oldsave: Vec::with_capacity(MAX_OLDSAVE),
+            nsave: 0,
+            explicit_sp: n_saves,
+            max_stack,
+            fuel: 0,
+            options,
+        }
+    }
+
+    fn charge(&mut self, units: usize) -> Result<()> {
+        match self.fuel.checked_sub(units) {
+            Some(left) => {
+                self.fuel = left;
+                Ok(())
+            }
+            None => {
+                self.fuel = 0;
+                Err(Error::RuntimeError(RuntimeError::ResourceLimit))
+            }
+        }
+    }
+
+    // push a backtrack branch
+    fn push(&mut self, pc: usize, ix: usize) -> Result<()> {
+        self.charge(1)?;
+        if self.stack.len() < self.max_stack {
+            let nsave = self.nsave;
+            self.stack.push(Branch { pc, ix, nsave });
+            self.nsave = 0;
+            self.trace_stack("push");
+            Ok(())
+        } else {
+            Err(Error::RuntimeError(RuntimeError::ResourceLimit))
+        }
+    }
+
+    // pop a backtrack branch
+    fn pop(&mut self) -> Result<(usize, usize)> {
+        self.charge(self.nsave + 1)?;
+        for _ in 0..self.nsave {
+            let Save { slot, value } = self.oldsave.pop().unwrap();
+            self.saves[slot] = value;
+        }
+        let Branch { pc, ix, nsave } = self.stack.pop().unwrap();
+        self.nsave = nsave;
+        self.trace_stack("pop");
+        Ok((pc, ix))
+    }
+
+    fn save(&mut self, slot: usize, val: usize) -> Result<()> {
+        self.charge(self.nsave + 1)?;
+        for i in 0..self.nsave {
+            // could avoid this iteration with some overhead; worth it?
+            if self.oldsave[self.oldsave.len() - i - 1].slot == slot {
+                // already saved, just update
+                self.saves[slot] = val;
+                return Ok(());
+            }
+        }
+        if self.oldsave.len() == MAX_OLDSAVE {
+            return Err(Error::RuntimeError(RuntimeError::ResourceLimit));
+        }
+        self.oldsave.push(Save {
+            slot,
+            value: self.saves[slot],
+        });
+        self.nsave += 1;
+        self.saves[slot] = val;
+
+        #[cfg(feature = "std")]
+        if self.options & OPTION_TRACE != 0 {
+            println!("saves: {:?}", self.saves);
+        }
+        Ok(())
+    }
+
+    fn get(&self, slot: usize) -> usize {
+        self.saves[slot]
+    }
+
+    // push a value onto the explicit stack; note: the entire contents of
+    // the explicit stack is saved and restored on backtrack.
+    fn stack_push(&mut self, val: usize) -> Result<()> {
+        self.charge(1)?;
+        if self.saves.len() == self.explicit_sp {
+            if self.saves.len() == MAX_SAVES {
+                return Err(Error::RuntimeError(RuntimeError::ResourceLimit));
+            }
+            self.saves.push(self.explicit_sp + 1);
+        }
+        let explicit_sp = self.explicit_sp;
+        let sp = self.get(explicit_sp);
+        if self.saves.len() == sp {
+            if self.saves.len() == MAX_SAVES {
+                return Err(Error::RuntimeError(RuntimeError::ResourceLimit));
+            }
+            self.saves.push(val);
+        } else {
+            self.save(sp, val)?;
+        }
+        self.save(explicit_sp, sp + 1)?;
+        Ok(())
+    }
+
+    // pop a value from the explicit stack
+    fn stack_pop(&mut self) -> Result<usize> {
+        let explicit_sp = self.explicit_sp;
+        let sp = self.get(explicit_sp) - 1;
+        let result = self.get(sp);
+        self.save(explicit_sp, sp)?;
+        Ok(result)
+    }
+
+    /// Get the current number of backtrack branches
+    fn backtrack_count(&self) -> usize {
+        self.stack.len()
+    }
+
+    /// Discard backtrack branches that were pushed since the call to `backtrack_count`.
+    ///
+    /// What we want:
+    /// * Keep the current `saves` as they are
+    /// * Only keep `count` backtrack branches on `stack`, discard the rest
+    /// * Keep the first `oldsave` for each slot, discard the rest (multiple pushes might have
+    ///   happened with saves to the same slot)
+    fn backtrack_cut(&mut self, count: usize) -> Result<()> {
+        self.charge(self.stack.len() + self.oldsave.len() + MAX_SAVES)?;
+        if self.stack.len() == count {
+            // no backtrack branches to discard, all good
+            return Ok(());
+        }
+        // start and end indexes of old saves for the branch we're cutting to
+        let (oldsave_start, oldsave_end) = {
+            let mut end = self.oldsave.len() - self.nsave;
+            for &Branch { nsave, .. } in &self.stack[count + 1..] {
+                end -= nsave;
+            }
+            let start = end - self.stack[count].nsave;
+            (start, end)
+        };
+        let mut saved = [false; MAX_SAVES];
+        // keep all the old saves of our branch (they're all for different slots)
+        for &Save { slot, .. } in &self.oldsave[oldsave_start..oldsave_end] {
+            saved[slot] = true;
+        }
+        let mut oldsave_ix = oldsave_end;
+        // for other old saves, keep them only if they're for a slot that we haven't saved yet
+        for ix in oldsave_end..self.oldsave.len() {
+            let Save { slot, .. } = self.oldsave[ix];
+            let new_slot = !saved[slot];
+            saved[slot] = true;
+            if new_slot {
+                // put the save we want to keep (ix) after the ones we already have (oldsave_ix)
+                // note that it's fine if the indexes are the same (then swapping is a no-op)
+                self.oldsave.swap(oldsave_ix, ix);
+                oldsave_ix += 1;
+            }
+        }
+        self.stack.truncate(count);
+        self.oldsave.truncate(oldsave_ix);
+        self.nsave = oldsave_ix - oldsave_start;
+        Ok(())
+    }
+
+    #[inline]
+    #[allow(unused_variables)]
+    fn trace_stack(&self, operation: &str) {
+        #[cfg(feature = "std")]
+        if self.options & OPTION_TRACE != 0 {
+            println!("stack after {}: {:?}", operation, self.stack);
+        }
+    }
+}
+
+fn codepoint_len_at(s: &str, ix: usize) -> usize {
+    codepoint_len(s.as_bytes()[ix])
+}
+
+#[inline]
+fn matches_literal(s: &str, ix: usize, end: usize, literal: &str) -> bool {
+    // Compare as bytes because the literal might be a single byte char whereas ix
+    // points to a multibyte char. Comparing with str would result in an error like
+    // "byte index N is not a char boundary".
+    end <= s.len() && &s.as_bytes()[ix..end] == literal.as_bytes()
+}
+
+fn matches_literal_casei(s: &str, ix: usize, end: usize, literal: &str) -> bool {
+    end <= s.len() && s.as_bytes()[ix..end].eq_ignore_ascii_case(literal.as_bytes())
+}
+
+pub(crate) struct Scratch {
+    state: State,
+    inner_slots: Vec<Option<NonMaxUsize>>,
+}
+impl Scratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: State::new(0, MAX_STACK, 0),
+            inner_slots: Vec::with_capacity(MAX_SAVES),
+        }
+    }
+    pub(crate) fn memory_usage(&self) -> usize {
+        self.state.saves.capacity() * core::mem::size_of::<usize>()
+            + self.state.stack.capacity() * core::mem::size_of::<Branch>()
+            + self.state.oldsave.capacity() * core::mem::size_of::<Save>()
+            + self.inner_slots.capacity() * core::mem::size_of::<Option<NonMaxUsize>>()
+    }
+}
+
+pub(crate) fn run_bounded(
+    prog: &Prog,
+    s: &str,
+    scratch: &mut Scratch,
+    caches: &mut [pikevm::Cache],
+    fuel: usize,
+) -> (Result<bool>, usize) {
+    let state = &mut scratch.state;
+    state.saves.clear();
+    state.saves.resize(prog.n_saves, usize::MAX);
+    state.stack.clear();
+    state.oldsave.clear();
+    state.nsave = 0;
+    state.explicit_sp = prog.n_saves;
+    state.fuel = fuel;
+    let result = execute(prog, s, 0, 0, &RegexOptions::default(), scratch, caches);
+    (result, fuel - scratch.state.fuel)
+}
+
+/// Run the program with trace printing for debugging.
+pub fn run_trace(prog: &Prog, s: &str, pos: usize) -> Result<Option<Vec<usize>>> {
+    run(prog, s, pos, OPTION_TRACE, &RegexOptions::default())
+}
+
+/// Run the program with default options.
+pub fn run_default(prog: &Prog, s: &str, pos: usize) -> Result<Option<Vec<usize>>> {
+    run(prog, s, pos, 0, &RegexOptions::default())
+}
+
+/// Run the program with options.
+#[allow(clippy::cognitive_complexity)]
+pub(crate) fn run(
+    prog: &Prog,
+    s: &str,
+    pos: usize,
+    option_flags: u32,
+    options: &RegexOptions,
+) -> Result<Option<Vec<usize>>> {
+    let mut scratch = Scratch::new();
+    let mut caches: Vec<_> = prog
+        .body
+        .iter()
+        .filter_map(|i| match i {
+            Insn::Delegate(d) => Some(d.inner.create_cache()),
+            _ => None,
+        })
+        .collect();
+    let (result, _) = run_bounded(prog, s, &mut scratch, &mut caches, options.backtrack_limit);
+    let _ = (pos, option_flags);
+    result.map(|matched| matched.then(|| scratch.state.saves.clone()))
+}
+
+fn execute(
+    prog: &Prog,
+    s: &str,
+    pos: usize,
+    option_flags: u32,
+    options: &RegexOptions,
+    scratch: &mut Scratch,
+    caches: &mut [pikevm::Cache],
+) -> Result<bool> {
+    let state = &mut scratch.state;
+    let inner_slots = &mut scratch.inner_slots;
+    let look_matcher = LookMatcher::new();
+    #[cfg(feature = "std")]
+    if option_flags & OPTION_TRACE != 0 {
+        println!("pos\tinstruction");
+    }
+    let mut backtrack_count = 0;
+    let mut pc = 0;
+    let mut ix = pos;
+    loop {
+        // break from this loop to fail, causes stack to pop
+        'fail: loop {
+            state.charge(1)?;
+            #[cfg(feature = "std")]
+            if option_flags & OPTION_TRACE != 0 {
+                println!("{}\t{} {:?}", ix, pc, prog.body[pc]);
+            }
+            match prog.body[pc] {
+                Insn::End => {
+                    // save of end position into slot 1 is now done
+                    // with an explicit group; we might want to
+                    // optimize that.
+                    //state.saves[1] = ix;
+                    #[cfg(feature = "std")]
+                    if option_flags & OPTION_TRACE != 0 {
+                        println!("saves: {:?}", state.saves);
+                    }
+                    if let Some(&slot1) = state.saves.get(1) {
+                        // With some features like keep out (\K), the match start can be after
+                        // the match end. Cap the start to <= end.
+                        if state.get(0) > slot1 {
+                            state.save(0, slot1)?;
+                        }
+                    }
+                    return Ok(true);
+                }
+                Insn::Any => {
+                    if ix < s.len() {
+                        ix += codepoint_len_at(s, ix);
+                    } else {
+                        break 'fail;
+                    }
+                }
+                Insn::AnyNoNL => {
+                    if ix < s.len() && s.as_bytes()[ix] != b'\n' {
+                        ix += codepoint_len_at(s, ix);
+                    } else {
+                        break 'fail;
+                    }
+                }
+                Insn::Lit(ref val) => {
+                    state.charge(val.len())?;
+                    let ix_end = ix + val.len();
+                    if !matches_literal(s, ix, ix_end, val) {
+                        break 'fail;
+                    }
+                    ix = ix_end
+                }
+                Insn::Assertion(assertion) => {
+                    if !match assertion {
+                        Assertion::StartText => look_matcher.is_start(s.as_bytes(), ix),
+                        Assertion::EndText => look_matcher.is_end(s.as_bytes(), ix),
+                        Assertion::StartLine { crlf: false } => {
+                            look_matcher.is_start_lf(s.as_bytes(), ix)
+                        }
+                        Assertion::StartLine { crlf: true } => {
+                            look_matcher.is_start_crlf(s.as_bytes(), ix)
+                        }
+                        Assertion::EndLine { crlf: false } => {
+                            look_matcher.is_end_lf(s.as_bytes(), ix)
+                        }
+                        Assertion::EndLine { crlf: true } => {
+                            look_matcher.is_end_crlf(s.as_bytes(), ix)
+                        }
+                        Assertion::LeftWordBoundary => look_matcher
+                            .is_word_start_unicode(s.as_bytes(), ix)
+                            .unwrap(),
+                        Assertion::RightWordBoundary => {
+                            look_matcher.is_word_end_unicode(s.as_bytes(), ix).unwrap()
+                        }
+                        Assertion::WordBoundary => {
+                            look_matcher.is_word_unicode(s.as_bytes(), ix).unwrap()
+                        }
+                        Assertion::NotWordBoundary => look_matcher
+                            .is_word_unicode_negate(s.as_bytes(), ix)
+                            .unwrap(),
+                    } {
+                        break 'fail;
+                    }
+                }
+                Insn::Split(x, y) => {
+                    state.push(y, ix)?;
+                    pc = x;
+                    continue;
+                }
+                Insn::Jmp(target) => {
+                    pc = target;
+                    continue;
+                }
+                Insn::Save(slot) => state.save(slot, ix)?,
+                Insn::Save0(slot) => state.save(slot, 0)?,
+                Insn::Restore(slot) => ix = state.get(slot),
+                Insn::RepeatGr {
+                    lo,
+                    hi,
+                    next,
+                    repeat,
+                } => {
+                    let repcount = state.get(repeat);
+                    if repcount == hi {
+                        pc = next;
+                        continue;
+                    }
+                    state.save(repeat, repcount + 1)?;
+                    if repcount >= lo {
+                        state.push(next, ix)?;
+                    }
+                }
+                Insn::RepeatNg {
+                    lo,
+                    hi,
+                    next,
+                    repeat,
+                } => {
+                    let repcount = state.get(repeat);
+                    if repcount == hi {
+                        pc = next;
+                        continue;
+                    }
+                    state.save(repeat, repcount + 1)?;
+                    if repcount >= lo {
+                        state.push(pc + 1, ix)?;
+                        pc = next;
+                        continue;
+                    }
+                }
+                Insn::RepeatEpsilonGr {
+                    lo,
+                    next,
+                    repeat,
+                    check,
+                } => {
+                    let repcount = state.get(repeat);
+                    if repcount > 0 && state.get(check) == ix {
+                        // zero-length match on repeat, then move to next instruction
+                        pc = next;
+                        continue;
+                    }
+                    state.save(repeat, repcount + 1)?;
+                    if repcount >= lo {
+                        state.save(check, ix)?;
+                        state.push(next, ix)?;
+                    }
+                }
+                Insn::RepeatEpsilonNg {
+                    lo,
+                    next,
+                    repeat,
+                    check,
+                } => {
+                    let repcount = state.get(repeat);
+                    if repcount > 0 && state.get(check) == ix {
+                        // zero-length match on repeat, then move to next instruction
+                        pc = next;
+                        continue;
+                    }
+                    state.save(repeat, repcount + 1)?;
+                    if repcount >= lo {
+                        state.save(check, ix)?;
+                        state.push(pc + 1, ix)?;
+                        pc = next;
+                        continue;
+                    }
+                }
+                Insn::GoBack(count) => {
+                    state.charge(count)?;
+                    for _ in 0..count {
+                        if ix == 0 {
+                            break 'fail;
+                        }
+                        ix = prev_codepoint_ix(s, ix);
+                    }
+                }
+                Insn::FailNegativeLookAround => {
+                    // Reaching this instruction means that the body of the
+                    // look-around matched. Because it's a *negative* look-around,
+                    // that means the look-around itself should fail (not match).
+                    // But before, we need to discard all the states that have
+                    // been pushed with the look-around, because we don't want to
+                    // explore them.
+                    loop {
+                        let (popped_pc, _) = state.pop()?;
+                        if popped_pc == pc + 1 {
+                            // We've reached the state that would jump us to
+                            // after the look-around (in case the look-around
+                            // succeeded). That means we popped enough states.
+                            break;
+                        }
+                    }
+                    break 'fail;
+                }
+                Insn::Backref { slot, casei } => {
+                    let lo = state.get(slot);
+                    if lo == usize::MAX {
+                        // Referenced group hasn't matched, so the backref doesn't match either
+                        break 'fail;
+                    }
+                    let hi = state.get(slot + 1);
+                    if hi == usize::MAX {
+                        // Referenced group hasn't matched, so the backref doesn't match either
+                        break 'fail;
+                    }
+                    let ref_text = &s[lo..hi];
+                    state.charge(ref_text.len())?;
+                    let ix_end = ix + ref_text.len();
+                    if casei {
+                        if !matches_literal_casei(s, ix, ix_end, ref_text) {
+                            break 'fail;
+                        }
+                    } else if !matches_literal(s, ix, ix_end, ref_text) {
+                        break 'fail;
+                    }
+                    ix = ix_end;
+                }
+                Insn::BackrefExistsCondition(group) => {
+                    let lo = state.get(group * 2);
+                    if lo == usize::MAX {
+                        // Referenced group hasn't matched, so the backref doesn't match either
+                        break 'fail;
+                    }
+                }
+                Insn::BeginAtomic => {
+                    let count = state.backtrack_count();
+                    state.stack_push(count)?;
+                }
+                Insn::EndAtomic => {
+                    let count = state.stack_pop()?;
+                    state.backtrack_cut(count)?;
+                }
+                Insn::Delegate(Delegate {
+                    ref inner,
+                    cache_index,
+                    work_factor,
+                    start_group,
+                    end_group,
+                    ..
+                }) => {
+                    let nfa = inner.get_nfa();
+                    let slots = nfa.group_info().slot_len();
+                    if slots > MAX_SAVES {
+                        return Err(Error::RuntimeError(RuntimeError::ResourceLimit));
+                    }
+                    let work = work_factor
+                        .checked_mul(s.len() - ix + 1)
+                        .and_then(|n| n.checked_mul(slots + 1))
+                        .ok_or(Error::RuntimeError(RuntimeError::ResourceLimit))?;
+                    state.charge(work)?;
+                    inner_slots.clear();
+                    inner_slots.resize(slots, None);
+                    let input = Input::new(s).span(ix..s.len()).anchored(Anchored::Yes);
+                    if inner
+                        .search_slots(&mut caches[cache_index], &input, inner_slots)
+                        .is_none()
+                    {
+                        break 'fail;
+                    }
+                    if start_group != end_group {
+                        for i in 0..(end_group - start_group) {
+                            let slot = (start_group + i) * 2;
+                            if let Some(start) = inner_slots[(i + 1) * 2] {
+                                let end = inner_slots[(i + 1) * 2 + 1].unwrap();
+                                state.save(slot, start.get())?;
+                                state.save(slot + 1, end.get())?;
+                            }
+                        }
+                    }
+                    ix = inner_slots[1].unwrap().get();
+                }
+                Insn::ContinueFromPreviousMatchEnd => {
+                    if ix > pos || option_flags & OPTION_SKIPPED_EMPTY_MATCH != 0 {
+                        break 'fail;
+                    }
+                }
+            }
+            pc += 1;
+        }
+        #[cfg(feature = "std")]
+        if option_flags & OPTION_TRACE != 0 {
+            println!("fail");
+        }
+        // "break 'fail" goes here
+        if state.stack.is_empty() {
+            return Ok(false);
+        }
+
+        backtrack_count += 1;
+        if backtrack_count > options.backtrack_limit {
+            return Err(Error::RuntimeError(RuntimeError::BacktrackLimitExceeded));
+        }
+
+        let (newpc, newix) = state.pop()?;
+        pc = newpc;
+        ix = newix;
+    }
+}
+
+#[cfg(all(test, any()))]
+mod tests {
+    use super::*;
+    use quickcheck::{quickcheck, Arbitrary, Gen};
+
+    #[test]
+    fn state_push_pop() {
+        let mut state = State::new(1, MAX_STACK, 0);
+
+        state.push(0, 0).unwrap();
+        state.push(1, 1).unwrap();
+        assert_eq!(state.pop(), (1, 1));
+        assert_eq!(state.pop(), (0, 0));
+        assert!(state.stack.is_empty());
+
+        state.push(2, 2).unwrap();
+        assert_eq!(state.pop(), (2, 2));
+        assert!(state.stack.is_empty());
+    }
+
+    #[test]
+    fn state_save_override() {
+        let mut state = State::new(1, MAX_STACK, 0);
+        state.save(0, 10)?;
+        state.push(0, 0).unwrap();
+        state.save(0, 20)?;
+        assert_eq!(state.pop(), (0, 0));
+        assert_eq!(state.get(0), 10);
+    }
+
+    #[test]
+    fn state_save_override_twice() {
+        let mut state = State::new(1, MAX_STACK, 0);
+        state.save(0, 10)?;
+        state.push(0, 0).unwrap();
+        state.save(0, 20)?;
+        state.push(1, 1).unwrap();
+        state.save(0, 30)?;
+
+        assert_eq!(state.get(0), 30);
+        assert_eq!(state.pop(), (1, 1));
+        assert_eq!(state.get(0), 20);
+        assert_eq!(state.pop(), (0, 0));
+        assert_eq!(state.get(0), 10);
+    }
+
+    #[test]
+    fn state_explicit_stack() {
+        let mut state = State::new(1, MAX_STACK, 0);
+        state.stack_push(11);
+        state.stack_push(12);
+
+        state.push(100, 101).unwrap();
+        state.stack_push(13);
+        assert_eq!(state.stack_pop(), 13);
+        state.stack_push(14);
+        assert_eq!(state.pop(), (100, 101));
+
+        // Note: 14 is not there because it was pushed as part of the backtrack branch
+        assert_eq!(state.stack_pop(), 12);
+        assert_eq!(state.stack_pop(), 11);
+    }
+
+    #[test]
+    fn state_backtrack_cut_simple() {
+        let mut state = State::new(2, MAX_STACK, 0);
+        state.save(0, 1)?;
+        state.save(1, 2)?;
+
+        let count = state.backtrack_count();
+
+        state.push(0, 0).unwrap();
+        state.save(0, 3)?;
+        assert_eq!(state.backtrack_count(), 1);
+
+        state.backtrack_cut(count)?;
+        assert_eq!(state.backtrack_count(), 0);
+        assert_eq!(state.get(0), 3);
+        assert_eq!(state.get(1), 2);
+    }
+
+    #[test]
+    fn state_backtrack_cut_complex() {
+        let mut state = State::new(2, MAX_STACK, 0);
+        state.save(0, 1)?;
+        state.save(1, 2)?;
+
+        state.push(0, 0).unwrap();
+        state.save(0, 3)?;
+
+        let count = state.backtrack_count();
+
+        state.push(1, 1).unwrap();
+        state.save(0, 4)?;
+        state.push(2, 2).unwrap();
+        state.save(1, 5)?;
+        assert_eq!(state.backtrack_count(), 3);
+
+        state.backtrack_cut(count)?;
+        assert_eq!(state.backtrack_count(), 1);
+        assert_eq!(state.get(0), 4);
+        assert_eq!(state.get(1), 5);
+
+        state.pop()?;
+        assert_eq!(state.backtrack_count(), 0);
+        // Check that oldsave were set correctly
+        assert_eq!(state.get(0), 1);
+        assert_eq!(state.get(1), 2);
+    }
+
+    #[derive(Clone, Debug)]
+    enum Operation {
+        Push,
+        Pop,
+        Save(usize, usize),
+    }
+
+    impl Arbitrary for Operation {
+        fn arbitrary(g: &mut Gen) -> Self {
+            match g.choose(&[0, 1, 2]) {
+                Some(0) => Operation::Push,
+                Some(1) => Operation::Pop,
+                _ => Operation::Save(
+                    *g.choose(&[0usize, 1, 2, 3, 4]).unwrap(),
+                    usize::arbitrary(g),
+                ),
+            }
+        }
+    }
+
+    fn check_saves_for_operations(operations: Vec<Operation>) -> bool {
+        let slots = operations
+            .iter()
+            .map(|o| match o {
+                &Operation::Save(slot, _) => slot + 1,
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        if slots == 0 {
+            // No point checking if there's no save instructions
+            return true;
+        }
+
+        // Stack with the complete VM state (including saves)
+        let mut stack = Vec::new();
+        let mut saves = vec![usize::MAX; slots];
+
+        let mut state = State::new(slots, MAX_STACK, 0);
+
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+
+        for operation in operations {
+            match operation {
+                Operation::Push => {
+                    // We're not checking pc and ix later, so don't bother
+                    // putting in random values.
+                    stack.push((0, 0, saves.clone()));
+                    state.push(0, 0).unwrap();
+                }
+                Operation::Pop => {
+                    // Note that because we generate the operations randomly
+                    // there might be more pops than pushes. So ignore a pop
+                    // if the stack was empty.
+                    if let Some((_, _, previous_saves)) = stack.pop() {
+                        saves = previous_saves;
+                        state.pop()?;
+                    }
+                }
+                Operation::Save(slot, value) => {
+                    saves[slot] = value;
+                    state.save(slot, value)?;
+                }
+            }
+
+            // Remember state of saves for checking later
+            expected.push(saves.clone());
+            let mut actual_saves = vec![usize::MAX; slots];
+            for (i, item) in actual_saves.iter_mut().enumerate().take(slots) {
+                *item = state.get(i);
+            }
+            actual.push(actual_saves);
+        }
+
+        expected == actual
+    }
+
+    quickcheck! {
+        fn state_save_quickcheck(operations: Vec<Operation>) -> bool {
+            check_saves_for_operations(operations)
+        }
+    }
+}
+
+// Project-specific resource boundary tests. The upstream test module remains
+// in this file for provenance; it targets the original public crate API.
+#[cfg(test)]
+mod bounded_resource_tests {
+    use super::*;
+
+    fn state(slots: usize) -> State {
+        let mut state = State::new(slots, MAX_STACK, 0);
+        state.fuel = usize::MAX;
+        state
+    }
+    #[test]
+    fn branch_capacity_is_checked_before_push() {
+        let mut state = state(2);
+        for _ in 0..MAX_STACK {
+            state.push(0, 0).unwrap();
+        }
+        assert!(state.push(0, 0).is_err());
+        assert_eq!(state.stack.len(), MAX_STACK);
+        assert_eq!(state.stack.capacity(), MAX_STACK);
+    }
+    #[test]
+    fn oldsave_and_explicit_save_capacity_are_checked_before_growth() {
+        let mut state = state(MAX_SAVES);
+        for _ in 0..(MAX_OLDSAVE / MAX_SAVES) {
+            state.push(0, 0).unwrap();
+            for slot in 0..MAX_SAVES {
+                state.save(slot, 0).unwrap();
+            }
+        }
+        state.push(0, 0).unwrap();
+        assert!(state.save(0, 1).is_err());
+        assert_eq!(state.oldsave.len(), MAX_OLDSAVE);
+        assert!(state.stack_push(1).is_err());
+        assert_eq!(state.saves.len(), MAX_SAVES);
+    }
+    #[test]
+    fn fuel_is_checked_on_forward_execution_and_state_work() {
+        let mut state = state(2);
+        state.fuel = 0;
+        assert!(state.save(0, 1).is_err());
+        assert!(state.push(0, 0).is_err());
+        assert!(state.stack.is_empty());
+        assert!(state.oldsave.is_empty());
+    }
+}

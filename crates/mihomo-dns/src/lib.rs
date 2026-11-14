@@ -2,6 +2,7 @@
 //! separate upstream clients; synthesized addresses never enter those clients.
 
 mod compiled;
+mod fake_filter;
 mod fakeip;
 mod fallback;
 mod filter;
@@ -31,3 +32,9 @@ mod fake_ip_rule_set_tests;
 
 #[cfg(test)]
 mod compiled_tests;
+
+#[cfg(test)]
+mod fake_filter_tests;
+
+#[cfg(test)]
+mod fake_rule_runtime_tests;

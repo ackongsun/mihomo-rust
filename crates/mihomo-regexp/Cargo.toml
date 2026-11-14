@@ -1,0 +1,21 @@
+[package]
+name = "mihomo-regexp"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+
+[lib]
+doctest = false
+
+[features]
+default = ["std", "unicode", "perf"]
+std = []
+unicode = []
+perf = []
+track_caller = []
+
+[dependencies]
+regex-automata.workspace = true
+regex-syntax.workspace = true
+bit-set = "=0.8.0"

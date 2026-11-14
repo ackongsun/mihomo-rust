@@ -9,6 +9,7 @@ license.workspace = true
 mihomo-common.workspace = true
 mihomo-config.workspace = true
 mihomo-geodata.workspace = true
+mihomo-regexp.workspace = true
 mihomo-transport.workspace = true
 hickory-resolver.workspace = true
 ipnet.workspace = true

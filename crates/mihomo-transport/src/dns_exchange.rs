@@ -454,7 +454,7 @@ impl DnsClient {
     fn plan(&self, request: &Message) -> io::Result<QueryPlan> {
         let selection = match &self.state.options.policy {
             Some(policy) => {
-                policy.select_for_cache(&fallback_domain(request.queries[0].name())?)?
+                policy.select_for_cache(&dns_matcher_domain(request.queries[0].name())?)?
             }
             None => DnsPolicySelection {
                 endpoints: None,
@@ -663,7 +663,7 @@ async fn exchange_owned(
             )
             .await;
         };
-        let domain = fallback_domain(request.queries[0].name())?;
+        let domain = dns_matcher_domain(request.queries[0].name())?;
         if !domain.is_empty() && fallback.filter.matches_domain(&domain) {
             return exchange_group(
                 admit(&fallback.endpoints, &state.budget, state.dialer.is_some()),
@@ -886,7 +886,10 @@ fn is_ip_request(request: &Message) -> bool {
         )
 }
 
-fn fallback_domain(name: &Name) -> io::Result<String> {
+/// Render Go-compatible ASCII DNS presentation for domain matchers. This key
+/// preserves wire letter case, uses decimal escapes and never changes the
+/// original message or assumes the question is a valid hostname.
+pub fn dns_matcher_domain(name: &Name) -> io::Result<String> {
     let mut key = String::new();
     for label in name.iter() {
         for &byte in label {
@@ -914,6 +917,25 @@ fn fallback_domain(name: &Name) -> io::Result<String> {
     // This is only a matcher key; the original wire Message is unchanged.
     key.truncate(key.trim_end_matches('.').len());
     Ok(key)
+}
+
+#[cfg(test)]
+#[test]
+fn public_dns_matcher_key_preserves_case_and_uses_go_decimal_escapes() {
+    let name = Name::from_labels([
+        &[255u8, 0, b'\n', b'.', b'\\', b'A'][..],
+        b"test".as_slice(),
+    ])
+    .unwrap();
+    assert_eq!(
+        dns_matcher_domain(&name).unwrap(),
+        r"\255\000\010\.\\A.test"
+    );
+    assert_eq!(dns_matcher_domain(&Name::root()).unwrap(), "");
+    assert_eq!(
+        dns_matcher_domain(&Name::from_ascii("MiXeD.Test.").unwrap()).unwrap(),
+        "MiXeD.Test"
+    );
 }
 
 fn qualified_main(message: &Message, filter: &dyn DnsFallbackFilter) -> io::Result<bool> {

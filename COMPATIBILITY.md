@@ -1271,3 +1271,43 @@ Release和ARM64 musl构建通过，ASan为DNS/core/app三库 **945通过/0失败
 证据前缀为 `target/dns-compile-stage-*`，包含原ENOSPC日志、v1与最终输入/门禁、source/native独立审计、原TSan失败及exact诊断、九工具原始结果、CLI和二进制身份。**本批不标为全绿**；历史TSan、SS2022 Go fixture及TUN helper.pid问题仍未关闭。没有部署、SSH、Nikki切换、真实订阅/节点或OpenWrt运行验收，完整迁移目标保持active。
 
 本批归档为 `target/staged-dns-compile-dccc9b41b4bf/`；使用 staged 名称明确保留 TSan 未通过状态，非全绿验收归档。
+
+
+## Fake-IP 有序 rule 模式与有界正则（2026-11-14）
+
+`dns.fake-ip-filter-mode: rule` 复用 `CompiledDns` 的纯编译、资源绑定与运行代生命周期，支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、DOMAIN-REGEX、DOMAIN-WILDCARD、GEOSITE、RULE-SET、MATCH。首命中取 fake-ip/real-ip 动作，无命中或空列表默认 fake。RULE-SET/GEOSITE 为单 payload，保留名称大小写和冒号的字面意义，不采用 classifier 的逗号 OR；普通规则按 Go 保留 wire 查询大小写，只将 payload 小写，REGEX 默认 ASCII IgnoreCase。Classical provider 的普通三类规则仅在新 rule-filter 上下文采用该语义，既有 routing/policy/黑白名单及 domain/MRS provider 不变。
+
+规则最多1024条、每条4096B、合计1MiB；active provider最多64项，GeoSite并入既有全局64 selector上限。绑定全部资源先于 Fake-IP pool/persistence IO，即使第一条 MATCH 已决定全部流量，后续坏规则和缺资源仍拒绝。每次查询最多固定一次 serving provider catalog，并在返回/真实DNS await/分配前释放；两个固定64槽 memo 只在本查询使用，同一 provider/GeoSite 只匹配一次，资源更新不被跨查询缓存掩盖。资源失败和正则越限不当作 nonmatch 或降级到真实DNS。normal/redir-host 仅校验过滤语法与正则 profile，不绑定过滤资源或应用 active 引用64限制；disabled 保留惰性。
+
+`mihomo-regexp` 是基于 fancy-regex 0.16.2 的受限叶包，复用已锁定的 regex-automata/regex-syntax，仅新增 bit-set0.8.0/bit-vec0.8.0。没有第二运行时、线程、动态编译或 TLS/DNS 依赖。immutable bytecode/NFA 共享，每次绑定独立 cache/scratch，空 catalog 不分配运行期 mutex/cache/scratch；64式、4KiB/式、AST1024节点/深32、16捕获/16委托、compiled总4MiB、cache512KiB、scratch256KiB、单式1M/查询4M weighted work边界见 ARCHITECTURE 和 crate README。仅接受 ASCII DNS presentation≤1024B、无literal LF/CR；支持常用后向引用、lookaround、定宽lookbehind、atomic及量词/断言内capture，拒绝Unicode原文/超ASCII escape/properties、变长lookbehind、条件/平衡组、混合编号、重复命名以及forward/open/self reference。不是完整 regexp2，也不把计算预算视为 wall-clock deadline 或外部provider算法计量。
+
+固定 Go 原生语法/大小写/presentation 探针先建立合同；新增配置10组、有序过滤7组、运行时6组及transport key1组测试，regex与VM边界测试另行覆盖。原始 native paired 第一次为74共同、12拒绝通过，Rust策略9通过/1失败，失败为 `^\1(a)\.discovery\.test$` 未按合同退出1。保留原JSON/log、源码指纹和host/musl二进制，不通过放宽工具断言消除失败。随后先补两组引用回归，再于优化前按源顺序追踪已闭合capture，拒绝forward/open/self，保留量词、断言、嵌套与分支中的合法后向引用。独立只读审查核对 parser编号与group0优化顺序。新增两组未在旧实现单独运行RED，原生失败是既有缺口的实际证据。
+
+其他资源审查修复包括：两种numeric `\k`形式的引用ID在backend BitSet分配前受限；重复后向引用的width传播使用checked加乘防溢出；重复外部引用的查询级memo避免1024条规则重复扫描。没有执行未修复的大ID输入，未降低断言或扩大sanitizer豁免。vendor原始crate归档和10份逐源SHA均已独立核对，原始依赖unit suite作为来源保留但未执行，不能称上游suite通过。
+
+
+最终 `./build.sh check` **2298通过/62 suites/0失败忽略**，fmt与Clippy通过。相关 regexp/config/transport/DNS/core/app 六库 **ASan、TSan各1349通过/6 suites/0失败忽略/0诊断**，两次Cargo均exit0；nightly重建std、RUSTFLAGS/RUSTDOCFLAGS一致，ASAN_OPTIONS/LSAN_OPTIONS/TSAN_OPTIONS为空，RUST_TEST_THREADS未设置。不是全workspace sanitizer、第三方C/汇编全插桩或设备验收；本轮无报告不解释或关闭此前errno/GeoIP失败。前向引用修复前的门禁2296、六库ASan/TSan各1347和native失败均保留。Python全量设施652项通过使用本批既有结果；新旧冻结清单的全部Python源码SHA相等，Rust-only修复后未重复运行或重复计数。
+
+| 本地原生工具 | 最终本轮数量与单位 |
+| --- | --- |
+| Fake-IP rule | 74组共同/148项逐端；另12组启动拒绝/24项逐端、10项Rust策略 |
+| Fake-IP GeoSite | 88组共同场景 |
+| provider TCP | 34组共同/68项逐端；另4项策略（Go2/Rust2） |
+| 普通DNS | 190项逐端严格检查 |
+| Fake-IP rule-set | 27组共同/54项逐端；另5组启动拒绝/10项逐端、1项Rust强策略 |
+| DNS reload | 6组共同/12项逐端；另3项Rust策略 |
+| HTTP reload | 9组共同/18项逐端；另6项Rust策略 |
+| provider UDP | 12组共同/24项逐端；另2项Rust策略 |
+| DoT | 9组共同/18项逐端 |
+| DoH | 10组共同/20项逐端 |
+
+十套本轮工具全部exit0，CLI另3项验证安全单次故障事件、旧服务继续可用及TERM，2个诊断事件、0功能请求重试；readiness观察不算协议ack。新rule共同范围覆盖八类两动作、顺序/default、ASCII高级capture与大小写、Go十进制DNS presentation、GeoSite/MRS/Classical、HTTP更新/500/cache、reload、query types/hosts/inactive。任意binary-label Fake-IP分配不在共同保证内；binary-label共同场景通过real-ip分支验证匹配，未扩展既有pool/persistence的严格hostname边界。
+
+新工具合同为 `fakeip-rule-v2-ascii-regexp-profile`；独立完整Go基线的binary SHA、oracle、74共同labels、12拒绝、3项独立观察和7项regex发现均核对。Go未持久化内存池重载的noncollision=false、地址重用与reverseMISS仍为单独观察，不计共同成功；Rust必须验证fresh不同于old、分配后old→HIT/fresh→MISS且零DNS。只改Rust时复用相同合同/工具/固定Go的完整基线，未将缺失或失败策略改作观察。独立native审计核对全部本轮退出记录、逐项结果、辅助计数、最终binary SHA和703份冻结输入，未借上批通过结果充数。
+
+
+主机Release **14,184,256B**，SHA256 `28ed4798d2c7b9ceff20195e9a84d39578c301df7b3388af13671917b0304819`；ARM64 musl静态主程序 **14,020,920B（约13.37MiB）**，SHA256 `565cfe1b64031ebb019d443034197ac43b8ed8228d6f899e91eeaa990a5a2e1f`。ELF machine183、无PT_INTERP/PT_DYNAMIC；比前批DNS编译计划增加127,656B，是整批差值，不据此推导RSS或启动延迟。
+
+最终证据前缀为 `target/fakeip-rule-final-*`，包括703份源码/manifest/tool指纹、门禁/Release/sanitizer/cross环境与退出记录、十工具原始JSON/log、CLI、vendor核对、独立native审计及acceptance。修复前 `target/fakeip-rule-stage-*` 原始失败、输入、host/musl二进制和两个原源码的精确SHA恢复副本一并保留；其Python652与完整Go v2基线按不变源码/合同复用。归档为 `target/accepted-fakeip-rule-565cfe1b6403/`。
+
+**范围限制**：本批最终所选合同通过，不能外推完整regexp2、任意binary-label Fake-IP分配、IPv6合成、动态代理成员、GeoSite自动下载、生产负载或OpenWrt运行验收。历史TSan/GeoIP、SS2022 Go fixture和TUN helper.pid未关闭。本轮没有SSH、部署、Nikki切换、真实订阅或代理节点流量；整体迁移目标保持active。

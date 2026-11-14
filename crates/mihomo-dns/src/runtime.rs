@@ -18,7 +18,7 @@ use mihomo_transport::AddressResolver;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::filter::DomainFilter;
+use crate::fake_filter::{FakeIpFilter, FakeIpFilterPlan};
 use crate::policy::PolicyRuleSets;
 use crate::redir_host::RedirHostCache;
 use crate::{CompiledDns, FakeIpPool};
@@ -77,7 +77,7 @@ pub struct DnsRuntime {
     direct_resolver: Arc<AddressResolver>,
     bootstrap: Option<(Arc<DnsClient>, Arc<AddressResolver>)>,
     hosts: Arc<Hosts>,
-    filter: DomainFilter,
+    filter: FakeIpFilter,
     pool: Option<Arc<FakeIpPool>>,
     mapping: Option<RedirHostCache>,
     persistence: Option<PathBuf>,
@@ -109,7 +109,7 @@ impl DnsRuntime {
                 crate::compiled::validate_listener(&DnsEndpoint::parse(endpoint)?, listen)?;
             }
         }
-        DomainFilter::validate_fake(&config.fake_ip_filter)?;
+        FakeIpFilterPlan::validate(config)?;
         Ok(())
     }
 
@@ -477,7 +477,7 @@ impl DnsRuntime {
             if matches!(
                 query.query_type(),
                 RecordType::A | RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB
-            ) && self.filter.should_fake(&host)?
+            ) && self.filter.should_fake_query(query.name(), &host)?
             {
                 match query.query_type() {
                     RecordType::A => {

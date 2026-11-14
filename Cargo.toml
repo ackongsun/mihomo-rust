@@ -24,6 +24,7 @@ members = [
     "crates/mihomo-tls",
     "crates/mihomo-geodata",
     "crates/mihomo-dns",
+    "crates/mihomo-regexp",
     "crates/mihomo-log",
     "crates/mihomo-api",
     "crates/mihomo-tun",
@@ -118,6 +119,7 @@ mihomo-reality = { path = "crates/mihomo-reality", version = "0.1.0" }
 mihomo-tls = { path = "crates/mihomo-tls", version = "0.1.0" }
 mihomo-geodata = { path = "crates/mihomo-geodata", version = "0.1.0" }
 mihomo-dns = { path = "crates/mihomo-dns", version = "0.1.0" }
+mihomo-regexp = { path = "crates/mihomo-regexp", version = "0.1.0" }
 mihomo-log = { path = "crates/mihomo-log", version = "0.1.0" }
 mihomo-api = { path = "crates/mihomo-api", version = "0.1.0" }
 mihomo-tun = { path = "crates/mihomo-tun", version = "0.1.0" }
