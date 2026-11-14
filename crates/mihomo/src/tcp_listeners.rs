@@ -33,6 +33,49 @@ impl Kind {
 const KINDS: [Kind; 3] = [Kind::Mixed, Kind::Http, Kind::Socks];
 type Bindings = [Option<Binding>; 3];
 
+/// Pure conventional listener definitions, in stable protocol-role order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    ip: IpAddr,
+    addresses: [Option<SocketAddr>; 3],
+}
+
+impl Plan {
+    pub(crate) fn from_general(general: &General) -> io::Result<Self> {
+        let ip = if !general.allow_lan {
+            Ipv4Addr::LOCALHOST.into()
+        } else if general.bind_address == "*" {
+            Ipv4Addr::UNSPECIFIED.into()
+        } else {
+            general
+                .bind_address
+                .parse()
+                .map_err(|_| invalid("invalid TCP listener bind address"))?
+        };
+        let addresses = [general.mixed_port, general.port, general.socks_port].map(|port| {
+            port.filter(|port| *port != 0)
+                .map(|port| SocketAddr::new(ip, port))
+        });
+        for (index, address) in addresses.iter().enumerate() {
+            if address.is_some() && addresses[..index].contains(address) {
+                return Err(invalid("duplicate TCP listener address"));
+            }
+        }
+        Ok(Self { ip, addresses })
+    }
+
+    pub(crate) fn bind_ip(self) -> IpAddr {
+        self.ip
+    }
+
+    pub(crate) fn entries(self) -> impl Iterator<Item = (Kind, SocketAddr)> {
+        KINDS
+            .into_iter()
+            .zip(self.addresses)
+            .filter_map(|(kind, address)| address.map(|address| (kind, address)))
+    }
+}
+
 #[derive(Clone)]
 struct Binding {
     listener: Arc<TcpListener>,
@@ -98,7 +141,7 @@ impl Control {
     }
 
     pub(crate) async fn prepare(&self, general: &General) -> io::Result<Prepared> {
-        let wanted = addresses(general)?;
+        let wanted = Plan::from_general(general)?;
         let (previous, revision) = {
             let current = self
                 .shared
@@ -111,10 +154,7 @@ impl Control {
             (current.bindings.clone(), current.revision)
         };
         let mut bindings = std::array::from_fn(|_| None);
-        for (index, address) in wanted.into_iter().enumerate() {
-            let Some(address) = address else {
-                continue;
-            };
+        for (kind, address) in wanted.entries() {
             let listener = match previous
                 .iter()
                 .flatten()
@@ -123,10 +163,10 @@ impl Control {
                 Some(binding) => binding.listener.clone(),
                 None => Arc::new(TcpListener::bind(address).await?),
             };
-            bindings[index] = Some(Binding {
+            bindings[kind.index()] = Some(Binding {
                 listener,
                 address,
-                kind: KINDS[index],
+                kind,
             });
         }
         Ok(Prepared {
@@ -332,28 +372,6 @@ fn validate(current: &Current, prepared: &Prepared) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-fn addresses(general: &General) -> io::Result<[Option<SocketAddr>; 3]> {
-    let ip: IpAddr = if !general.allow_lan {
-        Ipv4Addr::LOCALHOST.into()
-    } else if general.bind_address == "*" {
-        Ipv4Addr::UNSPECIFIED.into()
-    } else {
-        general
-            .bind_address
-            .parse()
-            .map_err(|_| invalid("invalid TCP listener bind address"))?
-    };
-    let addresses = [general.mixed_port, general.port, general.socks_port].map(|port| {
-        port.filter(|port| *port != 0)
-            .map(|port| SocketAddr::new(ip, port))
-    });
-    for (index, address) in addresses.iter().enumerate() {
-        if address.is_some() && addresses[..index].contains(address) {
-            return Err(invalid("duplicate TCP listener address"));
-        }
-    }
-    Ok(addresses)
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)

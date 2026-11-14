@@ -781,9 +781,9 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 
 ## 下一阶段架构优先级（2026-11-14）
 
-当前常见显式代理已具备主要功能，完成 DNS 编译诊断后优先收敛以下三项。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。以下为后续计划，尚未实施或量测收益。
+当前常见显式代理已具备主要功能，DNS 编译诊断与下述常规 TCP 监听计划已完成；TLS 共享和 DNS 成本实测继续按次序推进。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。
 
-1. **统一启动与重载的纯监听计划。** `runtime` 与 `tcp_listeners` 重复推导常规 TCP 监听地址，`reload_policy` 另以字段归一化比较资源变化。先共享小型、无 IO 的常规监听计划，供启动绑定、重载准备和兼容检查使用，再按实际需要纳入 TUN 派生；保留纯编译→准备→发布/退休分层，不引入通用资源框架。验收覆盖端口0、LAN/wildcard/IPv6、重复地址、协议角色换位、绑定失败保旧及透明入口限制。
+1. **统一启动与重载的纯监听计划（常规 TCP 已完成）。** `tcp_listeners::Plan` 为启动绑定、重载准备和兼容检查提供固定角色的地址计划，详见下节合同。TUN 派生和透明监听仍由原 owner 管理；保留纯编译→准备→发布/退休分层，不引入通用资源框架。
 2. **按角色共享已准备的 TLS 信任材料。** core 的代理/DNS 已共享本代 TLS，测速、API 和资源下载仍分别构造客户端。后续通过准备阶段注入共享材料，保留普通 TLS、WSS、DoH、Vision 的 profile、verify/skip-verify 边界及 HTTP-only 惰性行为；以加载次数、失败传播、证书校验和重载隔离验证，不提前宣称启动或 RSS 改善。
 3. **先测 DNS 成本，再决定复用。** 当前每上游尝试会复制请求并持有独立 future，DoT/DoH 查询独占连接及握手。先以本地合成端点测量冷查询、缓存命中、TTL过期、失败上游与并发满载的延迟、握手数、分配和容量占用；有证据后再选择局部优化或有界连接复用，并保持运行代、DNS角色、路由身份、取消和预算隔离。现有成本不能直接认定为历史访问慢的原因。
 
@@ -793,3 +793,12 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - 诊断不保留原配置、正则、provider 名、backend 错误或 source 链。Display/Debug 仅输出静态 field/code，避免 anyhow 启动错误展开绕过脱敏；不按错误文案猜字段、不重新编译正则定位索引。资源绑定只有通用信息时仍归 `dns`，聚合预算不伪造具体条目。
 - core 的 `CoreError::DnsCompile` 保留安全诊断，不把不支持、语法及容量错误统一伪装为 ConfigError::Unsupported；OnceLock 失败再次读取时复制 typed metadata。app 的重载监督器提取 compile/resource 的 field/code，并保留 stage/io_kind，在消费失败处记录一次；HTTP receipt 与旧运行代保留合同不变。典型日志为 `stage="compile" field="dns.fake-ip-filter" code="unsupported-regex"`，绑定失败可为 `stage="dns" field="dns.fallback-filter.geoip" code="resource-binding-failed"`。
 - config 只调整既有 Validation 的角色字段；Unsupported 分类保持。加密上游缺 literal bootstrap 归 `dns.default-nameserver`，respect-rules 缺节点引导解析器归 `dns.proxy-server-nameserver`。本批不新增协议、配置开关、依赖、任务或查询热路径处理。
+
+
+## 常规 TCP 监听计划与重载策略（2026-11-14）
+
+- app 内 `tcp_listeners::Plan` 只保存 bind IP 与 Mixed/HTTP/SOCKS 三个固定槽，无资源 IO、分配或新依赖。`None`/`0` 均禁用；LAN=false 的有效地址是 IPv4 loopback，LAN=true 的 `*` 是 IPv4 wildcard，字面 IPv6 保持 family，General IPv6 只参与原 TUN 派生。完整配置仍先校验 bind-address，即使 LAN=false 或普通监听全部关闭也不接受非法输入。
+- 启动纯编译在 core 配置/协议编译后构造计划，`-t` 与真实启动使用同一检查，绑定阶段接收该产物。修复旧 `-t` 接受重复常规端口的问题：任意两个常规角色指向同一非零端口时，提前返回 InvalidInput/固定文本，不先初始化 provider、TLS、DNS 或 TUN。合法但已占用的端口仍可通过纯校验，真实绑定保留 AddrInUse 与 RAII 回滚。重复检查仅限三种常规入口，不扩展到 DNS/controller/transparent。
+- 重载准备按同源计划的角色槽迭代，仍按实际地址复用已有 socket；角色换位只改变新连接的 handler，既有流保持原协议。准备期间的绑定、revision/owner 检查、接纳容量、安装与排空顺序不变。常规计划的重复配置在重载策略检查归 InvalidConfig（HTTP force=true 为400）；HTTP force=false 仍保留当前监听字段后再检查，不因未应用的请求端口拒绝。其他配置/控制面 guard 的既有优先级保持。
+- 兼容检查通过穷尽解构 General 明确区分常规地址、透明端口、原始 LAN/bind 策略及可重载 mode/TUN IPv6；新增 General 字段需要显式分类。即使有效地址等价或没有常规监听，无 rebind 能力时修改原始 LAN/bind 仍要求重启；任一侧透明入口启用时，常规端口、LAN/bind 与 DNS 地址仍受启动 self-targets 限制。透明 wildcard 双栈绑定、TUN 地址与 DNS 劫持派生保持原逻辑。
+- 本批减少重复推导及克隆后清空 General 的比较，不承诺已测得启动延迟、RSS 或吞吐收益。主机门禁、sanitizer、原生互通与设备验收分别记录在 COMPATIBILITY.md；未扩展当前设备验收范围。

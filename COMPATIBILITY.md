@@ -1371,3 +1371,21 @@ Release和ARM64 musl构建通过。主机主程序 **14,184,848B**，SHA256 `3d8
 Release与ARM64 musl构建通过。主机主程序 **14,201,664B**，SHA256 `9721835243df2f9e312d7e7b8bfd57d91901752f51dec70993e7ad88a728fb43`；musl **14,045,840B（约13.40MiB）**，SHA256 `0099c0750b2d42fb9391ae7f19846ac1eb6c2fbae240ea6531bd1972a611969d`，ELF machine183、无PT_INTERP/PT_DYNAMIC，比前批增加9,848B。体积不代表RSS、启动延迟、吞吐或长稳。
 
 证据为 `target/dns-diagnostic-*`，包括原RED/中间失败、冻结清单、完整门禁与sanitizer环境/日志/退出记录、独立进程及Go重载结果、独立审查及stage-result；归档 `target/accepted-dns-diagnostic-0099c0750b2d/`。常见静态代理配置已具备主要功能，下一阶段优先共享启动/重载监听计划，再评估按角色TLS材料共享与DNS成本实测。动态proxy-provider、核心TUN自动路由及当前设备长稳仍是独立缺口。本轮无SSH、部署、真实订阅或节点流量，整体迁移目标继续active。
+
+## 共享常规 TCP 监听计划（2026-11-14）
+
+`tcp_listeners::Plan` 用固定 Mixed/HTTP/SOCKS 槽位统一启动编译/绑定、重载准备和兼容检查；角色转换复用原枚举。General 的固定资源策略改为穷尽字段分类，保留原始 LAN/bind 比较、透明入口 guard 和独立 TUN 派生；不增加依赖、任务或逐连接工作。修复旧 `-t` 接受重复常规端口的缺口：启动及纯校验在必需资源 IO 前返回 InvalidInput；正常 HTTP force=true 重载重复地址为400，force=false仍先保留当前监听。合法但已占用的端口通过纯校验，真实绑定继续 AddrInUse/回滚，未扩大透明重绑能力。
+
+新增7组Rust合同测试，修复前真实RED为4通过/3失败（纯校验错误接受、启动先发生资源错误、重载错误分类）。其余旧测试仅迁移计划入口，原地址/角色/拒绝断言保持。最终 `./build.sh check` **2367通过/62 suites/0失败忽略**，fmt/Clippy通过；717项源码输入集合和SHA由独立审查核对，新7项逐项通过。
+
+app **ASan508通过/0失败忽略/无诊断/exit0**；**TSan507通过/1失败/1处errno竞争/exit101，未通过，末尾SIGABRT6**。失败为既有 `log_sink_reload_tests::sink_open_failure_after_cache_apply_restores_provider_selected_and_runtime`，发生在 Fixture::new 的日志资源准备，尚未进入故障注入或新Plan路径。报告的4B读来自std errno→metadata，写来自已结束的另一测试线程set_errno→Directory::drop→remove_dir_all；两fixture为独立mkdtemp。此证据与线程存储/运行时建模问题相容，但不足以认定误报、排除调度影响、证明同目录销毁或与历史std-only报告同根因。原stat路径、原始errno/kind未保留在panic中，根因仍未确认。新增7项在原完整TSan均通过，不能代替整库通过；保留失败二进制/日志/环境/输入和只读分析，未重跑、抑制、降低并发或放宽断言。两次sanitizer均nightly重建std、RUSTFLAGS/RUSTDOCFLAGS一致，ASAN_OPTIONS/LSAN_OPTIONS/TSAN_OPTIONS为空、RUST_TEST_THREADS未设置，非全workspace或设备插桩。
+
+独立Release进程 **10项通过**：三对角色重复被 `-t` 拒绝，所有合法端口被夹具占用时 `-t` 仍通过；三次HTTP force=true重复配置各400并保留旧监听，force=false忽略请求绑定字段，有效重载随后恢复，TERM排空且只记3条拒绝事件。Go/Rust基础TCP **176项严格检查/1项一致观察**，HTTP重载 **9共同组/6 Rust策略**通过，含角色换位、旧流及半关闭；固定Go版本/SHA与前批一致。均只用合成owned loopback，功能请求单次，不将readiness重复计为功能重试。
+
+首次DNS重载为 **6共同组全过/2 Rust策略过/1策略失败**：UDP占用策略报告Python Errno48，原日志无traceback，未确定具体bind调用。检查发现确定的夹具弱点：仅预留UDP端口不能证明同号TCP起初可用，且释放检查位于多次网络请求之后，可能与夹具自身临时端口使用混淆。现改为独占双协议预检、释放另一协议后单次PUT503、立即重新绑定该协议并持有到旧view/auth/core/DNS检查结束；OSError增加固定阶段，保留errno/source，setup仅保留原32次选择上限，无功能重试。新增4项设施测试，原RED包含顺序/错误阶段失败与未实现helper；首次测试mock返回值错误及所有原日志均保留。定向19项、最终Python全量 **667项通过**；修复后DNS原生矩阵 **6共同组/3 Rust策略**通过。它证明新夹具合同通过，不倒推原Err48确切原因，也不关闭历史DoH端口占用失败。
+
+Rust门禁、Release和sanitizer完成后仅上述两份Python设施源码变动；最终输入审计证明其余715份输入（含全部Rust/manifest/shell）SHA与门禁完全一致，未为Python变更重跑未受影响的Rust套件。TCP/HTTP工具源码未变，实际原生日志与二进制身份分别保存，未混用旧批通过结果。
+
+Release/ARM64 musl构建通过。主机主程序 **14,201,648B**，SHA256 `207a017df39a439556a037c265c6ee294b094df8a26605bae4b01c583ac9f105`；musl **14,042,952B（约13.39MiB）**，SHA256 `5d50f13c74be4114a0aaef024e697ea5031381293f8b70811c74a7e21a4321db`，ELF machine183、无PT_INTERP/PT_DYNAMIC，比前批减少2,888B，不据此推导性能/RSS。RED后可用空间仅185MiB，确认无Cargo/rustc后清理前批ENOSPC遗留的1536份未链接rcgu.o（约4.12GB）；原日志、源码、必要失败二进制及归档均保留，清理清单另存。
+
+证据前缀 `target/listener-plan-*`，含RED、门禁、阶段退出/源码、sanitizer原失败及分析、首次DNS失败和夹具RED/GREEN、最终Python/原生结果及独立审查；归档 `target/staged-listener-plan-5d50f13c74be/` 明确标记未全绿。下一阶段继续评估按角色共享TLS材料及DNS成本实测，不扩展长尾协议。无SSH、部署、真实订阅/节点或OpenWrt运行，整体迁移目标继续active。

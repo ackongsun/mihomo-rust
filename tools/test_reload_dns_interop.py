@@ -1,5 +1,6 @@
 """Bounded DNS reload fixture contracts; no core binary is launched."""
 from contextlib import ExitStack
+import errno
 import ipaddress
 import socket
 import threading
@@ -162,6 +163,107 @@ class ResourceTests(unittest.TestCase):
         subject.assert_bind_failure(SimpleNamespace(status=503), view, config)
         with self.assertRaises(AssertionError):
             subject.assert_bind_failure(SimpleNamespace(status=204), view, config)
+
+
+class BindRollbackTests(unittest.TestCase):
+    def policy(self, kind, put, view, auth, core, dns):
+        current = subject.configuration(12001, 12002, 12003, 12004, 12005, "initial")
+        candidate = SimpleNamespace(api=12002, disabled_port=12005)
+        suite = SimpleNamespace(policy=SimpleNamespace(case=lambda name, action:
+            action() if name.startswith("rust/" + kind + "-bind-") else None))
+        with ExitStack() as stack, patch.object(subject, "Origin", return_value=MagicMock()), \
+             patch.object(subject, "reserve_dns_sockets", wraps=subject.reserve_dns_sockets) as reserve, \
+             patch.object(subject.http, "put", side_effect=put), \
+             patch.object(subject.http, "view", side_effect=view), \
+             patch.object(subject, "authenticate_denied", side_effect=auth), \
+             patch.object(subject.http, "functional", side_effect=core), \
+             patch.object(subject, "functional", side_effect=dns):
+            try:
+                subject.rust_policies(suite, candidate, current, SimpleNamespace(), stack)
+            finally:
+                reserve.assert_called_once()
+
+    def test_released_protocol_is_captured_before_view_and_kept_through_all_old_service_checks(self):
+        for kind in ("tcp", "udp"):
+            with self.subTest(kind=kind):
+                events, attempted = [], []
+                other = socket.SOCK_DGRAM if kind == "tcp" else socket.SOCK_STREAM
+
+                def submit(_candidate, **kwargs):
+                    events.append("put")
+                    self.assertEqual(kwargs["force"], "true")
+                    self.assertEqual(kwargs["expected"], 503)
+                    attempted.append(("127.0.0.1", subject.dns_port(kwargs["payload"])))
+                    return SimpleNamespace(status=503)
+
+                def check(phase):
+                    events.append(phase)
+                    with socket.socket(socket.AF_INET, other) as contender, self.assertRaises(OSError) as raised:
+                        contender.bind(attempted[0])
+                    self.assertEqual(raised.exception.errno, errno.EADDRINUSE)
+
+                def view(_candidate):
+                    check("view")
+                    return subject.configuration(12001, 12002, 12003, 12004, 12005, "initial")
+
+                self.policy(kind, submit, view, lambda *_: check("auth"),
+                            lambda *_: check("core"),
+                            lambda *_, **kw: check("dns-tcp" if kw.get("tcp") else "dns-udp"))
+                self.assertEqual(events, ["put", "view", "auth", "core", "dns-udp", "dns-tcp"])
+                for family in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                    with socket.socket(socket.AF_INET, family) as reclaimed:
+                        reclaimed.bind(attempted[0])
+
+    def test_leaked_partial_tcp_listener_fails_before_view_or_functional_requests(self):
+        view = Mock(return_value=subject.configuration(12001, 12002, 12003, 12004, 12005, "initial"))
+        auth, core, dns = Mock(), Mock(), Mock()
+        with ExitStack() as owned:
+            def submit(_candidate, **kwargs):
+                leaked = owned.enter_context(socket.socket())
+                leaked.bind(("127.0.0.1", subject.dns_port(kwargs["payload"])))
+                leaked.listen(1)
+                return SimpleNamespace(status=503)
+
+            with self.assertRaisesRegex(OSError, "udp:partial-rebind") as raised:
+                self.policy("udp", submit, view, auth, core, dns)
+            self.assertEqual(raised.exception.errno, errno.EADDRINUSE)
+            self.assertIsInstance(raised.exception.__cause__, OSError)
+        for check in (view, auth, core, dns):
+            check.assert_not_called()
+
+    def test_submit_socket_error_keeps_errno_and_cause_but_reports_fixed_stage(self):
+        source = OSError(errno.ECONNREFUSED, "untrusted socket detail")
+        submit = Mock(side_effect=source)
+        view, auth, core, dns = Mock(), Mock(), Mock(), Mock()
+        with self.assertRaisesRegex(OSError, "udp:submit") as raised:
+            self.policy("udp", submit, view, auth, core, dns)
+        self.assertEqual(raised.exception.errno, errno.ECONNREFUSED)
+        self.assertIs(raised.exception.__cause__, source)
+        self.assertNotIn("untrusted socket detail", str(raised.exception))
+        submit.assert_called_once()
+        for check in (view, auth, core, dns):
+            check.assert_not_called()
+
+    def test_owned_setup_pair_reserves_both_protocols_and_releases_each_exact_socket(self):
+        with ExitStack() as owned:
+            tcp, udp = subject.reserve_dns_sockets(owned)
+            address = tcp.getsockname()
+            self.assertEqual(udp.getsockname(), address)
+            for family in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                with socket.socket(socket.AF_INET, family) as contender, self.assertRaises(OSError) as raised:
+                    contender.bind(address)
+                self.assertEqual(raised.exception.errno, errno.EADDRINUSE)
+            tcp.close()
+            with socket.socket() as released:
+                released.bind(address)
+                released.listen(1)
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as contender, self.assertRaises(OSError):
+                    contender.bind(address)
+        self.assertEqual(tcp.fileno(), -1)
+        self.assertEqual(udp.fileno(), -1)
+        with socket.socket() as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            tcp.bind(address)
+            udp.bind(address)
 
 
 if __name__ == "__main__":

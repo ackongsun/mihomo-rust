@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import argparse
 import copy
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import http.client
 import ipaddress
 import json
@@ -77,12 +77,11 @@ def dns_port(config):
     return int(listen.rsplit(":", 1)[1]) if config["dns"]["enable"] and listen else 0
 
 
-def reserve_dns_port(stack):
+def reserve_dns_sockets(stack):
     for _ in range(32):
         tcp = socket.socket()
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             tcp.bind(("127.0.0.1", 0))
             port = tcp.getsockname()[1]
             udp.bind(("127.0.0.1", port))
@@ -92,8 +91,21 @@ def reserve_dns_port(stack):
             continue
         stack.enter_context(tcp)
         stack.enter_context(udp)
-        return port
+        return tcp, udp
     raise AssertionError("setup DNS port allocation exhausted")
+
+
+def reserve_dns_port(stack):
+    tcp, _udp = reserve_dns_sockets(stack)
+    return tcp.getsockname()[1]
+
+
+@contextmanager
+def policy_socket_phase(kind, phase):
+    try:
+        yield
+    except OSError as error:
+        raise OSError(error.errno, f"DNS rollback {kind}:{phase}") from error
 
 
 def available_dns_port():
@@ -389,23 +401,37 @@ def rust_policies(suite, candidate, current, upstream, stack):
                                            candidate.disabled_port, "payload")
     for kind in ("tcp", "udp"):
         def occupied(kind=kind):
-            family = socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM
-            reservation = stack.enter_context(socket.socket(socket.AF_INET, family))
-            reservation.bind(("127.0.0.1", 0))
-            if kind == "tcp":
-                reservation.listen(1)
-            attempted = changed(current, "busy-" + kind, dns_port=reservation.getsockname()[1])
-            attempted["authentication"] = rejected_identity["authentication"]
-            attempted["rules"] = ["MATCH,REJECT"]
-            response = http.put(candidate, payload=attempted, force="true", expected=503)
-            assert_bind_failure(response, http.view(candidate), current)
-            authenticate_denied(candidate, rejected_identity)
-            http.functional(origin, candidate, current, "dns-bind-rollback-" + kind)
-            functional(dns_port(current), upstream, "busy-" + kind + "-udp")
-            functional(dns_port(current), upstream, "busy-" + kind + "-tcp", tcp=True)
-            other = socket.SOCK_DGRAM if kind == "tcp" else socket.SOCK_STREAM
-            with socket.socket(socket.AF_INET, other) as partial:
-                partial.bind(reservation.getsockname())
+            with ExitStack() as owned:
+                with policy_socket_phase(kind, "setup"):
+                    tcp, udp = reserve_dns_sockets(owned)
+                    reservation, released = (tcp, udp) if kind == "tcp" else (udp, tcp)
+                    address = reservation.getsockname()
+                    if kind == "tcp":
+                        reservation.listen(1)
+                    released.close()
+                attempted = changed(current, "busy-" + kind, dns_port=address[1])
+                attempted["authentication"] = rejected_identity["authentication"]
+                attempted["rules"] = ["MATCH,REJECT"]
+                with policy_socket_phase(kind, "submit"):
+                    response = http.put(candidate, payload=attempted, force="true", expected=503)
+                # Capture the released protocol immediately after the failed
+                # transaction, before issuing more functional client requests.
+                with policy_socket_phase(kind, "partial-rebind"):
+                    other = socket.SOCK_DGRAM if kind == "tcp" else socket.SOCK_STREAM
+                    partial = owned.enter_context(socket.socket(socket.AF_INET, other))
+                    partial.bind(address)
+                    if other == socket.SOCK_STREAM:
+                        partial.listen(1)
+                with policy_socket_phase(kind, "view"):
+                    assert_bind_failure(response, http.view(candidate), current)
+                with policy_socket_phase(kind, "auth"):
+                    authenticate_denied(candidate, rejected_identity)
+                with policy_socket_phase(kind, "core"):
+                    http.functional(origin, candidate, current, "dns-bind-rollback-" + kind)
+                with policy_socket_phase(kind, "old-dns-udp"):
+                    functional(dns_port(current), upstream, "busy-" + kind + "-udp")
+                with policy_socket_phase(kind, "old-dns-tcp"):
+                    functional(dns_port(current), upstream, "busy-" + kind + "-tcp", tcp=True)
         suite.policy.case("rust/" + kind + "-bind-503-retains-auth-route-and-both-dns-protocols", occupied)
 
     def fake_pool():

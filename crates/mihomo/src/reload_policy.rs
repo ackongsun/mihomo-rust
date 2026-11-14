@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use mihomo_config::Config;
+use mihomo_config::{Config, General};
 
 use crate::reload::ReloadError;
 
@@ -28,6 +28,26 @@ pub(crate) fn dns_address(config: &Config) -> Result<Option<std::net::SocketAddr
     }
 }
 
+/// Classify every General field explicitly so a new field needs a reload policy.
+fn binding_policy(general: &General) -> ([Option<u16>; 2], (bool, &str)) {
+    let General {
+        redir_port,
+        tproxy_port,
+        allow_lan,
+        bind_address,
+        mixed_port: _,
+        port: _,
+        socks_port: _,
+        mode: _,
+        // General IPv6 only controls TUN addresses, checked separately below.
+        ipv6: _,
+    } = general;
+    (
+        [*redir_port, *tproxy_port].map(|port| port.filter(|port| *port != 0)),
+        (*allow_lan, bind_address),
+    )
+}
+
 /// Permit only the listener plans whose process-owned managers are available.
 /// Compare TUN derivations against the original DNS configurations, never a
 /// clone with the candidate's DNS policy copied over the live policy.
@@ -43,41 +63,22 @@ pub(crate) fn validate_bindings(
     if current.controller != candidate.controller {
         return Err(ReloadError::RequiresRestart);
     }
-    let mut old_general = current.general.clone();
-    let mut new_general = candidate.general.clone();
-    for general in [&mut old_general, &mut new_general] {
-        general.mode.clear();
-        // General IPv6 only controls TUN addresses, checked below. DNS IPv6
-        // policy belongs to the newly prepared snapshot's resolver instead.
-        general.ipv6 = false;
-        for port in [
-            &mut general.port,
-            &mut general.socks_port,
-            &mut general.mixed_port,
-            &mut general.redir_port,
-            &mut general.tproxy_port,
-        ] {
-            *port = port.filter(|port| *port != 0);
-        }
-    }
-    let transparent = |config: &Config| {
-        [config.general.redir_port, config.general.tproxy_port]
-            .into_iter()
-            .any(|port| port.is_some_and(|port| port != 0))
-    };
-    let guarded = transparent(current) || transparent(candidate);
-    if tcp_rebind {
-        let mut adjusted = old_general.clone();
-        adjusted.port = new_general.port;
-        adjusted.socks_port = new_general.socks_port;
-        adjusted.mixed_port = new_general.mixed_port;
-        adjusted.allow_lan = new_general.allow_lan;
-        adjusted.bind_address.clone_from(&new_general.bind_address);
-        // Transparent self-loop targets still describe the startup bindings.
-        if guarded && old_general != adjusted {
-            return Err(ReloadError::RequiresRestart);
-        }
-        old_general = adjusted;
+    let old_tcp = crate::tcp_listeners::Plan::from_general(&current.general)
+        .map_err(|_| ReloadError::RequiresRestart)?;
+    let new_tcp = crate::tcp_listeners::Plan::from_general(&candidate.general)
+        .map_err(|_| ReloadError::InvalidConfig)?;
+    let (old_transparent, old_bind) = binding_policy(&current.general);
+    let (new_transparent, new_bind) = binding_policy(&candidate.general);
+    let guarded = old_transparent
+        .iter()
+        .chain(&new_transparent)
+        .any(Option::is_some);
+    // Transparent self-loop targets still describe the startup bindings.
+    // Keep the raw LAN/bind policy even when effective addresses are equal.
+    if old_transparent != new_transparent
+        || ((old_tcp != new_tcp || old_bind != new_bind) && (!tcp_rebind || guarded))
+    {
+        return Err(ReloadError::RequiresRestart);
     }
     let mut old_runtime = current.runtime.clone();
     let mut new_runtime = candidate.runtime.clone();
@@ -93,8 +94,7 @@ pub(crate) fn validate_bindings(
         new_runtime.udp_max_connections = 0;
     }
     let dns_changed = dns_address(current)? != dns_address(candidate)?;
-    if old_general != new_general
-        || old_runtime != new_runtime
+    if old_runtime != new_runtime
         || (dns_changed && (!dns_rebind || guarded))
         || (!logging.is_some_and(crate::logging::Control::has_sink)
             && (current.resolved_log_file(directory) != candidate.resolved_log_file(directory)

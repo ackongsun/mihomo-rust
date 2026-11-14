@@ -38,6 +38,16 @@ enum ListenerKind {
     Redir(SocketAddr),
 }
 
+impl From<crate::tcp_listeners::Kind> for ListenerKind {
+    fn from(kind: crate::tcp_listeners::Kind) -> Self {
+        match kind {
+            crate::tcp_listeners::Kind::Mixed => Self::Mixed,
+            crate::tcp_listeners::Kind::Http => Self::Http,
+            crate::tcp_listeners::Kind::Socks => Self::Socks,
+        }
+    }
+}
+
 /// A fully initialized set of TCP listeners and their immutable runtime plan.
 ///
 /// All required listeners are bound before construction succeeds. Dropping a
@@ -84,8 +94,12 @@ impl ProxyServer {
         Self::compile(config).map(|_| ())
     }
 
-    fn compile(config: &Config) -> anyhow::Result<RuntimeGenerations> {
-        Ok(RuntimeGenerations::from_config(config)?)
+    fn compile(
+        config: &Config,
+    ) -> anyhow::Result<(RuntimeGenerations, crate::tcp_listeners::Plan)> {
+        let generations = RuntimeGenerations::from_config(config)?;
+        let listeners = crate::tcp_listeners::Plan::from_general(&config.general)?;
+        Ok((generations, listeners))
     }
 
     /// Compile configuration and bind every enabled TCP listener.
@@ -131,10 +145,17 @@ impl ProxyServer {
         if let Some(stopped) = &stopped {
             crate::preparation::check_stopped(stopped)?;
         }
-        let generations = Self::compile(config)?;
+        let (generations, listeners) = Self::compile(config)?;
         let snapshot = generations.pin()?.snapshot().clone();
-        let result =
-            Self::bind_compiled(config, directory, snapshot.clone(), generations, stopped).await;
+        let result = Self::bind_compiled(
+            config,
+            directory,
+            snapshot.clone(),
+            generations,
+            listeners,
+            stopped,
+        )
+        .await;
         if result.is_err() {
             snapshot.shutdown_resolver().await;
         }
@@ -146,6 +167,7 @@ impl ProxyServer {
         directory: &std::path::Path,
         snapshot: Arc<RuntimeSnapshot>,
         generations: RuntimeGenerations,
+        listener_plan: crate::tcp_listeners::Plan,
         requested_stop: Option<watch::Receiver<bool>>,
     ) -> anyhow::Result<Self> {
         use crate::preparation::check_stopped;
@@ -196,30 +218,14 @@ impl ProxyServer {
             None
         };
         check_stopped(stopped)?;
-        let ip: IpAddr = if !config.general.allow_lan {
-            Ipv4Addr::LOCALHOST.into()
-        } else if config.general.bind_address == "*" {
-            Ipv4Addr::UNSPECIFIED.into()
-        } else {
-            config
-                .general
-                .bind_address
-                .parse()
-                .context("invalid bind-address")?
-        };
+        let ip = listener_plan.bind_ip();
         let mut listeners = Vec::new();
-        for (port, kind) in [
-            (config.general.mixed_port, ListenerKind::Mixed),
-            (config.general.port, ListenerKind::Http),
-            (config.general.socks_port, ListenerKind::Socks),
-        ] {
+        for (kind, address) in listener_plan.entries() {
             check_stopped(stopped)?;
-            if let Some(port) = port.filter(|port| *port != 0) {
-                let listener = TcpListener::bind((ip, port))
-                    .await
-                    .context("binding a required TCP listener")?;
-                listeners.push((listener, kind));
-            }
+            let listener = TcpListener::bind(address)
+                .await
+                .context("binding a required TCP listener")?;
+            listeners.push((listener, kind.into()));
         }
         let transparent_ports = [
             (config.general.tproxy_port.filter(|port| *port != 0), false),
@@ -555,11 +561,7 @@ impl ProxyServer {
                     let udp_budget = manager_udp_budget.clone();
                     let local_ips = local_ips.clone();
                     let self_targets = self_targets.clone();
-                    let kind = match kind {
-                        crate::tcp_listeners::Kind::Mixed => ListenerKind::Mixed,
-                        crate::tcp_listeners::Kind::Http => ListenerKind::Http,
-                        crate::tcp_listeners::Kind::Socks => ListenerKind::Socks,
-                    };
+                    let kind = kind.into();
                     async move {
                         let _ = handle_connection(
                             socket,

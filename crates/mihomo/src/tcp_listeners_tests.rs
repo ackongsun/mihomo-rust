@@ -419,33 +419,33 @@ fn requested_addresses_follow_the_runtime_ip_rules_and_reject_duplicate_roles() 
         ..General::default()
     };
     assert_eq!(
-        addresses(&requested).unwrap(),
+        Plan::from_general(&requested).unwrap().addresses,
         [Some("127.0.0.1:17890".parse().unwrap()), None, None]
     );
     requested.allow_lan = true;
     assert_eq!(
-        addresses(&requested).unwrap()[0],
+        Plan::from_general(&requested).unwrap().addresses[0],
         Some("0.0.0.0:17890".parse().unwrap())
     );
     requested.bind_address = "::1".into();
     assert_eq!(
-        addresses(&requested).unwrap()[0],
+        Plan::from_general(&requested).unwrap().addresses[0],
         Some("[::1]:17890".parse().unwrap())
     );
     requested.port = Some(17890);
     assert_eq!(
-        addresses(&requested).unwrap_err().kind(),
+        Plan::from_general(&requested).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
     );
     requested.port = None;
     requested.bind_address = "private-invalid-address".into();
     assert_eq!(
-        addresses(&requested).unwrap_err().kind(),
+        Plan::from_general(&requested).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
     );
     requested.allow_lan = false;
     assert_eq!(
-        addresses(&requested).unwrap()[0],
+        Plan::from_general(&requested).unwrap().addresses[0],
         Some("127.0.0.1:17890".parse().unwrap())
     );
 }
