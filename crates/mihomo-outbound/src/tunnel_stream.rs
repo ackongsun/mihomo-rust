@@ -47,13 +47,20 @@ impl TunnelStream {
     pub fn new(inner: impl Into<ProxyStream>, prefix: Vec<u8>) -> Self {
         Self {
             inner: inner.into(),
-            prefix,
+            prefix: if prefix.is_empty() {
+                Vec::new()
+            } else {
+                prefix
+            },
             prefix_offset: 0,
             on_error: None,
         }
     }
 
-    /// Bytes read beyond the handshake reply, served before the socket.
+    /// Original over-read bytes while replay is in progress.
+    ///
+    /// Partial reads retain the complete prefix here. Once the final byte is
+    /// delivered, this returns an empty slice and the allocation is released.
     pub fn prefix(&self) -> &[u8] {
         &self.prefix
     }
@@ -89,12 +96,19 @@ impl AsyncRead for TunnelStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.get_mut();
         let remaining = &this.prefix[this.prefix_offset..];
         if !remaining.is_empty() {
             let take = remaining.len().min(buf.remaining());
             buf.put_slice(&remaining[..take]);
             this.prefix_offset += take;
+            if this.prefix_offset == this.prefix.len() {
+                this.prefix = Vec::new();
+                this.prefix_offset = 0;
+            }
             return Poll::Ready(Ok(()));
         }
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
@@ -255,5 +269,136 @@ mod tests {
         tunnel.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"hello");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replay_allocation_is_released_with_the_final_partial_read() {
+        let endpoint = "127.0.0.1:1".parse().unwrap();
+        let mut prefix = Vec::with_capacity(4096);
+        prefix.extend_from_slice(b"early");
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let mut stream = TunnelStream::new(
+            ProxyStream::with_codec(FailedIo, endpoint, endpoint),
+            prefix,
+        )
+        .with_error_callback(move |kind| {
+            assert_eq!(kind, io::ErrorKind::ConnectionReset);
+            observed.fetch_add(1, Ordering::Relaxed);
+        });
+        let capacity = stream.prefix.capacity();
+        assert!(capacity >= 4096);
+        let mut first = [0; 2];
+        assert_eq!(stream.read(&mut first).await.unwrap(), 2);
+        assert_eq!(&first, b"ea");
+        assert_eq!(stream.prefix(), b"early");
+        assert_eq!(stream.prefix_remaining(), 3);
+        assert_eq!(stream.prefix.capacity(), capacity);
+        let mut last = [0; 16];
+        assert_eq!(stream.read(&mut last).await.unwrap(), 3);
+        assert_eq!(&last[..3], b"rly");
+        // Free the allocation in this poll, even though the stream stays live.
+        // clear() alone would retain all 4096 bytes.
+        assert_eq!(stream.prefix.capacity(), 0);
+        assert_eq!(stream.prefix_offset, 0);
+        assert!(stream.prefix().is_empty());
+        assert_eq!(stream.prefix_remaining(), 0);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            stream.read(&mut last).await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn empty_replay_allocation_is_released_during_construction() {
+        let endpoint = "127.0.0.1:1".parse().unwrap();
+        let prefix = Vec::with_capacity(4096);
+        assert!(prefix.capacity() >= 4096);
+        let stream = TunnelStream::new(
+            ProxyStream::with_codec(FailedIo, endpoint, endpoint),
+            prefix,
+        );
+        assert_eq!(stream.prefix.capacity(), 0);
+        assert!(stream.prefix().is_empty());
+        assert_eq!(stream.prefix_remaining(), 0);
+    }
+
+    #[test]
+    fn zero_capacity_read_preserves_replay_and_does_not_report_a_socket_failure() {
+        let endpoint = "127.0.0.1:1".parse().unwrap();
+        for prefix in [Vec::new(), b"early".to_vec()] {
+            let expected = prefix.clone();
+            let capacity = prefix.capacity();
+            let count = Arc::new(AtomicUsize::new(0));
+            let observed = count.clone();
+            let mut stream = TunnelStream::new(
+                ProxyStream::with_codec(FailedIo, endpoint, endpoint),
+                prefix,
+            )
+            .with_error_callback(move |_| {
+                observed.fetch_add(1, Ordering::Relaxed);
+            });
+            let mut context = Context::from_waker(std::task::Waker::noop());
+            let mut empty = [];
+            let mut empty = ReadBuf::new(&mut empty);
+            assert!(matches!(
+                Pin::new(&mut stream).poll_read(&mut context, &mut empty),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(stream.prefix(), expected);
+            assert_eq!(stream.prefix_remaining(), expected.len());
+            assert_eq!(stream.prefix.capacity(), capacity);
+            assert_eq!(stream.prefix_offset, 0);
+            if !expected.is_empty() {
+                let mut bytes = [0; 16];
+                let mut bytes = ReadBuf::new(&mut bytes);
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_read(&mut context, &mut bytes),
+                    Poll::Ready(Ok(()))
+                ));
+                assert_eq!(bytes.filled(), expected);
+            }
+            assert!(matches!(
+                Pin::new(&mut stream).poll_read(&mut context, &mut empty),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+            let mut bytes = [0; 1];
+            let mut bytes = ReadBuf::new(&mut bytes);
+            assert!(
+                matches!(Pin::new(&mut stream).poll_read(&mut context, &mut bytes), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset)
+            );
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_release_keeps_writes_and_reads_after_half_close_usable() {
+        let endpoint = "127.0.0.1:1".parse().unwrap();
+        let (local, mut remote) = tokio::io::duplex(32);
+        let mut stream = TunnelStream::new(
+            ProxyStream::with_codec(local, endpoint, endpoint),
+            b"early".to_vec(),
+        )
+        .with_error_callback(|_| panic!("ordinary replay and half-close are not failures"));
+        stream.write_all(b"upload").await.unwrap();
+        stream.flush().await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut upload = [0; 6];
+        remote.read_exact(&mut upload).await.unwrap();
+        assert_eq!(&upload, b"upload");
+        assert_eq!(remote.read(&mut [0; 1]).await.unwrap(), 0);
+        remote.write_all(b"later").await.unwrap();
+        remote.shutdown().await.unwrap();
+        let mut prefix = [0; 5];
+        stream.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, b"early");
+        assert_eq!(stream.prefix.capacity(), 0);
+        assert!(stream.prefix().is_empty());
+        let mut tail = Vec::new();
+        stream.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"later");
     }
 }

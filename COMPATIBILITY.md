@@ -1578,3 +1578,20 @@ SOCKS数值IPv4/IPv6头分别10/22B，上限取实际目标UDP能力与外层扣
 新host主程序 **7,688,000B**，SHA `2009a9ee7c89d68faebe540adf0a2bc6cd1033ef747da45216b0693059ea0443`；ARM64 musl静态ELF **8,440,072B（约8.05MiB）**，SHA `85e5644ce53161bbe3a4cdca12f2e005f8bc3c7c41475716fccb9b107ce4f9fc`，AArch64 machine183、无INTERP/DYNAMIC、无symtab且保留eh_frame。相对DoH批次增加192B，profile仍z/fat/unwind，依赖/lock/features未变。
 
 证据前缀 `target/udp-size-*`：原始socket默认值、RED输入/patch及unit/process失败、最终730份冻结输入、focused/gate/Release/cross、process-green、native原log/exit与audit。独立只读审查确认五处调用、资源所有权、测试断言与验证范围；所有失败证据保留。Linux透明两处本机仅静态审查和cross构建，FlowTable内存回复夹具不证明透明内核收发；无SSH、部署、真实订阅/节点、sanitizer重建、设备RSS/吞吐或长稳验收，不关闭历史失败。
+
+
+## TCP 握手前缀释放与空读取边界（2026-11-14）
+
+`TunnelStream`旧实现消费HTTP CONNECT越读前缀时只推进offset，原Vec会常驻到连接关闭。HTTP读取块4096B，因此最后一次越读最多4095B；只有收到前缀且已消费完的此类流受益，256条此类连接理论上可少保留接近1MiB已消费载荷。这是有限资源浪费，不是无界泄漏，也不是实测RSS或进程内存上界；普通空前缀的DIRECT/加密代理不据此推算相同收益。
+
+修复仅在原owner内调整Vec生命周期：构造空但有容量的前缀时释放，部分读取仍保留原Vec，最后字节交付的同次poll释放并重置偏移，然后直接返回成功，不在同次poll继续读取底层。`prefix()`部分重放时仍返回完整原前缀，耗尽后返回空slice；公开观察行为已有Rustdoc与架构说明，未改成剩余slice。零容量ReadBuf直接成功，不消费前缀、不poll底层或触发错误回调；下次实际IO错误仍保留原Kind并只报告一次。写入/vectored write/flush/shutdown、EOF、半关闭后的继续下行和连接所有权保持。没有新增依赖、配置、复制、队列或任务，TCP256/UDP64/测速8与现有缓冲上限不变。
+
+先新增 **4项**确定性回归，并加强既有HTTP CONNECT early payload用例的耗尽断言。真实RED为outbound **61通过/5失败**：4项新用例及该HTTP入口断言均失败，无编译失败。覆盖4096B容量承载5字节、部分/最后读取、空Vec有容量的构造、手工零容量ReadBuf（无前缀/有前缀/耗尽后）、FailedIo与一次回调，以及duplex上传、写半关闭、前缀和后续tail读取；不依赖RSS或TCP合包来判定底层Vec释放。公开HTTP入口用例保持原握手与early payload行为检查。
+
+修后app **522**、core **325**、outbound **66**，合计 **913项定向通过**。首次完整门禁只因构造器if字段的rustfmt排版退出1，未到Clippy或单元；原日志保留。随后仅格式化，格式前源文件与原focused输入保留，两个完整测试模块与RED逐字一致，focused源码到最终格式化源码之间仅布局变化。最终 `./build.sh check` **2463通过/63 suites/0失败忽略**，fmt与严格Clippy通过，验证最终格式化源码。最终730份输入冻结后workspace Release、正式ARM64 musl cross及outbound Release **66通过/1 suite/0失败忽略**通过；没有将913项debug定向说成三包Release验证。
+
+同一新Release与固定Go `ac017cdd`（SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`）的原生TCP **176严格检查/1一致观察**、HTTP **30严格检查/3差异观察**通过。HTTP差异仍为Upgrade写半关闭能力、请求头资源政策和Connection提名hop字段处理，观察不计共同严格通过；工具功能请求单次，不因失败重试。所选对照覆盖入口、认证、规则、代理链、半关闭和HTTP行为，不扩成全加密协议、设备或完整重载等价，也未重跑未改的Python全量。Vec释放的直接证明来自容量/时序回归，不把Go wire对照或RSS采样替代该证明。
+
+新host主程序 **7,688,000B**，SHA `953d3c4ad651562fc5fcc82529f315779afdeeae9a2aaa1f8cd9235c15f8e04f`；ARM64 musl静态ELF **8,438,472B（约8.05MiB）**，SHA `adcbb8b3366399818ffcad2ee0352084e736acfe78185e3f223cec9270914c6a`，machine183、无INTERP/DYNAMIC、无symtab且保留eh_frame。相对UDP批次少1600B，是当前源码下的实际构建结果，不据此概括优化倍率。profile仍z/fat/unwind，依赖、lock和features未改；构建环境清除外部编译覆盖变量。
+
+证据前缀 `target/tunnel-prefix-*`：RED输入/patch与按原HEAD加patch重建且SHA匹配的两份源文件、格式前源码与focused输入、首次格式失败及最终门禁、Release/cross/outbound Release、TCP/HTTP原生log/exit、最终audit。最终源码与冻结清单一致，完整测试模块从RED到最终未降低断言；独立只读审查核对合同、生命周期、计数及产物身份。分配器可缓存已释放内存页，本批不声称已测得RSS下降、吞吐或长稳改善；无SSH、部署、真实订阅/节点、sanitizer重建或OpenWrt运行验收，不关闭历史失败。

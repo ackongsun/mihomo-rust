@@ -388,6 +388,7 @@ mod tests {
         let mut data = [0u8; 5];
         tunnel.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"early");
+        assert!(tunnel.prefix().is_empty());
         server.await.unwrap();
     }
 
