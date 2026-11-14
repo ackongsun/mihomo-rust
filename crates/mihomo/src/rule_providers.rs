@@ -329,7 +329,7 @@ impl Prepared {
                     .and_then(|url| url::Url::parse(url).ok())
                     .is_some_and(|url| url.scheme() == "https")
         });
-        let fetcher = Fetcher::new(require_https)?;
+        let fetcher = Fetcher::for_snapshot(&snapshot, require_https)?;
         crate::preparation::check_stopped(stopped)?;
         let writer = snapshot.take_rule_provider_writer()?;
         let (sender, requests) = mpsc::channel(UPDATE_QUEUE);

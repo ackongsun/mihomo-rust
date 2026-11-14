@@ -1389,3 +1389,30 @@ Rust门禁、Release和sanitizer完成后仅上述两份Python设施源码变动
 Release/ARM64 musl构建通过。主机主程序 **14,201,648B**，SHA256 `207a017df39a439556a037c265c6ee294b094df8a26605bae4b01c583ac9f105`；musl **14,042,952B（约13.39MiB）**，SHA256 `5d50f13c74be4114a0aaef024e697ea5031381293f8b70811c74a7e21a4321db`，ELF machine183、无PT_INTERP/PT_DYNAMIC，比前批减少2,888B，不据此推导性能/RSS。RED后可用空间仅185MiB，确认无Cargo/rustc后清理前批ENOSPC遗留的1536份未链接rcgu.o（约4.12GB）；原日志、源码、必要失败二进制及归档均保留，清理清单另存。
 
 证据前缀 `target/listener-plan-*`，含RED、门禁、阶段退出/源码、sanitizer原失败及分析、首次DNS失败和夹具RED/GREEN、最终Python/原生结果及独立审查；归档 `target/staged-listener-plan-5d50f13c74be/` 明确标记未全绿。下一阶段继续评估按角色共享TLS材料及DNS成本实测，不扩展长尾协议。无SSH、部署、真实订阅/节点或OpenWrt运行，整体迁移目标继续active。
+
+## 按角色共享 verified TLS 材料（2026-11-14）
+
+新增 `mihomo-transport::VerifiedTls`：标准 Mutex 保存至多一个成功的 TlsClient，返回七种不可变 ClientConfig Arc 的 clone，不缓存错误或保留回调。每个 Snapshot 独立拥有 Arc owner，无 Snapshot 回引；core verified 代理/DNS、HTTPS测速与provider下载，以及controller初次bind使用同一成功材料。skip-only空根client独立，不污染verified owner；HTTP-only/HTTP→HTTPS redirect惰性、provider失败后可重试及core自身OnceLock sticky failure保持。先成功的source固定本Snapshot verified材料，custom factory需先注入；显式空根在verified profile继续严格拒绝证书。GenerationApi保留监听生命周期的初代TLS，不改成每代首次request同步加载。无新依赖、运行时、线程、配置字段、连接池或验证绕过，未改TLS profile、resumption及资源/路由语义。
+
+成组新增18项Rust回归（transport4/core5/API3/app6）。API既有入口的真实RED **1过/2失败**：Snapshot已注入本地CA，但HealthProbe/controller重新读取系统根而握手失败；错误name/不受信CA仍拒绝。最终覆盖并发单次成功初始化、失败返回且可重试、core失败保持、skip/plain惰性、七profile Arc、owner独立/不强pinSnapshot、同Snapshot多个Fetcher、redirect晚初始化、实际HTTPS provider准备→发布规则/缓存/路由，以及真实HTTPS自动组调度→fresh/选择DIRECT。初版门禁2383通过后，审查要求补实际生产接线两项及factory优先级文档；未用下层构造测试代替生产接线验收。
+
+最终 `./build.sh check` **2385通过/62 suites/0失败忽略**，fmt/Clippy通过；独立审查核对721份输入集合/SHA、新18标签各恰好一条ok。transport/core/API/app四库 **ASan、TSan各1164通过/4 suites/0失败忽略/0诊断**，均exit0；nightly重建std、RUSTFLAGS/RUSTDOCFLAGS一致，ASAN_OPTIONS/LSAN_OPTIONS/TSAN_OPTIONS为空、RUST_TEST_THREADS未设置。不是全workspace/第三方C汇编/设备sanitizer；本轮通过不解释或关闭上一批TSan507/1失败及历史errno报告。
+
+当前Release的原生基础TCP **176严格/1一致观察**、普通TLS **25严格**、Trojan TLS/WSS **52严格/2 Rust策略/2观察**、Vision **56严格/1 Rust策略/2观察**，以及HTTP重载 **9共同组/6 Rust策略**、DNS重载 **6共同组/3 Rust策略**通过。覆盖链路认证、TLS1.2/1.3、SNI/原生临时CA、错误信任拒绝、HTTP1/流半关闭、Trojan UDP/WSS与Vision原始记录交接等原合同。不同单位不混加；不外推全部协议、生产透明接管或完整Go reload。Go固定 `ac017cdd`，SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`；DNS fixture SHA `f1c8389d416c93d2596f5d44efb5d187861b84a25a78091389deaa329ae4c76e`，均逐文件校验，仅合成owned loopback和child私有CA。
+
+**保留初次DoH失败**：Go10过，Rust9过/1失败，Rust `h1-literal-ip-service-a` 报Python Errno48，并留下bound TCP/unbound UDP的ResourceWarning；逐端19过，共同9/计划10，strict_failed2含逐端及共同完整性各1。原错误缺完整bind调用栈，不能断定具体调用或历史同因，原log/JSON/源码和失败时Release二进制已保留，未重试功能请求或覆盖初次记录。
+
+源码确认共享 `dns_interop.Upstream.__enter__` 的确定缺陷：同号UDP绑定失败时，context尚未进入，TCP/UDP不能靠__exit__回收。现只对setup tcp-bind/udp-bind EADDRINUSE有界最多32次重选，每次先关闭已建socket；其它创建/配置/listen错误保留固定stage、errno/source并立即返回，worker创建或部分start异常也请求停止、等待并回收。新增5项确定性设施回归，原RED为11个子断言失败及1 error，修复后定向5项通过；完整Python **672通过**。独立AST核对9处serve/answer/query/wire/预算相关函数不变，无REUSEADDR、无DNS/HTTP功能重试。新夹具下普通DNS **190严格**、DoT **9共同/18逐端**、DoH **10共同/20逐端**全部通过；它证明新合同，不反推初次Err48调用已定位或关闭历史DoH失败。
+
+Python夹具修改发生在Rust/Release/sanitizer之后；最终722份输入中，仅原dns_interop.py变化及新增设施测试，其他720份（全部Rust/manifest/shell）与验证时SHA一致。最终源码审查及设施审查分别保存，不为仅.py变化重复未受影响的Rust门禁；普通DNS/DoT/DoH在新设施下实际重跑，未挪用初次或旧批结果。初次DoH失败使所有尝试不能统称全绿，stage-result分别记录 initial/all-selected false 与 final-selected true。
+
+Release与ARM64 musl构建通过。主机主程序 **14,201,760B**，SHA256 `88077500f77496201324a44d095517cbcf01a2237612af0c607d9ee8a2dcc484`；musl **14,044,160B（约13.39MiB）**，SHA256 `693a9bcd18a62b08d9786add9d4a60e9cdf12de06dd7d70b04281e9003962e66`，ELF machine183、无PT_INTERP/PT_DYNAMIC，比前批增加1,208B。工厂次数和握手验收证明材料共享与证书语义，不证明启动延迟、RSS、吞吐或历史访问慢的根因。
+
+证据为 `target/verified-tls-*`，包括API真实RED/二进制、初版/最终门禁、冻结清单、sanitizer验证计数摘要（原日志/二进制已按下节要求清理）、各原生新日志/JSON、初次DoH失败及Upstream RED/GREEN、Python最终回归、源码/设施独立审查与stage-result；归档 `target/staged-verified-tls-693a9bcd18a6/` 保留初次非全绿状态。下一阶段先测DNS冷/热/过期/并发的延迟、握手与容量，再决定有界复用，不继续追长尾协议。无SSH、部署、真实订阅/节点或OpenWrt运行，整体目标继续active。
+
+
+## ASan / TSan 产物清理（2026-11-14）
+
+按用户最新要求，删除本项目 target 内 ASan/TSan 的专用构建目录、日志、具名元数据、相关失败二进制和归档副本；另扫描通用日志、Mach-O sanitizer runtime依赖、Cargo fingerprint及压缩归档，清理残留。此次释放约 **69.7GiB**，可用空间从约 **3.0GiB** 增至 **72.7GiB**。全部源码输入SHA及正常host/ARM64 musl Release二进制SHA不变。删除清单和空间记录保存在 `target/build-space-cleanup-20261114.json`。
+
+本条更新上文各批次的sanitizer产物保留状态：原始日志、失败二进制及构建缓存不再保留，仅保留当时核验的计数摘要与源码记录；不能继续引用已删除路径作为可读取的原始证据。用户要求清理不构成历史失败已修复，也未在清理后重建sanitizer缓存或重复测试。正常构建、Release/OpenWrt产物、非sanitizer日志及项目源码保留，后续不长期积存这些大型sanitizer产物。

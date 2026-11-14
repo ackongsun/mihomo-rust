@@ -45,6 +45,8 @@ mod geosite_tests;
 mod sniffer;
 #[cfg(test)]
 mod sniffer_tests;
+#[cfg(test)]
+mod verified_tls_owner_tests;
 pub use generation::{GenerationCommitError, RuntimeGeneration, RuntimeGenerations};
 #[cfg(test)]
 mod health_feedback_tests;
@@ -195,6 +197,7 @@ pub struct RuntimeSnapshot {
     selected_io: Mutex<()>,
     resolver: OnceLock<io::Result<AddressResolver>>,
     tls: OnceLock<io::Result<TlsClient>>,
+    verified_tls: Arc<mihomo_transport::VerifiedTls>,
     ss: OnceLock<SsContext>,
     geoip: OnceLock<io::Result<std::sync::Arc<CountryMatcher>>>,
     geosite_selectors: Vec<String>,
@@ -387,6 +390,7 @@ impl RuntimeSnapshot {
             selected_io: Mutex::new(()),
             resolver: OnceLock::new(),
             tls: OnceLock::new(),
+            verified_tls: Arc::new(mihomo_transport::VerifiedTls::default()),
             ss: OnceLock::new(),
             geoip: OnceLock::new(),
             geosite_selectors,
@@ -423,10 +427,20 @@ impl RuntimeSnapshot {
         self.initialize_tls_with(TlsClient::from_system)
     }
 
+    /// Verified material shared by this snapshot's proxy/DNS and HTTPS users.
+    /// The owner has no snapshot back-reference. Obtaining it does not load
+    /// trust; callers preparing required HTTPS resources must initialize it.
+    pub fn verified_tls(&self) -> &Arc<mihomo_transport::VerifiedTls> {
+        &self.verified_tls
+    }
+
     /// Initialize TLS using a caller-owned trust source. The factory receives
     /// the combined verification requirement of this snapshot's DNS/proxies.
     /// It is not called when TLS is unused or already initialized. Both success
     /// and failure are cached; later calls cannot replace this trust policy.
+    /// For verified TLS, an HTTPS consumer may already have prepared the shared
+    /// owner; its first successful source takes precedence over this factory.
+    /// Install custom verified trust before preparing other HTTPS consumers.
     /// The synchronous factory must not reenter TLS or DNS initialization on
     /// this snapshot, since initialization is serialized by a OnceLock.
     pub fn initialize_tls_with(
@@ -461,10 +475,15 @@ impl RuntimeSnapshot {
         &self,
         factory: impl FnOnce(bool) -> io::Result<TlsClient>,
     ) -> io::Result<&TlsClient> {
-        match self
-            .tls
-            .get_or_init(|| factory(self.tls_requirement().unwrap_or(false)))
-        {
+        match self.tls.get_or_init(|| {
+            if self.tls_requirement().unwrap_or(false) {
+                self.verified_tls.get_or_init(|| factory(true))
+            } else {
+                // A skip-only client has empty roots and must never prime
+                // the independently verified HTTPS material.
+                factory(false)
+            }
+        }) {
             Ok(client) => Ok(client),
             Err(error) => Err(io::Error::new(
                 error.kind(),

@@ -1,6 +1,6 @@
 //! Request-owned HTTP resource downloads. No pool or detached driver is created.
 use std::io;
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -15,7 +15,7 @@ use hyper_util::rt::TokioIo;
 use mihomo_common::{Destination, FlowMetadata, Network};
 use mihomo_config::{RuleProviderConfig, RuleProviderType};
 use mihomo_core::RuntimeSnapshot;
-use mihomo_transport::TlsClient;
+use mihomo_transport::{TlsClient, VerifiedTls};
 use tokio::io::{AsyncRead, AsyncWrite};
 use url::{Host, Position, Url};
 
@@ -40,43 +40,45 @@ pub(crate) enum FetchResult {
 }
 
 pub(crate) struct Fetcher {
-    tls: Mutex<Option<TlsClient>>,
+    tls: Arc<VerifiedTls>,
     #[cfg(test)]
     tls_loader: Option<std::sync::Arc<dyn Fn() -> io::Result<TlsClient> + Send + Sync>>,
 }
 
 impl Fetcher {
+    pub(crate) fn for_snapshot(
+        snapshot: &RuntimeSnapshot,
+        require_https: bool,
+    ) -> io::Result<Self> {
+        Self::with_source(snapshot.verified_tls().clone(), require_https)
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(require_https: bool) -> io::Result<Self> {
-        let tls = require_https
-            .then(|| TlsClient::from_system(true))
-            .transpose()
-            .map_err(|error| sanitized(error, "cannot initialize resource TLS trust"))?;
-        Ok(Self {
-            tls: Mutex::new(tls),
+        Self::with_source(Arc::new(VerifiedTls::default()), require_https)
+    }
+
+    fn with_source(tls: Arc<VerifiedTls>, require_https: bool) -> io::Result<Self> {
+        let fetcher = Self {
+            tls,
             #[cfg(test)]
             tls_loader: None,
-        })
+        };
+        if require_https {
+            fetcher.tls()?;
+        }
+        Ok(fetcher)
     }
 
     fn tls(&self) -> io::Result<TlsClient> {
-        let mut cached = self
-            .tls
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(tls) = cached.as_ref() {
-            return Ok(tls.clone());
-        }
         #[cfg(test)]
         let loaded = match &self.tls_loader {
-            Some(loader) => loader(),
-            None => TlsClient::from_system(true),
+            Some(loader) => self.tls.get_or_init(|| loader()),
+            None => self.tls.get(),
         };
         #[cfg(not(test))]
-        let loaded = TlsClient::from_system(true);
-        let tls =
-            loaded.map_err(|error| sanitized(error, "cannot initialize resource TLS trust"))?;
-        *cached = Some(tls.clone());
-        Ok(tls)
+        let loaded = self.tls.get();
+        loaded.map_err(|error| sanitized(error, "cannot initialize resource TLS trust"))
     }
 
     pub(crate) async fn fetch(
@@ -225,8 +227,10 @@ impl Fetcher {
 
     #[cfg(test)]
     pub(crate) fn with_tls(tls: TlsClient) -> Self {
+        let source = Arc::new(VerifiedTls::default());
+        source.get_or_init(|| Ok(tls)).unwrap();
         Self {
-            tls: Mutex::new(Some(tls)),
+            tls: source,
             tls_loader: None,
         }
     }
@@ -236,7 +240,7 @@ impl Fetcher {
         loader: std::sync::Arc<dyn Fn() -> io::Result<TlsClient> + Send + Sync>,
     ) -> Self {
         Self {
-            tls: Mutex::new(None),
+            tls: Arc::new(VerifiedTls::default()),
             tls_loader: Some(loader),
         }
     }
@@ -468,3 +472,7 @@ fn sanitized(error: io::Error, message: &'static str) -> io::Error {
 #[cfg(test)]
 #[path = "provider_http_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "provider_http_shared_tls_tests.rs"]
+mod shared_tls_owner_tests;

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import ipaddress
 import json
 import os
@@ -204,17 +205,68 @@ class Upstream:
     """One owned select loop, at most 16 TCP peers and bounded pending data."""
 
     def __enter__(self):
-        self.listener = socket.socket()
-        self.listener.bind(("127.0.0.1", 0))
-        self.listener.listen(16)
-        self.listener.setblocking(False)
-        self.port = self.listener.getsockname()[1]
-        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.udp.bind(("127.0.0.1", self.port))
-        self.udp.setblocking(False)
-        self.stopped, self.lock, self.records, self.error = threading.Event(), threading.Lock(), [], None
-        self.worker = threading.Thread(target=self.serve, name="dns-synthetic-upstream")
-        self.worker.start()
+        last_collision = None
+        for _ in range(32):
+            listener, udp = None, None
+            stage = "tcp-create"
+            try:
+                listener = socket.socket()
+                stage = "tcp-bind"
+                listener.bind(("127.0.0.1", 0))
+                stage = "tcp-listen"
+                listener.listen(16)
+                stage = "tcp-configure"
+                listener.setblocking(False)
+                stage = "tcp-address"
+                port = listener.getsockname()[1]
+                stage = "udp-create"
+                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                stage = "udp-bind"
+                udp.bind(("127.0.0.1", port))
+                stage = "udp-configure"
+                udp.setblocking(False)
+            except BaseException as error:
+                for endpoint in (udp, listener):
+                    if endpoint is not None:
+                        with contextlib.suppress(OSError):
+                            endpoint.close()
+                if isinstance(error, OSError):
+                    if error.errno == errno.EADDRINUSE and stage in ("tcp-bind", "udp-bind"):
+                        last_collision = error
+                        continue
+                    raise OSError(error.errno, f"DNS upstream setup {stage}") from error
+                if isinstance(error, Exception):
+                    raise RuntimeError(f"DNS upstream setup {stage}") from error
+                raise
+            break
+        else:
+            raise OSError(errno.EADDRINUSE, "DNS upstream setup port-allocation exhausted") from last_collision
+        self.listener, self.udp, self.port = listener, udp, port
+        worker, stopped = None, None
+        stage = "worker-state"
+        try:
+            stopped = threading.Event()
+            self.stopped, self.lock, self.records, self.error = stopped, threading.Lock(), [], None
+            stage = "worker-create"
+            worker = threading.Thread(target=self.serve, name="dns-synthetic-upstream")
+            self.worker = worker
+            stage = "worker-start"
+            worker.start()
+        except BaseException as error:
+            try:
+                if stopped is not None:
+                    stopped.set()
+                if worker is not None and worker.is_alive():
+                    worker.join(2)
+            finally:
+                for endpoint in (udp, listener):
+                    with contextlib.suppress(OSError):
+                        endpoint.close()
+            if isinstance(error, OSError):
+                raise OSError(error.errno, f"DNS upstream setup {stage}") from error
+            if isinstance(error, Exception):
+                raise RuntimeError(f"DNS upstream setup {stage}") from error
+            raise
         return self
 
     def count(self, name, transport=None):

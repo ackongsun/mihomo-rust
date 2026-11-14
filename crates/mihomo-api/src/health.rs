@@ -29,6 +29,10 @@ use crate::{
     ApiState,
 };
 
+#[cfg(test)]
+#[path = "shared_tls_owner_tests.rs"]
+mod shared_tls_owner_tests;
+
 const MAX_PROBES: usize = 8;
 const MAX_EXTRA_URLS: usize = 256;
 const MAX_URL_BYTES: usize = 2048;
@@ -62,10 +66,12 @@ impl HealthProbe {
     /// HTTP-only schedules need no system trust resources. Callers preparing
     /// HTTPS endpoints must request verified trust before starting service.
     pub fn new(snapshot: Arc<RuntimeSnapshot>, require_https: bool) -> io::Result<Self> {
-        Ok(Self {
-            snapshot,
-            tls: TlsClient::from_system(require_https)?,
-        })
+        let tls = if require_https {
+            snapshot.verified_tls().get()?
+        } else {
+            TlsClient::from_system(false)?
+        };
+        Ok(Self { snapshot, tls })
     }
 
     /// Probe the named outbound directly, bypassing ordinary routing rules.
@@ -190,7 +196,8 @@ impl Default for NodeHealth {
 
 impl HealthState {
     pub(crate) fn new(snapshot: Arc<RuntimeSnapshot>) -> io::Result<Self> {
-        Ok(Self::with_tls(snapshot, TlsClient::from_system(true)?))
+        let tls = snapshot.verified_tls().get()?;
+        Ok(Self::with_tls(snapshot, tls))
     }
 
     fn with_tls(snapshot: Arc<RuntimeSnapshot>, tls: TlsClient) -> Self {

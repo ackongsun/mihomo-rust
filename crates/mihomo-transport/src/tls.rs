@@ -9,7 +9,7 @@
 
 use std::fmt;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
@@ -40,6 +40,38 @@ pub struct TlsClient {
 impl fmt::Debug for TlsClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsClient").finish_non_exhaustive()
+    }
+}
+
+/// A bounded owner for verified TLS material, independent of any runtime pin.
+/// Only success is retained so a failed optional HTTPS load can be retried.
+#[derive(Default)]
+pub struct VerifiedTls {
+    client: Mutex<Option<TlsClient>>,
+}
+
+impl VerifiedTls {
+    pub fn get(&self) -> io::Result<TlsClient> {
+        self.get_or_init(|| TlsClient::from_system(true))
+    }
+
+    /// Use an explicit trust source if no successful client has been prepared.
+    /// The synchronous factory must not reenter this owner. Returned clones
+    /// share all immutable profiles; requests retain their verification policy.
+    pub fn get_or_init(
+        &self,
+        factory: impl FnOnce() -> io::Result<TlsClient>,
+    ) -> io::Result<TlsClient> {
+        let mut cached = self
+            .client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(client) = cached.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = factory()?;
+        *cached = Some(client.clone());
+        Ok(client)
     }
 }
 
@@ -370,3 +402,7 @@ impl ServerCertVerifier for SkipChainVerification {
 #[cfg(test)]
 #[path = "tls_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "verified_tls_tests.rs"]
+mod verified_tls_tests;

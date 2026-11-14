@@ -721,7 +721,7 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - `initialize_tls_with(FnOnce(bool) -> io::Result<TlsClient>)` 允许调用方提供本代信任源；参数为合并后的验证需求，None 不调用工厂，首次成功或失败均缓存，后续不能替换该策略。可借用调用方数据，无 Send/static 额外约束。工厂为同步可信初始化代码，不得重入同一 snapshot 的 TLS/DNS 初始化，以避免 OnceLock 重入死锁。默认 `initialize_tls` 仍使用原系统加载器。
 - 准备顺序为日志路径/GeoIP/GeoSite预检、共享 TLS、DNS及持久化、resolver；每个阶段间保留取消检查，已开始的blocking IO仍等待后回收。原生信任失败统一归 `Stage::Tls`，在DNS缓存读取/写入之前返回；错误保留kind、固定文本且不输出原加载器内容。失败候选不修改前代TLS、Fake-IP池或持久化。
 - DNS继续使用固定验证型DoT/DoH profile，代理的skip-verify逐节点选择，普通ALPN/WS HTTP1/Vision TLS1.3均沿用原实现。新候选的TLS OnceLock独立，不从旧代继承；同代连接访问已初始化TLS时，不重新扫描节点或DNS定义。
-- 不增加依赖、配置字段、任务或线程。复用范围限core管理的代理/DNS；测速、API及资源下载保留各自既有信任owner，不能据此声称进程中所有TLS只初始化一次。测试计数证明同代工厂一次或零次，不等于已量测启动延迟、峰值RSS或证明此前变慢的原因。
+- 不增加依赖、配置字段、任务或线程。复用范围限core管理的代理/DNS；该批测速、API及资源下载仍保留各自信任owner；后续 verified 材料共享见下节，不由早期合同推导整个进程只初始化一次。测试计数证明同代工厂一次或零次，不等于已量测启动延迟、峰值RSS或证明此前变慢的原因。
 
 
 ## Fake-IP 规则资源过滤（2026-11-14）
@@ -781,10 +781,10 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 
 ## 下一阶段架构优先级（2026-11-14）
 
-当前常见显式代理已具备主要功能，DNS 编译诊断与下述常规 TCP 监听计划已完成；TLS 共享和 DNS 成本实测继续按次序推进。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。
+当前常见显式代理已具备主要功能，DNS 编译诊断、常规 TCP 监听计划及下述 verified TLS 材料共享已完成；下一步以 DNS 成本实测决定优化范围。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。
 
 1. **统一启动与重载的纯监听计划（常规 TCP 已完成）。** `tcp_listeners::Plan` 为启动绑定、重载准备和兼容检查提供固定角色的地址计划，详见下节合同。TUN 派生和透明监听仍由原 owner 管理；保留纯编译→准备→发布/退休分层，不引入通用资源框架。
-2. **按角色共享已准备的 TLS 信任材料。** core 的代理/DNS 已共享本代 TLS，测速、API 和资源下载仍分别构造客户端。后续通过准备阶段注入共享材料，保留普通 TLS、WSS、DoH、Vision 的 profile、verify/skip-verify 边界及 HTTP-only 惰性行为；以加载次数、失败传播、证书校验和重载隔离验证，不提前宣称启动或 RSS 改善。
+2. **按角色共享已准备的 TLS 信任材料（verified owner 已完成）。** core verified 代理/DNS、HTTPS 测速与资源下载使用 Snapshot 的成功缓存；控制面初代取共享材料后继续保留监听生命周期，详见下节。普通 TLS、WSS、DoH、Vision 的 profile、verify/skip-verify 和 HTTP-only 惰性合同保持；未量测启动或 RSS 改善。
 3. **先测 DNS 成本，再决定复用。** 当前每上游尝试会复制请求并持有独立 future，DoT/DoH 查询独占连接及握手。先以本地合成端点测量冷查询、缓存命中、TTL过期、失败上游与并发满载的延迟、握手数、分配和容量占用；有证据后再选择局部优化或有界连接复用，并保持运行代、DNS角色、路由身份、取消和预算隔离。现有成本不能直接认定为历史访问慢的原因。
 
 ## DNS 准备错误的安全诊断边界（2026-11-14）
@@ -802,3 +802,12 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - 重载准备按同源计划的角色槽迭代，仍按实际地址复用已有 socket；角色换位只改变新连接的 handler，既有流保持原协议。准备期间的绑定、revision/owner 检查、接纳容量、安装与排空顺序不变。常规计划的重复配置在重载策略检查归 InvalidConfig（HTTP force=true 为400）；HTTP force=false 仍保留当前监听字段后再检查，不因未应用的请求端口拒绝。其他配置/控制面 guard 的既有优先级保持。
 - 兼容检查通过穷尽解构 General 明确区分常规地址、透明端口、原始 LAN/bind 策略及可重载 mode/TUN IPv6；新增 General 字段需要显式分类。即使有效地址等价或没有常规监听，无 rebind 能力时修改原始 LAN/bind 仍要求重启；任一侧透明入口启用时，常规端口、LAN/bind 与 DNS 地址仍受启动 self-targets 限制。透明 wildcard 双栈绑定、TUN 地址与 DNS 劫持派生保持原逻辑。
 - 本批减少重复推导及克隆后清空 General 的比较，不承诺已测得启动延迟、RSS 或吞吐收益。主机门禁、sanitizer、原生互通与设备验收分别记录在 COMPATIBILITY.md；未扩展当前设备验收范围。
+
+
+## 按角色共享 verified TLS 材料（2026-11-14）
+
+- `mihomo-transport::VerifiedTls` 复用标准 Mutex 保存至多一份成功的 `TlsClient`，不缓存错误、不保留初始化回调。`get` 使用既有严格 native-root 加载器；`get_or_init` 允许可信调用方先准备合成/自定义材料。工厂同步执行且不得重入同一 owner；只在构造/廉价 clone 期间持锁，不跨网络 await。无全局 cache、新运行时、线程、连接池或 session resumption。七种 ClientConfig Arc 直接共享，ALPN、版本、证书验证与每次连接状态仍由既有 profile 负责。
+- 每份 Snapshot 创建独立 Arc owner，owner 无 Snapshot 回引。core 的 verified 代理/DNS TLS 通过它准备，外部 HTTPS 消费者先成功准备的材料也可供 core 复用；首个成功 source 固定该 Snapshot 的 verified 信任策略，自定义注入须先于其他 HTTPS 消费者。core 原 `OnceLock<Result<TlsClient>>` 继续缓存自己的首次成功/失败；共享 owner 的可重试失败不会清除 core 已有失败。
+- skip-only core client 仍独立用空根构造，不会 prime 或冒充 verified 材料，后续 HTTPS 从 verified owner 加载。HTTP-only 自动组构造本身不读取 native roots，provider HTTP-only 构造不加载 verified 材料，HTTP→HTTPS redirect 仍到实际 HTTPS hop 才取 trust；失败可由后续请求重试，成功则共享。显式空 RootCertStore 对 verified profile 是拒绝所有证书的有效策略，不替换为系统根；HTTPS 路径不增加 skip 开关。
+- API HealthProbe、controller 初始 HealthState、provider Fetcher 的生产准备接线均使用 Snapshot owner。**controller 继续沿用监听生命周期的初代 TLS**：GenerationApi 的后续运行代 health state 仍 clone 已绑定 hub 的材料，不在 request_state 首次加载新代系统根。代理/DNS、自动组、provider 的新 Snapshot owner 不从旧代继承；不能宣称控制面也随运行代切换信任策略。
+- 必需 TLS 失败仍沿原 core/health/provider/controller 准备边界传播，不能只记录后启动。provider 的错误在原边界脱敏，cache 本身不格式化底层失败。配置、预算、取消、资源发布/退役与路由身份不变；只共享 TLS 材料，不共享连接、DNS 应答或验证结果。工厂次数和实际合成 CA 握手验证去重与信任语义，不构成启动延迟、RSS 或历史访问慢的根因结论。
