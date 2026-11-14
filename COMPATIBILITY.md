@@ -1416,3 +1416,35 @@ Release与ARM64 musl构建通过。主机主程序 **14,201,760B**，SHA256 `880
 按用户最新要求，删除本项目 target 内 ASan/TSan 的专用构建目录、日志、具名元数据、相关失败二进制和归档副本；另扫描通用日志、Mach-O sanitizer runtime依赖、Cargo fingerprint及压缩归档，清理残留。此次释放约 **69.7GiB**，可用空间从约 **3.0GiB** 增至 **72.7GiB**。全部源码输入SHA及正常host/ARM64 musl Release二进制SHA不变。删除清单和空间记录保存在 `target/build-space-cleanup-20261114.json`。
 
 本条更新上文各批次的sanitizer产物保留状态：原始日志、失败二进制及构建缓存不再保留，仅保留当时核验的计数摘要与源码记录；不能继续引用已删除路径作为可读取的原始证据。用户要求清理不构成历史失败已修复，也未在清理后重建sanitizer缓存或重复测试。正常构建、Release/OpenWrt产物、非sanitizer日志及项目源码保留，后续不长期积存这些大型sanitizer产物。
+
+
+## DNS 成本开发探针与本地 Release 基线（2026-11-14）
+
+本批新增 transport example，复用生产 `DnsClient`/`DnsBudget` 和现有依赖；`serde_json` 仅新增为已有 workspace dev-dependency，无版本升级。产品实现和配置接受范围不变。单线程Tokio只访问owned loopback与临时CA；五种传输各七场景，样本4..256、并发2..16，每场景重新构造origin/client/cache，输出文件create_new禁止覆盖。构造、查询、刷新就绪观察、错误分布分别记录，不测分配、RSS、公网RTT或设备吞吐。
+
+新增6项设施/统计测试：CLI范围/禁止外部endpoint、nearest-rank分位、错误不混入成功、TCP/DoT/H1同连接双问答、H2同连接双stream、held UDP关闭释放socket。早期定向编译失败为Hickory response metadata字段、unused import、类型推断和barrier漏导入，修后6项通过；这些不是行为RED。中间debug N4/C2的35场景通过发生在cold barrier/SERVFAIL分类/归零断言强化之前，不作为最终基线。
+
+首次完整门禁失败于既有 `address_resolver::tests::truncated_udp_uses_tcp_caps_results_and_shutdown_closes_idle_pool` 的夹具setup：TCP bind0成功后同号UDP bind出现Err48 AddrInUse，未进入被测查询。两项同模式夹具改用最多32次双协议绑定，仅setup AddrInUse重选并先回收旧资源，其余错误立即传播；resolver操作、超时和断言未改，生产区源码逐字不变。定向address_resolver **21项通过**；修后最终 `./build.sh check` **2391项/63 suites/0失败忽略**，fmt和Clippy通过。首次失败原log与exit记录保留，不将重跑结果倒推为首次通过。
+
+Release example构建通过，macOS ARM64、rustc1.99.1、单线程runtime分别执行 **N32/C8、N64/C8各35场景，共70场景通过**，功能请求无重试。每组覆盖UDP/TCP/DoT/DoH1/DoH2的uncached、warm-cache、stale-refresh、same-key-cold、distinct-burst、servfail、capacity-cancel。独立审查与逐场景JSON审计确认：
+
+- 未缓存顺序/异键并发/SERVFAIL的实际请求均为N，非UDP接受TCP连接数均为N，加密传输成功TLS数均为N；origin支持持久连接，独立测试证明服务器不要求逐次断连。
+- warm-cache仅prime一次上游，后续N次命中不新增网络请求。same-key-cold的8个caller均在放行前首次poll exchange，实际上游仅1次；该延迟含fixture hold，只用于验收合并。
+- stale-refresh先真实等待TTL1过期1100ms，返回旧marker/TTL1期间仅发起一次后台刷新，放行后可见新marker，实际上游共2次。刷新就绪观察不进入成功延迟分位。
+- SERVFAIL全部为预期Other错误，不计成功延迟。满载固定16个held查询，第二client共用budget收到WouldBlock；取消一个caller仍占满16槽，shutdown后许可回16。全部70场景origin active/open_connections归零。
+
+以下为 **N32/C8这一轮** 的无缓存顺序查询与热缓存局部延迟，单位微秒，nearest-rank；N64轮原始数据另存。不同轮次存在调度/主机热状态差异，不用这些小样本推导协议性能排名、生产RTT或路由器收益：
+
+| 传输 | 无缓存 p50 | 无缓存 p95 | 热缓存 p95 | 无缓存 TLS 握手数 |
+| --- | ---: | ---: | ---: | ---: |
+| UDP | 174.38 | 222.04 | 2.08 | 0 |
+| TCP | 249.54 | 275.75 | 1.21 | 0 |
+| DoT | 786.62 | 950.71 | 1.04 | 32 |
+| DoH1 | 729.46 | 826.38 | 0.83 | 32 |
+| DoH2 | 717.62 | 810.12 | 0.88 | 32 |
+
+N64的无缓存顺序场景中，三个加密传输各64次握手；这证明当前材料共享与同键合并尚未带来跨查询连接复用，支持下一阶段评估有界连接复用。本批没有实现pool或session resumption，也没有解释家庭网络“变慢后重启恢复”的根因。
+
+724份源码/manifest/tool输入集合与SHA冻结，门禁、Release example及两轮探针前后均核对。example二进制 **4,872,576B**，SHA256 `ae1ec39c1ffa44063bbed9cd40413c1f1d05efcd09b8be0885a50d8e4c0833f4`，这是开发探针体积，不是核心体积。原始报告为 `target/dns-cost-stage-baseline-32.json` 和 `target/dns-cost-stage-baseline-64.json`；审计为 `target/dns-cost-stage-audit.json`，门禁/命令/exit/输入见同前缀文件，早期编译及首次门禁失败保留。
+
+由于产品运行时未改，本批未重建主程序或musl，未重跑Python/Go矩阵；此前主程序构建与互通结果保持其原范围，不作为本批新验收。按用户要求未重建ASan/TSan缓存。没有SSH、部署、真实配置/节点、OpenWrt运行或长稳验收；历史未解决项保持，整体目标继续active。

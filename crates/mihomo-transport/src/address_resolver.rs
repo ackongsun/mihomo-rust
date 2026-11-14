@@ -415,6 +415,32 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UdpSocket};
 
+    async fn bind_tcp_udp_fixture() -> io::Result<(TcpListener, UdpSocket)> {
+        let mut last_collision = io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "TCP/UDP fixture port allocation exhausted",
+        );
+        for _ in 0..32 {
+            let listener = match TcpListener::bind("127.0.0.1:0").await {
+                Ok(listener) => listener,
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                    last_collision = error;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match UdpSocket::bind(listener.local_addr()?).await {
+                Ok(udp) => return Ok((listener, udp)),
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                    last_collision = error;
+                    drop(listener);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_collision)
+    }
+
     #[test]
     fn nameserver_initialization_rejects_missing_servers_and_zero_ports() {
         assert_eq!(
@@ -658,9 +684,8 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_udp_uses_tcp_caps_results_and_shutdown_closes_idle_pool() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (listener, udp) = bind_tcp_udp_fixture().await.unwrap();
         let address = listener.local_addr().unwrap();
-        let udp = UdpSocket::bind(address).await.unwrap();
         let udp_task = tokio::spawn(async move {
             let mut packet = vec![0; u16::MAX as usize];
             loop {
@@ -714,9 +739,8 @@ mod tests {
     #[tokio::test]
     async fn concurrent_truncated_lookups_close_every_pooled_tcp_connection_on_shutdown() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (listener, udp) = bind_tcp_udp_fixture().await.unwrap();
             let address = listener.local_addr().unwrap();
-            let udp = UdpSocket::bind(address).await.unwrap();
             let udp_task = tokio::spawn(async move {
                 let mut packet = [0; 2048];
                 loop {

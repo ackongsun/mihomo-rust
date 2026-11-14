@@ -781,11 +781,11 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 
 ## 下一阶段架构优先级（2026-11-14）
 
-当前常见显式代理已具备主要功能，DNS 编译诊断、常规 TCP 监听计划及下述 verified TLS 材料共享已完成；下一步以 DNS 成本实测决定优化范围。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。
+当前常见显式代理已具备主要功能，DNS 编译诊断、常规 TCP 监听计划及下述 verified TLS 材料共享已完成；本地 DNS 成本探针已完成，下一步依据逐次连接/握手结果评估有界复用。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。
 
 1. **统一启动与重载的纯监听计划（常规 TCP 已完成）。** `tcp_listeners::Plan` 为启动绑定、重载准备和兼容检查提供固定角色的地址计划，详见下节合同。TUN 派生和透明监听仍由原 owner 管理；保留纯编译→准备→发布/退休分层，不引入通用资源框架。
 2. **按角色共享已准备的 TLS 信任材料（verified owner 已完成）。** core verified 代理/DNS、HTTPS 测速与资源下载使用 Snapshot 的成功缓存；控制面初代取共享材料后继续保留监听生命周期，详见下节。普通 TLS、WSS、DoH、Vision 的 profile、verify/skip-verify 和 HTTP-only 惰性合同保持；未量测启动或 RSS 改善。
-3. **先测 DNS 成本，再决定复用。** 当前每上游尝试会复制请求并持有独立 future，DoT/DoH 查询独占连接及握手。先以本地合成端点测量冷查询、缓存命中、TTL过期、失败上游与并发满载的延迟、握手数、分配和容量占用；有证据后再选择局部优化或有界连接复用，并保持运行代、DNS角色、路由身份、取消和预算隔离。现有成本不能直接认定为历史访问慢的原因。
+3. **以 DNS 成本实测决定复用（本地探针已完成）。** 当前每上游尝试会复制请求并持有独立 future，DoT/DoH 查询独占连接及握手。本地探针已覆盖冷查询、缓存命中、TTL过期、失败上游与并发满载的延迟、握手数和容量占用（不测分配）；接下来评估局部优化或有界连接复用，并保持运行代、DNS角色、路由身份、取消和预算隔离。现有成本不能直接认定为历史访问慢的原因。
 
 ## DNS 准备错误的安全诊断边界（2026-11-14）
 
@@ -811,3 +811,13 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - skip-only core client 仍独立用空根构造，不会 prime 或冒充 verified 材料，后续 HTTPS 从 verified owner 加载。HTTP-only 自动组构造本身不读取 native roots，provider HTTP-only 构造不加载 verified 材料，HTTP→HTTPS redirect 仍到实际 HTTPS hop 才取 trust；失败可由后续请求重试，成功则共享。显式空 RootCertStore 对 verified profile 是拒绝所有证书的有效策略，不替换为系统根；HTTPS 路径不增加 skip 开关。
 - API HealthProbe、controller 初始 HealthState、provider Fetcher 的生产准备接线均使用 Snapshot owner。**controller 继续沿用监听生命周期的初代 TLS**：GenerationApi 的后续运行代 health state 仍 clone 已绑定 hub 的材料，不在 request_state 首次加载新代系统根。代理/DNS、自动组、provider 的新 Snapshot owner 不从旧代继承；不能宣称控制面也随运行代切换信任策略。
 - 必需 TLS 失败仍沿原 core/health/provider/controller 准备边界传播，不能只记录后启动。provider 的错误在原边界脱敏，cache 本身不格式化底层失败。配置、预算、取消、资源发布/退役与路由身份不变；只共享 TLS 材料，不共享连接、DNS 应答或验证结果。工厂次数和实际合成 CA 握手验证去重与信任语义，不构成启动延迟、RSS 或历史访问慢的根因结论。
+
+
+## DNS 成本探针的测量边界（2026-11-14）
+
+- `mihomo-transport/examples/dns_cost_probe.rs` 是开发 example，使用现有生产 `DnsClient`/`DnsBudget`；仅增加 workspace 已有 `serde_json` 的 dev-dependency，没有生产依赖、配置或接口变更。单线程 Tokio、样本4..256、并发2..16且不超过样本数；每场景独立的 owned loopback origin、临时信任根和客户端，不读取系统订阅或接受外部 endpoint。JSON 文件通过 create_new 写入，已有报告不能覆盖。
+- 五种传输各覆盖 uncached、warm-cache、stale-refresh、same-key-cold、distinct-burst、servfail、capacity-cancel。构造计时包含夹具绑定/证书/client准备，与 exchange 查询计时分离；query 构建不进入 exchange 计时。成功延迟用 nearest-rank p50/p95，错误按 ErrorKind 单列，WouldBlock 拒绝不进入成功分布。没有分配/RSS/公网 RTT/设备吞吐测量。
+- 缓存过期按现有 stale-while-refresh 合同验收：TTL1真实等待1100ms，持有刷新响应期间持续返回旧 marker/TTL1，放行后观察新 marker；刷新就绪观察的次数和耗时单列，实际上游仅两次。冷同键并发通过 exchange 首次 poll barrier 确认全部 caller 在 held answer 放行前经过缓存查找；合并只说明真实请求减少，不表示连接复用。hold 延迟显式标记，不能解释为自然网络 RTT。
+- 满载由16个不同问题占满 shared network budget，第二个独立 client 共用预算并应立即 WouldBlock；取消一个 caller 不释放 owned 网络任务，显式 shutdown 才回收全部许可。场景后排空 caller/driver，要求 origin active/open_connections 都为0、网络槽回到16。服务器峰值 active 只覆盖完整问题的等待/答包生成，不覆盖响应写回；连接另有计数。
+- `origin.rs` 提供持续 DNS frame、HTTP/1 keepalive 和同连接 HTTP/2 streams，避免一问一断人为制造握手成本；独立测试证明同连接双问答。夹具上限为32连接/32请求、H2每连接16流、DNS wire4096B、HTTP头8192B；停止信号传播到持有请求并排空任务。TLS1.3临时IP SAN证书按真实验证流程使用，DoT无ALPN、DoH1只协商http/1.1、DoH2只协商h2。
+- 当前 TLS 材料共享不等于连接或 session 复用；成本数据只用于决定后续有界复用的范围，不能定位历史家庭网络变慢，也不能由主机样本推导OpenWrt容量。N32/C8和N64/C8共70场景显示未缓存加密请求的握手数等于请求数，缓存命中不增加网络请求，支持继续评估有界复用；本批没有实现连接池。未来复用仍须按运行代、角色、路由身份隔离，并单独验收过期连接、取消、故障与预算回收。
