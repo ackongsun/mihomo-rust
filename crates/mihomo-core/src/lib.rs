@@ -30,6 +30,8 @@ use mihomo_transport::{
 #[cfg(test)]
 mod automatic_group_tests;
 mod automatic_groups;
+#[cfg(test)]
+mod automatic_selection_tests;
 mod connection;
 mod control;
 mod dns;

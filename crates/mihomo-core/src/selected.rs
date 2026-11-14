@@ -1,4 +1,4 @@
-//! Bounded selector-only persistence. The runtime owns the single periodic
+//! Bounded manual selections and automatic-group pins. The runtime owns one
 //! blocking writer; live selection never performs filesystem IO.
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -46,6 +46,8 @@ pub(super) struct SelectedState {
     path: Option<PathBuf>,
     // Retained choices plus explicit changes not yet saved. Keeping one
     // authoritative bounded map avoids overwriting newer changes after IO.
+    // An active automatic group's empty value records an explicit unfix;
+    // only nonempty choices are serialized in the existing v1 cache format.
     entries: BTreeMap<String, String>,
     pub(super) generation: u64,
     pub(super) dirty: bool,
@@ -153,7 +155,7 @@ impl RuntimeSnapshot {
             .iter()
             .map(|(group, member)| (group.clone(), member.clone()))
             .collect();
-        let bytes = encode_entries(&entries)?;
+        let bytes = encode_choices(&entries)?;
         if writable {
             atomic_replace(&path, &bytes).map_err(save_error)?;
             dirty = false;
@@ -233,7 +235,7 @@ impl RuntimeSnapshot {
             retained.insert(group.clone(), member.clone());
         }
         // Complete bounded validation before changing even the private graph.
-        encode_entries(
+        encode_choices(
             &retained
                 .iter()
                 .map(|(g, m)| (g.clone(), m.clone()))
@@ -266,11 +268,14 @@ impl RuntimeSnapshot {
             .enumerate()
             .filter_map(|(index, group)| {
                 let id = index as mihomo_outbound::RouteId;
-                if self.routes.group_kind(id) != Some(GroupKind::Select) {
-                    return None;
-                }
-                let member = self.routes.group_member_at(id, 0)?;
-                Some((group.clone(), self.routes.names()[member as usize].clone()))
+                let member = match self.routes.group_kind(id)? {
+                    GroupKind::Select => {
+                        self.routes.names()[self.routes.group_member_at(id, 0)? as usize].clone()
+                    }
+                    GroupKind::UrlTest | GroupKind::Fallback => String::new(),
+                    GroupKind::LoadBalance => return None,
+                };
+                Some((group.clone(), member))
             })
             .collect()
     }
@@ -309,7 +314,7 @@ impl RuntimeSnapshot {
                     .collect::<Vec<_>>(),
             )
         };
-        let bytes = encode_entries(&entries)?;
+        let bytes = encode_choices(&entries)?;
         self.resource_epoch()
             .with_current(|| atomic_replace(&path, &bytes))
             .map_err(save_error)?;
@@ -327,11 +332,16 @@ impl RuntimeSnapshot {
             .enumerate()
             .filter_map(|(index, group)| {
                 let id = index as mihomo_outbound::RouteId;
-                if self.routes.group_kind(id) != Some(GroupKind::Select) {
-                    return None;
-                }
-                let member = self.routes.selected_member(id)?;
-                Some((group.clone(), self.routes.names()[member as usize].clone()))
+                let member = match self.routes.group_kind(id)? {
+                    GroupKind::Select => {
+                        self.routes.names()[self.routes.selected_member(id)? as usize].clone()
+                    }
+                    GroupKind::UrlTest | GroupKind::Fallback => {
+                        self.routes.fixed(group)?.to_owned()
+                    }
+                    GroupKind::LoadBalance => return None,
+                };
+                Some((group.clone(), member))
             })
             .collect()
     }
@@ -420,7 +430,7 @@ impl SelectedHandoff {
                 .collect::<Vec<_>>();
             handoff.persistence = Some(SelectedPersistence {
                 path: path.clone(),
-                bytes: encode_entries(&entries)?,
+                bytes: encode_choices(&entries)?,
                 generation: state.generation,
             });
         }
@@ -457,6 +467,20 @@ impl Drop for SelectedHandoff {
                 .quiescing = false;
         }
     }
+}
+
+fn encode_choices(entries: &[(String, String)]) -> io::Result<Vec<u8>> {
+    if entries.len() > MAX_GROUPS || entries.iter().any(|(group, _)| !valid_name(group)) {
+        return Err(invalid_cache());
+    }
+    // Empty automatic choices are absence on disk. Keep their runtime entries
+    // through handoff, so a previous cache record cannot be restored later.
+    let persisted: Vec<_> = entries
+        .iter()
+        .filter(|(_, member)| !member.is_empty())
+        .cloned()
+        .collect();
+    encode_entries(&persisted)
 }
 
 fn encode_entries(entries: &[(String, String)]) -> io::Result<Vec<u8>> {

@@ -952,3 +952,10 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - core 在规则前处理别名和 redir-host 的 IP 覆盖，保留域名身份供 DOMAIN 规则；最终 TCP 统一派生 hosts target，再交给 DIRECT/SOCKS/HTTP/加密 codec，redir-host 回写不能把它还原成远端解析域名。UDP 使用同一 IP 提示和角色 resolver。sniff-only 域名只参与选路，不得改写未授权覆盖的字面拨号目标。自定义地址仍经过当前 Fake-IP 范围保护。
 - CompiledDns 保留编译时的 hosts 定义，资源绑定不能另传替代表；同计划可绑定独立 cache/pool/epoch 的运行时。DNS `use-hosts` 仅控制对外应答，静态 A/AAAA 与别名 CNAME 使用 TTL10，缺族本地空答，先于 Fake-IP/AAAA 抑制。IP 终点不额外生成 CNAME；dangling alias 沿原角色查最终名，DNS 恢复原 Question/ID 并补一条原名 CNAME，累计回答仍最多64。关闭检查先于所有静态快路径。
 - route/proxy/direct 与命名 DNS 上游的 bootstrap resolver 共享该表，内解析不受 `use-hosts` 关闭影响；系统 hosts 的载入由 `use-system-hosts` 单独控制。根 DNS sockets 仍只用显式字面 UDP/TCP endpoints，不继承主 policy、规则 dialer 或 Fake-IP；hosts 只影响所解析的服务器域名，不能重定向字面根地址。最终 dangling alias 在内部 resolver 也使用 canonical 名，这是对 Go LookupIP 忽略该终点的明确修正。重载按运行代替换表，不更改已建立连接或其他运行时的表与关闭状态。
+
+## 自动组的手动固定与解除（2026-11-14）
+
+- REST选择能力按Go的SelectAble区分：Select、URLTest、Fallback支持合法直接成员PUT；LoadBalance及叶节点拒绝。不能仅放开core类型门禁：自动组选路从AutomaticState读取候选，不使用手动selector的AtomicU16。AutomaticState新增独立manual_override成员索引，健康/Unknown时在原freshness排序之后优先，保持原selected用于容差、RR/sticky及纯peek合同。嵌套和网络能力过滤仍能跳过不支持的固定成员，不把显式固定变成隔离节点直连。
+- fixed仅为URLTest/Fallback输出（未固定为空串），now继续报告实际路径；同now的PUT仍创建override。URLTest探测失败保留fixed、回退其他成员，恢复后重新优先；Fallback在权威探测失败发布时清override，较Go读取时清除更早，以保持peek无副作用。选择已知dead的Fallback成员请求现有有界健康调度器异步刷新，不复制Go Set内独立同步5秒probe；沿用共享health预算、刷新限频和任务所有权，不新增worker。普通连接失败仍只请求测量，不直接清URLTest fixed或把目标故障当节点死亡。
+- core选择与解除共用原selected锁、quiescing/epoch门禁和dirty代号，退休代无法更改固定。DELETE只允许URLTest/Fallback；整组delay在query验证及容量准入前执行同一解除，单节点delay不解除。API历史与调度器健康仍独立，本批不把一次API测速当作自动组健康发布。
+- 持久化与handoff枚举Select实际成员和自动组fixed，绝不保存自动now。自动组空选择保留在有界运行态entries中，防止准备/最终继承重新引入旧pin；encode_choices过滤这些空项后复用原v1编码，磁盘格式、257条/512KiB/512B限制及decode空名严格拒绝保持。健康引起的Fallback临时清固定不改desired缓存；用户DELETE/整组测速才写入空意图。缺失成员的原desired继续保留，显式解除后不再复活；正常停机、失败回滚和最终handoff沿既有writer/fence完成，无新依赖或外部资源。

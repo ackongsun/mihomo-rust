@@ -72,6 +72,7 @@ pub struct ProxyInfo<'a> {
     pub udp: bool,
     pub all: Vec<&'a str>,
     pub now: Option<&'a str>,
+    pub fixed: Option<&'a str>,
     pub unsupported_reason: Option<&'static str>,
     pub last_probe_age: Option<Duration>,
     pub health_stale: Option<bool>,
@@ -81,7 +82,7 @@ pub struct ProxyInfo<'a> {
 pub enum SelectionError {
     #[error("proxy group does not exist")]
     UnknownGroup,
-    #[error("proxy is not a manual selector")]
+    #[error("proxy does not support this selection operation")]
     NotSelector,
     #[error("proxy is not a direct member of this selector")]
     UnknownMember,
@@ -199,6 +200,7 @@ impl RuntimeSnapshot {
             udp,
             all,
             now: selected.map(|member| self.routes.names()[member as usize].as_str()),
+            fixed: self.routes.fixed(name),
             unsupported_reason,
             last_probe_age: self.routes.group_last_probe_age(name),
             health_stale: self
@@ -240,7 +242,10 @@ impl RuntimeSnapshot {
             .routes
             .lookup(group)
             .ok_or(SelectionError::UnknownGroup)?;
-        if self.routes.group_kind(route) != Some(GroupKind::Select) {
+        if !matches!(
+            self.routes.group_kind(route),
+            Some(GroupKind::Select | GroupKind::UrlTest | GroupKind::Fallback)
+        ) {
             return Err(SelectionError::NotSelector);
         }
         if !(0..self.routes.group_member_count(route).unwrap_or(0)).any(|index| {
@@ -250,14 +255,53 @@ impl RuntimeSnapshot {
         }) {
             return Err(SelectionError::UnknownMember);
         }
-        let changed = self.routes.selected(group) != Some(member);
-        if changed {
-            // Immutable graph validation above makes publication infallible.
-            self.routes.select(group, member);
+        let changed = self.routes.fixed(group).map_or_else(
+            || self.routes.selected(group) != Some(member),
+            |fixed| fixed != member,
+        );
+        // Even a PUT matching the current automatic `now` establishes a pin.
+        self.routes.select(group, member);
+        if self.routes.group_kind(route) == Some(GroupKind::Fallback) {
+            // A known-dead selection requests the existing bounded scheduler;
+            // controller requests never start an independent probe worker.
+            self.group_probe_notify.notify_one();
         }
         // Explicit PUT also replaces a retained stale member when the chosen
         // live fallback is unchanged. Unrelated groups keep their cached names.
         let cache_changed = state.record_choice(group, member);
+        if changed || cache_changed {
+            state.generation = state.generation.wrapping_add(1);
+            state.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Release an automatic group's pin without changing its policy type.
+    /// Cache an explicit empty choice so reload cannot resurrect a stale pin.
+    pub fn try_unfix_group(&self, group: &str) -> Result<(), SelectionError> {
+        let mut state = self
+            .selected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.quiescing
+            || (!self.resource_epoch().is_unpublished()
+                && !self.resource_epoch().is_current().unwrap_or(false))
+        {
+            return Err(SelectionError::Unavailable);
+        }
+        let route = self
+            .routes
+            .lookup(group)
+            .ok_or(SelectionError::UnknownGroup)?;
+        if !matches!(
+            self.routes.group_kind(route),
+            Some(GroupKind::UrlTest | GroupKind::Fallback)
+        ) {
+            return Err(SelectionError::NotSelector);
+        }
+        let changed = self.routes.fixed(group) != Some("");
+        self.routes.select(group, "");
+        let cache_changed = state.record_choice(group, "");
         if changed || cache_changed {
             state.generation = state.generation.wrapping_add(1);
             state.dirty = true;

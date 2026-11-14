@@ -17,11 +17,13 @@
 
 当前默认及硬上限为 TCP256、UDP64、测速并发8。本机合成DIRECT容量探针已完成四场景各两轮填满、超额拒绝和释放后再填满，采样最高RSS约18–29MiB；不代表真实峰值、加密或透明路径、家庭多设备负载及数日长稳，暂不扩大额度。
 
-Release已采用大小优化与fat LTO：相同完整功能源码的五组对比中，ARM64 musl静态核心从14,148,152B降至8,420,072B（减少40.49%）。当前核心为 **8,496,184B（约8.10MiB）**；保留panic unwind，不裁功能、不加壳。直连及规则驱动DNS TCP/DoT/DoH有界复用已接线，规则路径每次先确定最终节点；HTTP/2仍独占租借，不做同连接并发多路复用。编译内存增加可接受，运行时开销继续独立验证；按当前要求不部署。
+Release已采用大小优化与fat LTO：相同完整功能源码的五组对比中，ARM64 musl静态核心从14,148,152B降至8,420,072B（减少40.49%）。当前核心为 **8,499,328B（约8.11MiB）**；保留panic unwind，不裁功能、不加壳。直连及规则驱动DNS TCP/DoT/DoH有界复用已接线，规则路径每次先确定最终节点；HTTP/2仍独占租借，不做同连接并发多路复用。编译内存增加可接受，运行时开销继续独立验证；按当前要求不部署。
 
 分批结果、固定 Go 版本、产物身份及历史未解决项保存在 [COMPATIBILITY.md](COMPATIBILITY.md)，架构边界和依赖选型见 [ARCHITECTURE.md](ARCHITECTURE.md)。历史批次通过不能替代当前产物的 OpenWrt 验收。
 
 ## 最近验证
+
+自动组选择修复：URLTest/Fallback支持手动固定、fixed/now分离、解除与持久化；修复Nikki选择自动组时的 `Must be a Selector`。完整门禁 **2611项/65 suites**、相关三库Release **581项**及host/ARM64构建通过；新增 **4组Go/Rust共同合同**覆盖中文组名、实际TCP、故障恢复和重启/重载，所选控制面/TCP/HTTP/HTTP重载回归通过。旧核同设施4功能组失败，新核通过；未部署，未测新RSS。
 
 顶层 hosts 批次：支持精确/通配符、多IP与别名，统一 DNS、TCP/UDP 选路、代理服务器和最终目标，保留运行代与嗅探边界。完整门禁 **2582项/65 suites**、相关五库 Release **980项**、host/ARM64构建通过；新增 **8组Go/Rust共同场景及1项Rust策略**，19个进程正常退出，所选TCP/UDP/DNS/HTTP与重载回归通过。匹配树节点和别名链有硬上限；未部署，未测新RSS。
 
@@ -299,7 +301,9 @@ hosts:
 
 `profile.store-selected` 默认 true，但仅启用 controller 时初始化运行目录的独立 `selected-cache`；false 不读写选择缓存。文件最多 512 KiB、257 条记录、名称最多 512B；单 writer 每 5 秒合并 dirty 状态，正常停机最终保存。手动选择不等待写盘，保存失败保留 live 选择与 dirty 状态。临时移除的组/成员记录保留；满额时优先保留活动组，显式重新选择会覆盖旧记录。该格式与 Go bbolt 不互读；`store-fake-ip` 仍使用独立的 `fake-ip-cache`。
 
-`/proxies/:name/delay` 接入真实 HTTP HEAD，经过指定节点或组当前链，绕过普通规则和mode；HTTPS验证证书，不跟随重定向。最多8个网络探测，控制器另有16个FIFO等待位，单节点最多等待min(10秒,30秒减网络timeout)，获许可后开始网络计时，返回delay不含本地排队。队满、等待过期或预算关闭返回503且不改节点健康；实际网络超时504。`/group/:name/delay` 支持Selector、URLTest、Fallback、LoadBalance，测试去重后的直接成员；URLTest使用组配置URL，其他用请求URL。组保持单一最多30秒总deadline，每代最多2个组请求、每组最多8个成员future；全部未入网返回503，有实际失败且无成功则504，部分成功仅返回成功成员。API测速不修改手动选择，也不发布自动组选路健康或重置强制选择缓存。
+`PUT /proxies/:name` 的 `{"name":"成员名"}` 支持 Selector、URLTest、Fallback 的直接成员，LoadBalance 和叶节点保持400。自动组仍保留原策略类型，新增 `fixed` 表示手动固定、`now` 表示实际可用成员；向当前 `now` 再次PUT也会建立固定。URLTest固定节点探测失败时暂用其他成员，恢复后重新优先；Fallback失败会解除运行时固定。`DELETE /proxies/:name` 仅对URLTest/Fallback解除固定并清除持久化意图；空字符串PUT仍是无效成员。自动组默认不持久化动态 `now`，避免重启或重载意外固定节点。选择和解除操作均受停写及运行代门禁保护。
+
+`/proxies/:name/delay` 接入真实 HTTP HEAD，经过指定节点或组当前链，绕过普通规则和mode；HTTPS验证证书，不跟随重定向。最多8个网络探测，控制器另有16个FIFO等待位，单节点最多等待min(10秒,30秒减网络timeout)，获许可后开始网络计时，返回delay不含本地排队。队满、等待过期或预算关闭返回503且不改节点健康；实际网络超时504。`/group/:name/delay` 支持Selector、URLTest、Fallback、LoadBalance，测试去重后的直接成员；URLTest使用组配置URL，其他用请求URL。组保持单一最多30秒总deadline，每代最多2个组请求、每组最多8个成员future；全部未入网返回503，有实际失败且无成功则504，部分成功仅返回成功成员。单节点测速保留固定；整组测速对URLTest/Fallback按Go行为在查询参数校验之前解除固定并清除持久化意图，即使参数无效也已解除。Selector选择不变，API测速历史仍不发布自动组选路健康。
 
 历史每项最多10条、每节点最多4个URL、全局最多256个URL。控制连接明确RST会取消挂起测速并释放等待位、上游和响应预算，合法FIN仍可接收应答。控制监听最多32个HTTP连接，头限8KiB/64字段、body限64KiB；单节点delay响应4KiB、组及普通响应1MiB、规则响应4MiB，全局输出8MiB。面板若在批量测试时将timeout截到2秒，服务端仍尊重该网络期限；这类客户端策略需单独调整。完整截止和资源所有权见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 

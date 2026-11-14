@@ -40,6 +40,7 @@ pub(crate) struct AutomaticState {
     last_refresh_request: Option<Instant>,
     pub(crate) tolerance: u16,
     pub(crate) strategy: LoadBalanceStrategy,
+    manual_override: Option<usize>,
     selected: usize,
     round_robin: usize,
     sessions: VecDeque<(u64, usize, Instant)>,
@@ -60,14 +61,36 @@ impl AutomaticState {
             last_refresh_request: None,
             tolerance: 0,
             strategy: LoadBalanceStrategy::ConsistentHashing,
+            manual_override: None,
             selected: 0,
             round_robin: 0,
             sessions: VecDeque::new(),
         }
     }
 
-    pub(crate) fn record(&mut self, member: usize, delay: Option<u32>) -> bool {
-        self.record_at(member, delay, Instant::now())
+    pub(crate) fn record(&mut self, kind: GroupKind, member: usize, delay: Option<u32>) -> bool {
+        let recovered = self.record_at(member, delay, Instant::now());
+        // Go clears a failed fallback override on its next selection lookup.
+        // Clear on the authoritative measurement instead, keeping peeks pure.
+        if kind == GroupKind::Fallback && delay.is_none() && self.manual_override == Some(member) {
+            self.manual_override = None;
+        }
+        recovered
+    }
+
+    pub(crate) fn manual_override(&self) -> Option<usize> {
+        self.manual_override
+    }
+
+    pub(crate) fn set_manual_override(&mut self, kind: GroupKind, member: Option<usize>) {
+        self.manual_override = member;
+        if kind == GroupKind::Fallback
+            && member.is_some_and(|index| matches!(self.health[index].health, Health::Dead))
+        {
+            // Rust schedules its bounded asynchronous probe instead of Go's
+            // synchronous five-second test of a known-dead chosen member.
+            self.request_refresh();
+        }
     }
 
     pub(crate) fn record_at(&mut self, member: usize, delay: Option<u32>, now: Instant) -> bool {
@@ -220,6 +243,13 @@ impl AutomaticState {
         // success can still be used, but never outranks a fresh successful edge.
         candidates
             .sort_by_key(|&index| !matches!(self.effective_health(index, now), Health::Alive(_)));
+        if let Some(position) = self
+            .manual_override
+            .and_then(|member| candidates.iter().position(|&index| index == member))
+        {
+            let member = candidates.remove(position);
+            candidates.insert(0, member);
+        }
         candidates
     }
 

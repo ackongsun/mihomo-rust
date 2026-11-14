@@ -535,12 +535,13 @@ async fn select(
 }
 
 async fn unfix(RequestState(state): RequestState, Path(name): Path<String>) -> Response {
-    if state.snapshot.proxy_info(&name).is_none() {
-        error(StatusCode::NOT_FOUND, "Resource not found")
-    } else {
-        // Only automatic groups have a fixed override in Go. This runtime
-        // currently supports manual selectors and leaves, neither removable.
-        error(StatusCode::BAD_REQUEST, "Body invalid")
+    match state.snapshot.try_unfix_group(&name) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(SelectionError::UnknownGroup) => error(StatusCode::NOT_FOUND, "Resource not found"),
+        Err(SelectionError::Unavailable) => error(StatusCode::CONFLICT, "Selection unavailable"),
+        Err(SelectionError::NotSelector | SelectionError::UnknownMember) => {
+            error(StatusCode::BAD_REQUEST, "Body invalid")
+        }
     }
 }
 

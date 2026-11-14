@@ -263,3 +263,6 @@ mod config_reload_tests;
 
 #[cfg(test)]
 mod config_patch_tests;
+
+#[cfg(test)]
+mod automatic_selection_tests;

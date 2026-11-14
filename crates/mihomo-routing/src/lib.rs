@@ -23,6 +23,9 @@ mod automatic;
 use automatic::AutomaticState;
 pub use automatic::{LoadBalanceStrategy, RouteFlowKey};
 
+#[cfg(test)]
+mod manual_override_tests;
+
 use mihomo_outbound::{RouteId, BUILTIN_NAMES, MAXIMUM_ENTRIES, MAXIMUM_NAME_BYTES, REJECT_ROUTE};
 
 /// Maximum number of proxy groups, matching cpp's route table capacity.
@@ -385,12 +388,27 @@ impl RouteTable {
         choices.get(index).copied()
     }
 
-    /// Switch the selection of a group to a named member; returns `false` for
-    /// unknown groups or members that are not direct edges.
+    /// Switch a selectable group's direct member. An empty automatic choice
+    /// releases its manual override. Load balancers cannot be manually fixed.
     pub fn select(&self, group: &str, member: &str) -> bool {
         let Some(id) = self.lookup(group) else {
             return false;
         };
+        let Some(kind) = self.kinds[id as usize] else {
+            return false;
+        };
+        if kind == GroupKind::LoadBalance {
+            return false;
+        }
+        if member.is_empty() && kind != GroupKind::Select {
+            self.automatic[id as usize]
+                .as_ref()
+                .expect("automatic group state")
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_manual_override(kind, None);
+            return true;
+        }
         let choices = &self.members[id as usize];
         let Some(index) = choices
             .iter()
@@ -398,8 +416,35 @@ impl RouteTable {
         else {
             return false;
         };
-        self.selected[id as usize].store(index as u16, Ordering::Relaxed);
+        if let Some(state) = &self.automatic[id as usize] {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_manual_override(kind, Some(index));
+        } else {
+            self.selected[id as usize].store(index as u16, Ordering::Relaxed);
+        }
         true
+    }
+
+    /// Requested override for URL-test/fallback groups, including an empty
+    /// string when automatic selection is active. Other route kinds have none.
+    pub fn fixed(&self, group: &str) -> Option<&str> {
+        let id = self.lookup(group)? as usize;
+        if !matches!(
+            self.kinds[id],
+            Some(GroupKind::UrlTest | GroupKind::Fallback)
+        ) {
+            return None;
+        }
+        let member = self.automatic[id]
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .manual_override();
+        Some(member.map_or("", |index| {
+            self.names[self.members[id][index] as usize].as_str()
+        }))
     }
 
     /// Name of the currently selected direct member, not the resolved leaf;
@@ -512,7 +557,11 @@ impl RouteTable {
         let recovered = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(index, delay_ms);
+            .record(
+                self.kinds[route as usize].expect("automatic group kind"),
+                index,
+                delay_ms,
+            );
         (true, recovered && self.request_ancestor_refresh(route))
     }
 

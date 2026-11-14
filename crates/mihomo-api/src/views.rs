@@ -36,6 +36,9 @@ impl Serialize for Proxy<'_> {
             map.serialize_entry("all", &self.info.all)?;
             map.serialize_entry("now", &self.info.now)?;
         }
+        if let Some(fixed) = self.info.fixed {
+            map.serialize_entry("fixed", fixed)?;
+        }
         if let Some(stale) = self.info.health_stale {
             map.serialize_entry("health-stale", &stale)?;
             map.serialize_entry(

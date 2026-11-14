@@ -1774,3 +1774,23 @@ DOMAIN规则使用第一跳别名，IP/no-resolve规则提前得到终点IP；re
 最终755份源码/构建/工具清单SHA256 `bf3f6aadfeac8d4097c7bdef1b7679d0214ebd54c4b44bfcec4e57ae02b9d440`，最终门禁/Release/cross/原生/所选回归/Release库各阶段输入逐字一致。host主程序 **7,738,032B**、SHA `3b483ad4f5e8937b45b107abe4f6eee9e2a16e8f7392ed4fb3775c51aeeb7661`；ARM64 musl静态ELF **8,496,184B（约8.10MiB）**、SHA `046f1f735aa14f99b1aede71b355dfa4a8022f4773987a7972cc5c24bd823d29`，machine183、无INTERP/DYNAMIC，较前批增加45728B。仍z/fat/unwind，TCP256/UDP64/health8保持，未测本批RSS/吞吐或设备收益。
 
 证据前缀 `target/hosts-*` 保留两次编译失败、首次Clippy失败、原生首版源码/原始失败及修后旧/新对照、工具10项、最终门禁/Release/交叉构建/所选Go回归/Release库、每阶段源码清单、产物身份及阶段审计。三Agent分工并完成生产/文档和原始证据独立只读审查。本批无SSH、真实节点请求、部署、Nikki重启、路由器配置/UI修改；没有OpenWrt当前产物运行、透明路径或长稳验收，测速面板批量2秒clamp仍未改，迁移目标保持active。
+
+## Nikki 自动组手动选择与解除固定（2026-11-14）
+
+修复 `PUT /proxies/自动选择` 返回 `Must be a Selector` 的核心兼容缺口。原core仅接受Select；自动组走独立AutomaticState，单独放开API类型检查仍不会实际切换。现Select/URLTest/Fallback接受合法直接成员，LoadBalance及叶节点继续400，空/未知成员400且不改变原选择。URLTest/Fallback输出独立fixed字符串，now仍是实际可用成员；PUT当前now也必须创建pin，不能按当前路径相等跳过。DELETE仅解除这两类自动组的固定；整组delay按Go在query校验前解除，即使query错误也清除desired，single delay和Selector不变。
+
+manual_override与URLTest容差的selected、RR/sticky状态分开，置于原freshness排序之后优先；保留能力过滤、嵌套和纯peek，未把不支持的固定节点直连。URLTest dead保留fixed并回退，恢复后重新优先；Fallback在权威探测失败发布时清fixed，Go则在选取查找（包含GET view调用Now）时清。已知dead的Fallback PUT请求既有有界调度器异步刷新，未复制Go Set内独立同步5秒probe；普通连接失败仍只请求测量。上述时序/资源策略差异明确保留，不宣称全Go选路和UDP能力行为等价。API测速历史与后台自动健康仍独立，本批未合并它们。
+
+持久化枚举手动Selector成员及自动fixed，不保存动态now；运行态空tombstone在最终handoff继承时阻止旧pin复活，写盘前过滤后复用原v1格式，磁盘decode空名仍malformed。257条/512KiB/512B、单writer/dirty代号、epoch停写、失败回滚和退休代409保护保持。Fallback健康失败仅清运行态，旧desired仍可重载恢复；用户DELETE/整组测速才清desired。store-selected:false不读写原缓存，缺失成员的desired保留及显式清除均有测试。
+
+成组新增routing8、core13、API8项，共29项。首次定向API **182过**、core **347过/2失败**，routing因Cargo失败尚未运行：一处Select夹具误带自动组选项tolerance，另一处Fallback夹具仅为第二成员测量，却忽略既有fresh Alive优于Unknown的策略；保存失败源码后，Select移除不适用选项、Fallback先为两成员发布有效测量，保留原功能断言，生产策略未放宽。最终三库定向 **581项/3 suites**通过。首次全门禁仅因新增嵌套if触发严格Clippy停止，合并条件后fmt/严格Clippy及完整workspace **2611项/65 suites/0失败忽略**通过；三库Release **581项/3 suites**、workspace Release与ARM64 musl构建通过。
+
+新增原生工具仅用owned loopback HEAD与带node-a/node-b标记的CONNECT代理，中文组名使用percent编码；10项纯工具测试通过。测试不将单节点API delay当作Rust组健康发布：合成组interval1秒，Go初始依per-URL真实历史，Rust依本代last-probe/health-stale和owned HEAD，健康变化用有界15秒且逐次记录的publication观察同步，随后严格断fixed/now并执行一次实际TCP。Go10秒选择缓存不被盲目改预期或整组测速清pin绕过，readiness轮询不计功能PASS或功能重试。
+
+首次实际设施运行Go四功能组通过，Rust被夹具的lazy:false挡在启动；两份合成配置的`-t`精确对照确认仅去lazy即可启动，未为测试放开生产schema。后将lazy:false仅用于Go的eager-health夹具，Rust沿原生eager调度，配置差异写入FIXTURE_POLICY；保存旧脚本/原始JSONL/log和诊断。最终同一设施对旧Rust **四功能组失败**（固定字段缺失及手动请求400）、Go **四组通过**；对新Rust及Go各 **四功能组全部通过**。四组为PUT/错误/同now固定、健康及实际TCP故障恢复、group/single delay解除语义、固定重启重载及clear不复活；每端另有一个candidate-lifecycle包装，不能把包装当新功能组。新进程两端各两次restart及最终TERM，共6个TERM退出0，功能请求0重试；Go Fallback解除可由publication GET view触发，未误称一定由首次TCP触发。
+
+固定Go `ac017cdd`、二进制SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`，所选回归控制面 **176严格/13策略**、TCP **176严格/1一致观察**、HTTP **30严格/3差异观察**、HTTP重载 **11共同组/两端22结果及6 Rust策略**通过，观察/策略不混加；未另跑完整Python、加密协议矩阵或ASan/TSan。生产与原始证据分别独立只读审查，无新增阻断。
+
+最终760份源码/构建/Python输入SHA256 `b0d3af7fbcc07532667619720527d1fdb8e23b83a6893d1432a3347bdd6a3929`，最终门禁/工具测试/Release/cross/新原生/Release库/所选回归逐字相同；focused阶段只冻结663份Rust/build输入，避免与正在编写的Python设施混称同一范围。host **7,738,048B**、SHA `30691fc02b7ba188548b4f96d30643d21c4e65a7eb88b0758da7733d91e6afdb`；ARM64 musl静态ELF **8,499,328B（约8.11MiB）**、SHA `2bced1e8b68355604d0d0f1a8a96b09a03849dc61c6754e7ffad878aea34b2c2`，machine183、无INTERP/DYNAMIC，较前批增加3144B。z/fat/unwind、依赖/lock/features及TCP256/UDP64/health8均保持，未测本批RSS或吞吐。
+
+证据前缀 `target/automatic-selection-*` 保留失败测试原文、各版设施源码、首次及最终日志/JSONL/exit、源码清单、产物身份与阶段审计。此次为用户单独提出的Nikki缺陷修复；整体自动迁移目标仍paused。本批无SSH、真实节点请求、部署、Nikki重启或真实配置/UI改动，未做当前产物的OpenWrt运行、透明路径或长稳验收，设备效果待另行部署验收。

@@ -663,6 +663,12 @@ pub(crate) async fn group_delay(
         .iter()
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
+    // Go group delay releases URLTest/Fallback overrides before validating
+    // query arguments. Single-proxy delay and other group kinds keep pins.
+    if matches!(info.kind, "URLTest" | "Fallback") && state.snapshot.try_unfix_group(&name).is_err()
+    {
+        return error(StatusCode::CONFLICT, "Selection unavailable");
+    }
     let Ok(mut query) = Query::parse(&request, true) else {
         return error(StatusCode::BAD_REQUEST, "Body invalid");
     };
