@@ -393,8 +393,8 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - `mihomo-config` 拥有端点与有序策略的类型、解码预算和静态校验；`mihomo-dns::policy` 编译策略并通过最小 `PolicyRuleSets` trait 读取规则资源；`mihomo-transport::dns_endpoint`、`dns_exchange`、`doh` 拥有网络身份、准入、TLS/HTTP 与完整消息交换。core 注入弱引用 `DnsDialer` 和只持注册表 Reader 的 policy backend，DNS 不依赖 core/app，不新增运行时或反向强引用环。`DnsEndpoint` 是可克隆的 Plain/HTTPS/TLS 枚举，加密端点计划共享 `Arc`；域名与实际 IP 分离，不用占位 IP 表示待引导地址。
 - DoH 复用已有 Hyper HTTP/1、Tokio、rustls，并直接使用 `h2 =0.4.16` 的低层 client。未直接采用 Hickory 0.26.3 的 DoH client：它只支持 HTTP/2，连接内部 `tokio::spawn` driver，且不能通过其公开 builder 完整配置本项目的头部和窗口预算；其 65535B body 限制本身可复用，但不足以满足连接所有权合同。Hyper HTTP/2 即使由调用者轮询公开 Connection，也会通过 executor 派生内部 driver/发送任务；直接使用 `TokioExecutor` 不能保证查询取消后全部回收。此处使用成熟 HTTP codec，补齐的是查询生命周期与容量编排，不自行实现 HTTP/2 或 TLS。
 - DoH使用 `https://`，默认端口443，保留路径（空路径归一为 `/`）、原 authority 和 TLS 身份。配置 URL 最多4096B，域名最多253B，拒绝零端口、坏 URL、userinfo、原 query、非空 fragment 及其他未支持选项；错误和 Debug 不输出主机、路径或 URL 原文。DoT见后续合同；`http://`、DoQ与HTTP/3继续拒绝，GeoSite selector见文末新增合同，不将认证、协议或 DNS 路由字段静默忽略。
-- 请求采用固定 Go 一致的 GET：`path?dns=<URL_SAFE_NO_PAD(wire)>`，空 body，Accept 为 `application/dns-message`；发送前将 DNS ID 置0，完成完整 header/opcode/question 核验后恢复调用者 ID。HTTP 必须返回200，无重定向、自动重试、压缩或连接池；响应 Content-Type 不作额外门禁，仍以严格 DNS 解码、完整问题和无 TC 为准。HTTP/TLS 失败不隐式降为明文或 DIRECT；正常 main/fallback 只有按用户显式配置的既有 fallback 语义才可选择另一组端点。
-- TLS 使用 verified-only HTTPS profile，ALPN 提供 `h2` 与 `http/1.1`；协商 h2 时进入低层 h2，http/1.1 或未声明 ALPN 时使用 HTTP/1，未知协议失败。CA、名称、有效期和握手签名仍由 rustls 验证，DNS 入口没有 skip-verify profile。H1 的 connection 与 response/body、H2 的 connection 与 request/RecvStream 都由同一查询 future 轮询，无游离 driver；成功、错误、总期限或关闭时按所有权释放连接，不等待无界的池或 graceful close。
+- 请求采用固定 Go 一致的 GET：`path?dns=<URL_SAFE_NO_PAD(wire)>`，空 body，Accept 为 `application/dns-message`；发送前将 DNS ID 置0，完成完整 header/opcode/question 核验后恢复调用者 ID。HTTP 必须返回200，无重定向或压缩；响应 Content-Type 不作额外门禁，仍以严格 DNS 解码、完整问题和无 TC 为准。连接复用及旧流的一次有限恢复见文末 DoH 合同。HTTP/TLS 失败不隐式降为明文或 DIRECT；正常 main/fallback 只有按用户显式配置的既有 fallback 语义才可选择另一组端点。
+- TLS 使用 verified-only HTTPS profile，ALPN 提供 `h2` 与 `http/1.1`；协商 h2 时进入低层 h2，http/1.1 或未声明 ALPN 时使用 HTTP/1，未知协议失败。CA、名称、有效期和握手签名仍由 rustls 验证，DNS 入口没有 skip-verify profile。Session 独占 H1/H2 sender 与 driver，活动查询内协同轮询，空闲时由共用池维护任务轮询；没有游离或每连接 driver 任务。错误、总期限或关闭时按所有权释放，不等待无界的池或 graceful close。
 - 请求与累计响应 DNS wire 各最多65535B。GET URI 构造前检查最多128KiB，单一有界 String 直接追加 base64，再转为 HTTP URI；临时 URI 是独立于正文和 TLS 状态的有限内存，不能省略于容量估算。响应头加 trailers 合计最多8KiB/32字段，Content-Length 先检查但不据此预分配，正文逐块检查实际累计长度。H1 显式设置读缓冲、头部字节和字段上限；H2 禁用 push，header list 8KiB、HPACK table 4KiB、frame 16KiB、stream/connection 接收窗口各65535B、发送缓冲16KiB，并限制 reset 状态。消费 DATA 后及时 release_capacity；GET 没有请求 DATA 队列。引导、路由、TCP、TLS、HTTP、消息校验共用原始5秒总截止，不给每阶段重置一份期限。
 - HTTPS 主机为域名时，必须显式配置非空 `default-nameserver`：最多8个字面 IP UDP/TCP 根端点，与其余角色共享全局预算，但不继承 policy、respect-rules、hosts 或 Fake-IP 合成，也不回退系统 resolver 或公共 DNS。启用 Fake-IP 时，该根的真实解析结果同样禁止落入合成 IPv4 范围。HTTPS 字面 IP 端点无需引导，证书按 IP SAN 验证并遵循 rustls 不发送 IP SNI 的行为。
 - `nameserver-policy` 同时作用于公开服务和内部 main 地址解析；`proxy-server-nameserver-policy` 只作用于显式 proxy 角色；显式 direct 角色默认不跟随 main policy，`direct-nameserver-follow-policy` 开启后才采用它。省略 proxy/direct 时按既有继承语义复用 main；显式角色即使端点、fallback、policy 与路由语义一致也独立维护缓存，不能因地址相同而抹掉角色差异。显式 proxy 与 direct 保持直连连接语义，respect-rules 的 main/fallback 仍使用 core 路由。
@@ -644,7 +644,7 @@ mihomo-cpp 的模块（`src/`）对应到 mihomo-rust 的 crate（`crates/`）�
 
 `tls://host[:port]` 复用现有 `url`、`rustls`、`tokio-rustls` 与 Hickory，不新增依赖、运行时或后台连接任务。默认端口853；配置层与传输层统一规范化域名、IPv4和IPv6身份，并验证TLS名称。允许空路径或`/`、空fragment；userinfo、query、其他路径与非空fragment明确拒绝，不忽略Go中的代理、接口或证书语义选项。配置与运行时诊断不包含上游身份或URL原文。
 
-TLS客户端使用已有强制证书校验配置、TLS1.2/1.3、16KiB待写预算，不提供skip-verify或证书名称覆盖，不发送HTTP ALPN。域名用于SNI和SAN校验，IP使用IP SAN且不发送SNI。验证成功后才发送DNS帧。每次查询独占连接，沿用DoH的有界资源策略；Go基线的空闲连接复用及复用失败重试未实现，也没有据此声称性能等价。
+TLS客户端使用已有强制证书校验配置、TLS1.2/1.3、16KiB待写预算，不提供skip-verify或证书名称覆盖，不发送HTTP ALPN。域名用于SNI和SAN校验，IP使用IP SAN且不发送SNI。验证成功后才发送DNS帧。每次查询独占连接；后续直连及规则驱动的空闲复用与有限断流恢复见文末合同，不据此声称与Go性能等价。
 
 DoT与普通TCP共用两字节长度前缀的完整消息读写：固定65535B接收缓冲、最多16个不匹配响应、Hickory记录预算、随机事务ID及调用者ID恢复。完整TCP响应的TC标志保留，缺失帧体仍失败；不把TC视为加密传输降级或另发明文查询的理由。引导、规则、拨号、TLS握手和响应读取共享原五秒绝对期限及受监督任务，取消调用者不会提前释放仍在工作的额度，关闭会排空工作并释放连接。
 
@@ -781,11 +781,11 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 
 ## 下一阶段架构优先级（2026-11-14）
 
-当前常见显式代理已具备主要功能，DNS 编译诊断、常规 TCP 监听计划及下述 verified TLS 材料共享已完成；本地 DNS 成本探针、直连及规则驱动 TCP/DoT 有界空闲复用已接线；规则路径先绑定本次最终路由与连接身份，DoH复用另行评估。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。
+当前常见显式代理已具备主要功能，DNS 编译诊断、常规 TCP 监听计划及下述 verified TLS 材料共享已完成；本地 DNS 成本探针、直连及规则驱动 TCP/DoT/DoH 有界空闲复用已接线；规则路径先绑定本次最终路由与连接身份。路由器使用仍以外部生成静态 `proxies`、完成透明路由/防火墙接管为前提；动态 proxy-provider、核心 TUN 自动接管及当前产物设备长稳的缺口，不由架构调整代替验收。
 
 1. **统一启动与重载的纯监听计划（常规 TCP 已完成）。** `tcp_listeners::Plan` 为启动绑定、重载准备和兼容检查提供固定角色的地址计划，详见下节合同。TUN 派生和透明监听仍由原 owner 管理；保留纯编译→准备→发布/退休分层，不引入通用资源框架。
 2. **按角色共享已准备的 TLS 信任材料（verified owner 已完成）。** core verified 代理/DNS、HTTPS 测速与资源下载使用 Snapshot 的成功缓存；控制面初代取共享材料后继续保留监听生命周期，详见下节。普通 TLS、WSS、DoH、Vision 的 profile、verify/skip-verify 和 HTTP-only 惰性合同保持；未量测启动或 RSS 改善。
-3. **以 DNS 成本实测决定复用（直连及规则驱动 TCP/DoT 已接线）。** 本地探针已覆盖冷查询、缓存命中、TTL过期、失败上游与并发满载的延迟、握手数和容量占用（不测分配），TCP/DoT按文末合同独占租借idle连接；规则驱动路径每次attempt先确定当前最终leaf，DoH仍每次拨号。保持运行代、DNS角色、路由身份、取消和预算隔离，不能用Arc指针或DNS policy generation冒充当前实际代理选择。现有成本不能直接认定为历史访问慢的原因。
+3. **以 DNS 成本实测决定复用（直连及规则驱动 TCP/DoT/DoH 已接线）。** 本地探针已覆盖冷查询、缓存命中、TTL过期、失败上游与并发满载的延迟、握手数和容量占用（不测分配），按文末合同独占租借idle连接；规则驱动路径每次attempt先确定当前最终leaf。保持运行代、DNS角色、路由身份、取消和预算隔离，不能用Arc指针或DNS policy generation冒充当前实际代理选择。现有成本不能直接认定为历史访问慢的原因。
 
 ## DNS 准备错误的安全诊断边界（2026-11-14）
 
@@ -851,3 +851,14 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - 同源码`e21e4e7`对比O3Thin、OsThin、OzThin、OsFat和OzFat，aarch64 musl实际静态ELF从14,148,152B降至8,420,072B（40.49%）；普通cross产物与实验OzFat逐字一致。仅将本批验证过的profile作为默认，不添加多套构建入口或新依赖。矩阵逐项结果及SHA见COMPATIBILITY。
 - 构建树RSS每0.5秒求和采样的最高值从1488.1MiB增至2756MiB（约1.45→2.69GiB），共享页可能重复计数，不是真实物理峰值，更不是设备运行内存。各profile共用隔离target与构建脚本/文件系统缓存，耗时不能作为冷构建倍率。用户接受构建内存代价；运行开销仍单独验证。
 - 主机mixed/SOCKS5→DIRECT单流ABBA共8次短测通过，普通中位吞吐局部下降3.75%；这包括Python与socket夹具成本，不是统计显著性或路由器性能结论。保留unwind与原资源预算，不以减小文件代替运行时RSS、容量或长稳验收。选定profile的Release三包1044项、成本探针70场景与所选TCP/DNS/DoT/DoH/重载Go对照通过；不部署、不重建sanitizer。
+
+
+## DoH HTTP/1、HTTP/2 有界连接复用（2026-11-14）
+
+- 扩展既有 `DnsClient::State` 私有 `StreamPool`，TCP/DoT与HTTP Session共用每key最多1条、同DnsBudget最多8条idle及30秒主动过期；活动network/routed/bootstrap额度仍为16/8/4。没有新依赖、配置或运行时。HTTP/2采用独占租借，不做同连接并发多路复用。
+- HTTPS key包含实际SocketAddr、完整端点的host/SNI、authority和path，以及准备型dialer本次确定的最终leaf。每次attempt先做当前需要的选路和独立bootstrap，再借池；命名REJECT仍先于引导。prepare返回None的旧dialer保持单次连接，Err直接失败。池不跨角色、client或运行代；idle不持计划/Snapshot，未使用的connector在归池前释放。
+- `doh::Session` 独占Hyper H1或h2 sender及可取出的pinned driver future。活动查询内轮询，空闲时由原池唯一惰性维护任务驱动PING、GOAWAY和EOF；每次socket、Notify或timer唤醒都先扫描driver和过期项，再等待通知或最早期限。driver完成立即移除，不重复poll已完成future，不为每连接spawn任务或线程。
+- `doh_io`在每轮driver poll中限制TLS下原始读/写各16KiB、TLS上明文读8KiB，每方向最多4次底层调用，预算耗尽让出执行并唤醒。一次idle扫描内两次driver poll共用一次reset，避免在池短锁内无限消费控制流量；TLS/HTTP握手时该局部预算未启用，仍受整个attempt原五秒期限约束。仅使用安全ReadBuf接口和短暂计量锁，不持预算锁调用底层IO。
+- HTTP头及trailers合计8KiB/32字段、body65535B、H2表/窗口/帧/发送缓冲及1 stream限制保持。完整HTTP响应与driver EOF同时就绪时返回完整body，但连接不能复用；完整HTTP200、body/trailers及DNS header/ID/question/非TC全部验证后才归池。完整DNS SERVFAIL可复用，group仍按原合同返回Other，不因DNS失败重试。
+- 仅借出的旧Session遇固定typed传输断连标记且本次无新HTTP明文字节时，允许消费本次同一prepared connector恢复一次；不重新选leaf/bootstrap或重置deadline。HTTP解析、状态、正文、证书、部分应答及H2 RST/GOAWAY不按此恢复。HTTP错误Kind仍为InvalidData，TLS和原始连接错误保留原Kind；不凭远端错误文案判断，不保存远端source。H2控制字节也计入读增量，使恢复更保守；旧端可能已收到Query，一次恢复不保证exactly-once。
+- Session交换future取消后保持不可复用，连接随owner销毁，失败或取消的连接不会通过Drop回池；公共调用者取消仍遵循原owned工作合同，后台任务可合法完成。shutdown/drop仍封池、drain idle、回收owned查询和维护任务，拒绝迟归连接。8 idle是同DnsBudget范围的预算，不是重叠运行代的进程全局上限。测试与新产物身份见COMPATIBILITY；没有OpenWrt运行、RSS或长稳结论。

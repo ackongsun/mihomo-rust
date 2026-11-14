@@ -1,9 +1,13 @@
-//! One query owns its HTTPS socket, HTTP driver and bounded DNS response body.
-//! No connection pool, background driver, redirect or protocol retry is used.
+//! A session owns its verified HTTPS stream and HTTP driver without child tasks.
+use std::error::Error;
+use std::fmt;
 use std::future::{poll_fn, Future};
 use std::io;
+#[cfg(test)]
 use std::net::SocketAddr;
-use std::task::Poll;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -12,24 +16,305 @@ use hyper::body::Bytes;
 use hyper::http::header::{ACCEPT, CONTENT_LENGTH, HOST};
 use hyper::http::{HeaderMap, Request, StatusCode};
 use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(test)]
 use tokio::net::TcpStream;
 
 use crate::dns_endpoint::DohEndpoint;
-use crate::dns_exchange::{DnsDialTarget, DnsDialer, DnsStream, MAX_DNS_MESSAGE_BYTES};
+#[cfg(test)]
+use crate::dns_exchange::{DnsDialTarget, DnsDialer};
+use crate::dns_exchange::{DnsStream, MAX_DNS_MESSAGE_BYTES};
 use crate::TlsClient;
+
+#[path = "doh_io.rs"]
+mod io_budget;
+use io_budget::{Budget, Io};
 
 const HEADER_LIMIT: usize = 8 * 1024;
 const FIELD_LIMIT: usize = 32;
-// Base64 of the largest DNS message plus the bounded URL path/authority.
-// The temporary URI and parsed request URI are each bounded by this limit.
 const REQUEST_URI_LIMIT: usize = 128 * 1024;
 
+type Driver = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+type HttpBody = Empty<Bytes>;
+
+enum Sender {
+    H1(hyper::client::conn::http1::SendRequest<HttpBody>),
+    H2(h2::client::SendRequest<Bytes>),
+}
+
+/// No remote text/source is retained in retry metadata or diagnostics.
+#[derive(Clone, Copy, Debug)]
+struct Failure {
+    message: &'static str,
+    stale: bool,
+}
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message)
+    }
+}
+impl Error for Failure {}
 fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        Failure {
+            message,
+            stale: false,
+        },
+    )
+}
+fn stale() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        Failure {
+            message: "DNS HTTPS transport ended",
+            stale: true,
+        },
+    )
+}
+pub(crate) fn stale_transport(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<Failure>())
+        .is_some_and(|failure| failure.stale)
 }
 fn transport_error(error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), "DNS HTTPS transport failed")
+    io::Error::new(
+        error.kind(),
+        Failure {
+            message: "DNS HTTPS transport failed",
+            stale: false,
+        },
+    )
+}
+fn retryable_kind(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+    )
+}
+fn io_cause(mut source: &(dyn Error + 'static)) -> Option<io::ErrorKind> {
+    loop {
+        if let Some(error) = source.downcast_ref::<io::Error>() {
+            return retryable_kind(error.kind()).then_some(error.kind());
+        }
+        if let Some(error) = source.downcast_ref::<h2::Error>() {
+            // Remote RST/GOAWAY are protocol events, not stale socket recovery.
+            if error.is_reset() || error.is_go_away() {
+                return None;
+            }
+            if let Some(error) = error.get_io() {
+                return retryable_kind(error.kind()).then_some(error.kind());
+            }
+        }
+        source = source.source()?;
+    }
+}
+fn h1_error(error: hyper::Error) -> io::Error {
+    if !error.is_parse()
+        && !error.is_user()
+        && !error.is_canceled()
+        && (io_cause(&error).is_some() || error.is_incomplete_message() || error.is_closed())
+    {
+        return stale();
+    }
+    invalid("invalid DNS HTTPS HTTP/1 response")
+}
+fn h2_error(error: h2::Error) -> io::Error {
+    if io_cause(&error).is_some() {
+        stale()
+    } else {
+        invalid("invalid DNS HTTPS HTTP/2 response")
+    }
+}
+fn copy_error(error: &io::Error) -> io::Error {
+    match error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<Failure>())
+    {
+        Some(failure) => io::Error::new(error.kind(), *failure),
+        None => invalid("DNS HTTPS connection ended"),
+    }
+}
+
+pub(crate) struct Session {
+    sender: Sender,
+    driver: Option<Driver>,
+    ended: Option<io::Error>,
+    budget: Arc<Budget>,
+    reusable: bool,
+    used: bool,
+}
+impl Session {
+    pub(crate) async fn connect(
+        stream: Box<dyn DnsStream>,
+        tls: &TlsClient,
+        host: &str,
+    ) -> io::Result<Self> {
+        let budget = Arc::new(Budget::default());
+        // The raw layer bounds TLS ticket/control traffic as well as HTTP data.
+        // Limits remain disabled until an explicit HTTP driver poll.
+        let stream = tls
+            .connect_http_stream(Io::raw(stream, budget.clone()), host)
+            .await
+            .map_err(transport_error)?;
+        let h2 = match stream.get_ref().1.alpn_protocol() {
+            Some(b"h2") => true,
+            None | Some(b"http/1.1") => false,
+            _ => return Err(invalid("DNS HTTPS negotiated an unsupported protocol")),
+        };
+        let stream = Io::plaintext(stream, budget.clone());
+        let (sender, driver): (Sender, Driver) = if h2 {
+            let mut builder = h2::client::Builder::new();
+            builder
+                .enable_push(false)
+                .max_header_list_size(HEADER_LIMIT as u32)
+                .header_table_size(4096)
+                .max_frame_size(16 * 1024)
+                .initial_window_size(MAX_DNS_MESSAGE_BYTES as u32)
+                .initial_connection_window_size(MAX_DNS_MESSAGE_BYTES as u32)
+                .max_send_buffer_size(16 * 1024)
+                .max_concurrent_streams(1)
+                .max_concurrent_reset_streams(1)
+                .max_pending_accept_reset_streams(1)
+                .max_local_error_reset_streams(Some(1));
+            let (sender, connection) = builder
+                .handshake::<_, Bytes>(stream)
+                .await
+                .map_err(h2_error)?;
+            (
+                Sender::H2(sender),
+                Box::pin(async move { connection.await.map_err(h2_error) }),
+            )
+        } else {
+            let mut builder = hyper::client::conn::http1::Builder::new();
+            builder
+                .max_buf_size(HEADER_LIMIT)
+                .max_header_size(HEADER_LIMIT)
+                .max_headers(FIELD_LIMIT);
+            let (sender, connection) = builder
+                .handshake(TokioIo::new(stream))
+                .await
+                .map_err(h1_error)?;
+            (
+                Sender::H1(sender),
+                Box::pin(async move { connection.await.map_err(h1_error) }),
+            )
+        };
+        Ok(Self {
+            sender,
+            driver: Some(driver),
+            ended: None,
+            budget,
+            reusable: false,
+            used: false,
+        })
+    }
+    pub(crate) fn read_bytes(&self) -> u64 {
+        self.budget.read_bytes()
+    }
+    pub(crate) fn reusable(&self) -> bool {
+        self.reusable && self.driver.is_some()
+    }
+
+    pub(crate) fn poll_idle(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if !self.reusable() {
+            return Poll::Ready(());
+        }
+        // Both driver polls share one budget while the pool holds its short lock.
+        self.budget.begin_poll();
+        drive(&mut self.driver, &mut self.ended, cx);
+        let closed = sender_closed(&mut self.sender, cx);
+        drive(&mut self.driver, &mut self.ended, cx);
+        if closed || self.driver.is_none() || sender_closed(&mut self.sender, cx) {
+            self.reusable = false;
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    pub(crate) async fn exchange(
+        &mut self,
+        endpoint: &DohEndpoint,
+        wire: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        if self.used && !self.reusable() {
+            return Err(invalid("DNS HTTPS session is not reusable"));
+        }
+        self.used = true;
+        // Cancellation cannot return this session to the pool.
+        self.reusable = false;
+        let uri = request_uri(endpoint, wire)?;
+        let before = self.read_bytes();
+        let result = {
+            let operation: Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send + '_>> =
+                match &mut self.sender {
+                    Sender::H1(sender) => Box::pin(request_h1(sender, uri, &endpoint.authority)),
+                    Sender::H2(sender) => Box::pin(request_h2(sender, uri)),
+                };
+            tokio::pin!(operation);
+            poll_fn(|cx| {
+                self.budget.begin_poll();
+                // Body completion can coincide with driver EOF. Never discard a
+                // complete response merely because the peer also closed.
+                if let Poll::Ready(result) = operation.as_mut().poll(cx) {
+                    drive(&mut self.driver, &mut self.ended, cx);
+                    return Poll::Ready(result);
+                }
+                drive(&mut self.driver, &mut self.ended, cx);
+                if let Poll::Ready(result) = operation.as_mut().poll(cx) {
+                    return Poll::Ready(result);
+                }
+                if self.driver.is_none() {
+                    return Poll::Ready(Err(self.ended.as_ref().map_or_else(
+                        || invalid("DNS HTTPS connection ended before its response"),
+                        copy_error,
+                    )));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        match result {
+            Ok(body) => {
+                self.reusable = self.driver.is_some();
+                poll_fn(|cx| {
+                    let _ = self.poll_idle(cx);
+                    Poll::Ready(())
+                })
+                .await;
+                Ok(body)
+            }
+            Err(error) if stale_transport(&error) && self.read_bytes() != before => {
+                Err(invalid("DNS HTTPS response was incomplete"))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+fn drive(driver: &mut Option<Driver>, ended: &mut Option<io::Error>, cx: &mut Context<'_>) {
+    let Some(connection) = driver.as_mut() else {
+        return;
+    };
+    if let Poll::Ready(result) = connection.as_mut().poll(cx) {
+        *ended = Some(
+            result
+                .err()
+                .unwrap_or_else(|| invalid("DNS HTTPS connection ended")),
+        );
+        // Completed futures must never be polled a second time.
+        driver.take();
+    }
+}
+fn sender_closed(sender: &mut Sender, cx: &mut Context<'_>) -> bool {
+    match sender {
+        Sender::H1(sender) => sender.is_closed(),
+        Sender::H2(sender) => matches!(sender.poll_ready(cx), Poll::Ready(Err(_))),
+    }
 }
 
 fn request_capacity(endpoint: &DohEndpoint, wire: &[u8]) -> io::Result<usize> {
@@ -45,6 +330,7 @@ fn request_capacity(endpoint: &DohEndpoint, wire: &[u8]) -> io::Result<usize> {
         .ok_or_else(|| invalid("DNS HTTPS request URI exceeds its bound"))
 }
 
+#[cfg(test)]
 pub(crate) async fn exchange(
     endpoint: &DohEndpoint,
     wire: &[u8],
@@ -66,32 +352,28 @@ pub(crate) async fn exchange(
     exchange_on_stream(endpoint, wire, stream, tls).await
 }
 
-/// The caller owns hostname routing and lazy bootstrap before supplying IO.
-/// This operation owns TLS and the complete HTTP driver until completion/drop.
+/// One-shot callers use the same owned driver without retaining an idle session.
 pub(crate) async fn exchange_on_stream(
     endpoint: &DohEndpoint,
     wire: &[u8],
     stream: Box<dyn DnsStream>,
     tls: &TlsClient,
 ) -> io::Result<Vec<u8>> {
+    request_capacity(endpoint, wire)?;
+    Session::connect(stream, tls, &endpoint.host)
+        .await?
+        .exchange(endpoint, wire)
+        .await
+}
+fn request_uri(endpoint: &DohEndpoint, wire: &[u8]) -> io::Result<hyper::http::Uri> {
     let mut uri = String::with_capacity(request_capacity(endpoint, wire)?);
     uri.push_str("https://");
     uri.push_str(&endpoint.authority);
     uri.push_str(&endpoint.path);
     uri.push_str("?dns=");
     URL_SAFE_NO_PAD.encode_string(wire, &mut uri);
-    let uri: hyper::http::Uri = uri
-        .try_into()
-        .map_err(|_| invalid("invalid DNS HTTPS request URI"))?;
-    let stream = tls
-        .connect_http_stream(stream, &endpoint.host)
-        .await
-        .map_err(transport_error)?;
-    match stream.get_ref().1.alpn_protocol() {
-        Some(b"h2") => exchange_h2(stream, uri).await,
-        None | Some(b"http/1.1") => exchange_h1(stream, uri, &endpoint.authority).await,
-        _ => Err(invalid("DNS HTTPS negotiated an unsupported protocol")),
-    }
+    uri.try_into()
+        .map_err(|_| invalid("invalid DNS HTTPS request URI"))
 }
 
 fn check_headers(headers: &HeaderMap, fields: &mut usize, bytes: &mut usize) -> io::Result<()> {
@@ -155,19 +437,11 @@ fn finish(bytes: Vec<u8>, expected: Option<usize>) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn exchange_h1<S>(stream: S, uri: hyper::http::Uri, authority: &str) -> io::Result<Vec<u8>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut builder = hyper::client::conn::http1::Builder::new();
-    builder
-        .max_buf_size(HEADER_LIMIT)
-        .max_header_size(HEADER_LIMIT)
-        .max_headers(FIELD_LIMIT);
-    let (mut sender, connection) = builder
-        .handshake(TokioIo::new(stream))
-        .await
-        .map_err(|_| invalid("invalid DNS HTTPS HTTP/1 connection"))?;
+async fn request_h1(
+    sender: &mut hyper::client::conn::http1::SendRequest<HttpBody>,
+    uri: hyper::http::Uri,
+    authority: &str,
+) -> io::Result<Vec<u8>> {
     let request = Request::builder()
         .method("GET")
         .uri(
@@ -179,76 +453,31 @@ where
         .header(ACCEPT, "application/dns-message")
         .body(Empty::<Bytes>::new())
         .map_err(|_| invalid("invalid DNS HTTPS request"))?;
-    tokio::pin!(connection);
-    let operation = async {
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|_| invalid("invalid DNS HTTPS response"))?;
-        let (parts, mut body) = response.into_parts();
-        if parts.status != StatusCode::OK {
-            return Err(invalid("DNS HTTPS response status was not successful"));
+    sender.ready().await.map_err(h1_error)?;
+    let response = sender.send_request(request).await.map_err(h1_error)?;
+    let (parts, mut body) = response.into_parts();
+    if parts.status != StatusCode::OK {
+        return Err(invalid("DNS HTTPS response status was not successful"));
+    }
+    let (mut fields, mut head_bytes) = (0, 0);
+    check_headers(&parts.headers, &mut fields, &mut head_bytes)?;
+    let expected = content_length(&parts.headers)?;
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| invalid("incomplete DNS HTTPS body"))?;
+        if let Some(data) = frame.data_ref() {
+            append(&mut bytes, data)?;
         }
-        let (mut fields, mut head_bytes) = (0, 0);
-        check_headers(&parts.headers, &mut fields, &mut head_bytes)?;
-        let expected = content_length(&parts.headers)?;
-        let mut bytes = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|_| invalid("incomplete DNS HTTPS body"))?;
-            if let Some(data) = frame.data_ref() {
-                append(&mut bytes, data)?;
-            }
-            if let Some(trailers) = frame.trailers_ref() {
-                check_headers(trailers, &mut fields, &mut head_bytes)?;
-            }
+        if let Some(trailers) = frame.trailers_ref() {
+            check_headers(trailers, &mut fields, &mut head_bytes)?;
         }
-        finish(bytes, expected)
-    };
-    tokio::pin!(operation);
-    // Poll the application first after the driver completes: EOF and the final
-    // body frame may become ready together on a server that closes promptly.
-    let mut driver_done = false;
-    poll_fn(|cx| {
-        if let Poll::Ready(result) = operation.as_mut().poll(cx) {
-            return Poll::Ready(result);
-        }
-        if !driver_done && connection.as_mut().poll(cx).is_ready() {
-            driver_done = true;
-        }
-        if let Poll::Ready(result) = operation.as_mut().poll(cx) {
-            return Poll::Ready(result);
-        }
-        if driver_done {
-            return Poll::Ready(Err(invalid(
-                "DNS HTTPS connection ended before its response",
-            )));
-        }
-        Poll::Pending
-    })
-    .await
+    }
+    finish(bytes, expected)
 }
-
-async fn exchange_h2<S>(stream: S, uri: hyper::http::Uri) -> io::Result<Vec<u8>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut builder = h2::client::Builder::new();
-    builder
-        .enable_push(false)
-        .max_header_list_size(HEADER_LIMIT as u32)
-        .header_table_size(4096)
-        .max_frame_size(16 * 1024)
-        .initial_window_size(MAX_DNS_MESSAGE_BYTES as u32)
-        .initial_connection_window_size(MAX_DNS_MESSAGE_BYTES as u32)
-        .max_send_buffer_size(16 * 1024)
-        .max_concurrent_streams(1)
-        .max_concurrent_reset_streams(1)
-        .max_pending_accept_reset_streams(1)
-        .max_local_error_reset_streams(Some(1));
-    let (sender, connection) = builder
-        .handshake::<_, Bytes>(stream)
-        .await
-        .map_err(|_| invalid("invalid DNS HTTPS HTTP/2 connection"))?;
+async fn request_h2(
+    sender: &mut h2::client::SendRequest<Bytes>,
+    uri: hyper::http::Uri,
+) -> io::Result<Vec<u8>> {
     let request = Request::builder()
         .method("GET")
         .uri(uri)
@@ -256,62 +485,32 @@ where
         .header(ACCEPT, "application/dns-message")
         .body(())
         .map_err(|_| invalid("invalid DNS HTTPS request"))?;
-    tokio::pin!(connection);
-    let operation = async {
-        let mut sender = sender
-            .ready()
-            .await
-            .map_err(|_| invalid("DNS HTTPS HTTP/2 connection is not ready"))?;
-        let (response, _sent) = sender
-            .send_request(request, true)
-            .map_err(|_| invalid("cannot send DNS HTTPS request"))?;
-        let response = response
-            .await
-            .map_err(|_| invalid("invalid DNS HTTPS response"))?;
-        let (parts, mut body) = response.into_parts();
-        if parts.status != StatusCode::OK {
-            return Err(invalid("DNS HTTPS response status was not successful"));
-        }
-        let (mut fields, mut head_bytes) = (0, 0);
-        check_headers(&parts.headers, &mut fields, &mut head_bytes)?;
-        let expected = content_length(&parts.headers)?;
-        let mut bytes = Vec::new();
-        while let Some(data) = body.data().await {
-            let data = data.map_err(|_| invalid("incomplete DNS HTTPS body"))?;
-            append(&mut bytes, &data)?;
-            body.flow_control()
-                .release_capacity(data.len())
-                .map_err(|_| invalid("invalid DNS HTTPS flow control"))?;
-        }
-        if let Some(trailers) = body
-            .trailers()
-            .await
-            .map_err(|_| invalid("invalid DNS HTTPS trailers"))?
-        {
-            check_headers(&trailers, &mut fields, &mut head_bytes)?;
-        }
-        finish(bytes, expected)
-    };
-    tokio::pin!(operation);
-    let mut driver_done = false;
-    poll_fn(|cx| {
-        if let Poll::Ready(result) = operation.as_mut().poll(cx) {
-            return Poll::Ready(result);
-        }
-        if !driver_done && connection.as_mut().poll(cx).is_ready() {
-            driver_done = true;
-        }
-        if let Poll::Ready(result) = operation.as_mut().poll(cx) {
-            return Poll::Ready(result);
-        }
-        if driver_done {
-            return Poll::Ready(Err(invalid(
-                "DNS HTTPS connection ended before its response",
-            )));
-        }
-        Poll::Pending
-    })
-    .await
+    let mut sender = sender.clone().ready().await.map_err(h2_error)?;
+    let (response, _sent) = sender.send_request(request, true).map_err(h2_error)?;
+    let response = response.await.map_err(h2_error)?;
+    let (parts, mut body) = response.into_parts();
+    if parts.status != StatusCode::OK {
+        return Err(invalid("DNS HTTPS response status was not successful"));
+    }
+    let (mut fields, mut head_bytes) = (0, 0);
+    check_headers(&parts.headers, &mut fields, &mut head_bytes)?;
+    let expected = content_length(&parts.headers)?;
+    let mut bytes = Vec::new();
+    while let Some(data) = body.data().await {
+        let data = data.map_err(|_| invalid("incomplete DNS HTTPS body"))?;
+        append(&mut bytes, &data)?;
+        body.flow_control()
+            .release_capacity(data.len())
+            .map_err(|_| invalid("invalid DNS HTTPS flow control"))?;
+    }
+    if let Some(trailers) = body
+        .trailers()
+        .await
+        .map_err(|_| invalid("invalid DNS HTTPS trailers"))?
+    {
+        check_headers(&trailers, &mut fields, &mut head_bytes)?;
+    }
+    finish(bytes, expected)
 }
 
 #[cfg(test)]

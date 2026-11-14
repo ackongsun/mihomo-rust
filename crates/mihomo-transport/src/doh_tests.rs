@@ -335,3 +335,6 @@ async fn routed_failure_keeps_hostname_and_bootstrap_ip_without_direct_fallback(
     })
     .await;
 }
+
+#[path = "doh_session_tests.rs"]
+mod session_tests;

@@ -1061,6 +1061,7 @@ async fn exchange_one(
                         address,
                         tls: Some(endpoint),
                         route: None,
+                        https: None,
                     },
                     &request,
                     &wire,
@@ -1092,43 +1093,136 @@ async fn exchange_one(
             .await?
         }
         DnsEndpoint::Https(endpoint) => {
-            let tls = options
-                .tls
-                .as_deref()
-                .ok_or_else(|| invalid_input("DNS TLS resources are missing"))?;
-            let body = if let Some(ip) = endpoint.ip {
-                crate::doh::exchange(
-                    &endpoint,
-                    &wire,
-                    SocketAddr::new(ip, endpoint.port),
-                    tls,
-                    dialer,
-                )
-                .await?
-            } else {
-                let stream = connect_encrypted(
-                    &endpoint.host,
-                    endpoint.port,
-                    endpoint.ip,
-                    dialer,
-                    options,
-                    bootstrap_permit,
-                )
-                .await?;
-                crate::doh::exchange_on_stream(&endpoint, &wire, stream, tls).await?
-            };
-            response_header(&body, &request)?;
-            let message = decode_message(&body)?;
-            if message.queries != request.queries || message.truncation {
-                return Err(invalid_data(
-                    "DNS HTTPS response does not match its request",
-                ));
-            }
-            message
+            exchange_https(
+                streams,
+                endpoint,
+                &request,
+                &wire,
+                dialer,
+                options,
+                bootstrap_permit,
+            )
+            .await?
         }
     };
     response.metadata.id = original_id;
     Ok(response)
+}
+
+fn validate_https_reply(body: &[u8], request: &Message) -> io::Result<Message> {
+    response_header(body, request)?;
+    let message = decode_message(body)?;
+    if message.queries != request.queries || message.truncation {
+        return Err(invalid_data(
+            "DNS HTTPS response does not match its request",
+        ));
+    }
+    Ok(message)
+}
+
+async fn exchange_https(
+    pool: &StreamPool,
+    endpoint: Arc<DohEndpoint>,
+    request: &Message,
+    wire: &[u8],
+    dialer: Option<&dyn DnsDialer>,
+    options: &DnsClientOptions,
+    bootstrap_permit: Option<OwnedSemaphorePermit>,
+) -> io::Result<Message> {
+    let tls = options
+        .tls
+        .as_deref()
+        .ok_or_else(|| invalid_input("DNS TLS resources are missing"))?;
+    let (key, connect): (Option<StreamKey>, DnsFuture<'_, Box<dyn DnsStream>>) = match dialer {
+        Some(dialer) => {
+            let plan = routed_encrypted_plan(
+                &endpoint.host,
+                endpoint.port,
+                endpoint.ip,
+                dialer,
+                options,
+                bootstrap_permit,
+            )
+            .await?;
+            let key = plan.identity.map(|(address, route)| StreamKey {
+                address,
+                tls: None,
+                route: Some(route),
+                https: Some(endpoint.clone()),
+            });
+            (key, plan.connect)
+        }
+        None => {
+            // Even a warm named endpoint performs independent bootstrap before
+            // lookup; its last successful address cannot mask a new DNS error.
+            let address = direct_encrypted_address(
+                &endpoint.host,
+                endpoint.port,
+                endpoint.ip,
+                options,
+                bootstrap_permit,
+            )
+            .await?;
+            let key = StreamKey {
+                address,
+                tls: None,
+                route: None,
+                https: Some(endpoint.clone()),
+            };
+            let connect = Box::pin(async move {
+                Ok(
+                    Box::new(TcpStream::connect(address).await.map_err(network_error)?)
+                        as Box<dyn DnsStream>,
+                )
+            });
+            (Some(key), connect)
+        }
+    };
+    let Some(key) = key else {
+        let body = crate::doh::exchange_on_stream(
+            &endpoint,
+            wire,
+            connect.await.map_err(network_error)?,
+            tls,
+        )
+        .await?;
+        return validate_https_reply(&body, request);
+    };
+    let (mut session, reconnect) = match pool.take_http(&key) {
+        Some(session) => (session, Some(connect)),
+        None => (
+            crate::doh::Session::connect(
+                connect.await.map_err(network_error)?,
+                tls,
+                &endpoint.host,
+            )
+            .await?,
+            None,
+        ),
+    };
+    let read_before = session.read_bytes();
+    let body = match (session.exchange(&endpoint, wire).await, reconnect) {
+        (Err(error), Some(connect))
+            if session.read_bytes() == read_before && crate::doh::stale_transport(&error) =>
+        {
+            drop(session);
+            session = crate::doh::Session::connect(
+                connect.await.map_err(network_error)?,
+                tls,
+                &endpoint.host,
+            )
+            .await?;
+            session.exchange(&endpoint, wire).await?
+        }
+        (result, unused_connect) => {
+            // Never retain a lazy prepared connector or its Snapshot in idle.
+            drop(unused_connect);
+            result?
+        }
+    };
+    let message = validate_https_reply(&body, request)?;
+    pool.put_http(key, session).await;
+    Ok(message)
 }
 
 async fn direct_encrypted_address(
@@ -1151,49 +1245,6 @@ async fn direct_encrypted_address(
         result: tokio::sync::OnceCell::new(),
     };
     Ok(SocketAddr::new(bootstrap.lookup(host).await?, port))
-}
-
-/// Preserve the endpoint's identity through routing while resolving its network
-/// address only through the independent bootstrap role. One attempt owns and
-/// shares the result, releasing its bootstrap slot before the actual dial.
-async fn connect_encrypted(
-    host: &str,
-    port: u16,
-    ip: Option<IpAddr>,
-    dialer: Option<&dyn DnsDialer>,
-    options: &DnsClientOptions,
-    bootstrap_permit: Option<OwnedSemaphorePermit>,
-) -> io::Result<Box<dyn DnsStream>> {
-    let Some(dialer) = dialer else {
-        let address = direct_encrypted_address(host, port, ip, options, bootstrap_permit).await?;
-        return Ok(Box::new(
-            TcpStream::connect(address).await.map_err(network_error)?,
-        ));
-    };
-    if let Some(ip) = ip {
-        let address = SocketAddr::new(ip, port);
-        return dialer
-            .connect_tcp_target(DnsDialTarget {
-                address,
-                host: None,
-            })
-            .await
-            .map_err(network_error);
-    }
-    let resolver = options
-        .bootstrap
-        .as_deref()
-        .ok_or_else(|| invalid_input("DNS bootstrap resolver is missing"))?;
-    let bootstrap = DnsBootstrap {
-        host,
-        resolver,
-        slot: std::sync::Mutex::new(bootstrap_permit),
-        result: tokio::sync::OnceCell::new(),
-    };
-    dialer
-        .connect_tcp_hostname(host, port, &bootstrap)
-        .await
-        .map_err(network_error)
 }
 
 enum UdpResponse {
@@ -1409,6 +1460,7 @@ async fn exchange_routed_stream(
                     address,
                     tls: endpoint,
                     route: Some(route),
+                    https: None,
                 },
                 request,
                 wire,
@@ -1486,6 +1538,7 @@ async fn exchange_tcp(
                 address,
                 tls: None,
                 route: None,
+                https: None,
             },
             request,
             wire,
@@ -1668,3 +1721,7 @@ mod stream_pool_tests;
 #[cfg(test)]
 #[path = "dns_prepared_pool_tests.rs"]
 mod prepared_pool_tests;
+
+#[cfg(test)]
+#[path = "doh_pool_tests.rs"]
+mod doh_pool_tests;

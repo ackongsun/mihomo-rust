@@ -1516,3 +1516,36 @@ debug完整门禁沿用规则DNS批次 **2425项/63 suites**；此次只有Relea
 
 
 最终输入审计：矩阵冻结727份源码/manifest/tool，最终仅Cargo.toml的Release profile不同，全部Rust源码、lockfile、依赖及features逐字一致；普通路径musl重建与实验winner SHA一致，未以复制实验ELF替代正式构建。`target/elf-size-experiment-20261114/audit.json`保存原始矩阵、Release日志/退出、70场景账本、runtime普通中位与原生结果的核对。五组独立ELF和host基线保留，完成验证后仅清理本任务隔离的build缓存，回收约2.7GiB，清单见同目录cache-cleanup.json；正常target产物和证据日志保持。无sanitizer、SSH、部署、真实订阅/节点或设备长稳验收。
+
+
+## DoH HTTP/1、HTTP/2 有界连接复用（2026-11-14）
+
+沿用原Hyper/h2/rustls与TCP/DoT空闲池，增加独占HTTP Session，不增加依赖、配置或每连接任务。直连及prepare返回Some的规则驱动路径可以复用；None保留逐问拨号，Err不回退。每次实际上游attempt先确定当前需要的路由和引导，再按本次实际IP、完整HTTPS端点及最终leaf借池；不能用暖连接绕过新REJECT、引导错误或节点变化。HTTP/1和HTTP/2与TCP/DoT共享每key1 idle、同DnsBudget合计8 idle、30秒主动过期，活动network/routed/bootstrap仍16/8/4；H2不做同连接并发多路复用。
+
+Session独占sender及owned driver，活动查询内部轮询，空闲时由池原有惰性维护任务处理控制帧、EOF及过期。每轮在TLS下限制原始读/写各16KiB、TLS上明文读8KiB，各方向最多4次调用；idle双driver poll共用一次reset，耗尽yield+wake，避免持池短锁无限处理控制流。握手不启用该局部预算，仍受完整attempt原五秒deadline约束。原HTTP头/trailers 8KiB/32字段、DNS body65535B、H2窗口及1 stream限制保持。完整HTTP及DNS header/ID/question/非TC验证后才归池；完整SERVFAIL可复用但group仍返回Other。取消会话交换future不会回池；公共调用者取消仍保留owned工作，合法完成可归池，shutdown封池排空及迟归合同保持。
+
+借出旧Session后，仅固定typed传输断连且本次HTTP明文读取计数未增长时，允许沿本次同一prepared connector恢复一次，不重新选路/引导或延长deadline。HTTP协议、状态、正文、证书、部分应答、H2 RST/GOAWAY不按此重放；控制字节也计入读取，使H2恢复更保守。HTTP错误Kind保持InvalidData，原始连接及TLS错误保留原Kind，不保留远端错误文案/source。未知发送状态可能令原端已收到Query，这一次恢复不保证exactly-once。
+
+首批12项公共API测试的真实RED为 **3通过/9失败**，原log、exit、测试与patch保留。custom mock prepare拒绝未被旧DoH legacy入口调用，不能据此说旧真实core会绕过REJECT。另补第13项确定性H1租借后断流用例：旧流已收到第二问后才切换当前route并放行断流；账本warm/second/second、prepare2/connect2/legacy0，重建仍使用原leaf一次，关闭后工作额度16、连接0。内层另有9项Session及2项IO预算回归，覆盖双问/流控释放、完整应答与EOF同时就绪、idle PING/GOAWAY/EOF、错误与取消；高层还覆盖路径和路由隔离、主动TTL、legacy不复用、坏DNS/HTTP不回池、SERVFAIL及计划所有权。
+
+首次focused因测试cfg可见性编译失败，并出现fetch_update弃用警告，记录保留，不计作行为RED。修正后core **323**、transport **231**，共 **554项定向通过**；最终 `./build.sh check` **2449通过/63 suites/0失败忽略**，fmt和严格Clippy通过。源码冻结后host Release、ARM64 musl正式cross、app/core/transport三包Release **1068通过/3 suites/0失败忽略**均通过；未放宽断言或重跑取绿。Release profile仍为z/fat/unwind，Cargo依赖、lock及features未改。正式Release清除外部编译覆盖变量后复核通过。
+
+Release成本探针N32/C8与N64/C8各35场景、合计 **70场景**通过，五种传输均核对请求数、错误类别及关闭后active/open=0、网络额度16。DoH1/2的对照账本如下；TCP/DoT保持上一批1条顺序连接，SERVFAIL只记录N个Other且不混入成功延迟。
+
+| DoH1与DoH2各自场景 | 复用前连接/TLS（N32/N64） | 当前连接/TLS（N32/N64） | 当前DNS请求数（N32/N64） |
+| --- | ---: | ---: | ---: |
+| 未缓存顺序 | 32/64 | 1/1 | 32/64 |
+| 缓存命中 | 1/1 | 1/1 | 1/1 |
+| stale刷新 | 2/2 | 1/1 | 2/2 |
+| 同键冷并发 | 1/1 | 1/1 | 1/1 |
+| C8异键并发 | 32/64 | 29/57 | 32/64 |
+| SERVFAIL | 32/64 | 1/1 | 32/64 |
+| 容量满载/取消 | 16/16 | 16/16 | 16/16 |
+
+顺序连接收益不能外推并发吞吐、RSS或路由器延迟。真实新Release主程序另做 **4项进程验收**：H1/H2分别走直连与respect-rules准备型DIRECT叶，每项两个不同问题、不同ID，恰好2 GET、1 ClientHello；验证TLS身份、ALPN、HTTP及DNS身份/结果、ID回填，核心与fixture均TERM退出0，退出后收齐ledger。该记录不是代理叶或Go核心差分；bootstrap缓存使物理引导请求可能只有1次，不能据此单独证明每问lookup执行次数。验收脚本不重试功能请求，二进制SHA前后保持。
+
+相同新Release与固定Go的所选原生对照：基础TCP **176严格/1一致观察**、普通DNS **190严格**、DoT **9共同/18逐端**、DoH **10共同/20逐端**、DNS重载 **6共同组/3 Rust策略**均通过，全部实际标签完整、失败0；不同单位不混加，不称全部协议互通或完整Go reload等价。Go基线ac017cdd，SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`；fixture SHA `f1c8389d416c93d2596f5d44efb5d187861b84a25a78091389deaa329ae4c76e`核对不变。没有重跑未修改的Python全量。
+
+新host主程序 **7,688,000B**，SHA `c16af82b0513962d9d37621661d25bc0638b85a7f50890f0c5a7d04ec18c9450`；ARM64 musl静态ELF **8,439,880B（约8.05MiB）**，SHA `6aa81bcfb33ffb4b426a76a02f163c677e9483d5043fa743c21ef52ece97d424`，machine183、无INTERP/DYNAMIC、无symtab、有eh_frame。相对上一版8,420,072B增加19,808B；上一版40.49%的减少仍仅为其同源码profile对比，不将旧产物SHA/体积当本批身份。
+
+证据前缀 `target/doh-pool-*`：730份冻结输入、原RED及首次编译失败、focused-v2/gate/Release/cross、70场景原JSON、process及所选native的log/JSON/exit、最终audit。汇总脚本首版误读一个未产生的focused-v2 exit文件，FileNotFound记录及原脚本保留；修正汇总器后按实际日志/已有exit审计，没有重跑功能请求或改变原结果。独立只读审查核对源码合同、全部计数、730份SHA及新主程序身份，无剩余阻断。无sanitizer重建、SSH、部署、真实订阅/节点、设备运行或长稳验收，不关闭历史失败，也不将本地成本改进当作家庭网络变慢的已证根因。

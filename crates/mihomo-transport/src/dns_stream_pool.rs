@@ -1,7 +1,14 @@
 //! Exclusive idle streams owned by one immutable DNS client. Active attempts
 //! retain their existing network-work permit; idle descriptors use a separate
 //! budget shared only by clients constructed with the same DnsBudget.
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    future::{poll_fn, Future},
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use tokio::{
     sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore},
@@ -9,7 +16,8 @@ use tokio::{
     time::{sleep_until, Instant},
 };
 
-use super::{DnsStream, DotEndpoint};
+use super::{DnsStream, DohEndpoint, DotEndpoint};
+use crate::doh::Session;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -18,11 +26,25 @@ pub(super) struct StreamKey {
     pub address: SocketAddr,
     pub tls: Option<Arc<DotEndpoint>>,
     pub route: Option<u64>,
+    pub https: Option<Arc<DohEndpoint>>,
+}
+
+enum Connection {
+    Framed(Box<dyn DnsStream>),
+    Https(Session),
+}
+impl Connection {
+    fn poll_idle(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match self {
+            Self::Framed(_) => Poll::Pending,
+            Self::Https(session) => session.poll_idle(cx),
+        }
+    }
 }
 
 struct Idle {
     key: StreamKey,
-    stream: Box<dyn DnsStream>,
+    connection: Connection,
     expires: Instant,
     _permit: OwnedSemaphorePermit,
 }
@@ -62,7 +84,7 @@ impl StreamPool {
             worker: Mutex::new(None),
         }
     }
-    pub fn take(&self, key: &StreamKey) -> Option<Box<dyn DnsStream>> {
+    fn take_connection(&self, key: &StreamKey) -> Option<Connection> {
         let mut entries = self
             .shared
             .entries
@@ -71,9 +93,31 @@ impl StreamPool {
         entries.idle.retain(|entry| entry.expires > Instant::now());
         let index = entries.idle.iter().position(|entry| &entry.key == key)?;
         let entry = entries.idle.swap_remove(index);
-        Some(entry.stream)
+        drop(entries);
+        self.shared.changed.notify_one();
+        Some(entry.connection)
+    }
+    pub fn take(&self, key: &StreamKey) -> Option<Box<dyn DnsStream>> {
+        match self.take_connection(key)? {
+            Connection::Framed(stream) => Some(stream),
+            Connection::Https(_) => None,
+        }
+    }
+    pub fn take_http(&self, key: &StreamKey) -> Option<Session> {
+        match self.take_connection(key)? {
+            Connection::Https(session) => Some(session),
+            Connection::Framed(_) => None,
+        }
     }
     pub async fn put(&self, key: StreamKey, stream: Box<dyn DnsStream>) {
+        self.put_connection(key, Connection::Framed(stream)).await;
+    }
+    pub async fn put_http(&self, key: StreamKey, session: Session) {
+        if session.reusable() {
+            self.put_connection(key, Connection::Https(session)).await;
+        }
+    }
+    async fn put_connection(&self, key: StreamKey, connection: Connection) {
         // No await between inserting a descriptor and owning its maintenance
         // task: cancellation cannot leave an idle stream without expiry work.
         let mut worker = self.worker.lock().await;
@@ -91,7 +135,7 @@ impl StreamPool {
         };
         entries.idle.push(Idle {
             key,
-            stream,
+            connection,
             expires: Instant::now() + IDLE_TIMEOUT,
             _permit: permit,
         });
@@ -128,21 +172,50 @@ impl Drop for StreamPool {
 async fn maintain(shared: Arc<Shared>) {
     loop {
         let changed = shared.changed.notified();
+        tokio::pin!(changed);
         let deadline = {
-            let mut entries = shared
+            let entries = shared
                 .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if entries.closed {
                 return;
             }
-            let now = Instant::now();
-            entries.idle.retain(|entry| entry.expires > now);
             entries.idle.iter().map(|entry| entry.expires).min()
         };
-        match deadline {
-            Some(deadline) => tokio::select! { _ = changed => {}, _ = sleep_until(deadline) => {} },
-            None => changed.await,
+        let timer = deadline.map(sleep_until);
+        tokio::pin!(timer);
+        let closed = poll_fn(|cx| {
+            let mut entries = shared
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if entries.closed {
+                return Poll::Ready(true);
+            }
+            let now = Instant::now();
+            let before = entries.idle.len();
+            // HTTP drivers are polled on every wake, including wakes originating
+            // from their sockets. Each Session bounds IO work per driver poll.
+            entries.idle.retain_mut(|entry| {
+                entry.expires > now && entry.connection.poll_idle(cx).is_pending()
+            });
+            let removed = before != entries.idle.len();
+            drop(entries);
+            let notified = changed.as_mut().poll(cx).is_ready();
+            let expired = timer
+                .as_mut()
+                .as_pin_mut()
+                .is_some_and(|timer| timer.poll(cx).is_ready());
+            if removed || notified || expired {
+                Poll::Ready(false)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        if closed {
+            return;
         }
     }
 }
@@ -172,6 +245,7 @@ mod tests {
             address: "127.0.0.1:53".parse().unwrap(),
             tls: None,
             route: None,
+            https: None,
         }
     }
 
