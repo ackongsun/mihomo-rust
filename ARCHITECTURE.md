@@ -842,4 +842,12 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - 池归immutable `DnsClient::State`独立拥有；key为实际SocketAddr、可选DoT完整端点/SNI及本client命名空间中的最终leaf RouteId。直连无route，准备型路由有route，不能混用；不跨client、角色或运行代共享socket。相同group、policy generation或Arc地址不能代替最终leaf身份，暖连接不能绕过新拒绝或新节点。
 - 惰性connector临时持Snapshot；命中旧流且无需重建时，在归还流之前显式drop未使用的connector。idle只保存流、key、期限和许可，不保存Snapshot、计划或future；RuleDnsDialer仍仅持Weak。旧流允许的一次断流恢复使用本次同一Prepared计划，不能重新选择leaf或bootstrap，也不重置原五秒deadline。
 - 原容量与回收合同不变：每key最多1 idle、同DnsBudget合计8 idle，network/routed/bootstrap为16/8/4；idle不占活动工作额度，30秒主动过期、每client至多一个惰性维护任务。仅完整匹配、无discard且非TC的应答回池；SERVFAIL不作传输重试，部分应答、证书/协议错误及取消仍销毁流。shutdown/drop封池、清空idle并处理迟归/维护所有权。
-- 当前core68项、transport109项定向及完整门禁2425项/63 suites通过；Release/Go/OpenWrt本批验收另行记录。此接线不能外推设备长稳、吞吐或家庭网络变慢的根因，历史直连批次的测量只保留其当时范围。
+- 当前core68项、transport109项定向及完整门禁2425项/63 suites通过；Release与所选Go对照已在后续ELF体积批次补齐；OpenWrt运行未验收。此接线不能外推设备长稳、吞吐或家庭网络变慢的根因，历史直连批次的测量只保留其当时范围。
+
+
+## Release ELF体积与构建取舍（2026-11-14）
+
+- 仅修改Cargo Release profile：`opt-level="z"`、`lto="fat"`，保留原`codegen-units=1`、`strip=true`，显式`panic="unwind"`维持任务panic隔离。所有功能、features、Rust源码及依赖不变；不是压缩包、可执行壳或panic-abort裁剪。大小优化允许牺牲部分执行速度，fat LTO扩大跨crate优化范围并增加链接期资源需求。
+- 同源码`e21e4e7`对比O3Thin、OsThin、OzThin、OsFat和OzFat，aarch64 musl实际静态ELF从14,148,152B降至8,420,072B（40.49%）；普通cross产物与实验OzFat逐字一致。仅将本批验证过的profile作为默认，不添加多套构建入口或新依赖。矩阵逐项结果及SHA见COMPATIBILITY。
+- 构建树RSS每0.5秒求和采样的最高值从1488.1MiB增至2756MiB（约1.45→2.69GiB），共享页可能重复计数，不是真实物理峰值，更不是设备运行内存。各profile共用隔离target与构建脚本/文件系统缓存，耗时不能作为冷构建倍率。用户接受构建内存代价；运行开销仍单独验证。
+- 主机mixed/SOCKS5→DIRECT单流ABBA共8次短测通过，普通中位吞吐局部下降3.75%；这包括Python与socket夹具成本，不是统计显著性或路由器性能结论。保留unwind与原资源预算，不以减小文件代替运行时RSS、容量或长稳验收。选定profile的Release三包1044项、成本探针70场景与所选TCP/DNS/DoT/DoH/重载Go对照通过；不部署、不重建sanitizer。

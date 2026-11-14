@@ -1490,3 +1490,29 @@ Release与ARM64 musl通过。主机主程序 **14,284,992B**，SHA256 `e7a9bf96f
 首次完整门禁在transport新增测试遇Clippy的MutexGuard跨await诊断；以词法作用域释放测试锁，未放宽检查或行为断言。修后最终 `./build.sh check` **2425通过/63 suites/0失败忽略**，fmt及严格Clippy通过；原首次失败保留。本批Release、原生Go互通和OpenWrt验收未执行，将与构建体积优化阶段统一安排；不引用后续尚未测得的profile结果。未部署，未重建sanitizer缓存，不关闭历史失败或声称生产长稳已验收。
 
 证据为 `target/dns-prepared-core-red.log`、`target/dns-prepared-transport-red.log`、对应exit与冻结输入，以及 `target/dns-prepared-focused-v2.log`、首次与最终门禁日志；完整门禁按63条suite结果核计2425通过；新Release产物身份待后续统一验收补齐。
+
+
+## 完整功能Release的ELF体积优化（2026-11-14）
+
+以相同源码`e21e4e73f5c4b87915073909a264ab9787bffbab`、rustc1.99.1进行五组aarch64 musl对比，只改优化级别与LTO。全部保留完整features、unwind、codegen-units=1及符号strip；无新依赖、功能裁剪、可执行壳或压缩包替代。五次cross均退出0，ELF machine183、无PT_INTERP/PT_DYNAMIC；比较的是可运行静态ELF的实际字节数。
+
+| Release组合 | ELF字节数 | 相对O3Thin减少 | 构建树RSS采样最高值MiB |
+| --- | ---: | ---: | ---: |
+| O3Thin | 14,148,152 | 0% | 1488.1 |
+| OsThin | 10,684,096 | 24.48% | 1324.1 |
+| OzThin | 10,097,864 | 28.63% | 1302.8 |
+| OsFat | 9,262,976 | 34.53% | 2336.4 |
+| OzFat | 8,420,072 | 40.49% | 2756.0 |
+
+选择OzFat为普通Release默认：`opt-level="z"`、`lto="fat"`，显式`panic="unwind"`保持原异常隔离。普通host Release及cross均构建成功；musl **8,420,072B（约8.03MiB）**，SHA256 `13696712c407b40b4d75120979d2e354f5eecb6eb8bda473b3cf0bfbc2152b0c`，与实验winner逐字一致；host **7,671,328B**，SHA256 `9f4bdbf119451a4f5d05ef5873525e8cc0dbbfb7f6ed72f278e60721390aaa50`。同源码host O3Thin为14,301,600B，SHA256 `29476eb0e28a856afe21883d9962c6a35a1adcb23689459322aa631aef128b33`；host不是ELF，不能与musl字节混比。
+
+构建内存代价已量测：进程树RSS每0.5秒求和采样最高值约1.45→2.69GiB（1488.1→2756MiB），可重复计入共享页，既不是真实物理峰值也不是设备运行RSS。用户接受构建内存增加。五组共用同一隔离target并保留构建脚本/文件系统缓存，原始耗时只作本轮记录，不计算冷构建提速或变慢倍率。
+
+主机loopback mixed/SOCKS5→DIRECT采用ABBA顺序共8次，每产物4次；每次先预热1MiB，再以64KiB发送/回显锁步传输64MiB载荷，逐字节校验，全部成功且TERM正常退出0，无功能请求重试。吞吐按单向payload计数、实际双向经过核心；测量段约0.12秒，启动、握手、预热、关闭和ps采样不计入墙钟。按四样本中间两项取平均的普通中位为 **538.5261→518.3536MiB/s，局部下降3.75%**；JSON中的nearest-rank p50为538.0744→517.6447，定义不同，不能混用。
+
+ps累计CPU差值为0.06–0.07秒、显示精度0.01秒，不能用于推导精确CPU差异。after RSS快照为12048..12096KiB→11040..11136KiB，不是峰值或容量结论。上述Python/socket单流短测不覆盖加密节点、并发或路由器，样本不足以证明统计显著性，也不能以ELF减少40.49%声称运行内存同比减少。
+
+debug完整门禁沿用规则DNS批次 **2425项/63 suites**；此次只有Release profile改变，Rust源码逐字相同。选定profile下app/core/transport三包Release单元 **1044项/3 suites/0失败忽略**通过，包括两项handler panic隔离与新prepared路由/所有权用例；成本探针N32/C8和N64/C8共 **70场景**账本、错误分类与关闭回收通过。固定Go的基础TCP **176严格/1一致观察**、普通DNS **190严格**、DoT **9共同/18逐端**、DoH **10共同/20逐端**、DNS重载 **6共同组/3 Rust策略**全部通过；不同单位不混加，非全部协议互通或完整Go reload等价。本节同时补齐规则驱动DNS批次在同一Rust源码下的Release和所选Go验收，未重跑未改的Python全量。证据为`target/elf-size-experiment-20261114/result.json`及`runtime-result.json`；不运行或重建sanitizer，不部署，不作OpenWrt设备运行或长稳结论，历史失败保持。
+
+
+最终输入审计：矩阵冻结727份源码/manifest/tool，最终仅Cargo.toml的Release profile不同，全部Rust源码、lockfile、依赖及features逐字一致；普通路径musl重建与实验winner SHA一致，未以复制实验ELF替代正式构建。`target/elf-size-experiment-20261114/audit.json`保存原始矩阵、Release日志/退出、70场景账本、runtime普通中位与原生结果的核对。五组独立ELF和host基线保留，完成验证后仅清理本任务隔离的build缓存，回收约2.7GiB，清单见同目录cache-cleanup.json；正常target产物和证据日志保持。无sanitizer、SSH、部署、真实订阅/节点或设备长稳验收。

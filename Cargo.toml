@@ -132,6 +132,9 @@ maxminddb = { path = "crates/mihomo-geodata/vendor/maxminddb" }
 tun-rs = { path = "crates/mihomo-tun/vendor/tun-rs" }
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = true
+# Keep task panic isolation; abort would terminate the entire core.
+panic = "unwind"
