@@ -208,6 +208,32 @@ impl Visit for Projection {
             "mode" if matches!(value, "rule" | "direct" | "global") => {
                 self.field("mode", value.into())
             }
+            "service"
+                if matches!(
+                    value,
+                    "tcp-listeners"
+                        | "tun"
+                        | "controller"
+                        | "dns-listener"
+                        | "transparent-udp"
+                        | "tproxy-tcp"
+                        | "redir-tcp"
+                        | "rule-providers"
+                        | "health-checks"
+                        | "selected-persistence"
+                        | "dns-persistence"
+                ) =>
+            {
+                self.field("service", value.into())
+            }
+            "exit"
+                if matches!(
+                    value,
+                    "returned-error" | "unexpected-return" | "panic" | "cancelled"
+                ) =>
+            {
+                self.field("exit", value.into())
+            }
             _ => {}
         }
     }

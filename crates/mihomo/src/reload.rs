@@ -657,6 +657,12 @@ impl Supervisor {
 }
 
 impl SupervisorExit {
+    /// Transfer an already observed failure without closing any resources.
+    /// The caller still owns this exit and must finish it after flows drain.
+    pub(crate) fn take_result(&mut self) -> io::Result<()> {
+        std::mem::replace(&mut self.result, Ok(()))
+    }
+
     /// The caller must first stop and join every listener and connection.
     pub(crate) async fn finish(self) -> io::Result<()> {
         let mut result = self.result;

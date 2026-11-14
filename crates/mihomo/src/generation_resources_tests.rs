@@ -250,7 +250,7 @@ async fn a_background_failure_remains_primary_while_finish_closes_resolvers() {
     let directory = Directory::new();
     let (resources, snapshot) = prepared(&config(""), &directory).await;
     let mut running = resources.start(None).await.unwrap();
-    running.tasks.spawn(async {
+    running.add_background(async {
         Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             "fixture subsystem failed",
@@ -460,7 +460,7 @@ async fn inherited_owner_keeps_live_fake_ips_when_retired_resources_finish() {
     new_running.stop().await.unwrap();
     // Model a previously admitted writer reporting its epoch rejection while
     // retirement drains; this must not turn normal retirement into failure.
-    old_running.tasks.spawn(async {
+    old_running.add_background(async {
         Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "fixture retired writer",

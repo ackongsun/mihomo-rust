@@ -297,3 +297,72 @@ fn global_bus_clones_share_the_same_subscription_lifecycle() {
     drop(receiver);
     assert_eq!(first.receiver_count(), before);
 }
+
+#[test]
+fn runtime_failure_service_and_exit_fields_accept_only_fixed_values() {
+    let bus = LogBus::new();
+    let mut receiver = bus.subscribe();
+    tracing::subscriber::with_default(subscriber(bus.clone()), || {
+        for service in [
+            "tcp-listeners",
+            "tun",
+            "controller",
+            "dns-listener",
+            "transparent-udp",
+            "tproxy-tcp",
+            "redir-tcp",
+            "rule-providers",
+            "health-checks",
+            "selected-persistence",
+            "dns-persistence",
+        ] {
+            for exit in ["returned-error", "unexpected-return", "panic", "cancelled"] {
+                tracing::error!(target: "mihomo", service, exit, kind = ?io::ErrorKind::BrokenPipe, "proxy runtime stopped after a subsystem failure");
+            }
+        }
+    });
+    for service in [
+        "tcp-listeners",
+        "tun",
+        "controller",
+        "dns-listener",
+        "transparent-udp",
+        "tproxy-tcp",
+        "redir-tcp",
+        "rule-providers",
+        "health-checks",
+        "selected-persistence",
+        "dns-persistence",
+    ] {
+        for exit in ["returned-error", "unexpected-return", "panic", "cancelled"] {
+            let event = receiver.try_recv().unwrap();
+            assert_eq!(event.payload(), format!("proxy runtime stopped after a subsystem failure service={service} exit={exit} kind=BrokenPipe"));
+        }
+    }
+    assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[test]
+fn unknown_runtime_failure_identity_fields_are_not_formatted_or_exposed() {
+    struct Forbidden(Arc<AtomicUsize>);
+    impl fmt::Debug for Forbidden {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            panic!("an unapproved identity field was formatted");
+        }
+    }
+    let bus = LogBus::new();
+    let mut receiver = bus.subscribe();
+    let formatted = Arc::new(AtomicUsize::new(0));
+    tracing::subscriber::with_default(subscriber(bus.clone()), || {
+        tracing::error!(target: "mihomo", service = "private-service\nBearer secret", exit = "private-exit", "proxy runtime stopped after a subsystem failure");
+        tracing::error!(target: "mihomo", service = ?Forbidden(formatted.clone()), exit = ?Forbidden(formatted.clone()), "proxy runtime stopped after a subsystem failure");
+    });
+    assert_eq!(formatted.load(Ordering::Relaxed), 0);
+    for _ in 0..2 {
+        assert_eq!(
+            receiver.try_recv().unwrap().payload(),
+            "proxy runtime stopped after a subsystem failure"
+        );
+    }
+}

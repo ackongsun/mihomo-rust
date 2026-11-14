@@ -35,6 +35,7 @@ mod reload_policy;
 mod rule_providers;
 mod runtime;
 mod selected_persistence;
+mod service_diagnostics;
 mod tcp_listeners;
 mod tcp_sniff;
 mod transparent_tcp;
@@ -49,3 +50,4 @@ mod udp_relay;
 
 pub use reload::{ReloadError, ReloadHandle, ReloadReceipt};
 pub use runtime::ProxyServer;
+pub use service_diagnostics::{runtime_failure, RuntimeFailure};

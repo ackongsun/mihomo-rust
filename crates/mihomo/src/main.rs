@@ -146,7 +146,9 @@ async fn run() -> Result<ExitCode> {
         }
     };
     if let Err(error) = result {
-        if let Some(reason) = error
+        if let Some(failure) = mihomo::runtime_failure(&error) {
+            tracing::error!(service = failure.service(), exit = failure.exit(), kind = ?error.kind(), "proxy runtime stopped after a subsystem failure");
+        } else if let Some(reason) = error
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<mihomo::ReloadError>())
         {

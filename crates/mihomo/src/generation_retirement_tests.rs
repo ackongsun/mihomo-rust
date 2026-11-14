@@ -213,7 +213,7 @@ async fn pending_backgrounds_prevent_reclamation_after_stop_is_requested() {
         let (release, released) = oneshot::channel();
         // Deliberately retain no snapshot in this task: the task-empty gate
         // must independently prevent premature resolver closure.
-        owner.tasks.spawn(async move {
+        owner.add_background(async move {
             let _ = released.await;
             Ok(())
         });

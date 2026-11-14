@@ -16,7 +16,9 @@ use mihomo_protocol::encode_socks5_reply;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
-use tokio::task::JoinSet;
+use tokio::task::{Id, JoinError, JoinSet};
+
+use crate::service_diagnostics::{task_result, ServiceKind};
 
 #[cfg(test)]
 const MAX_CONNECTIONS: usize = 256;
@@ -44,6 +46,10 @@ enum ListenerKind {
 /// Tokio's bounded relay buffers. HTTP framing and streaming use Hyper.
 /// SOCKS5 UDP shares a configurable global budget, defaulting to 64 associations.
 pub struct ProxyServer {
+    #[cfg(test)]
+    test_services: Vec<(crate::service_diagnostics::ServiceKind, TestService)>,
+    #[cfg(test)]
+    test_background: Option<TestServiceFuture>,
     config: Config,
     directory: std::path::PathBuf,
     reload: crate::ReloadHandle,
@@ -66,6 +72,11 @@ pub struct ProxyServer {
     tcp_budget: Arc<Budget>,
     udp_budget: Arc<Budget>,
 }
+
+#[cfg(test)]
+type TestServiceFuture = std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+#[cfg(test)]
+type TestService = Box<dyn FnOnce(watch::Receiver<bool>) -> TestServiceFuture + Send>;
 
 impl ProxyServer {
     /// Validate the complete TCP plan without binding ports (`mihomo -t`).
@@ -374,6 +385,10 @@ impl ProxyServer {
         }
         let (tcp_control, tcp_listeners) = crate::tcp_listeners::Manager::new(ordinary)?;
         Ok(Self {
+            #[cfg(test)]
+            test_services: Vec::new(),
+            #[cfg(test)]
+            test_background: None,
             config: config.clone(),
             directory,
             reload,
@@ -482,7 +497,20 @@ impl ProxyServer {
             }
         }
         let mut listeners = JoinSet::new();
+        let service_capacity =
+            4 + self.listeners.len() + self.tproxy_udp.len() + self.redir_udp.len();
+        #[cfg(test)]
+        let service_capacity = service_capacity + self.test_services.len();
+        let mut identities = Vec::with_capacity(service_capacity);
         let resources = self.resources.start(None).await?;
+        #[cfg(test)]
+        let resources = {
+            let mut resources = resources;
+            if let Some(task) = self.test_background {
+                resources.add_background(task);
+            }
+            resources
+        };
         // Long-lived listeners obtain a current pin per request/flow. This
         // startup-only owner must not keep the initial generation alive.
         drop(self.snapshot);
@@ -513,76 +541,25 @@ impl ProxyServer {
         let local_ips = self.transparent_local_ips.clone();
         let self_targets = self.transparent_targets.clone();
         let mut tcp_stopped = stopped.clone();
-        listeners.spawn(self.tcp_listeners.serve(
-            budget.clone(),
-            async move {
-                let _ = tcp_stopped.changed().await;
-            },
-            move |socket, kind| {
-                let generations = generations.clone();
-                let udp_budget = manager_udp_budget.clone();
-                let local_ips = local_ips.clone();
-                let self_targets = self_targets.clone();
-                let kind = match kind {
-                    crate::tcp_listeners::Kind::Mixed => ListenerKind::Mixed,
-                    crate::tcp_listeners::Kind::Http => ListenerKind::Http,
-                    crate::tcp_listeners::Kind::Socks => ListenerKind::Socks,
-                };
-                async move {
-                    let _ = handle_connection(
-                        socket,
-                        kind,
-                        generations,
-                        udp_budget,
-                        local_ips,
-                        self_targets,
-                    )
-                    .await;
-                }
-            },
-        ));
-        if let Some(tun) = self.tun {
-            let mut stopped = stopped.clone();
-            listeners.spawn(tun.serve(async move {
-                let _ = stopped.changed().await;
-            }));
-        }
-        if let Some(controller) = self.controller {
-            let mut stopped = stopped.clone();
-            listeners.spawn(controller.serve(async move {
-                let _ = stopped.changed().await;
-            }));
-        }
-        let mut dns_stopped = stopped.clone();
-        listeners.spawn(self.dns.serve(async move {
-            let _ = dns_stopped.changed().await;
-        }));
-        for listener in self.tproxy_udp.into_iter().chain(self.redir_udp) {
-            let snapshots = self.generations.clone();
-            let budget = udp_budget.clone();
-            let mut stopped = stopped.clone();
-            listeners.spawn(listener.serve(snapshots, budget, async move {
-                let _ = stopped.changed().await;
-            }));
-        }
-        for (listener, kind) in self.listeners {
-            let generations = self.generations.clone();
-            let udp_budget = udp_budget.clone();
-            let local_ips = self.transparent_local_ips.clone();
-            let self_targets = self.transparent_targets.clone();
-            let mut stopped = stopped.clone();
-            let shutdown = async move {
-                let _ = stopped.changed().await;
-            };
-            listeners.spawn(mihomo_transport::serve_with_shutdown(
-                listener,
+        spawn_service(
+            &mut listeners,
+            &mut identities,
+            ServiceKind::TcpListeners,
+            self.tcp_listeners.serve(
                 budget.clone(),
-                shutdown,
-                move |socket| {
+                async move {
+                    let _ = tcp_stopped.changed().await;
+                },
+                move |socket, kind| {
                     let generations = generations.clone();
-                    let udp_budget = udp_budget.clone();
+                    let udp_budget = manager_udp_budget.clone();
                     let local_ips = local_ips.clone();
                     let self_targets = self_targets.clone();
+                    let kind = match kind {
+                        crate::tcp_listeners::Kind::Mixed => ListenerKind::Mixed,
+                        crate::tcp_listeners::Kind::Http => ListenerKind::Http,
+                        crate::tcp_listeners::Kind::Socks => ListenerKind::Socks,
+                    };
                     async move {
                         let _ = handle_connection(
                             socket,
@@ -595,15 +572,111 @@ impl ProxyServer {
                         .await;
                     }
                 },
-            ));
+            ),
+        );
+        if let Some(tun) = self.tun {
+            let mut stopped = stopped.clone();
+            spawn_service(
+                &mut listeners,
+                &mut identities,
+                ServiceKind::Tun,
+                tun.serve(async move {
+                    let _ = stopped.changed().await;
+                }),
+            );
+        }
+        if let Some(controller) = self.controller {
+            let mut stopped = stopped.clone();
+            spawn_service(
+                &mut listeners,
+                &mut identities,
+                ServiceKind::Controller,
+                controller.serve(async move {
+                    let _ = stopped.changed().await;
+                }),
+            );
+        }
+        let mut dns_stopped = stopped.clone();
+        spawn_service(
+            &mut listeners,
+            &mut identities,
+            ServiceKind::DnsListener,
+            self.dns.serve(async move {
+                let _ = dns_stopped.changed().await;
+            }),
+        );
+        for listener in self.tproxy_udp.into_iter().chain(self.redir_udp) {
+            let snapshots = self.generations.clone();
+            let budget = udp_budget.clone();
+            let mut stopped = stopped.clone();
+            spawn_service(
+                &mut listeners,
+                &mut identities,
+                ServiceKind::TransparentUdp,
+                listener.serve(snapshots, budget, async move {
+                    let _ = stopped.changed().await;
+                }),
+            );
+        }
+        for (listener, kind) in self.listeners {
+            let generations = self.generations.clone();
+            let udp_budget = udp_budget.clone();
+            let local_ips = self.transparent_local_ips.clone();
+            let self_targets = self.transparent_targets.clone();
+            let mut stopped = stopped.clone();
+            let shutdown = async move {
+                let _ = stopped.changed().await;
+            };
+            let service = match kind {
+                ListenerKind::Tproxy(_) => ServiceKind::TproxyTcp,
+                ListenerKind::Redir(_) => ServiceKind::RedirTcp,
+                ListenerKind::Mixed | ListenerKind::Http | ListenerKind::Socks => {
+                    ServiceKind::TcpListeners
+                }
+            };
+            spawn_service(
+                &mut listeners,
+                &mut identities,
+                service,
+                mihomo_transport::serve_with_shutdown(
+                    listener,
+                    budget.clone(),
+                    shutdown,
+                    move |socket| {
+                        let generations = generations.clone();
+                        let udp_budget = udp_budget.clone();
+                        let local_ips = local_ips.clone();
+                        let self_targets = self_targets.clone();
+                        async move {
+                            let _ = handle_connection(
+                                socket,
+                                kind,
+                                generations,
+                                udp_budget,
+                                local_ips,
+                                self_targets,
+                            )
+                            .await;
+                        }
+                    },
+                ),
+            );
+        }
+        #[cfg(test)]
+        for (service, start) in self.test_services {
+            spawn_service(
+                &mut listeners,
+                &mut identities,
+                service,
+                start(stopped.clone()),
+            );
         }
         tokio::pin!(shutdown);
         let mut supervisor_exit = None;
         let mut result = tokio::select! {
             _ = &mut shutdown => Ok(()),
-            result = listeners.join_next(), if !listeners.is_empty() => match result {
-                Some(Ok(result)) => result,
-                Some(Err(_)) => Err(io::Error::other("TCP listener task failed")),
+            result = listeners.join_next_with_id(), if !listeners.is_empty() => match result {
+                Some(joined) => listener_result(&mut identities, joined, *stop.borrow()),
                 None => Ok(()),
             },
             finished = &mut supervisor => {
@@ -615,16 +688,18 @@ impl ProxyServer {
         stop.send_replace(true);
         // This future owns every admitted prepare/commit job. Never drop it
         // when a signal or listener failure wins the serving select.
-        let supervisor_exit = match supervisor_exit {
+        let mut supervisor_exit = match supervisor_exit {
             Some(finished) => finished,
             None => supervisor.await,
         };
-        while let Some(stopped) = listeners.join_next().await {
+        let background = supervisor_exit.take_result();
+        if result.is_ok() {
+            result = background;
+        }
+        while let Some(joined) = listeners.join_next_with_id().await {
+            let stopped = listener_result(&mut identities, joined, true);
             if result.is_ok() {
-                result = match stopped {
-                    Ok(result) => result,
-                    Err(_) => Err(io::Error::other("runtime task failed during shutdown")),
-                };
+                result = stopped;
             }
         }
         let finished = supervisor_exit.finish().await;
@@ -633,6 +708,32 @@ impl ProxyServer {
         }
         result
     }
+}
+
+fn spawn_service(
+    tasks: &mut JoinSet<io::Result<()>>,
+    identities: &mut Vec<(Id, ServiceKind)>,
+    service: ServiceKind,
+    future: impl Future<Output = io::Result<()>> + Send + 'static,
+) {
+    identities.push((tasks.spawn(future).id(), service));
+}
+
+fn listener_result(
+    identities: &mut Vec<(Id, ServiceKind)>,
+    joined: Result<(Id, io::Result<()>), JoinError>,
+    stopping: bool,
+) -> io::Result<()> {
+    let id = match &joined {
+        Ok((id, _)) => *id,
+        Err(error) => error.id(),
+    };
+    let index = identities
+        .iter()
+        .position(|(task, _)| *task == id)
+        .expect("every service task has a registered identity");
+    let (_, service) = identities.swap_remove(index);
+    task_result(service, joined.map(|(_, result)| result), stopping)
 }
 
 fn bind_transparent_pair(
@@ -1010,3 +1111,7 @@ mod sniff_tests;
 mod provider_runtime_tests {
     include!("provider_runtime_tests.rs");
 }
+
+#[cfg(test)]
+#[path = "service_runtime_tests.rs"]
+mod service_runtime_tests;

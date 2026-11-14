@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 
 use crate::preparation::check_stopped;
 use crate::reload_diagnostics::Stage;
+use crate::service_diagnostics::{task_result, ServiceKind};
 
 #[derive(Debug)]
 struct ActivationWorkerFailed;
@@ -61,6 +62,7 @@ pub(crate) struct RunningGenerationResources {
     health_task: Option<tokio::task::Id>,
     health_retired: Option<oneshot::Receiver<()>>,
     tasks: JoinSet<io::Result<()>>,
+    task_services: Vec<(tokio::task::Id, ServiceKind)>,
 }
 
 impl GenerationResources {
@@ -468,6 +470,7 @@ impl GenerationResources {
         let mut health_task = None;
         let mut health_retired = None;
         let mut tasks = JoinSet::new();
+        let mut task_services = Vec::new();
         if stopping {
             stop.send_replace(true);
             retiring.send_replace(true);
@@ -479,28 +482,30 @@ impl GenerationResources {
                 health_task,
                 health_retired,
                 tasks,
+                task_services,
             };
         }
         if let Some(providers) = self.providers {
-            tasks.spawn(providers.serve(stopped.clone()));
+            let task = tasks.spawn(providers.serve(stopped.clone()));
+            task_services.push((task.id(), ServiceKind::RuleProviders));
         }
         if let Some(health) = self.health {
             let (acknowledge, receipt) = oneshot::channel();
             health_retired = Some(receipt);
-            health_task = Some(
-                tasks
-                    .spawn(health.serve_retiring(stopped.clone(), cancelled, acknowledge))
-                    .id(),
-            );
+            let task = tasks.spawn(health.serve_retiring(stopped.clone(), cancelled, acknowledge));
+            health_task = Some(task.id());
+            task_services.push((task.id(), ServiceKind::HealthChecks));
         }
         if self.selected {
-            tasks.spawn(crate::selected_persistence::serve(
+            let task = tasks.spawn(crate::selected_persistence::serve(
                 self.snapshot.clone(),
                 stopped.clone(),
             ));
+            task_services.push((task.id(), ServiceKind::SelectedPersistence));
         }
         if let Some(runtime) = self.persistence {
-            tasks.spawn(runtime.serve_persistence(stopped));
+            let task = tasks.spawn(runtime.serve_persistence(stopped));
+            task_services.push((task.id(), ServiceKind::DnsPersistence));
         }
         RunningGenerationResources {
             snapshot: self.snapshot,
@@ -510,6 +515,7 @@ impl GenerationResources {
             health_task,
             health_retired,
             tasks,
+            task_services,
         }
     }
 }
@@ -520,7 +526,17 @@ impl RunningGenerationResources {
         &mut self,
         task: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
     ) {
-        self.tasks.spawn(task);
+        self.add_background_as(ServiceKind::RuleProviders, task);
+    }
+
+    #[cfg(test)]
+    fn add_background_as(
+        &mut self,
+        service: ServiceKind,
+        task: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
+    ) {
+        let task = self.tasks.spawn(task);
+        self.task_services.push((task.id(), service));
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -543,9 +559,17 @@ impl RunningGenerationResources {
         if self.health_task == Some(id) {
             self.health_task = None;
         }
-        joined
-            .map(|(_, result)| result)
-            .unwrap_or_else(|_| Err(io::Error::other("runtime generation task failed")))
+        let index = self
+            .task_services
+            .iter()
+            .position(|(task, _)| *task == id)
+            .expect("runtime generation task has a registered service");
+        let (_, service) = self.task_services.swap_remove(index);
+        task_result(
+            service,
+            joined.map(|(_, result)| result),
+            *self.stop.borrow() || *self.retiring.borrow(),
+        )
     }
 
     pub(crate) fn stop_handle(&self) -> impl Fn() + Send + Sync + 'static {
@@ -639,6 +663,7 @@ impl RunningGenerationResources {
             health_task,
             health_retired,
             tasks,
+            task_services,
         } = self;
         match Arc::try_unwrap(snapshot) {
             Ok(snapshot) => {
@@ -655,6 +680,7 @@ impl RunningGenerationResources {
                 health_task,
                 health_retired,
                 tasks,
+                task_services,
             }),
         }
     }
@@ -708,3 +734,7 @@ mod retirement_tests;
 #[cfg(test)]
 #[path = "generation_tls_tests.rs"]
 mod shared_tls_tests;
+
+#[cfg(test)]
+#[path = "generation_service_diagnostics_tests.rs"]
+mod service_diagnostics_tests;

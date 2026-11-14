@@ -1335,3 +1335,25 @@ Release与ARM64 musl构建通过。主机主程序 **14,184,336B**，SHA256 `caa
 证据前缀为 `target/ip-suffix-stage-*`、`target/ip-suffix-rust-stage-*`、`target/ip-suffix-final-*`，包含原RED、两轮工具失败及源码、最终合同/oracle/基线、门禁/Release/Python/sanitizer/cross、十一套原生工具/CLI和独立审计/acceptance；归档 `target/accepted-ip-suffix-8550a07c9475/` 保存源码、日志/身份及主程序，sanitizer可执行文件的原路径与SHA另列，不称归档包含全部测试二进制。
 
 **实用性与后续**：常见显式代理闭环已齐，当前批次后转向架构、诊断和资源实测，不继续追长尾功能。Nikki生产替换仍需外部静态配置/路由接管及当前产物的LAN、IPv6、加密透明路径与长稳验收；proxy-provider与核心TUN自动接管的缺口按实际部署需求决定，不能忽略字段伪装完成。本轮无SSH/部署/真实订阅或节点流量；历史TSan/GeoIP、SS2022 Go fixture与TUN helper.pid未关闭，整体目标继续active。
+
+
+## 服务退出诊断与首错保护（2026-11-14）
+
+为监听与运行代后台JoinSet按Tokio task::Id登记静态服务身份，区分returned-error、unexpected-return、panic、cancelled。ErrorKind与原source链保留，Display/Debug脱敏；正常停止/退役、health ACK、旧代Interrupted过滤及resolver延后关闭保持。main在最终消费处只记录一次固定service/exit/kind；log桥接增加精确值白名单，不放开任意字符串。源码不增加新依赖/运行时/线程/连接状态，公共接口仅增加只读runtime_failure/RuntimeFailure。
+
+新增19组回归：诊断5、后台owner6、实际serve6、日志桥接2。真实RED包括监听身份1通过/3失败，跨监督器首错0通过/1失败（原PermissionDenied被排空BrokenPipe覆盖）。take_result只转移结果，不提前finish；已观察首错在所有cleanup完成后仍保留。原RED源码、指纹和失败二进制保存。前期两个夹具编译问题（Arc借用/局部Debug测试类型）及普通监听过强unreachable假设造成app477通过/21失败也完整保留；修正兼容分类，未跳用例或放宽断言。另3处旧测试只将直接spawn改为登记helper，原断言不变。
+
+最终app/log定向 **512通过/2 suites/0失败忽略**，`./build.sh check` **2337通过/62 suites/0失败忽略**，fmt/Clippy通过。app/log两库 **ASan、TSan各512通过/2 suites/0失败忽略/0诊断**，均exit0；nightly重建std、RUSTFLAGS/RUSTDOCFLAGS一致，三个sanitizer OPTIONS为空、RUST_TEST_THREADS未设置。不是全workspace、第三方C/汇编或设备sanitizer，不关闭历史errno/GeoIP报告。712份源码/manifest/tool输入冻结；Python源码与上一批逐文件SHA一致，沿用已完成663项结果，本批未重跑Python全量。
+
+独立Release进程的owned IO故障通过：先验证第一次Fake-IP查询成功且真实周期缓存落盘，再将自有缓存路径换成目录、发第二次单次查询；后续周期写失败触发正常status1。core.log只出现1条service=dns-persistence/exit=returned-error事件，stdout/stderr为空，监听端口释放，真实上游fixture零查询。每个功能请求仅一次，无功能重试；测试仅破坏target下自有路径。此证据覆盖周期服务失败，不外推panic hook输出或所有最终flush。CLI另3项安全重载/旧服务继续可用/TERM通过。
+
+原生基础TCP **176项严格检查、1项Go/Rust一致观察**通过，涵盖SOCKS4/5、HTTP、认证、代理链、规则、半关闭及启动/关闭。十一套其他本轮工具中 **10套通过、DoH未通过**：IP后缀26共同/4拒绝/3Rust策略、Fake-IP rule74/12/10、GeoSite88、providerTCP34、普通DNS190、rule-set27/5/1、DNS reload6/3、HTTP reload9/6、providerUDP12/2、DoT9共同均保持各自原单位和辅助断言。
+
+**保留的本轮DoH失败**：Rust10项全通过，Go9通过/1失败，h1-udp-service-a报告Python OSError `[Errno 48] Address already in use`；合计19项逐端通过，strict_failed2含逐端失败和共同完整性各1，共同9/计划10。原日志没有traceback，未定位到具体绑定调用，不能据可能的fixture TCP/UDP分步绑定路径断定原失败同因；未修改工具、重试候选或把该项改作观察，不能称本轮原生全绿。
+
+临时汇总器另有DNS无JSON分支误读上批日志的问题；本轮DNS命令实际已exit0。保留原脚本/report，独立审计仅从本轮新log重建190/0及全部十一套结果，输出新的native-summary-audited，不覆盖原证据或重跑成功工具。审计当时CLI尚未执行，后续CLI由独立exit/result证明，不倒填到原审计。主程序与Go/fixture SHA、全部712份输入核对；所有场景仅合成owned端点。
+
+
+Release和ARM64 musl构建通过。主机主程序 **14,184,848B**，SHA256 `3d89f55443f3ffb2ef3e298278e4b4632303eef43be7ace75e6ef98b5e4adcaf`；musl **14,035,992B（约13.39MiB）**，SHA256 `30f1aeae809e624367cfb2a2b048b690043ec225bb444ec1d0bbd65ad2f1cb6e`，ELF machine183、无PT_INTERP/PT_DYNAMIC；比前批增加12,688B，不据此推导运行内存或性能。
+
+证据前缀 `target/service-diagnostics-*`，包括RED/初版失败、源码和二进制、最终focused/gate/release/sanitizer/cross、真实IO故障、原生工具及CLI、独立源/native审计与stage-result；归档 `target/staged-service-diagnostics-30f1aeae809e/` 使用staged名称明确保留DoH未通过。最终独立flush仍可能没有服务标签；桥接投影不保证已关闭API的最终事件送达。无SSH、部署、真实订阅/节点、OpenWrt运行或长稳验收；历史TSan、SS2022夹具及TUN helper.pid未关闭，整体目标继续active。

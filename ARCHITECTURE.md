@@ -768,3 +768,13 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - 目的规则复用既有按顺序惰性DNS，来源规则不申请解析，no-resolve仍使用已有地址；classical内部顺序、外层RULE-SET的src交换及no-resolve继续复用现有owner。provider预算包含固定Rule大小和payload/target实际capacity，不以新增规则绕过发布预算。DNS host-only上下文没有源/目标IP，连/0也不命中，不为资源匹配触发DNS。
 - 当前常见显式代理、DNS、静态自动组、规则资源、控制面和重载已形成主要闭环；后续优先做可日用收敛，不继续追长尾功能。先保留结构化错误与服务任务身份，再统一启动/重载资源派生，测量热点分配、DNS调度、容量占用和峰值RSS；保留现有纯编译→准备→发布/退休分层，不引入通用插件/任务框架。
 - Nikki是否可直接替换仍取决于外部静态配置生成、路由/防火墙接管和当前产物设备验收。非空proxy-provider及核心TUN自动接管仍有功能缺口；LAN/IPv6/加密透明路径、容量和长稳缺证据不能靠架构重构宣称已完成。当前不部署，README改为当前能力摘要，历史逐批结果留在COMPATIBILITY。
+
+
+## 服务退出身份与首错归属（2026-11-14）
+
+- 复用Tokio JoinSet的task::Id，在监听owner和每份运行代后台owner各维护小型Id→静态ServiceKind表；数量由既有固定监听/四类后台任务限定，不增加线程、任务、依赖或每连接状态。普通TCP、TUN、controller、DNS、透明UDP/TCP，以及provider/health/selected/DNS持久化均有固定标签；本批不增加运行代编号或通用监督框架。
+- 消费完成结果时，活动服务返回Ok视为unexpected-return；收到stop/retire后Ok保持正常。返回错误保留原ErrorKind/source链，panic/cancel只复制退出分类，不保留或格式化payload。公开只读runtime_failure提供静态service()/exit()；包装器Display/Debug不读取原error文本。默认Rust panic hook行为未在本批修改。
+- 关闭通知、监督器等待、listener/flow排空、owner最终finish与resolver关闭顺序保留。旧代Interrupted过滤及health admission ACK继续依赖原kind。分类以消费结果时的停止状态为准，不宣称恢复完成与停止信号的精确时间顺序。
+- 修复既有跨owner首错覆盖：SupervisorExit先纯转移已经观察的result，runtime在listener drain前接纳它，不能让排空时的第二个错误覆盖原后台失败；已经先观察的listener错误也不会被替换。take_result不清理资源，finish仍必须在全部serving任务退出后执行。
+- helper/owner只传播错误，main在最终消费边界记录一次service/exit/kind；保留原ReloadError分支，不输出底层配置值/路径/认证文本。文件日志与桥接事件只允许精确静态service/exit值。控制面在最终事件前已排空，因此字段可被桥接不等于最终错误能通过已关闭的API连接送达。
+- 本批范围为受监督任务退出。最终独立flush或启动准备错误不一定经过该包装，仍可能仅有kind或原typed stage；不宣称所有资源错误都有服务标签，也不把本批作为吞吐、RSS或长稳结论。验收与保留失败见COMPATIBILITY。
