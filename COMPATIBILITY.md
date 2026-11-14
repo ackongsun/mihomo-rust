@@ -92,7 +92,7 @@
 
 - SOCKS5/HTTP CONNECT 先成功应答再拨号、SOCKS5 入站 BND、HTTP/1.0/1.1 版本及 REJECT/DROP 契约已修复并有 80 项 TCP 工具用例覆盖；此前切片的差异保留在历史记录中，不再是当前行为。
 - HTTP 工具的 30 项严格用例覆盖真实转发和取消；3 项观察仍不同：Go 接受测试中的 16 KiB 首部而 Rust 返回 431；Go 混合 `Connection: X-Hop, close` 路径泄漏命名字段而 Rust 剥离；Go 升级半关闭无法交付尾回复而 Rust 可交付。它们明确记录为资源策略/安全/能力差异，不算“差分相同”。
-- 默认 localhost hosts → 127.0.0.1 在规则前填入 IP，no-resolve 可匹配。自定义 hosts 非空明确拒绝；IP 规则选择首个结果并为 DIRECT 固定 IP；未被 IP 规则固定的域名拨号可有界回退地址，但不具备完整 IPv6/NSS/mDNS 策略。
+- 默认 localhost hosts → 127.0.0.1 在规则前填入 IP，no-resolve 可匹配；顶层自定义 hosts 已接入，格式、别名、通配符与本批验收边界见文末。IP 规则沿用首地址策略；未被 IP 规则固定的域名拨号可有界回退地址，但不具备完整 IPv6/NSS/mDNS 策略。
 - 非 UTF-8 认证/域名、部分 malformed wire 输入等仍有显式收紧。控制 API、完整DNS策略及设备资源验收尚未完成，不据已验普通DNS/本地互通宣称完整Go兼容。
 - TPROXY将原始来源IP/端口写入metadata并在消费应用字节前执行Fake-IP/规则。UDP按(source,original-destination)隔离，32流/60秒/单槽队列是Rust资源策略；回复socket未connect、仅send_to，与Go connected socket＋接收入包循环不同，连续包/双客户端/延迟回复已在设备loopback-uid/NAT矩阵验证；LAN/veth、Nikki和设备加密透明协议仍待验。
 
@@ -113,7 +113,7 @@
 ## 已知约束与后续
 
 - `serde_yaml` 上游标记 deprecated，当前功能正常；若维护状态恶化，迁移到后继 crate（受测的兼容迁移）。
-- 配置模型仍仅覆盖子集。controller与手动select、Linux基本TUN已接线；TUN未支持模式/自动路由等有效未实现选项、非空自定义hosts、非空listeners、proxy-provider等明确拒绝，其他未建模顶层仍有容忍范围。无fallback时保留但不执行fallback-filter，坏字段类型仍拒绝；非空fallback功能仍未实现。REDIR当前开发状态不计入已验支持范围。
+- 配置模型仍仅覆盖子集。controller与手动select、Linux基本TUN、顶层自定义hosts已接线；TUN未支持模式/自动路由等有效未实现选项、非空listeners、proxy-provider等明确拒绝，其他未建模顶层仍有容忍范围。此处早期DNS/REDIR缺口的后续实现与验收以文末各独立批次为准，不将主机通过外推设备。
 - VLESS Reality 使用独立 crate 与当前 rustls 的六文件补丁；支持边界及阶段验证见下文，不据固定指纹宣称完整 uTLS/当前 Chrome Auto。
 
 ## TCP 运行时阶段验证（2026-11-07）
@@ -1754,3 +1754,23 @@ transport新增薄SharedTcpStream，让IO driver和错误future共持同一Arc<T
 最终744份源码/设施清单SHA256 `a28561ded2ea9f5f1690420ab074afa568c64746d54cae86bdbd8941adb0a4dd`；前742输入中仅API的health/lib/server及三测试文件、transport lib共7个既有Rust文件变化，新增server_error_tests和shared_tcp两个Rust文件。初版与最终源码只差health_lifecycle_tests计时oracle/late-grant测试，生产逐字一致。host主程序 **7,688,080B**、SHA `56380027bd0483d0c52085366fb1c99f57d3cc7a3ab350f0480687ff53884f17`；ARM64 musl静态ELF **8,450,456B（约8.06MiB）**、SHA `7fdc5ff49d424098dbe6a910c1e923ab38b9d70ea00a2c7d80aa7f24a8663ed3`，machine183、无INTERP/DYNAMIC，较前批增加4064B。仍z/fat/unwind、lock/features/依赖及TCP256/UDP64/health8保持；未测新RSS、吞吐或真实节点时延。
 
 证据前缀 `target/ui-delay-*`：原测试patch/全文和编译失败、RED v2及server RED、旧核三版设施/JSON/log、首个修后171/2、独立计时探针/原失败、最终focused/gate/Release/cross、三版source链及RED重建输入、原生8项与所选Go回归、产物SHA、audit/stage-result。三Agent测试分工及生产/设施只读交叉审查；本批没有SSH、部署、路由器重启/配置或UI资产修改、真实节点请求、sanitizer重建或核心二进制多份归档。设备仍是上轮诊断的旧核心，未将主机验收当作当前路由器已恢复或OpenWrt/透明路径/长稳通过，整体迁移目标继续active。
+
+## 顶层 hosts、别名与完整拨号接线（2026-11-14）
+
+此前非空 `hosts` 在配置解析阶段拒绝。现独立叶包 mihomo-hosts 仅复用既有 serde，保留不可变 Arc 表，接入配置、运行代、纯 DNS 计划、服务及各解析角色。支持 IP 字符串、单项IP/alias列表、多IP列表、IPv4-mapped归一化、精确/整标签`*`/前导`.`和`+.`，默认IPv4 localhost可覆盖。固定限额为1024用户项、每项64/总4096 IP、253字节域名、32 alias跳、16384 trie节点；新增节点前检查，别名下一索引仅查树一次，编译时拒绝exact/wildcard循环并预存终点。错误和Debug不回显用户映射，未新增第三方运行依赖或改现有版本、features、Release profile。
+
+DOMAIN规则使用第一跳别名，IP/no-resolve规则提前得到终点IP；redir-host已有真实IP也先应用hosts覆盖，保留域名匹配身份。所有TCP codec共用最终目标改写，避免只在DIRECT解析而仍把hosts域名交给远端；UDP同用该表。sniff-only身份不得改拨未授权的字面目标。Fake-IP目的保护不因自定义地址绕过。新代新流采用新表，旧流保持既有目标；计划绑定不能替换hosts定义，多运行时的pool/epoch/关闭状态独立。
+
+`dns.use-hosts`仅控制对外A/AAAA/CNAME，不关闭内部hosts。静态应答TTL10、缺族本地空答，早于Fake-IP和AAAA抑制；IP终点不额外补CNAME，dangling alias查询最终名并恢复原Question/ID、补原名CNAME，回答最多64条，显式CNAME查询返回第一跳。route/proxy/direct和命名DNS上游bootstrap共用表；系统hosts由use-system-hosts单独控制。根DNS仍只向显式字面UDP/TCP地址发包，不继承主policy/rule dialer/Fake-IP，IP文本hosts键也不能改根socket目的地；新增真线包与零包测试验证隔离。
+
+不宣称完整Go等价：内部选址保留首地址策略，未复刻Go随机地址分布；显式apex/suffix优先于`+.`合成项，修正Go map顺序歧义；内部dangling alias沿原角色查询最终canonical名，修正Go LookupIP忽略该终点的遗漏。`lan`动态展开、scope IPv6、单标签alias、非法key和资源超限严格拒绝，未把这些功能当inert放过。共同场景不以随机分布、NSS或mDNS为验收范围。
+
+先编写13项hosts、2项配置、11项core、5项DNS及3项transport新测试，合计新增34项。最初两次定向均编译失败（Hickory Message.metadata.id/Record.name字段及旧子模块所需cfg(test) Ipv4Addr导入），原记录保留；修正API使用后带`hosts`过滤的五包定向35项通过，其中新hosts包13项因测试名称过滤未运行，不能把35当成全部新用例。首次全门禁在严格Clippy collapsible-if停止，合并系统hosts条件后，最终fmt/严格Clippy/完整workspace **2582项、65 suites、0失败忽略**通过，含hosts13项。相关五库Release **980项/5 suites/0失败忽略**、workspace Release及ARM64 musl构建通过，没有放宽功能断言或复建sanitizer。
+
+新增原生设施 `tools/hosts_interop.py` 复用既有DNS/TCP/UDP/控制面/重载helpers，只使用合成配置及全程owned双栈loopback端点。首版设施9项pure selftest通过，旧Rust9项均因启动拒hosts失败，Go6组通过/2组在末尾quiet失败；当时未记录具体FD，不能声称捕获了某条落败连接。核对Go双栈并发拨号后发现夹具允许A/AAAA竞争却假定单请求仅建一TCP，修正为普通上游固定A、AAAA空答；自定义IPv6应答、实际IPv6重载流、业务字节、quiet、期限和零功能重试断言保留，新增第10项纯测试通过，原脚本与失败JSON/log留存。最终同一设施SHA `5e02b87aebe9c90bfc97d0adfddb90b077f3275e8c8e743b98f9095854a33c07` 对旧Rust **0/9**、固定Go **8/8**，对新Rust **8/8共同组+1策略**、Go **8/8**通过；17个逐端case、19个进程全部TERM退出0、零功能请求重试。
+
+八共同组覆盖exact/localhost覆盖、多IP/IPv6关闭下AAAA、CNAME/本地链/最终上游别名、通配符优先级、DNS开关与真实SOCKS/HTTP入口及UDP、首跳域名和IP规则、HTTP出站实际IP线包、hosts热重载/旧TCP尾回复/坏配置保旧/移除后走上游，以及独立Fake-IP路径；SOCKS与HTTP出站的hosts IP线包另由Rust core单测覆盖，不混入新Go共同组。额外Rust策略验证内部dangling canonical查询，未冒充Go共同通过。所选固定Go `ac017cdd`（二进制SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`）回归：TCP **176严格/1一致观察**、DNS **190严格**、HTTP **30严格/3差异观察**、UDP **61严格/7观察（6差异）**、HTTP重载 **11共同组/两端22严格及6 Rust策略**、DNS重载 **6共同组/两端12严格及3 Rust策略**通过；观察不混加，未另跑全部加密协议矩阵或整套Python设施，仅新增10项工具单测。
+
+最终755份源码/构建/工具清单SHA256 `bf3f6aadfeac8d4097c7bdef1b7679d0214ebd54c4b44bfcec4e57ae02b9d440`，最终门禁/Release/cross/原生/所选回归/Release库各阶段输入逐字一致。host主程序 **7,738,032B**、SHA `3b483ad4f5e8937b45b107abe4f6eee9e2a16e8f7392ed4fb3775c51aeeb7661`；ARM64 musl静态ELF **8,496,184B（约8.10MiB）**、SHA `046f1f735aa14f99b1aede71b355dfa4a8022f4773987a7972cc5c24bd823d29`，machine183、无INTERP/DYNAMIC，较前批增加45728B。仍z/fat/unwind，TCP256/UDP64/health8保持，未测本批RSS/吞吐或设备收益。
+
+证据前缀 `target/hosts-*` 保留两次编译失败、首次Clippy失败、原生首版源码/原始失败及修后旧/新对照、工具10项、最终门禁/Release/交叉构建/所选Go回归/Release库、每阶段源码清单、产物身份及阶段审计。三Agent分工并完成生产/文档和原始证据独立只读审查。本批无SSH、真实节点请求、部署、Nikki重启、路由器配置/UI修改；没有OpenWrt当前产物运行、透明路径或长稳验收，测速面板批量2秒clamp仍未改，迁移目标保持active。

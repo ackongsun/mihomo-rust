@@ -4,6 +4,7 @@ exclude = ["crates/mihomo-log/vendor/file-rotate", "crates/mihomo-reality/vendor
 members = [
     "crates/mihomo-budget",
     "crates/mihomo-common",
+    "crates/mihomo-hosts",
     "crates/mihomo-config",
     "crates/mihomo-dns-endpoint",
     "crates/mihomo-rules",
@@ -99,6 +100,7 @@ nix = { version = "0.30.1", default-features = false, features = ["net", "socket
 
 mihomo-budget = { path = "crates/mihomo-budget" }
 mihomo-common = { path = "crates/mihomo-common", version = "0.1.0" }
+mihomo-hosts = { path = "crates/mihomo-hosts", version = "0.1.0" }
 mihomo-config = { path = "crates/mihomo-config", version = "0.1.0" }
 mihomo-dns-endpoint = { path = "crates/mihomo-dns-endpoint", version = "0.1.0" }
 mihomo-rules = { path = "crates/mihomo-rules", version = "0.1.0" }

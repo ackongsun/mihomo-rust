@@ -6,7 +6,9 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
+#[cfg(test)]
+use std::net::Ipv4Addr;
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -42,6 +44,9 @@ mod geoip;
 mod geosite;
 #[cfg(test)]
 mod geosite_tests;
+mod hosts;
+#[cfg(test)]
+mod hosts_tests;
 mod sniffer;
 #[cfg(test)]
 mod sniffer_tests;
@@ -177,6 +182,7 @@ impl TcpAdapter {
 /// Immutable compiled state, except for atomic control and manual selections.
 /// Secrets held by adapters are deliberately omitted from Debug output.
 pub struct RuntimeSnapshot {
+    hosts: mihomo_config::Hosts,
     connections: Arc<ConnectionRegistry>,
     resource_epoch: ResourceEpoch,
     rules: RuleSet,
@@ -245,11 +251,12 @@ impl RuntimeSnapshot {
         config.validate()?;
         let compiled_dns = if config.dns.enable {
             Some(
-                mihomo_dns::CompiledDns::compile(&config.dns).map_err(|error| {
-                    CoreError::DnsCompile(
-                        mihomo_dns::compile_diagnostic(&error).unwrap_or_default(),
-                    )
-                })?,
+                mihomo_dns::CompiledDns::compile_with_hosts(&config.dns, config.hosts.clone())
+                    .map_err(|error| {
+                        CoreError::DnsCompile(
+                            mihomo_dns::compile_diagnostic(&error).unwrap_or_default(),
+                        )
+                    })?,
             )
         } else {
             None
@@ -355,6 +362,7 @@ impl RuntimeSnapshot {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            hosts: config.hosts.clone(),
             connections,
             resource_epoch,
             rules,
@@ -414,7 +422,10 @@ impl RuntimeSnapshot {
         if let Some(runtime) = self.dns_runtime()? {
             return Ok(runtime.route_resolver());
         }
-        match self.resolver.get_or_init(AddressResolver::from_system) {
+        match self.resolver.get_or_init(|| {
+            AddressResolver::from_system()
+                .map(|resolver| resolver.with_custom_hosts(self.hosts.clone()))
+        }) {
             Ok(resolver) => Ok(resolver),
             Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
         }
@@ -580,7 +591,9 @@ impl RuntimeSnapshot {
         } else {
             flow
         };
-        let resolved_ip = builtin_host_ip(&flow.destination).or(resolved_ip);
+        let mapped = self.hosts_flow(flow);
+        let flow = mapped.as_ref();
+        let resolved_ip = self.host_ip(flow).or(resolved_ip);
         for (index, rule) in self.rules.rules().iter().enumerate() {
             if self.rule_matches_pure(index, rule, &catalog, flow, resolved_ip)?
                 && self
@@ -677,6 +690,8 @@ impl RuntimeSnapshot {
         bootstrap: providers::RuleResolveContext<'_>,
         mut observation: Option<&mut connection::ConnectionObservation>,
     ) -> io::Result<(RouteId, Option<IpAddr>)> {
+        let mapped = self.hosts_flow(flow);
+        let flow = mapped.as_ref();
         if flow.network != Network::Tcp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -686,7 +701,7 @@ impl RuntimeSnapshot {
         if let Some(observation) = observation.as_deref_mut() {
             observation.flow = Some(flow.clone());
         }
-        let mut resolution = builtin_host_ip(&flow.destination).map(Ok);
+        let mut resolution = self.host_ip(flow).map(Ok);
         match self.mode() {
             RoutingMode::Direct => {
                 if let Some(observation) = observation {
@@ -830,11 +845,16 @@ impl RuntimeSnapshot {
         route: RouteId,
         resolved_ip: Option<IpAddr>,
     ) -> io::Result<TunnelStream> {
-        match route {
-            DIRECT_ROUTE => return self.connect_direct(flow, resolved_ip).await,
-            REJECT_ROUTE => return Err(rejected(false)),
-            REJECT_DROP_ROUTE => return Err(rejected(true)),
-            _ => {}
+        if route == REJECT_ROUTE {
+            return Err(rejected(false));
+        }
+        if route == REJECT_DROP_ROUTE {
+            return Err(rejected(true));
+        }
+        let mapped = self.hosts_target(flow)?;
+        let flow = mapped.as_ref();
+        if route == DIRECT_ROUTE {
+            return self.connect_direct(flow, resolved_ip).await;
         }
         let Some(adapter) = self.adapters.get(usize::from(route - FIRST_ADAPTER_ROUTE)) else {
             return Err(rejected(false));
@@ -903,15 +923,6 @@ impl RuntimeSnapshot {
             }
         }
     }
-}
-
-fn builtin_host_ip(destination: &Destination) -> Option<IpAddr> {
-    // Go's DomainTrie is case insensitive and rejects trailing dots; inbound
-    // normalization, when applicable, occurs before this runtime boundary.
-    destination
-        .as_domain()
-        .filter(|host| host.eq_ignore_ascii_case("localhost"))
-        .map(|_| Ipv4Addr::LOCALHOST.into())
 }
 
 async fn direct(

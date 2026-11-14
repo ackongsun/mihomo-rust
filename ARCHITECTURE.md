@@ -943,3 +943,12 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - GroupDelay接收Selector、URLTest、Fallback及LoadBalance，仍只测试去重后的直接成员。URLTest用同snapshot中已验证计划的配置URL，其余用请求URL；请求query仍严格校验。API历史与自动组路由健康继续独立，不增加Go的自动组强制选择重置/持久化副作用，也不宣称完整Go重选行为等价。客户端批量2秒上限不能由服务端静默放大，仍需客户端选择合适的测试方式与期限。
 - 控制HTTP保留half_close(true)，允许合法写半关闭等待应答；同一个连接owner额外等待既有ERROR/SO_ERROR观察，明确RST先到就立即退出并丢弃Hyper/service future，释放等待位、已入网上游和输出许可，不继续执行升级job。正常HTTP到WebSocket升级仍由原upgrade owner接管，原绝对连接期限不重启。
 - transport的SharedTcpStream让一个IO driver和错误future共享一个Arc<TcpStream>，不复制FD或重复注册reactor，不新增线程/任务。薄适配复用Tokio poll_ready、实际try_read_buf/try_write(_vectored)，仅真实WouldBlock重试；ReadBuf通过Tokio既有BufMut实现安全推进，无本地unsafe或逐读清零。TCP flush为无缓冲完成，shutdown复用既有socket2写半关闭。每个控制连接新增一个有界共享所有权分配，没有改数据面TCP流的IO类型或引入新依赖。
+
+## 顶层 hosts 的编译与共享（2026-11-14）
+
+- 新增纯叶包 `mihomo-hosts`，运行依赖仅复用现有 serde。Hickory Hosts 继续承接系统精确 IP 项；其接口不能表达 Go 的通配符和别名，因此自定义表采用受限逆标签 trie，而非让 transport 依赖整个 config/geodata。Config、RuntimeSnapshot、CompiledDns 与各 AddressResolver 克隆同一不可变 Arc 表，没有全局可变 hosts、每次查询的配置解析或别名结果缓存。
+- 编译前限制每个字符串 253 字节、1024 个用户项、每项 64/总共4096个IP；IPv4-mapped IPv6 归一化，非法类型和规范化键冲突固定脱敏拒绝。默认 localhost 不占用户额度。逆标签节点总数限制16384，新增节点及标签分配前检查，防止深标签将小配置放大到数十MiB。每个 alias 仅查树一次得到下一索引，再用最多32跳验证 exact/wildcard 环和深度、缓存终点；运行 lookup 不追链或递归解析别名。树查询递归深度受域名字节限制，分支总数受节点预算限制。
+- 匹配顺序为 literal、整标签 `*`、深子域后缀；`.` 不含自身，`+.` 补自身及深子域。显式 apex/suffix 优先于 `+.` 合成项，避免 Go map 顺序歧义。域名规则使用第一跳别名；静态 IP 提示沿完整链查得，内部保留现有首地址策略，不宣称 Go 随机选址等价。未实现的 `lan` 动态地址展开、带 scope IPv6 和单标签 alias 不静默降级。
+- core 在规则前处理别名和 redir-host 的 IP 覆盖，保留域名身份供 DOMAIN 规则；最终 TCP 统一派生 hosts target，再交给 DIRECT/SOCKS/HTTP/加密 codec，redir-host 回写不能把它还原成远端解析域名。UDP 使用同一 IP 提示和角色 resolver。sniff-only 域名只参与选路，不得改写未授权覆盖的字面拨号目标。自定义地址仍经过当前 Fake-IP 范围保护。
+- CompiledDns 保留编译时的 hosts 定义，资源绑定不能另传替代表；同计划可绑定独立 cache/pool/epoch 的运行时。DNS `use-hosts` 仅控制对外应答，静态 A/AAAA 与别名 CNAME 使用 TTL10，缺族本地空答，先于 Fake-IP/AAAA 抑制。IP 终点不额外生成 CNAME；dangling alias 沿原角色查最终名，DNS 恢复原 Question/ID 并补一条原名 CNAME，累计回答仍最多64。关闭检查先于所有静态快路径。
+- route/proxy/direct 与命名 DNS 上游的 bootstrap resolver 共享该表，内解析不受 `use-hosts` 关闭影响；系统 hosts 的载入由 `use-system-hosts` 单独控制。根 DNS sockets 仍只用显式字面 UDP/TCP endpoints，不继承主 policy、规则 dialer 或 Fake-IP；hosts 只影响所解析的服务器域名，不能重定向字面根地址。最终 dangling alias 在内部 resolver 也使用 canonical 名，这是对 Go LookupIP 忽略该终点的明确修正。重载按运行代替换表，不更改已建立连接或其他运行时的表与关闭状态。

@@ -9,8 +9,8 @@ pub use crate::dns::Dns;
 use crate::dns::Profile;
 use crate::error::ConfigError;
 use crate::{
-    Controller, ControllerCors, LogConfig, RuleProviderConfig, RuntimeOptions, Secret, Sniffer,
-    Tun, UiOptions,
+    Controller, ControllerCors, Hosts, LogConfig, RuleProviderConfig, RuntimeOptions, Secret,
+    Sniffer, Tun, UiOptions,
 };
 
 /// Modeled mihomo configuration. General options use the upstream top-level
@@ -23,6 +23,7 @@ pub struct Config {
     pub runtime: RuntimeOptions,
     pub sniffer: Sniffer,
     pub dns: Dns,
+    pub hosts: Hosts,
     pub tun: Tun,
     pub profile: Profile,
     pub proxies: Vec<ProxyNode>,
@@ -109,7 +110,7 @@ impl<'de> Deserialize<'de> for Config {
             )]
             rule_providers: BTreeMap<String, RuleProviderConfig>,
             #[serde(default)]
-            hosts: BTreeMap<String, serde_yaml::Value>,
+            hosts: Hosts,
         }
         let mut input = Input::deserialize(deserializer)
             .map_err(|_| serde::de::Error::custom("invalid configuration option types"))?;
@@ -141,7 +142,6 @@ impl<'de> Deserialize<'de> for Config {
         }
         for (enabled, feature) in [
             (!input.listeners.is_empty(), "listeners"),
-            (!input.hosts.is_empty(), "hosts"),
             (
                 !input.external_controller_tls.is_empty(),
                 "external-controller-tls",
@@ -174,6 +174,7 @@ impl<'de> Deserialize<'de> for Config {
             runtime: input.runtime,
             sniffer: input.sniffer,
             dns: input.dns,
+            hosts: input.hosts,
             tun: input.tun,
             profile: input.profile,
             proxies: input.proxies,
@@ -207,6 +208,7 @@ impl fmt::Debug for Config {
             .field("runtime", &self.runtime)
             .field("sniffer", &self.sniffer)
             .field("dns", &self.dns)
+            .field("hosts", &self.hosts)
             .field("tun", &self.tun)
             .field("profile", &self.profile)
             .field("proxies", &self.proxies)

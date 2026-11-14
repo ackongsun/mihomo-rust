@@ -16,6 +16,7 @@ use hickory_resolver::config::{
 use hickory_resolver::net::NetError;
 use hickory_resolver::{Hosts, Resolver};
 use ipnet::Ipv4Net;
+use mihomo_hosts::{HostMatch, Hosts as CustomHosts};
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore, TryAcquireError};
 use tokio::task::JoinSet;
 
@@ -25,6 +26,10 @@ use crate::dns_provider::DnsConnectionProvider;
 #[cfg(test)]
 #[path = "address_resolver_generation_tests.rs"]
 mod generation_tests;
+
+#[cfg(test)]
+#[path = "hosts_resolver_tests.rs"]
+mod hosts_tests;
 
 const MAXIMUM_LOOKUPS: usize = 16;
 const MAXIMUM_ADDRESSES: usize = 64;
@@ -39,6 +44,7 @@ pub struct AddressResolver {
     resolver: Mutex<Option<ResolverSlot>>,
     jobs: AsyncMutex<JoinSet<()>>,
     forbidden_fake_ipv4: Option<Ipv4Net>,
+    custom_hosts: CustomHosts,
 }
 
 struct ResolverSlot {
@@ -236,7 +242,15 @@ impl AddressResolver {
             resolver: Mutex::new(Some(ResolverSlot { resolver, raw })),
             jobs: AsyncMutex::new(JoinSet::new()),
             forbidden_fake_ipv4: None,
+            custom_hosts: CustomHosts::default(),
         })
+    }
+
+    /// Set the generation's immutable hosts table before sharing this resolver.
+    /// Alias misses retain this resolver's DNS role and resource budget.
+    pub fn with_custom_hosts(mut self, hosts: CustomHosts) -> Self {
+        self.custom_hosts = hosts;
+        self
     }
 
     /// Keep real-address roles from resolving back into the runtime's Fake-IP
@@ -257,11 +271,13 @@ impl AddressResolver {
                 .map(|ip| vec![ip])
                 .ok_or_else(forbidden_answer);
         }
-        if host.eq_ignore_ascii_case("localhost") {
-            return allowed_address(Ipv4Addr::LOCALHOST.into(), self.forbidden_fake_ipv4)
-                .map(|ip| vec![ip])
-                .ok_or_else(forbidden_answer);
-        }
+        let host = match self.custom_hosts.lookup(host) {
+            Some(HostMatch::Addresses(addresses)) => {
+                return bounded_addresses(addresses.iter().copied(), self.forbidden_fake_ipv4);
+            }
+            Some(HostMatch::Alias(alias)) => alias,
+            None => host,
+        };
         if host.is_empty() || host.len() > 253 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -313,32 +329,7 @@ impl AddressResolver {
                             };
                             Err(io::Error::new(kind, "DNS lookup failed"))
                         }
-                        Ok(Ok(lookup)) => {
-                            let mut addresses = Vec::new();
-                            let mut filtered = false;
-                            for address in lookup.iter() {
-                                let Some(address) = allowed_address(address, forbidden) else {
-                                    filtered = true;
-                                    continue;
-                                };
-                                if !addresses.contains(&address) {
-                                    addresses.push(address);
-                                    if addresses.len() == MAXIMUM_ADDRESSES {
-                                        break;
-                                    }
-                                }
-                            }
-                            if addresses.is_empty() && filtered {
-                                Err(forbidden_answer())
-                            } else if addresses.is_empty() {
-                                Err(io::Error::new(
-                                    io::ErrorKind::NotFound,
-                                    "DNS lookup returned no addresses",
-                                ))
-                            } else {
-                                Ok(addresses)
-                            }
-                        }
+                        Ok(Ok(lookup)) => bounded_addresses(lookup.iter(), forbidden),
                     };
                 let _ = sender.send(result);
             });
@@ -380,6 +371,36 @@ fn allowed_address(address: IpAddr, forbidden: Option<Ipv4Net>) -> Option<IpAddr
     match address {
         IpAddr::V4(ip) if range.contains(&ip) => None,
         _ => Some(address),
+    }
+}
+
+fn bounded_addresses(
+    source: impl IntoIterator<Item = IpAddr>,
+    forbidden: Option<Ipv4Net>,
+) -> io::Result<Vec<IpAddr>> {
+    let mut addresses = Vec::new();
+    let mut filtered = false;
+    for address in source {
+        let Some(address) = allowed_address(address, forbidden) else {
+            filtered = true;
+            continue;
+        };
+        if !addresses.contains(&address) {
+            addresses.push(address);
+            if addresses.len() == MAXIMUM_ADDRESSES {
+                break;
+            }
+        }
+    }
+    if addresses.is_empty() && filtered {
+        Err(forbidden_answer())
+    } else if addresses.is_empty() {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "DNS lookup returned no addresses",
+        ))
+    } else {
+        Ok(addresses)
     }
 }
 

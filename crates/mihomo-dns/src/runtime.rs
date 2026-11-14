@@ -1,11 +1,14 @@
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
+#[cfg(test)]
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use hickory_resolver::proto::op::{Edns, Message, Query};
+use hickory_resolver::proto::rr::{rdata::CNAME, Name};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
 use hickory_resolver::Hosts;
 use mihomo_common::ResourceEpoch;
@@ -91,6 +94,7 @@ fn upstream_roles(config: &Dns) -> impl Iterator<Item = (&'static str, &String)>
 }
 
 pub struct DnsRuntime {
+    custom_hosts: mihomo_config::Hosts,
     config: Arc<Dns>,
     main: Arc<DnsClient>,
     proxy: Arc<DnsClient>,
@@ -249,7 +253,8 @@ impl DnsRuntime {
             capacity: config.cache_capacity(),
             budget: Arc::new(DnsCacheBudget::new()),
         };
-        // A literal-only root can never inherit policy, routing, hosts or Fake-IP.
+        // Root DNS sockets use literal endpoints and cannot inherit policy,
+        // routing or Fake-IP. Names of other DNS servers still honor hosts.
         let bootstrap = if config.default_nameserver.is_empty() {
             None
         } else {
@@ -267,7 +272,8 @@ impl DnsRuntime {
                 client.clone(),
                 Arc::new(Hosts::default()),
                 config.ipv6,
-            )?;
+            )?
+            .with_custom_hosts(compiled.hosts.clone());
             if let Some(range) = compiled.bootstrap_forbidden_range {
                 resolver.forbid_fake_ipv4(range);
             }
@@ -359,7 +365,7 @@ impl DnsRuntime {
             )?)
         };
         let mut hosts = Hosts::default();
-        if config.use_hosts && config.use_system_hosts {
+        if config.use_system_hosts {
             let mut bytes = Vec::new();
             std::fs::File::open("/etc/hosts")
                 .and_then(|file| file.take(1024 * 1024 + 1).read_to_end(&mut bytes))
@@ -379,7 +385,8 @@ impl DnsRuntime {
         let fake_range = compiled.fake_range;
         let resolver_for = |client: Arc<DnsClient>| -> io::Result<Arc<AddressResolver>> {
             let mut resolver =
-                AddressResolver::from_dns_client_with_hosts(client, hosts.clone(), config.ipv6)?;
+                AddressResolver::from_dns_client_with_hosts(client, hosts.clone(), config.ipv6)?
+                    .with_custom_hosts(compiled.hosts.clone());
             if let Some(range) = fake_range {
                 resolver.forbid_fake_ipv4(range);
             }
@@ -427,6 +434,7 @@ impl DnsRuntime {
             direct_resolver,
             bootstrap,
             hosts,
+            custom_hosts: compiled.hosts.clone(),
             filter,
             pool,
             mapping,
@@ -461,6 +469,68 @@ impl DnsRuntime {
     }
 
     pub async fn answer(&self, request: Message) -> io::Result<Message> {
+        self.validate_question(&request)?;
+        let query = &request.queries[0];
+        let host = query.name().to_ascii();
+        let host = host.trim_end_matches('.');
+        if self.config.use_hosts {
+            if query.query_type() == RecordType::CNAME {
+                if let Some(alias) = self.custom_hosts.first_alias(host) {
+                    let mut response = empty_answer(&request);
+                    response.add_answer(Record::from_rdata(
+                        query.name().clone(),
+                        10,
+                        RData::CNAME(CNAME(
+                            Name::from_ascii(format!("{alias}.")).map_err(|_| invalid_options())?,
+                        )),
+                    ));
+                    return Ok(response);
+                }
+            }
+            if matches!(query.query_type(), RecordType::A | RecordType::AAAA) {
+                match self.custom_hosts.lookup(host) {
+                    Some(mihomo_config::HostMatch::Addresses(addresses)) => {
+                        let mut response = empty_answer(&request);
+                        for address in addresses {
+                            let data = match (query.query_type(), address) {
+                                (RecordType::A, IpAddr::V4(ip)) => RData::A((*ip).into()),
+                                (RecordType::AAAA, IpAddr::V6(ip)) => RData::AAAA((*ip).into()),
+                                _ => continue,
+                            };
+                            response.add_answer(Record::from_rdata(query.name().clone(), 10, data));
+                        }
+                        self.remember_answer(&request, &response, true);
+                        return Ok(response);
+                    }
+                    Some(mihomo_config::HostMatch::Alias(alias)) => {
+                        let name =
+                            Name::from_ascii(format!("{alias}.")).map_err(|_| invalid_options())?;
+                        let mut canonical_request = request.clone();
+                        canonical_request.queries[0].set_name(name.clone());
+                        let mut response = self.answer_without_custom(canonical_request).await?;
+                        if response.answers.len() >= 64 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "DNS hosts answer exceeds its capacity",
+                            ));
+                        }
+                        response.answers.insert(
+                            0,
+                            Record::from_rdata(query.name().clone(), 10, RData::CNAME(CNAME(name))),
+                        );
+                        response.metadata.id = request.id;
+                        response.queries = request.queries.clone();
+                        self.remember_answer(&request, &response, false);
+                        return Ok(response);
+                    }
+                    None => {}
+                }
+            }
+        }
+        self.answer_without_custom(request).await
+    }
+
+    fn validate_question(&self, request: &Message) -> io::Result<()> {
         if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -477,43 +547,38 @@ impl DnsRuntime {
                 "DNS question class is unsupported",
             ));
         }
+        Ok(())
+    }
+
+    async fn answer_without_custom(&self, request: Message) -> io::Result<Message> {
+        self.validate_question(&request)?;
+        let query = &request.queries[0];
         let host = query.name().to_ascii();
-        if self.config.use_hosts && matches!(query.query_type(), RecordType::A | RecordType::AAAA) {
-            if host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+        if self.config.use_hosts
+            && self.config.use_system_hosts
+            && matches!(query.query_type(), RecordType::A | RecordType::AAAA)
+        {
+            let a = Query::query(query.name().clone(), RecordType::A);
+            let aaaa = Query::query(query.name().clone(), RecordType::AAAA);
+            if self.hosts.lookup_static_host(&a).is_some()
+                || self.hosts.lookup_static_host(&aaaa).is_some()
+            {
                 let mut response = empty_answer(&request);
-                if query.query_type() == RecordType::A {
-                    response.add_answer(Record::from_rdata(
-                        query.name().clone(),
-                        10,
-                        RData::A(Ipv4Addr::LOCALHOST.into()),
-                    ));
+                if let Some(records) = self.hosts.lookup_static_host(query) {
+                    for record in records.answers().iter().take(65) {
+                        if response.answers.len() == 64 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "DNS hosts answer exceeds its capacity",
+                            ));
+                        }
+                        let mut record = record.clone();
+                        record.ttl = 10;
+                        response.add_answer(record);
+                    }
                 }
                 self.remember_answer(&request, &response, true);
                 return Ok(response);
-            }
-            if self.config.use_system_hosts {
-                let a = Query::query(query.name().clone(), RecordType::A);
-                let aaaa = Query::query(query.name().clone(), RecordType::AAAA);
-                if self.hosts.lookup_static_host(&a).is_some()
-                    || self.hosts.lookup_static_host(&aaaa).is_some()
-                {
-                    let mut response = empty_answer(&request);
-                    if let Some(records) = self.hosts.lookup_static_host(query) {
-                        for record in records.answers().iter().take(65) {
-                            if response.answers.len() == 64 {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "DNS hosts answer exceeds its capacity",
-                                ));
-                            }
-                            let mut record = record.clone();
-                            record.ttl = 10;
-                            response.add_answer(record);
-                        }
-                    }
-                    self.remember_answer(&request, &response, true);
-                    return Ok(response);
-                }
             }
         }
         if let Some(pool) = &self.pool {
@@ -657,6 +722,10 @@ fn invalid_options() -> io::Error {
 mod tests {
     include!("runtime_tests.rs");
 }
+
+#[cfg(test)]
+#[path = "hosts_bootstrap_tests.rs"]
+mod hosts_bootstrap_tests;
 
 #[cfg(test)]
 mod fallback_tests {

@@ -43,3 +43,6 @@ mod fake_filter_tests;
 
 #[cfg(test)]
 mod fake_rule_runtime_tests;
+
+#[cfg(test)]
+mod hosts_lifecycle_tests;

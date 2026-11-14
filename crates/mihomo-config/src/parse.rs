@@ -139,21 +139,22 @@ mod tests {
     }
 
     #[test]
-    fn custom_hosts_cannot_be_silently_ignored() {
+    fn malformed_custom_hosts_fail_without_echoing_private_values() {
         for yaml in [
-            "hosts: {localhost: 192.0.2.1}",
             "hosts: {private-domain: private-address}",
-            "hosts: {private-domain: [192.0.2.1, 192.0.2.2]}",
+            "hosts: {private-domain: [192.0.2.1, private-address]}",
+            "hosts: {private-domain: []}",
         ] {
             let err = parse_config_str(yaml).unwrap_err();
             assert!(matches!(err, ConfigError::Yaml(_)));
             let message = err.to_string();
-            assert!(message.contains("hosts is not yet supported"));
             for private in ["private-domain", "private-address", "192.0.2."] {
                 assert!(!message.contains(private));
             }
         }
         assert!(parse_config_str("hosts: {}").is_ok());
+        assert!(parse_config_str("hosts: {localhost: 192.0.2.1}").is_ok());
+        assert!(parse_config_str("hosts: {private-domain: [192.0.2.1, 192.0.2.2]}").is_ok());
         assert!(parse_config_str("{}").is_ok());
     }
 

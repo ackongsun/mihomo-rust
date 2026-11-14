@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+mihomo-hosts.workspace = true
 mihomo-dns-endpoint.workspace = true
 mihomo-geodata.workspace = true
 url.workspace = true

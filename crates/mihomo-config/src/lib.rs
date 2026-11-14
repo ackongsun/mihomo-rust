@@ -35,6 +35,7 @@ pub use fake_ip_rule::{
     FakeIpRuleAction, FakeIpRuleKind,
 };
 pub use logging::{LogConfig, LogLevel};
+pub use mihomo_hosts::{HostMatch, Hosts};
 pub use model::{Config, Dns, EnhancedMode, General, ProxyGroup, ProxyNode};
 pub use parse::{load_config_file, parse_config_str};
 pub use rule_provider::{
@@ -77,3 +78,6 @@ mod fake_ip_rule_tests;
 
 #[cfg(test)]
 mod dns_field_context_tests;
+
+#[cfg(test)]
+mod hosts_tests;

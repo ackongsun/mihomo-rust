@@ -1844,6 +1844,7 @@ dependencies = [
  "ipnet",
  "mihomo-dns-endpoint",
  "mihomo-geodata",
+ "mihomo-hosts",
  "serde",
  "serde_path_to_error",
  "serde_yaml",
@@ -1919,6 +1920,15 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "serde",
+]
+
+[[package]]
+name = "mihomo-hosts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml",
 ]
 
 [[package]]
@@ -2073,6 +2083,7 @@ dependencies = [
  "mihomo-budget",
  "mihomo-common",
  "mihomo-dns-endpoint",
+ "mihomo-hosts",
  "mihomo-shadowsocks",
  "mihomo-tls",
  "nix 0.30.1",

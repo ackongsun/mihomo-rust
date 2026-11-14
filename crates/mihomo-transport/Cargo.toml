@@ -9,6 +9,7 @@ license.workspace = true
 mihomo-dns-endpoint.workspace = true
 mihomo-budget.workspace = true
 mihomo-common.workspace = true
+mihomo-hosts.workspace = true
 mihomo-shadowsocks.workspace = true
 mihomo-tls.workspace = true
 futures-util.workspace = true

@@ -13,8 +13,8 @@ use tokio::net::UdpSocket;
 
 use crate::connection::{canonical_source, ConnectionObservation};
 use crate::{
-    builtin_host_ip, ConnectionContext, ConnectionGuard, ConnectionInfo, ConnectionMetadata,
-    ConnectionRegistry, RoutingMode, RuntimeSnapshot, TcpAdapter,
+    ConnectionContext, ConnectionGuard, ConnectionInfo, ConnectionMetadata, ConnectionRegistry,
+    RoutingMode, RuntimeSnapshot, TcpAdapter,
 };
 
 /// A single packet's route. Registration happens only after its channel is
@@ -153,7 +153,7 @@ impl RuntimeSnapshot {
                 observed,
                 context,
                 Some(ip),
-                crate::connection::dns_mode(flow, prepared),
+                crate::connection::dns_mode(flow, prepared, &self.hosts),
             );
             // Go's packet connection reports the configured proxy server host,
             // not this datagram's target or a separately resolved proxy IP.
@@ -255,6 +255,8 @@ impl RuntimeSnapshot {
         flow: &FlowMetadata,
         mut observation: Option<&mut ConnectionObservation>,
     ) -> io::Result<UdpRoute> {
+        let mapped = self.hosts_flow(flow);
+        let flow = mapped.as_ref();
         if flow.network != Network::Udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -273,11 +275,7 @@ impl RuntimeSnapshot {
         }
 
         let catalog = self.pin_rule_providers()?;
-        let mut resolution = flow
-            .destination
-            .as_ip()
-            .or_else(|| builtin_host_ip(&flow.destination))
-            .map(Ok);
+        let mut resolution = self.host_ip(flow).or(flow.destination.as_ip()).map(Ok);
         let mut route = DIRECT_ROUTE;
         let mode = self.mode();
         if mode == RoutingMode::Global {

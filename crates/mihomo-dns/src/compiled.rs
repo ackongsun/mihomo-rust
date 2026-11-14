@@ -17,6 +17,7 @@ use crate::DnsRuntime;
 /// tasks, trust stores or persistence. A plan can bind multiple independent
 /// runtimes; sharing a live Fake-IP pool always requires explicit resources.
 pub struct CompiledDns {
+    pub(super) hosts: mihomo_config::Hosts,
     pub(super) config: Arc<Dns>,
     pub(super) mode: Option<EnhancedMode>,
     pub(super) fake_range: Option<Ipv4Net>,
@@ -40,6 +41,12 @@ impl CompiledDns {
     /// needed to construct clients when passed a disabled DNS configuration.
     /// Owners that disable DNS should keep it inert and omit compilation.
     pub fn compile(config: &Dns) -> io::Result<Self> {
+        Self::compile_with_hosts(config, mihomo_config::Hosts::default())
+    }
+
+    /// Retain the immutable top-level hosts definition with this exact plan.
+    /// Resource binding cannot replace the table during runtime preparation.
+    pub fn compile_with_hosts(config: &Dns, hosts: mihomo_config::Hosts) -> io::Result<Self> {
         config.validate().map_err(|error| {
             diagnostics::from_config_error(error, "dns", io::ErrorKind::InvalidInput)
         })?;
@@ -143,6 +150,7 @@ impl CompiledDns {
             })?,
             requires_tls: DnsRuntime::requires_tls(config),
             config: Arc::new(config.clone()),
+            hosts,
         };
         if config.enable {
             if let Some(listen) = config.listen_address().map_err(|error| {

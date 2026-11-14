@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 显式入口 | mixed、HTTP forward/CONNECT、SOCKS4/4a/5、认证 | 有本地主机及历史设备基础验证；共享超时、取消、背压和半关闭路径 |
 | 常用出站 | DIRECT/REJECT、SOCKS5/HTTP、经典 SS/SS2022、VMess AEAD、VLESS Reality/Vision、Trojan，支持各自已接线的 TCP/UDP 与 WS/WSS | 有本地原生 Go 互通；固定 Reality 指纹及受支持传输范围见下文，gRPC/H2 等仍隔离 |
-| DNS | normal、IPv4 Fake-IP、redir-host、缓存、DoH/DoT、respect-rules、policy/fallback、本地 GeoSite、黑白名单及有序 rule 过滤 | 已接线并有本地对照；IPv6 Fake-IP、DoQ、地理库自动下载未实现 |
+| DNS | normal、IPv4 Fake-IP、redir-host、顶层 hosts、缓存、DoH/DoT、respect-rules、policy/fallback、本地 GeoSite、黑白名单及有序 rule 过滤 | 已接线并有本地对照；IPv6 Fake-IP、DoQ、地理库自动下载未实现 |
 | 规则与代理组 | 基础域名/IP/端口/进程规则、RULE-SET、inline/file/HTTP/MRS 资源、手动选择、静态 url-test/fallback/load-balance | 规则资源可动态刷新；proxy-provider 动态节点成员仍未实现 |
 | 控制与运行管理 | REST、连接跟踪与关闭、traffic/memory/log 流、滚动文件日志、选择持久化、受监督配置重载 | 已验收范围见兼容记录；透明入口/TUN等固定资源变化仍可能要求重启 |
 | Linux 透明入口 | REDIR、TPROXY、基本用户态 TUN，TCP/UDP 与 DNS 劫持 | 历史私有 netns/loopback UID 路径已验；不等于当前产物的 LAN、IPv6、加密透明路径或 Nikki 生产接管验收 |
@@ -17,11 +17,13 @@
 
 当前默认及硬上限为 TCP256、UDP64、测速并发8。本机合成DIRECT容量探针已完成四场景各两轮填满、超额拒绝和释放后再填满，采样最高RSS约18–29MiB；不代表真实峰值、加密或透明路径、家庭多设备负载及数日长稳，暂不扩大额度。
 
-Release已采用大小优化与fat LTO：相同完整功能源码的五组对比中，ARM64 musl静态核心从14,148,152B降至8,420,072B（减少40.49%）。当前核心为 **8,450,456B（约8.06MiB）**；保留panic unwind，不裁功能、不加壳。直连及规则驱动DNS TCP/DoT/DoH有界复用已接线，规则路径每次先确定最终节点；HTTP/2仍独占租借，不做同连接并发多路复用。编译内存增加可接受，运行时开销继续独立验证；按当前要求不部署。
+Release已采用大小优化与fat LTO：相同完整功能源码的五组对比中，ARM64 musl静态核心从14,148,152B降至8,420,072B（减少40.49%）。当前核心为 **8,496,184B（约8.10MiB）**；保留panic unwind，不裁功能、不加壳。直连及规则驱动DNS TCP/DoT/DoH有界复用已接线，规则路径每次先确定最终节点；HTTP/2仍独占租借，不做同连接并发多路复用。编译内存增加可接受，运行时开销继续独立验证；按当前要求不部署。
 
 分批结果、固定 Go 版本、产物身份及历史未解决项保存在 [COMPATIBILITY.md](COMPATIBILITY.md)，架构边界和依赖选型见 [ARCHITECTURE.md](ARCHITECTURE.md)。历史批次通过不能替代当前产物的 OpenWrt 验收。
 
 ## 最近验证
+
+顶层 hosts 批次：支持精确/通配符、多IP与别名，统一 DNS、TCP/UDP 选路、代理服务器和最终目标，保留运行代与嗅探边界。完整门禁 **2582项/65 suites**、相关五库 Release **980项**、host/ARM64构建通过；新增 **8组Go/Rust共同场景及1项Rust策略**，19个进程正常退出，所选TCP/UDP/DNS/HTTP与重载回归通过。匹配树节点和别名链有硬上限；未部署，未测新RSS。
 
 控制面测速批次：保留8个共享网络槽，增加跨代共享的16个等待位；本地拥塞不写节点失败，单节点延时从实际准入后计量。补齐四类组的整组测速及URLTest配置URL，并在控制连接RST时取消挂起工作，合法FIN保持。完整门禁 **2548项/63 suites**、API Release **174项**、薄IO Release **2项**及host/ARM64构建通过；同一原生设施旧核心 **2过/6失败**、新核心 **8过**，所选Go控制面 **176严格/13策略**及TCP/HTTP/重载回归通过。面板自身批量2秒上限未改，未部署。
 
@@ -77,6 +79,7 @@ mihomo-rust/
 ├── crates/
 │   ├── mihomo-common/         # FlowMetadata、有界缓冲
 │   ├── mihomo-config/         # 顶层 YAML 模型与子集校验
+│   ├── mihomo-hosts/          # 有界通配符 hosts 与预编译别名链
 │   ├── mihomo-protocol/       # SOCKS/HTTP wire 编解码
 │   ├── mihomo-auth/           # 入站认证
 │   ├── mihomo-inbound/        # 增量入站握手状态机
@@ -272,6 +275,22 @@ file 使用相对运行目录的 `path`，始终只读；后台约每秒检查�
 
 路径不得逃逸运行目录或穿过子目录/文件软链接；HTTP缓存不得覆盖配置、日志、选择/Fake-IP/GeoIP存储或其他可写缓存。文件更新建议采用同目录原子替换；同inode、长度和全部时间戳都未变化的覆写不能由元数据轮询可靠检测，可用手动PUT强制重读。classical provider 内 GEOSITE、proxy-provider动态成员与嵌套RULE-SET仍不支持；本地顶层 GeoSite 规则另见下文，详细边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
+### 顶层 hosts
+
+```yaml
+hosts:
+  app.example.test: [192.0.2.10, '2001:db8::10']
+  alias.example.test: app.example.test
+  '*.internal.test': 192.0.2.20
+  '+.all.internal.test': 192.0.2.30
+```
+
+支持精确域名、整标签 `*`、前导 `.`（仅任意深度子域）及 `+.`（自身和子域）；匹配忽略大小写。单字符串或单项列表可指定 IP 或域名别名，多项列表必须全是 IP；默认 `localhost: 127.0.0.1` 可覆盖。循环别名和非法配置拒绝启动或重载，错误不回显配置内容。
+
+配置同时作用于 TCP/UDP 选路、代理服务器解析和最终出站目标，DNS 关闭时仍生效。`dns.use-hosts` 只控制对外 DNS 应答；开启时 hosts 先于 Fake-IP 和 IPv6 查询抑制，缺少所问地址族则本地空答，不去上游。别名链指向 IP 时直接返回原名的地址记录；最终指向未配置域名时沿原解析角色查询，DNS 应答补 CNAME，CNAME 查询仅返回第一跳。热重载的新连接使用新表，已有连接保留原目标。
+
+每份表最多 1024 条用户配置、每项 64 个 IP、共 4096 个 IP、16384 个匹配树节点，域名最多 253 字节、别名链最多 32 跳。内部路由沿用首地址策略，未复刻 Go 的随机地址选择；`lan` 动态展开、带 scope 的 IPv6 和单标签别名未实现，明确拒绝。Go 的冲突 `+.` 合成项改为由显式域名优先，避免依赖 map 遍历顺序。
+
 ### Controller 支持范围与限制
 
 `external-controller` 使用独立的 IP/端口监听；`secret` 非空时要求精确的 `Authorization: Bearer <secret>`，空 secret 关闭认证。`external-controller-cors` 配置来源和私有网络预检，默认来源 `*`、允许私有网络，预检不要求认证。必需控制监听或资源初始化失败使整个启动失败并释放已绑定监听；`-v`/`--version` 输出真实 Rust 版本，不读取配置。
@@ -315,7 +334,7 @@ DNS 服务可设置 `dns.enable: true`、`listen` 以及至少一个显式 `name
 
 规则驱动TCP/DoT每次实际上游尝试先按当前mode、规则资源、组健康和手动选择确定最终节点，再按本client、实际IP/端口、DoT身份及最终节点借流；暖连接不能绕过新的REJECT。命名DoT先判域名规则，拒绝时不做引导解析；允许时仍逐次独立引导。每key最多1条空闲连接，同一DnsBudget合计最多8条，30秒主动回收，网络/routed/bootstrap额度仍为16/8/4；不跨client或运行代共享。仅明确支持准备路由的dialer启用规则路径复用，详情见架构记录。
 
-HTTPS/TLS 域名必须配置独立的 `default-nameserver`（仅字面 IP UDP/TCP），不沿用主策略、hosts 或 Fake-IP；同一次端点尝试共享引导成功/失败结果，新查询仍可重试。DoT适用于各解析角色、fallback和nameserver-policy，main/fallback沿用`respect-rules`；IP地址不触发引导，域名SNI与证书身份不因代理转发而改变。`tls://`仅允许空路径或`/`，不支持证书跳过、名称覆盖、代理fragment或其他URL选项。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通应答默认启用有界 LRU 缓存，支持正答、带普通 RR 的负答和 stale 刷新；容量与行为见下文。DoQ、HTTP/3 和 URL 原 query/userinfo 仍拒绝；本地 GeoSite policy 见下文。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
+HTTPS/TLS 域名必须配置独立的 `default-nameserver`（仅字面 IP UDP/TCP），不沿用主策略或 Fake-IP；DNS 服务器域名先查顶层 hosts，未命中再经字面根服务器引导，同一次端点尝试共享引导成功/失败结果，新查询仍可重试。DoT适用于各解析角色、fallback和nameserver-policy，main/fallback沿用`respect-rules`；IP地址不触发引导，域名SNI与证书身份不因代理转发而改变。`tls://`仅允许空路径或`/`，不支持证书跳过、名称覆盖、代理fragment或其他URL选项。普通应答保留 CNAME、负答和各记录段，截断 UDP 上游应答转 TCP；普通应答默认启用有界 LRU 缓存，支持正答、带普通 RR 的负答和 stale 刷新；容量与行为见下文。DoQ、HTTP/3 和 URL 原 query/userinfo 仍拒绝；本地 GeoSite policy 见下文。空监听或端口 0 只关闭对外监听，内部解析仍可启用。
 
 `nameserver-policy` 支持按 YAML 顺序的域名、`rule-set:` 和 `geosite:` 选择，接受标量或列表上游；精确域名、整标签 `*`、前导 `.` 和 `+.` 按块内分支优先级匹配。选中的非空组替换主上游及 fallback，失败不会转回主组。规则资源仅支持 domain/classical，查询期间固定同一代。`proxy-server-nameserver-policy` 只作用于显式代理域名解析角色；显式 `direct-nameserver` 默认不跟随主策略，`direct-nameserver-follow-policy: true` 才启用。省略 proxy/direct 列表时继承主解析器。详细顺序、空组和预算见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 

@@ -632,11 +632,19 @@ pub(super) fn validate_input(flow: &FlowMetadata, context: &ConnectionContext) -
     }
 }
 
-pub(super) fn dns_mode(original: &FlowMetadata, prepared: &FlowMetadata) -> &'static str {
+pub(super) fn dns_mode(
+    original: &FlowMetadata,
+    prepared: &FlowMetadata,
+    hosts: &mihomo_config::Hosts,
+) -> &'static str {
     if prepared.sniff_host.is_some() {
         "normal"
-    } else if prepared.destination.as_domain().is_some()
-        && crate::builtin_host_ip(&prepared.destination).is_some()
+    } else if prepared
+        .destination
+        .as_domain()
+        .or(prepared.dns_host.as_deref())
+        .and_then(|host| hosts.lookup(host))
+        .is_some_and(|found| matches!(found, mihomo_config::HostMatch::Addresses(_)))
     {
         "hosts"
     } else if prepared.dns_host.is_some() {
@@ -775,7 +783,7 @@ impl RuntimeSnapshot {
             }
             // Go applies builtin hosts during final dialing, after enhanced
             // mode restoration, so a known builtin domain takes precedence.
-            let dns_mode = dns_mode(flow, prepared);
+            let dns_mode = dns_mode(flow, prepared, &self.hosts);
             let catalog = self.pin_rule_providers()?;
             let mut observation = ConnectionObservation::default();
             let (route, resolved) = self
