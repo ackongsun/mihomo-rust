@@ -3,7 +3,8 @@ use axum::body::{to_bytes, Body};
 use futures_util::FutureExt;
 use mihomo_config::parse_config_str;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tower::ServiceExt;
 
 const WAIT: Duration = Duration::from_secs(3);
 
@@ -330,4 +331,243 @@ async fn group_delay_deduplicates_direct_members_and_does_not_switch_the_selecto
             .all(|node| node.alive && node.history.len() == 1));
     }
     state.snapshot.shutdown_resolver().await;
+}
+
+fn routed_request(origin: &TcpListener, timeout: u64, path: &str) -> Request {
+    let mut request = request(origin, timeout);
+    let uri = format!("{path}?{}", request.uri().query().unwrap())
+        .parse()
+        .unwrap();
+    *request.uri_mut() = uri;
+    request
+}
+
+async fn routed_held_probes(
+    state: &ApiState,
+    origin: &TcpListener,
+) -> (JoinSet<Response>, Vec<TcpStream>) {
+    let mut tasks = JoinSet::new();
+    for _ in 0..MAX_PROBES {
+        let app = crate::router::router(state.clone());
+        let request = routed_request(origin, 5000, "/proxies/DIRECT/delay");
+        tasks.spawn(async move { app.oneshot(request).await.unwrap() });
+    }
+    let mut sockets = Vec::new();
+    for _ in 0..MAX_PROBES {
+        sockets.push(head(origin).await);
+    }
+    (tasks, sockets)
+}
+
+async fn routed_abort_all(tasks: &mut JoinSet<Response>) {
+    tasks.abort_all();
+    tokio::time::timeout(WAIT, async {
+        while let Some(result) = tasks.join_next().await {
+            assert!(result.unwrap_err().is_cancelled());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn routed_eight_pending_single_probes_preserve_connections_and_configs_output_headroom() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let state = api(&[]);
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut tasks, sockets) = routed_held_probes(&state, &origin).await;
+        assert_eq!(state.health.budget.available_permits(), 0);
+        assert!(state.output_budget.available_permits() >= 2 * 1024 * 1024);
+        for path in ["/connections", "/configs"] {
+            let request = axum::http::Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let response = crate::router::router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "held health probes cannot starve {path}"
+            );
+            drop(response);
+        }
+        routed_abort_all(&mut tasks).await;
+        closed(sockets).await;
+        assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
+        assert_eq!(
+            state.output_budget.available_permits(),
+            crate::OUTPUT_BUDGET
+        );
+        state.snapshot.shutdown_resolver().await;
+    })
+    .await
+    .expect("routed health output isolation must stay within the original deadline");
+}
+
+#[tokio::test]
+async fn routed_ninth_probe_reports_health_capacity_and_abort_returns_all_reservations() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let state = api(&[]);
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut tasks, sockets) = routed_held_probes(&state, &origin).await;
+        let response = crate::router::router(state.clone())
+            .oneshot(routed_request(&origin, 5000, "/proxies/DIRECT/delay"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            bytes.as_ref(),
+            b"{\"message\":\"Health check capacity exhausted\"}"
+        );
+        assert!(
+            origin.accept().now_or_never().is_none(),
+            "rejected ninth probe must not contact origin"
+        );
+        drop(bytes);
+        routed_abort_all(&mut tasks).await;
+        closed(sockets).await;
+        assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
+        assert_eq!(state.health.groups.available_permits(), 2);
+        assert_eq!(
+            state.output_budget.available_permits(),
+            crate::OUTPUT_BUDGET
+        );
+        state.snapshot.shutdown_resolver().await;
+    })
+    .await
+    .expect("routed health rejection and cancellation must release every owner");
+}
+
+#[tokio::test]
+async fn routed_single_proxy_static_errors_keep_small_reservations_until_the_last_bytes_clone_drops(
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let state = api(&[]);
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cases = [
+            (
+                routed_request(&origin, 5000, "/proxies/not-a-proxy/delay"),
+                StatusCode::NOT_FOUND,
+                "Resource not found",
+            ),
+            (
+                axum::http::Request::builder()
+                    .uri("/proxies/DIRECT/delay?timeout=5000")
+                    .body(Body::empty())
+                    .unwrap(),
+                StatusCode::BAD_REQUEST,
+                "Body invalid",
+            ),
+            (
+                routed_request(&origin, 0, "/proxies/DIRECT/delay"),
+                StatusCode::GATEWAY_TIMEOUT,
+                "Timeout",
+            ),
+        ];
+        for (request, status, message) in cases {
+            let response = crate::router::router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            let reservation = crate::OUTPUT_BUDGET - state.output_budget.available_permits();
+            assert!(
+                (1..=4096).contains(&reservation),
+                "a fixed single-proxy error cannot reserve a one-MiB output slot"
+            );
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                json!({"message": message})
+            );
+            let last = bytes.clone();
+            assert_eq!(
+                state.output_budget.available_permits(),
+                crate::OUTPUT_BUDGET - reservation
+            );
+            drop(bytes);
+            assert_eq!(
+                state.output_budget.available_permits(),
+                crate::OUTPUT_BUDGET - reservation
+            );
+            drop(last);
+            assert_eq!(
+                state.output_budget.available_permits(),
+                crate::OUTPUT_BUDGET
+            );
+            assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
+            assert!(origin.accept().now_or_never().is_none());
+        }
+        state.snapshot.shutdown_resolver().await;
+    })
+    .await
+    .expect(
+        "routed fixed health errors must retain their original JSON and bounded Bytes ownership",
+    );
+}
+
+#[tokio::test]
+async fn routed_group_delay_keeps_one_mib_reservation_and_serializes_more_than_four_kib() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let names: Vec<_> = (0..48)
+            .map(|index| format!("node{index:02}-{}", "x".repeat(96)))
+            .collect();
+        let members: Vec<_> = names.iter().map(String::as_str).collect();
+        let state = api(&[("wide", &members)]);
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = crate::router::router(state.clone());
+        let request = routed_request(&origin, 5000, "/group/wide/delay");
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move { app.oneshot(request).await.unwrap() });
+        let mut first = head(&origin).await;
+        assert_eq!(
+            state.output_budget.available_permits(),
+            crate::OUTPUT_BUDGET - crate::RESPONSE_LIMIT
+        );
+        first
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+        drop(first);
+        for _ in 1..members.len() {
+            let mut socket = head(&origin).await;
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        let response = tasks.join_next().await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), crate::RESPONSE_LIMIT)
+            .await
+            .unwrap();
+        assert!(
+            bytes.len() > 4096,
+            "variable group member names need the existing large response contract"
+        );
+        let delays: BTreeMap<String, u16> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            delays.keys().map(String::as_str).collect::<Vec<_>>(),
+            members
+        );
+        assert_eq!(
+            state.output_budget.available_permits(),
+            crate::OUTPUT_BUDGET - crate::RESPONSE_LIMIT
+        );
+        drop(bytes);
+        assert_eq!(
+            state.output_budget.available_permits(),
+            crate::OUTPUT_BUDGET
+        );
+        assert_eq!(state.health.budget.available_permits(), MAX_PROBES);
+        assert_eq!(state.health.groups.available_permits(), 2);
+        assert!(tasks.is_empty());
+        state.snapshot.shutdown_resolver().await;
+    })
+    .await
+    .expect("routed group health output must retain its one-MiB contract");
 }

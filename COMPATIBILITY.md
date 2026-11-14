@@ -1595,3 +1595,31 @@ SOCKS数值IPv4/IPv6头分别10/22B，上限取实际目标UDP能力与外层扣
 新host主程序 **7,688,000B**，SHA `953d3c4ad651562fc5fcc82529f315779afdeeae9a2aaa1f8cd9235c15f8e04f`；ARM64 musl静态ELF **8,438,472B（约8.05MiB）**，SHA `adcbb8b3366399818ffcad2ee0352084e736acfe78185e3f223cec9270914c6a`，machine183、无INTERP/DYNAMIC、无symtab且保留eh_frame。相对UDP批次少1600B，是当前源码下的实际构建结果，不据此概括优化倍率。profile仍z/fat/unwind，依赖、lock和features未改；构建环境清除外部编译覆盖变量。
 
 证据前缀 `target/tunnel-prefix-*`：RED输入/patch与按原HEAD加patch重建且SHA匹配的两份源文件、格式前源码与focused输入、首次格式失败及最终门禁、Release/cross/outbound Release、TCP/HTTP原生log/exit、最终audit。最终源码与冻结清单一致，完整测试模块从RED到最终未降低断言；独立只读审查核对合同、生命周期、计数及产物身份。分配器可缓存已释放内存页，本批不声称已测得RSS下降、吞吐或长稳改善；无SSH、部署、真实订阅/节点、sanitizer重建或OpenWrt运行验收，不关闭历史失败。
+
+
+## 默认容量与控制面测速预算（2026-11-14）
+
+本批新增本地容量/RSS开发探针，并修复其发现的单节点测速输出预算争用。不改变TCP256、UDP64、测速8、总输出8MiB或任何依赖/profile。所有配置合成，只访问owned loopback，无SSH、部署、真实订阅或代理节点，无sanitizer重建。
+
+初次旧a71核心探针前三数据场景双轮通过，health8首轮在连接观察处失败；首次没有保存实际HTTP status/body，不把后来源码推导文案冒充现场捕获。随后4项真实router回归得到 **1通过/3失败** 的RED，其中实际捕获第9测速的旧Controller output capacity exceeded；不是编译失败。group大响应保护用例原已通过。修复按MatchedPath将单节点delay构造/预留/收集统一限4096B，组仍1MiB、连接快照预留2MiB，Bytes许可随最后owner释放。覆盖8个pending期间查询200、第9个精确Health check capacity exhausted及无第9个HEAD、取消后预算归还、400/404/timeout0响应和clone所有权、48个长名称成员的组响应超过4KiB且完整返回。
+
+最终732份源码/设施冻结清单SHA256 `b65f0d1de991b09bdc2c78dede9b87de821f468e8cababfa41538e4eecdebffc`；原730份中仅3个API Rust文件改变，新增2个Python设施文件。定向API/app **680项**通过；最终Python **681项**、fmt/严格Clippy及Rust全量 **2467项/63 suites**（0失败/忽略）、API Release **158项**、workspace Release和ARM64 musl构建均通过。一次编排并行freeze/read遇旧manifest，在启动测试前被拒绝，随后按序执行；保留拒绝记录，不称全部尝试一次全绿。
+
+新Release四个独立进程，各同进程两轮填满/超额拒绝/释放后再填满全部通过。真实 `/configs` 确认默认整数256/64/8，没有runtime覆盖。TCP256、UDP64（另持64条TCP控制连接）、混合192 TCP+64 UDP（控制连接计入TCP256）逐owner双向8192B，超额后存量再传相同载荷；精确校验网络、源/目标端口、应用字节、同轮身份和跨轮不复用，关闭实际两端/control/socket后活跃null且累计量保留。健康8强制hold2.2秒，9th精确健康容量503，关闭后fixture清空；两轮查询控制面均可用。全部核心TERM exit0，二进制SHA前后不变，无功能请求重试。
+
+主机Darwin arm64、Python3.13.3；ps只采样自有核心PID，单位KiB转bytes，约100ms，最多2048样本，失败传播。继承FD soft1048575，预检至少2048，不修改ulimit。基线/after窗口各至少0.5秒、full至少2.2秒，每窗口至少2份完整样本；跨phase的观测另标transition。下表为新核心结果，MiB=1048576B；“场景最高”含窗口外的采样，最后一列为整个场景采样结束时间最大间隔（含窗口边界核对）。
+
+| 场景 | 基线采样最高MiB | 场景采样最高MiB | 两轮full采样最高MiB | 两轮after末值MiB | 总样本数 | 最大采样间隔ms |
+| --- | ---: | ---: | --- | --- | ---: | ---: |
+| TCP256 | 17.328 | 26.375 | 26.078 / 26.375 | 26.312 / 26.312 | 56 | 126.844 |
+| UDP64 | 17.047 | 21.391 | 20.547 / 21.297 | 21.031 / 21.391 | 54 | 137.036 |
+| 192 TCP+64 UDP | 16.891 | 28.688 | 27.047 / 28.328 | 27.812 / 28.688 | 56 | 141.149 |
+| health8 | 17.062 | 18.031 | 17.844 / 18.031 | 17.922 / 18.016 | 56 | 120.150 |
+
+这里只是sampled_peak RSS，不是HWM/真实峰值或最坏内存；每owner8KiB传输不证明64KiB缓冲全驻留。释放后RSS未立即下降，不能由此判定泄漏；第二轮容量再用证明许可可回收。强制hold健康延迟不当作性能数据。短测没有持续高吞吐、加密节点、透明入口、TUN、家庭多设备或路由器运行，暂保持默认额度，不能据此宣称生产容量或长稳足够。首次旧核心三个场景的RSS不与本表混用。
+
+同一新Release与固定Go `ac017cdd`（SHA `a499107ba3be8bde82dd8f55944fd82df9505ba88ca59bbd3f818322070fbd8e`）控制面对照 **176严格检查/13策略检查**通过，分别计数、0失败；不扩为完整协议或设备等价。
+
+主机主程序 **7,688,000B**，SHA `566e4aaf86d21bcf16e6950eb4e1214e855d906eed38a2882ed4133f4f88b1c6`；ARM64 musl静态ELF **8,438,728B（约8.05MiB）**，SHA `c1eb70cdcca93a1794ccbbf49e954436e233bcfbc2fdeea5315faa5ba81efbba`，machine183、无INTERP/DYNAMIC。相对前批增加256B，保持z/fat/unwind，不拿二进制体积推导RSS。
+
+证据前缀 `target/runtime-capacity-*`：首次失败及原设施输入、API真实RED/patch、编排拒绝、最终冻结清单、focused/Python/gate/Release/cross/API Release、final四场景原始ledger与RSS采样、controller原生log/exit、audit与stage-result。首次失败证据保留，不复制多份二进制归档，不关闭历史设备或sanitizer未解决项；整体迁移目标继续active。

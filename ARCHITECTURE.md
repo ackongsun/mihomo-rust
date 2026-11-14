@@ -65,7 +65,7 @@ inbounds ──> FlowMetadata ──> rule engine ──> outbound registry ─�
 - controller 独立绑定配置的 literal IP/端口，所有必需监听及资源初始化失败向启动方传播，已绑定端口通过所有权回滚。`secret` 使用脱敏 Debug 和固定解析错误；HTTP 使用精确 Bearer，普通 query token 无效；仅准确 WebSocket Upgrade 的非空 token 优先校验，不由 Bearer 覆盖错误 token。CORS 位于认证之外，默认 `*` 与允许私有网络，预检允许 Content-Type/Authorization 及 GET/POST/PUT/PATCH/DELETE，max-age 300。认证、错误和公共视图不回显凭据。
 - REST 接入根/version、proxy map/单项、单数 group 列表/单项、规则/config 视图、手动 PUT 与 mode PATCH；rule-provider 库存与更新见下述规则资源合同，proxy-provider 列表仍为空。非空 proxy-provider、TLS/Unix/pipe controller 等有效未实现配置仍严格拒绝。未知资源 404、方法 405、非法输入 400；已知未实现操作 501。selector 的未知/重复字段或 trailing JSON 严格拒绝，作为与 Go 宽松解码的策略差异；PATCH 整批先校验，unsupported 有效修改不部分发布，`mode:null` 为成功 no-op。本地 UI、客户端连接REST及周期流见后节；该初始controller批次未实现这些后续能力，日志事件见后述批次；reload/restart/upgrade/storage仍不返回伪造成功。
 - controller 独立最多 32 个 HTTP 连接；头（含请求行/trailers）限 8 KiB/64 字段，decoded body 累计限 64 KiB。header/body 分别 5 秒，普通 handler 5 秒、health/provider-update handler 31 秒；普通连接绝对寿命 30 秒，health/provider-update 连接 35 秒；后续周期流仅对有效stream延长owner寿命，详见周期流节。停机取消并回收连接任务，不为每连接创建 OS 线程。
-- 普通响应限 1 MiB，规则响应限 4 MiB，全局输出预算 8 MiB。公共大集合以借用视图和 Serde 有界 writer 流式序列化，避免先建立完整 JSON DOM；在构造响应前取得预算，permit 随 Bytes owner 保留到最终发送或丢弃，不能在 Hyper 预取 body frame 时提前释放。预算不含共享配置、协议/TLS、内核内存，不等于 RSS；超额请求返回明确容量错误。
+- 普通响应限 1 MiB，单节点 `/proxies/{name}/delay` 固定小响应限 4 KiB（组测速仍 1 MiB），规则响应限 4 MiB，全局输出预算 8 MiB。公共大集合以借用视图和 Serde 有界 writer 流式序列化，避免先建立完整 JSON DOM；在构造响应前取得预算，permit 随 Bytes owner 保留到最终发送或丢弃，不能在 Hyper 预取 body frame 时提前释放。预算不含共享配置、协议/TLS、内核内存，不等于 RSS；超额请求返回明确容量错误。
 - `/proxies/:name/delay` 和 `/group/:name/delay` 发送真实 HTTP HEAD，不跟随重定向；HTTPS 校验证书。`connect_tcp_via` 强制指定节点或组当前链，忽略普通 rules/mode且不改组选择；未知、隔离或拒绝路径不落回 DIRECT。node timeout 按 signed16、group 按 signed32 解析，重复 query 取首值；非正数立即 504，正值最多采用 30 秒。URL 最多 2048B、仅 HTTP/HTTPS，userinfo/fragment 拒绝属于 Rust 策略。probe 全局 8 并发、group admission 2，总截止内有界推进成员，不创建未跟踪后台工作。
 - 延迟历史每节点最多 10 条；额外 URL 状态每节点 LRU 4 项、全局 256 项。HTTP expected mismatch 保留 Go 的两层语义：有效响应仍可 200/delay、global alive/history 保留真实结果，但该 URL 的 alive 为 false、delay 为 0；超时/拨号失败记录失败，delay 0 不伪造成正延迟。组返回成功成员映射，全失败 504。该段描述既有REST主动探测；静态自动组在后续批次共享其协议实现。
 - 静态自动组：`mihomo-routing` 持有有界健康状态和组策略，core 将 `url-test/fallback/load-balance` 编译成真实组类型，TCP/UDP/全局模式共享选路。url-test 按延迟及容差稳定选择，fallback 按顺序，load-balance 支持 rendezvous 目的哈希、round-robin 和最多1000项/10分钟的sticky会话。组图每节点最多展开一次；只提交实际选中路径的策略状态，纯查看/非命中规则不消费RR。全部健康失败返回REJECT，避免后续DIRECT泄漏。rendezvous与Go具体节点映射存在算法差异。
@@ -881,3 +881,12 @@ DNS 纯编译产物的保留与绑定已在下文实现；公开入口继续独�
 - `prefix()`的公开观察语义明确为：部分重放期间返回完整原前缀，耗尽后返回空slice；它仍不是“剩余字节slice”。仓库生产调用不依赖耗尽后继续观察原数据，HTTP CONNECT入口的既有early payload回归补耗尽断言；外部库调用方如需保存前缀，应在读取前自行保存。
 - 零容量ReadBuf直接返回成功，不消费前缀、读取底层或触发错误回调。随后非空读取仍按原顺序读socket，首个真实IO错误仍只报告一次。写入、vectored write、flush和shutdown直通保持，写半关闭后仍能读完前缀及后续下行，正常EOF不当作故障。
 - 回归直接检查部分读期间的容量保留和最终capacity归零，使用FailedIo及duplex验证调用顺序、错误与半关闭；不以RSS变化判断是否释放，因为分配器可以缓存已释放内存页。TCP256、UDP64、测速8及已有wire、TLS和relay缓冲预算不变；不承诺已量测RSS、吞吐或OpenWrt长稳改善。
+
+
+## 默认容量探针与单节点测速响应预算（2026-11-14）
+
+- 复用现有axum `MatchedPath`、有界JSON writer及Bytes owner许可；单节点delay只含数值或固定错误，成功构造、请求前预留及末端body收集统一限制4096B。旧普通1MiB预留会被8个pending测速占满，阻断连接查询，且使第9请求先遇输出预算而非健康预算；不通过扩大总池解决。组响应随成员变化，继续1MiB；规则4MiB、连接快照预留2MiB、总输出8MiB、controller连接32及健康8额度保持。
+- 许可仍保留至最后Bytes clone销毁，未因handler结束或Hyper取出frame提前退回。真实router回归覆盖8个pending时查询可用、第9个精确健康容量错误及无额外origin请求、取消回收、固定错误响应所有权，以及超过4KiB的组响应；不把4KiB预算说成单请求全部内存或RSS。
+- `tools/runtime_capacity_probe.py` 仅为开发工具，复用已有Candidate、SOCKS UDP、controller及连接跟踪夹具，不新增产品依赖或默认配置。TCP用调用方驱动socket、UDP共用单个echo线程；观测线程只以ps采样自有PID，样本最多2048，错误传播，不能以0补样。FD软限预检2048而不修改；固定四场景各同进程两轮，分别验证完整载荷、超额拒绝、存量可用、实际关闭及重新准入。
+- 默认256/64/8不写入配置覆盖，由真实 `/configs` 读取确认。混合场景192条TCP和64条UDP关联的控制连接正好占满TCP256。每数据owner前后双向8192B，精确跟踪源/目标端口、应用字节与身份；关闭后活跃null、累计量保留，次轮重新填满证明许可可复用。健康fixture强制hold2.2秒，第9项必须为Health check capacity exhausted，不能用输出预算错误替代。
+- RSS基线及释放后窗口各至少0.5秒、满载至少2.2秒，约100ms采样，记录采样起止、窗口边界、样本数与最大间隔。报告sampled_peak，不是HWM或真正峰值；8KiB传输仅证明实际IO和部分触页，不证明64KiB缓冲全驻留或最坏RSS。释放后RSS未必回落，进程分配器可保留页；本机DIRECT短测不外推加密、透明/TUN或路由器容量，结果见COMPATIBILITY。

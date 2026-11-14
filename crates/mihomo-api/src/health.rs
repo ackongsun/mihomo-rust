@@ -37,6 +37,9 @@ const MAX_PROBES: usize = 8;
 const MAX_EXTRA_URLS: usize = 256;
 const MAX_URL_BYTES: usize = 2048;
 const MAX_TIMEOUT_MS: u64 = 30_000;
+// Single-proxy replies contain only a delay or a fixed diagnostic. Group
+// replies retain the separate, larger limit for their variable member names.
+pub(crate) const PROXY_DELAY_RESPONSE_LIMIT: usize = 4096;
 
 /// A validated HTTP(S) health endpoint. Its contents are deliberately not
 /// exposed through Debug or error messages because query strings may be secret.
@@ -584,7 +587,9 @@ pub(crate) async fn proxy_delay(
         .probe(&name, &query.url, &query.expected, query.deadline())
         .await
     {
-        ProbeResult::Success(delay) if delay != 0 => reply_json(json!({"delay": delay})),
+        ProbeResult::Success(delay) if delay != 0 => {
+            crate::router::json_serialized(&json!({"delay": delay}), PROXY_DELAY_RESPONSE_LIMIT)
+        }
         ProbeResult::Timeout => error(StatusCode::GATEWAY_TIMEOUT, "Timeout"),
         _ => error(
             StatusCode::SERVICE_UNAVAILABLE,

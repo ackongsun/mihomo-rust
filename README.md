@@ -15,13 +15,15 @@
 
 日常显式代理已具备主要功能。路由器使用需要外部提供可支持的静态 `proxies` 配置及相应路由/防火墙；非空 `proxy-providers`、依赖核心自行执行的 TUN `auto-route`/`auto-redirect` 等仍会拒绝。Nikki 若在外部完成这些工作，缺口未必阻断部署，但必须以实际生成配置和设备流量验证。
 
-当前默认及硬上限为 TCP256、UDP64、测速并发8。尚无当前版本家庭多设备负载、峰值 RSS、吞吐和数日长稳结论；不根据二进制体积或测试数量推断容量足够，也不未经测量直接扩大额度。
+当前默认及硬上限为 TCP256、UDP64、测速并发8。本机合成DIRECT容量探针已完成四场景各两轮填满、超额拒绝和释放后再填满，采样最高RSS约18–29MiB；不代表真实峰值、加密或透明路径、家庭多设备负载及数日长稳，暂不扩大额度。
 
-Release已采用大小优化与fat LTO：相同完整功能源码的五组对比中，ARM64 musl静态核心从14,148,152B降至8,420,072B（减少40.49%）。当前核心为 **8,438,472B（约8.05MiB）**；保留panic unwind，不裁功能、不加壳。直连及规则驱动DNS TCP/DoT/DoH有界复用已接线，规则路径每次先确定最终节点；HTTP/2仍独占租借，不做同连接并发多路复用。编译内存增加可接受，运行时开销继续独立验证；按当前要求不部署。
+Release已采用大小优化与fat LTO：相同完整功能源码的五组对比中，ARM64 musl静态核心从14,148,152B降至8,420,072B（减少40.49%）。当前核心为 **8,438,728B（约8.05MiB）**；保留panic unwind，不裁功能、不加壳。直连及规则驱动DNS TCP/DoT/DoH有界复用已接线，规则路径每次先确定最终节点；HTTP/2仍独占租借，不做同连接并发多路复用。编译内存增加可接受，运行时开销继续独立验证；按当前要求不部署。
 
 分批结果、固定 Go 版本、产物身份及历史未解决项保存在 [COMPATIBILITY.md](COMPATIBILITY.md)，架构边界和依赖选型见 [ARCHITECTURE.md](ARCHITECTURE.md)。历史批次通过不能替代当前产物的 OpenWrt 验收。
 
 ## 最近验证
+
+默认容量批次：修复8个单节点测速各预留1MiB而挤占控制面的问题，单节点响应构造、预留和收集改为4KiB，组测速仍1MiB、连接快照预留2MiB、总池仍8MiB。完整门禁 **2467项/63 suites**、Python **681项**、API Release **158项**、workspace Release及ARM64 musl构建通过；新Release四场景双轮容量探针通过，Go控制面 **176严格检查/13策略检查**通过。容量释放不等同RSS回落；未部署或设备验收。
 
 TCP前缀释放：HTTP CONNECT越读前缀耗尽后立即释放分配，`prefix()`此后返回空；零容量读取不触底层IO或错误回调，部分读取和半关闭保持。完整门禁 **2463项/63 suites**、outbound Release **66项**、workspace Release及ARM64 musl构建通过；Go TCP **176严格检查**、HTTP **30严格检查**通过，差异观察另列。没有将Vec释放等同RSS下降，未部署或设备验收。
 
@@ -119,6 +121,15 @@ cargo run --locked --offline --release -p mihomo-transport --example dns_cost_pr
 ```
 
 输出文件必须不存在。探针覆盖 UDP/TCP/DoT/DoH1/DoH2 的冷查询、缓存命中、真实 TTL 过期后的后台刷新、同键冷并发合并、异键并发、SERVFAIL 和共享预算满载/取消/关闭；JSON 分列成功延迟、错误类别、实际请求/连接/握手数及关闭后资源。`construction_ns` 包含夹具绑定、临时证书和客户端准备；hold 场景包含夹具等待，刷新就绪观察单列，不混入成功延迟分位数。不测分配、RSS、公网 RTT 或设备吞吐，也不代表生产容量验收。
+
+默认容量与运行RSS开发探针复用已有本地夹具，只采样其自有核心进程：
+
+```bash
+python3 -Werror tools/runtime_capacity_probe.py \
+  --rust-binary target/release/mihomo --output target/runtime-capacity.json
+```
+
+输出文件必须不存在，FD软限需至少2048（只检查、不修改）。固定TCP256、UDP64、192 TCP+64 UDP和8并发测速四场景，各独立进程内执行两轮，校验实际载荷、连接计数、超额拒绝、释放及重新准入；UDP控制连接也消耗TCP额度。RSS约每100ms采样，JSON记录窗口、单位、样本数及最大间隔，只报告采样最高值；每owner的8KiB载荷不证明全部缓冲驻留，测速包含人为hold，不作为延迟性能数据。不覆盖加密节点、透明入口、TUN、设备吞吐或长稳。
 
 本地互通验收只使用合成配置和 loopback 服务；需预先准备固定基线的 Go 二进制，不会读取真实配置：
 

@@ -277,14 +277,14 @@ async fn boundary(RequestState(state): RequestState, mut request: Request, next:
     // Reserve the maximum response before view construction/serialization.
     // The conservative slot remains attached to the transmitted Bytes owner,
     // so Hyper cannot release it merely by polling the final body frame early.
-    let response_limit = if request
+    let response_limit = match request
         .extensions()
         .get::<MatchedPath>()
-        .is_some_and(|path| matches!(path.as_str(), "/rules" | "/rules/"))
+        .map(|path| path.as_str())
     {
-        RULES_RESPONSE_LIMIT
-    } else {
-        RESPONSE_LIMIT
+        Some("/rules" | "/rules/") => RULES_RESPONSE_LIMIT,
+        Some("/proxies/{name}/delay") => crate::health::PROXY_DELAY_RESPONSE_LIMIT,
+        _ => RESPONSE_LIMIT,
     };
     // A connections view retains a bounded copy of live metadata while the
     // bounded serializer constructs its output. Charge both under the same
